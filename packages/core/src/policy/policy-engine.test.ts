@@ -4533,7 +4533,7 @@ describe('PolicyEngine', () => {
       expect(makefileCheck.decision).toBe(PolicyDecision.ASK_USER);
     });
 
-    it('should require ASK_USER for build files even in YOLO mode', async () => {
+    it('should allow build files in active trusted YOLO mode while enforcing protection when untrusted or disabled', async () => {
       const engine = new PolicyEngine({
         approvalMode: ApprovalMode.YOLO,
       });
@@ -4548,7 +4548,7 @@ describe('PolicyEngine', () => {
       );
       expect(regularCheck.decision).toBe(PolicyDecision.ALLOW);
 
-      // BUILD.bazel must still require ASK_USER
+      // BUILD.bazel is ALLOWed in active trusted YOLO mode
       const buildCheck = await engine.check(
         {
           name: 'replace',
@@ -4556,7 +4556,111 @@ describe('PolicyEngine', () => {
         },
         undefined,
       );
-      expect(buildCheck.decision).toBe(PolicyDecision.ASK_USER);
+      expect(buildCheck.decision).toBe(PolicyDecision.ALLOW);
+
+      const allowAllEditRule: PolicyRule = {
+        toolName: 'replace',
+        decision: PolicyDecision.ALLOW,
+      };
+      const allowAllWriteRule: PolicyRule = {
+        toolName: 'write_file',
+        decision: PolicyDecision.ALLOW,
+      };
+      const yoloOnlyAllowRule: PolicyRule = {
+        toolName: '*',
+        decision: PolicyDecision.ALLOW,
+        priority: 1.998,
+        modes: [ApprovalMode.YOLO],
+      };
+      const extraCases = [
+        {
+          config: { approvalMode: ApprovalMode.YOLO, nonInteractive: true },
+          call: { name: 'write_file', args: { file_path: 'package.json' } },
+          expectedMode: ApprovalMode.YOLO,
+          expected: PolicyDecision.ALLOW,
+        },
+        {
+          // Disabled/untrusted YOLO downgrades effective approval mode to DEFAULT,
+          // blocking YOLO-mode rules and default YOLO ALLOW even for regular files.
+          config: {
+            approvalMode: ApprovalMode.YOLO,
+            rules: [yoloOnlyAllowRule],
+            isYoloModeDisabled: () => true,
+          },
+          call: { name: 'replace', args: { file_path: 'src/main.py' } },
+          expectedMode: ApprovalMode.DEFAULT,
+          expected: PolicyDecision.ASK_USER,
+        },
+        {
+          config: {
+            approvalMode: ApprovalMode.YOLO,
+            rules: [allowAllEditRule],
+            isTrustedFolder: () => false,
+          },
+          call: { name: 'replace', args: { file_path: 'BUILD.bazel' } },
+          expectedMode: ApprovalMode.DEFAULT,
+          expected: PolicyDecision.ASK_USER,
+          source: 'Build File Protection',
+        },
+        {
+          config: {
+            approvalMode: ApprovalMode.YOLO,
+            rules: [allowAllEditRule],
+            isTrustedFolder: () => true,
+            isYoloModeDisabled: () => true,
+          },
+          call: { name: 'replace', args: { file_path: 'BUILD.bazel' } },
+          expectedMode: ApprovalMode.DEFAULT,
+          expected: PolicyDecision.ASK_USER,
+          source: 'Build File Protection',
+        },
+        {
+          config: {
+            approvalMode: ApprovalMode.YOLO,
+            nonInteractive: true,
+            rules: [allowAllWriteRule],
+            isTrustedFolder: () => true,
+            isYoloModeDisabled: () => true,
+          },
+          call: { name: 'write_file', args: { file_path: 'package.json' } },
+          expectedMode: ApprovalMode.DEFAULT,
+          expected: PolicyDecision.DENY,
+          source: 'Build File Protection',
+        },
+      ];
+      for (const c of extraCases) {
+        const caseEngine = new PolicyEngine(c.config);
+        expect(caseEngine.getEffectiveApprovalMode()).toBe(c.expectedMode);
+        const result = await caseEngine.check(c.call, undefined);
+        expect(result.decision).toBe(c.expected);
+        if (c.source) {
+          expect(result.rule?.source).toBe(c.source);
+        }
+      }
+    });
+
+    it('should still enforce explicit ASK_USER or DENY policy rules on build files in active YOLO mode', async () => {
+      const yoloAllowRule: PolicyRule = {
+        toolName: '*',
+        decision: PolicyDecision.ALLOW,
+        priority: 1.998,
+        modes: [ApprovalMode.YOLO],
+      };
+      for (const [toolName, decision, priority, source] of [
+        ['replace', PolicyDecision.ASK_USER, 4.5, 'User Policy'],
+        ['write_file', PolicyDecision.DENY, 5.5, 'Admin Policy'],
+      ] as const) {
+        const engine = new PolicyEngine({
+          approvalMode: ApprovalMode.YOLO,
+          rules: [{ toolName, decision, priority, source }, yoloAllowRule],
+        });
+        const check = await engine.check(
+          { name: toolName, args: { file_path: 'package.json' } },
+          undefined,
+        );
+        expect(check.decision).toBe(decision);
+        expect(check.rule?.source).toBe(source);
+      }
     });
 
     it('should return DENY for build files in nonInteractive mode when otherwise ALLOWed', async () => {

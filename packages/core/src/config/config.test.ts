@@ -2623,6 +2623,22 @@ describe('isYoloModeDisabled', () => {
     vi.spyOn(config, 'isTrustedFolder').mockReturnValue(false);
     expect(config.isYoloModeDisabled()).toBe(true);
   });
+
+  it('should propagate isYoloModeDisabled to PolicyEngine', () => {
+    for (const [disableYoloMode, trusted, expected] of [
+      [false, true, false],
+      [true, true, true],
+      [false, false, true],
+    ] as const) {
+      const config = new Config({
+        ...baseParams,
+        approvalMode: ApprovalMode.YOLO,
+        disableYoloMode,
+      });
+      vi.spyOn(config, 'isTrustedFolder').mockReturnValue(trusted);
+      expect(config.getPolicyEngine().isYoloModeDisabled()).toBe(expected);
+    }
+  });
 });
 
 describe('BaseLlmClient Lifecycle', () => {
