@@ -4,18 +4,22 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type { OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
+import type {
+  OAuthClientProvider,
+  OAuthDiscoveryState,
+} from '@modelcontextprotocol/sdk/client/auth.js';
 import type {
   OAuthClientInformation,
   OAuthClientMetadata,
   OAuthTokens,
 } from '@modelcontextprotocol/sdk/shared/auth.js';
 import type { MCPServerConfig } from '../config/config.js';
+import { UnauthorizedError } from '../utils/errors.js';
 import { MCPOAuthProvider } from './oauth-provider.js';
 import { FIVE_MIN_BUFFER_MS } from './oauth-utils.js';
 
 export class DynamicStoredOAuthProvider implements OAuthClientProvider {
-  readonly redirectUrl = '';
+  readonly redirectUrl = undefined;
   readonly clientMetadata: OAuthClientMetadata = {
     client_name: 'Gemini CLI (Stored OAuth)',
     redirect_uris: [],
@@ -24,7 +28,6 @@ export class DynamicStoredOAuthProvider implements OAuthClientProvider {
     token_endpoint_auth_method: 'none',
   };
 
-  private clientInfo?: OAuthClientInformation;
   private readonly oauthProvider = new MCPOAuthProvider();
   private cachedToken?: OAuthTokens;
   private tokenExpiryTime?: number;
@@ -34,12 +37,32 @@ export class DynamicStoredOAuthProvider implements OAuthClientProvider {
     private readonly serverConfig: MCPServerConfig,
   ) {}
 
-  clientInformation(): OAuthClientInformation | undefined {
-    return this.clientInfo;
+  private clearCachedToken(): void {
+    this.cachedToken = undefined;
+    this.tokenExpiryTime = undefined;
   }
 
-  saveClientInformation(clientInformation: OAuthClientInformation): void {
-    this.clientInfo = clientInformation;
+  private createReauthRequiredError(): UnauthorizedError {
+    return new UnauthorizedError(
+      `MCP server '${this.serverName}' requires re-authentication using: /mcp auth ${this.serverName}`,
+    );
+  }
+
+  /**
+   * This provider only supplies and refreshes previously stored tokens.
+   * Aborting the SDK auth() flow before discovery or dynamic client
+   * registration avoids unvalidated metadata requests and RFC 7591 registration
+   * with empty redirect_uris, surfacing an authentication error so Gemini CLI
+   * can direct the user to /mcp auth or its validated automatic OAuth flow.
+   */
+  discoveryState(): OAuthDiscoveryState | undefined {
+    this.clearCachedToken();
+    throw this.createReauthRequiredError();
+  }
+
+  clientInformation(): OAuthClientInformation | undefined {
+    this.clearCachedToken();
+    throw this.createReauthRequiredError();
   }
 
   private isCachedTokenValid(): boolean {
@@ -63,8 +86,7 @@ export class DynamicStoredOAuthProvider implements OAuthClientProvider {
     );
 
     if (!tokenMeta?.accessToken) {
-      this.cachedToken = undefined;
-      this.tokenExpiryTime = undefined;
+      this.clearCachedToken();
       return undefined;
     }
 
@@ -84,13 +106,25 @@ export class DynamicStoredOAuthProvider implements OAuthClientProvider {
       return this.cachedToken;
     }
 
-    this.cachedToken = undefined;
-    this.tokenExpiryTime = undefined;
+    this.clearCachedToken();
     return freshTokens;
   }
 
+  invalidateCredentials(
+    scope: 'all' | 'client' | 'tokens' | 'verifier' | 'discovery',
+  ): void {
+    if (scope === 'all' || scope === 'tokens') {
+      this.clearCachedToken();
+    }
+  }
+
   saveTokens(_tokens: OAuthTokens): void {}
-  redirectToAuthorization(_authorizationUrl: URL): void {}
+
+  redirectToAuthorization(_authorizationUrl: URL): never {
+    this.clearCachedToken();
+    throw this.createReauthRequiredError();
+  }
+
   saveCodeVerifier(_codeVerifier: string): void {}
   codeVerifier(): string {
     return '';
