@@ -224,7 +224,13 @@ function migrateClaudeHooks(claudeConfig: unknown): MigrationResult {
       continue;
     }
 
-    // Migrate each hook definition
+    // Migrate each hook definition. Trigger-based events use exact-string
+    // matching natively, so a regex alternation (e.g. "startup|resume") is
+    // split into one literal entry per alternative. Tool events keep regex
+    // matchers, since native matching supports regex there.
+    const isToolEvent =
+      geminiEventName === 'BeforeTool' || geminiEventName === 'AfterTool';
+
     const migratedDefinitions = eventConfig.flatMap(
       (def: unknown): unknown[] => {
         if (!def || typeof def !== 'object') {
@@ -269,6 +275,28 @@ function migrateClaudeHooks(claudeConfig: unknown): MigrationResult {
               createMigratedDef(normalizedMatcher),
             );
           }
+          if (!isToolEvent && matcher.includes('|')) {
+            const alternatives = matcher
+              .split('|')
+              .map((a) => a.trim())
+              .filter((a) => a.length > 0);
+            const isSimpleLiteral = (a: string) => /^[A-Za-z0-9_-]+$/.test(a);
+            const supported = alternatives.filter(isSimpleLiteral);
+            const unsupported = alternatives.filter((a) => !isSimpleLiteral(a));
+
+            if (unsupported.length > 0) {
+              debugLogger.warn(
+                `Unsupported trigger matcher alternatives in ${eventName}: ${unsupported.join(', ')}`,
+              );
+            }
+
+            if (supported.length > 0) {
+              return supported.map((alt) =>
+                createMigratedDef(transformMatcher(alt)),
+              );
+            }
+          }
+
           return [createMigratedDef(transformMatcher(matcher))];
         }
 
