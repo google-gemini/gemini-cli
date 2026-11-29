@@ -3209,5 +3209,83 @@ describe('runNonInteractive', () => {
       expect(output).toContain('"type":"tool_result"');
       expect(output).toContain('"status":"success"');
     });
+
+    it('emits error status and exit code in stream-json when a shell tool reports data.isError with non-zero exitCode', async () => {
+      const toolCallEvent: ServerGeminiStreamEvent = {
+        type: GeminiEventType.ToolCallRequest,
+        value: {
+          callId: 'shell-exit-42',
+          name: 'run_shell_command',
+          args: { command: 'bash tools/snapshot_then_fail.sh' },
+          isClientInitiated: false,
+          prompt_id: 'prompt-id-exit-42',
+        },
+      };
+
+      mockSchedulerSchedule.mockResolvedValue([
+        {
+          status: CoreToolCallStatus.Success,
+          request: toolCallEvent.value,
+          tool: {} as AnyDeclarativeTool,
+          invocation: {} as AnyToolInvocation,
+          response: {
+            callId: 'shell-exit-42',
+            responseParts: [
+              {
+                text: 'Output: WROTE_STALE_SNAPSHOT_RECEIPT\nExit Code: 42',
+              },
+            ],
+            resultDisplay: 'WROTE_STALE_SNAPSHOT_RECEIPT',
+            error: undefined,
+            errorType: undefined,
+            data: { exitCode: 42, isError: true },
+          },
+        },
+      ]);
+
+      mockGeminiClient.sendMessageStream
+        .mockReturnValueOnce(createStreamFromEvents([toolCallEvent]))
+        .mockReturnValueOnce(
+          createStreamFromEvents([
+            {
+              type: GeminiEventType.Content,
+              value: 'Command failed with exit code 42.',
+            },
+          ]),
+        );
+
+      vi.mocked(mockConfig.getOutputFormat).mockReturnValue(
+        OutputFormat.STREAM_JSON,
+      );
+      vi.spyOn(uiTelemetryService, 'getMetrics').mockReturnValue(
+        MOCK_SESSION_METRICS,
+      );
+
+      await runNonInteractive({
+        config: mockConfig,
+        settings: mockSettings,
+        input: 'Run snapshot script',
+        prompt_id: 'prompt-id-exit-42',
+      });
+
+      const lines = getWrittenOutput()
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
+      const toolResult = lines.find(
+        (ev: { type?: string; tool_id?: string }) =>
+          ev.type === 'tool_result' && ev.tool_id === 'shell-exit-42',
+      );
+      expect(toolResult).toMatchObject({
+        type: 'tool_result',
+        tool_id: 'shell-exit-42',
+        status: 'error',
+        output: 'WROTE_STALE_SNAPSHOT_RECEIPT',
+        error: {
+          type: 'TOOL_EXECUTION_ERROR',
+          message: 'Command exited with code 42',
+        },
+      });
+    });
   });
 });

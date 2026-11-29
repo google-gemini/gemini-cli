@@ -576,12 +576,18 @@ export async function runNonInteractive(
             const requestInfo = completedToolCall.request;
 
             if (streamFormatter) {
+              const dataIsError = toolResponse.data?.['isError'] === true;
+              const exitCode =
+                typeof toolResponse.data?.['exitCode'] === 'number'
+                  ? toolResponse.data['exitCode']
+                  : undefined;
+              const isError =
+                completedToolCall.status === 'error' || dataIsError;
               streamFormatter.emitEvent({
                 type: JsonStreamEventType.TOOL_RESULT,
                 timestamp: new Date().toISOString(),
                 tool_id: requestInfo.callId,
-                status:
-                  completedToolCall.status === 'error' ? 'error' : 'success',
+                status: isError ? 'error' : 'success',
                 output:
                   typeof toolResponse.resultDisplay === 'string'
                     ? toolResponse.resultDisplay
@@ -591,7 +597,15 @@ export async function runNonInteractive(
                       type: toolResponse.errorType || 'TOOL_EXECUTION_ERROR',
                       message: toolResponse.error.message,
                     }
-                  : undefined,
+                  : dataIsError
+                    ? {
+                        type: toolResponse.errorType || 'TOOL_EXECUTION_ERROR',
+                        message:
+                          exitCode !== undefined
+                            ? `Command exited with code ${exitCode}`
+                            : 'Tool execution failed',
+                      }
+                    : undefined,
               });
             }
 
