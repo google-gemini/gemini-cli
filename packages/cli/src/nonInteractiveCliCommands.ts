@@ -30,7 +30,11 @@ function isNamedToolArgs(args: unknown): args is NamedToolArgs {
   if (typeof args !== 'object' || args === null) {
     return false;
   }
-  return 'name' in args && typeof args.name === 'string';
+  return (
+    'name' in args &&
+    typeof args.name === 'string' &&
+    args.name.trim().length > 0
+  );
 }
 
 /**

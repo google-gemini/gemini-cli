@@ -189,6 +189,30 @@ describe('handleSlashCommand (non-interactive)', () => {
     ).rejects.toThrow(FatalInputError);
   });
 
+  it('throws FatalInputError for tool action with whitespace-only skill name', async () => {
+    mockCommands([
+      {
+        name: 'whitespace-tool',
+        description: 'Tool command with whitespace name',
+        kind: CommandKind.SKILL,
+        action: async () => ({
+          type: 'tool',
+          toolName: 'activate_skill',
+          toolArgs: { name: '   ' },
+        }),
+      },
+    ]);
+
+    await expect(
+      handleSlashCommand(
+        '/whitespace-tool',
+        abortController,
+        mockConfig,
+        mockSettings,
+      ),
+    ).rejects.toThrow(FatalInputError);
+  });
+
   it('throws FatalInputError for confirm_shell_commands action', async () => {
     mockCommands([
       {
