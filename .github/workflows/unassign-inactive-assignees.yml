@@ -181,8 +181,8 @@ jobs:
                 if (
                   event.event !== 'cross-referenced' ||
                   !event.source ||
-                  event.source.type !== 'pull_request' ||
                   !event.source.issue ||
+                  (!event.source.issue.pull_request && event.source.type !== 'pull_request') ||
                   !event.source.issue.user ||
                   !event.source.issue.number ||
                   !event.source.issue.repository
