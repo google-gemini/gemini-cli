@@ -16,10 +16,22 @@ import { CommandService } from './services/CommandService.js';
 import { BuiltinCommandLoader } from './services/BuiltinCommandLoader.js';
 import { FileCommandLoader } from './services/FileCommandLoader.js';
 import { McpPromptLoader } from './services/McpPromptLoader.js';
+import { SkillCommandLoader } from './services/SkillCommandLoader.js';
 import type { CommandContext } from './ui/commands/types.js';
 import { createNonInteractiveUI } from './ui/noninteractive/nonInteractiveUi.js';
 import type { LoadedSettings } from './config/settings.js';
 import type { SessionStatsState } from './ui/contexts/SessionContext.js';
+
+interface NamedToolArgs {
+  name: string;
+}
+
+function isNamedToolArgs(args: unknown): args is NamedToolArgs {
+  if (typeof args !== 'object' || args === null) {
+    return false;
+  }
+  return 'name' in args && typeof args.name === 'string';
+}
 
 /**
  * Processes a slash command in a non-interactive environment.
@@ -45,6 +57,7 @@ export const handleSlashCommand = async (
       new BuiltinCommandLoader(config),
       new McpPromptLoader(config),
       new FileCommandLoader(config),
+      new SkillCommandLoader(config),
     ],
     abortController.signal,
   );
@@ -90,6 +103,16 @@ export const handleSlashCommand = async (
         switch (result.type) {
           case 'submit_prompt':
             return result.content;
+          case 'tool':
+            if (result.postSubmitPrompt) {
+              return result.postSubmitPrompt;
+            }
+            if (isNamedToolArgs(result.toolArgs)) {
+              return `Activate and use the skill "${result.toolArgs.name}".`;
+            }
+            throw new FatalInputError(
+              'Exiting due to command result that is not supported in non-interactive mode.',
+            );
           case 'confirm_shell_commands':
             // This result indicates a command attempted to confirm shell commands.
             // However note that currently, ShellTool is excluded in non-interactive

@@ -5,7 +5,10 @@
  */
 
 import { vi, describe, it, expect, beforeEach } from 'vitest';
-import { SkillCommandLoader } from './SkillCommandLoader.js';
+import {
+  SkillCommandLoader,
+  getSkillPostSubmitPrompt,
+} from './SkillCommandLoader.js';
 import { CommandKind } from '../ui/commands/types.js';
 import { ACTIVATE_SKILL_TOOL_NAME } from '@google/gemini-cli-core';
 
@@ -88,7 +91,8 @@ describe('SkillCommandLoader', () => {
       type: 'tool',
       toolName: ACTIVATE_SKILL_TOOL_NAME,
       toolArgs: { name: 'test-skill' },
-      postSubmitPrompt: 'Use the skill test-skill',
+      postSubmitPrompt:
+        'Activate and use the skill "test-skill". If there is an active task in progress, continue it using this skill; otherwise, explain what this skill does and ask how to proceed.',
     });
   });
 
@@ -105,7 +109,25 @@ describe('SkillCommandLoader', () => {
       type: 'tool',
       toolName: ACTIVATE_SKILL_TOOL_NAME,
       toolArgs: { name: 'test-skill' },
-      postSubmitPrompt: 'hello world',
+      postSubmitPrompt:
+        'Activate and use the skill "test-skill" to complete the following task: hello world',
+    });
+  });
+
+  describe('getSkillPostSubmitPrompt', () => {
+    it('returns task-focused prompt when arguments are provided', () => {
+      expect(getSkillPostSubmitPrompt('my-skill', 'fix the flaky test')).toBe(
+        'Activate and use the skill "my-skill" to complete the following task: fix the flaky test',
+      );
+    });
+
+    it('returns continuation prompt when arguments are empty or whitespace', () => {
+      expect(getSkillPostSubmitPrompt('my-skill', '')).toBe(
+        'Activate and use the skill "my-skill". If there is an active task in progress, continue it using this skill; otherwise, explain what this skill does and ask how to proceed.',
+      );
+      expect(getSkillPostSubmitPrompt('my-skill', '   ')).toBe(
+        'Activate and use the skill "my-skill". If there is an active task in progress, continue it using this skill; otherwise, explain what this skill does and ask how to proceed.',
+      );
     });
   });
 
