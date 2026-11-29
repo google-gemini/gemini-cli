@@ -855,6 +855,115 @@ describe('McpClientManager', () => {
       manager.emitDiagnostic('error', 'Same error');
       expect(coreEventsMock.emitFeedback).toHaveBeenCalledTimes(2); // Now the actual error
     });
+
+    describe('headless diagnostics (Issue #30517)', () => {
+      beforeEach(() => {
+        mockConfig.isInteractive = vi.fn().mockReturnValue(false);
+      });
+
+      it('should emit full underlying error and server attribution directly without interactive hint', () => {
+        const manager = setupManager(new McpClientManager('0.0.1', mockConfig));
+        const syntheticError = new Error('Synthetic stdio JSON parse failure');
+
+        manager.emitDiagnostic(
+          'error',
+          'MCP ERROR (fixture)',
+          syntheticError,
+          'fixture',
+        );
+
+        expect(coreEventsMock.emitFeedback).toHaveBeenCalledWith(
+          'error',
+          'MCP ERROR (fixture): Synthetic stdio JSON parse failure',
+          syntheticError,
+        );
+        expect(coreEventsMock.emitFeedback).not.toHaveBeenCalledWith(
+          'info',
+          'MCP issues detected. Run /mcp list for status.',
+        );
+      });
+
+      it('should retain underlying error in lastErrors in headless mode', () => {
+        const manager = setupManager(new McpClientManager('0.0.1', mockConfig));
+        const syntheticError = new Error('Synthetic stdio JSON parse failure');
+
+        manager.emitDiagnostic(
+          'error',
+          'MCP ERROR (fixture)',
+          syntheticError,
+          'fixture',
+        );
+
+        expect(manager.getLastError('fixture')).toBe(
+          'MCP ERROR (fixture): Synthetic stdio JSON parse failure',
+        );
+      });
+
+      it('should deduplicate repeated identical diagnostics in headless mode', () => {
+        const manager = setupManager(new McpClientManager('0.0.1', mockConfig));
+        const syntheticError = new Error('Synthetic stdio JSON parse failure');
+
+        manager.emitDiagnostic(
+          'error',
+          'MCP ERROR (fixture)',
+          syntheticError,
+          'fixture',
+        );
+        manager.emitDiagnostic(
+          'error',
+          'MCP ERROR (fixture)',
+          syntheticError,
+          'fixture',
+        );
+
+        expect(coreEventsMock.emitFeedback).toHaveBeenCalledTimes(1);
+      });
+
+      it('should redact sensitive information from underlying error messages', () => {
+        const manager = setupManager(new McpClientManager('0.0.1', mockConfig));
+        const sensitiveError = new Error(
+          'Authorization failed with token ghp_1234567890abcdefghijklmnopqrstuvwxyz',
+        );
+
+        manager.emitDiagnostic(
+          'error',
+          'MCP ERROR (auth-server)',
+          sensitiveError,
+          'auth-server',
+        );
+
+        expect(coreEventsMock.emitFeedback).toHaveBeenCalledTimes(1);
+        const emittedMessage = (
+          coreEventsMock.emitFeedback as unknown as {
+            mock: { calls: Array<[string, string, unknown]> };
+          }
+        ).mock.calls[0][1];
+        expect(emittedMessage).not.toContain(
+          'ghp_1234567890abcdefghijklmnopqrstuvwxyz',
+        );
+        expect(manager.getLastError('auth-server')).not.toContain(
+          'ghp_1234567890abcdefghijklmnopqrstuvwxyz',
+        );
+      });
+
+      it('should prefix server name when not already present in the message', () => {
+        const manager = setupManager(new McpClientManager('0.0.1', mockConfig));
+        const timeoutError = new Error('ETIMEDOUT');
+
+        manager.emitDiagnostic(
+          'warning',
+          'Connection timed out',
+          timeoutError,
+          'my-server',
+        );
+
+        expect(coreEventsMock.emitFeedback).toHaveBeenCalledWith(
+          'warning',
+          '[my-server] Connection timed out: ETIMEDOUT',
+          timeoutError,
+        );
+      });
+    });
   });
 
   describe('findResourceByUri', () => {

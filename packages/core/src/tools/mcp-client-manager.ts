@@ -17,6 +17,7 @@ import {
   populateMcpServerCommand,
 } from './mcp-client.js';
 import { getErrorMessage, isAuthenticationError } from '../utils/errors.js';
+import { sanitizeErrorMessage } from '../utils/agent-sanitization-utils.js';
 import type { EventEmitter } from 'node:events';
 import { coreEvents } from '../utils/events.js';
 import { debugLogger } from '../utils/debugLogger.js';
@@ -104,6 +105,36 @@ export class McpClientManager {
     return this.lastErrors.get(serverName);
   }
 
+  private isInteractive(): boolean {
+    if (typeof this.cliConfig?.isInteractive === 'function') {
+      return this.cliConfig.isInteractive();
+    }
+    return true;
+  }
+
+  private formatDiagnosticMessage(
+    message: string,
+    error?: unknown,
+    serverName?: string,
+  ): string {
+    let formatted = message;
+    if (
+      serverName &&
+      !formatted.toLowerCase().includes(serverName.toLowerCase())
+    ) {
+      formatted = `[${serverName}] ${formatted}`;
+    }
+    if (error !== undefined && error !== null) {
+      const errorMsg = sanitizeErrorMessage(getErrorMessage(error));
+      if (errorMsg && !formatted.includes(errorMsg)) {
+        formatted = formatted.endsWith(':')
+          ? `${formatted} ${errorMsg}`
+          : `${formatted}: ${errorMsg}`;
+      }
+    }
+    return formatted;
+  }
+
   /**
    * Emit an MCP diagnostic message, adhering to the user's intent and
    * deduplication rules.
@@ -114,16 +145,42 @@ export class McpClientManager {
     error?: unknown,
     serverName?: string,
   ) {
+    const isInteractive = this.isInteractive();
+    const formattedMessage =
+      severity === 'error' || severity === 'warning' || !isInteractive
+        ? this.formatDiagnosticMessage(message, error, serverName)
+        : message;
+
     // Capture error for later display if it's an error/warning
     if (severity === 'error' || severity === 'warning') {
       if (serverName) {
-        this.lastErrors.set(serverName, message);
+        this.lastErrors.set(
+          serverName,
+          !isInteractive || error ? formattedMessage : message,
+        );
       }
     }
 
     // Deduplicate
-    const diagnosticKey = `${severity}:${message}`;
+    const diagnosticKey = !isInteractive
+      ? `${severity}:${formattedMessage}`
+      : `${severity}:${message}`;
     const previousStatus = this.shownDiagnostics.get(diagnosticKey);
+
+    // In headless / non-interactive mode, emit errors/warnings directly with underlying details
+    // and never show the interactive hint to run /mcp list
+    if (!isInteractive) {
+      if (previousStatus) {
+        debugLogger.debug(
+          `Deduplicated headless MCP diagnostic: ${diagnosticKey}`,
+        );
+        return;
+      }
+      this.shownDiagnostics.set(diagnosticKey, 'verbose');
+      debugLogger.log(`[MCP ${severity}] ${formattedMessage}`, error);
+      coreEvents.emitFeedback(severity, formattedMessage, error);
+      return;
+    }
 
     // If user has interacted, show verbosely unless already shown verbosely
     if (this.userInteractedWithMcp) {
