@@ -1334,6 +1334,34 @@ ${JSON.stringify(
       );
     });
 
+    it('should cancel a turn during the media token count', async () => {
+      const controller = new AbortController();
+      const generator = client['getContentGeneratorOrFail']();
+      const countTokensSpy = vi
+        .spyOn(generator, 'countTokens')
+        .mockImplementation(async ({ config }) => {
+          controller.abort();
+          config?.abortSignal?.throwIfAborted();
+          return { totalTokens: 123 };
+        });
+
+      const events: ServerGeminiStreamEvent[] = [];
+      for await (const event of client.sendMessageStream(
+        [{ inlineData: { mimeType: 'image/png', data: 'base64...' } }],
+        controller.signal,
+        'test-prompt-id',
+      )) {
+        events.push(event);
+      }
+
+      expect(countTokensSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          config: { abortSignal: controller.signal },
+        }),
+      );
+      expect(events).toEqual([{ type: GeminiEventType.UserCancelled }]);
+    });
+
     it('should estimate CJK characters more conservatively (closer to 1 token/char)', async () => {
       const request = [{ text: '你好世界' }]; // 4 chars
       const generator = client['getContentGeneratorOrFail']();

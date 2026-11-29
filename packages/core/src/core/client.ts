@@ -748,7 +748,9 @@ export class GeminiClient {
       request,
       this.getContentGeneratorOrFail(),
       modelForLimitCheck,
+      signal,
     );
+    signal.throwIfAborted();
 
     if (estimatedRequestTokenCount > remainingTokenCount) {
       yield {

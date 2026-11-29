@@ -575,17 +575,20 @@ describe('CodeAssistServer', () => {
     expect(response).toEqual(mockResponse);
   });
 
-  it('should return 0 for countTokens', async () => {
-    const { server } = createTestServer();
-    const mockResponse = {
-      totalTokens: 100,
-    };
-    vi.spyOn(server, 'requestPost').mockResolvedValue(mockResponse);
+  it('should forward the abort signal for countTokens', async () => {
+    const { server, mockRequest } = createTestServer();
+    const signal = new AbortController().signal;
+    mockRequest.mockResolvedValue({ data: { totalTokens: 100 } });
 
     const response = await server.countTokens({
       model: 'test-model',
       contents: [{ role: 'user', parts: [{ text: 'request' }] }],
+      config: { abortSignal: signal },
     });
+
+    expect(mockRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ signal }),
+    );
     expect(response.totalTokens).toBe(100);
   });
 

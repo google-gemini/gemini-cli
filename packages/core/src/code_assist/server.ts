@@ -340,6 +340,7 @@ export class CodeAssistServer implements ContentGenerator {
     const resp = await this.requestPost<CaCountTokenResponse>(
       'countTokens',
       toCountTokenRequest(req),
+      req.config?.abortSignal,
     );
     return fromCountTokenResponse(resp);
   }

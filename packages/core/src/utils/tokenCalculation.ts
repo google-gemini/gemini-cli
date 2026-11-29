@@ -155,7 +155,10 @@ export async function calculateRequestTokenCount(
   request: PartListUnion,
   contentGenerator: ContentGenerator,
   model: string,
+  signal?: AbortSignal,
 ): Promise<number> {
+  signal?.throwIfAborted();
+
   const parts: Part[] = Array.isArray(request)
     ? request.map((p) => (typeof p === 'string' ? { text: p } : p))
     : typeof request === 'string'
@@ -173,9 +176,11 @@ export async function calculateRequestTokenCount(
       const response = await contentGenerator.countTokens({
         model,
         contents: [{ role: 'user', parts }],
+        ...(signal ? { config: { abortSignal: signal } } : {}),
       });
       return response.totalTokens ?? 0;
     } catch (error) {
+      signal?.throwIfAborted();
       // Fallback to local estimation if the API call fails
       debugLogger.debug('countTokens API failed:', error);
       return estimateTokenCountSync(parts, 0, DEFAULT_CHARS_PER_TOKEN);
