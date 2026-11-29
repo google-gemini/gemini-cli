@@ -609,6 +609,111 @@ describe('getInstallationInfo', () => {
     expect(info.isGlobal).toBe(false);
   });
 
+  describe('local installation detection from subdirectories and workspace packages (Issue #30393)', () => {
+    it('should detect local installation when launched from a project subdirectory (e.g. <project>/src)', () => {
+      const launchDir = `${projectRoot}/src`;
+      const localCliPath = `${projectRoot}/node_modules/@google/gemini-cli/dist/index.js`;
+      process.argv[1] = localCliPath;
+      mockedRealPathSync.mockReturnValue(localCliPath);
+      mockedExecSync.mockImplementation(() => {
+        throw new Error('Command failed');
+      });
+      mockedExistsSync.mockReturnValue(false);
+
+      const info = getInstallationInfo(launchDir, true);
+
+      expect(info.isGlobal).toBe(false);
+      expect(info.packageManager).toBe(PackageManager.NPM);
+      expect(info.updateMessage).toBe(
+        "Locally installed. Please update via your project's package.json.",
+      );
+      expect(info.updateCommand).toBeUndefined();
+    });
+
+    it('should detect local installation when launched from deep subdirectory (<project>/src/a/b)', () => {
+      const launchDir = `${projectRoot}/src/a/b`;
+      const localCliPath = `${projectRoot}/node_modules/@google/gemini-cli/dist/index.js`;
+      process.argv[1] = localCliPath;
+      mockedRealPathSync.mockReturnValue(localCliPath);
+      mockedExecSync.mockImplementation(() => {
+        throw new Error('Command failed');
+      });
+      mockedExistsSync.mockReturnValue(false);
+
+      const info = getInstallationInfo(launchDir, true);
+
+      expect(info.isGlobal).toBe(false);
+      expect(info.packageManager).toBe(PackageManager.NPM);
+      expect(info.updateMessage).toBe(
+        "Locally installed. Please update via your project's package.json.",
+      );
+      expect(info.updateCommand).toBeUndefined();
+    });
+
+    it('should detect pnpm workspace installation when launched from a workspace package', () => {
+      const launchDir = `${projectRoot}/packages/app`;
+      const localCliPath = `${projectRoot}/node_modules/.pnpm/@google+gemini-cli@0.73.0/node_modules/@google/gemini-cli/dist/index.js`;
+      process.argv[1] = localCliPath;
+      mockedRealPathSync.mockReturnValue(localCliPath);
+      mockedExecSync.mockImplementation(() => {
+        throw new Error('Command failed');
+      });
+      mockedExistsSync.mockImplementation(
+        (p) => p === path.join(projectRoot, 'pnpm-lock.yaml'),
+      );
+
+      const info = getInstallationInfo(launchDir, true);
+
+      expect(info.isGlobal).toBe(false);
+      expect(info.packageManager).toBe(PackageManager.PNPM);
+      expect(info.updateMessage).toBe(
+        "Locally installed. Please update via your project's package.json.",
+      );
+      expect(info.updateCommand).toBeUndefined();
+    });
+
+    it('should detect yarn lockfile from project root when launched from subdirectory', () => {
+      const launchDir = `${projectRoot}/src`;
+      const localCliPath = `${projectRoot}/node_modules/@google/gemini-cli/dist/index.js`;
+      process.argv[1] = localCliPath;
+      mockedRealPathSync.mockReturnValue(localCliPath);
+      mockedExecSync.mockImplementation(() => {
+        throw new Error('Command failed');
+      });
+      mockedExistsSync.mockImplementation(
+        (p) => p === path.join(projectRoot, 'yarn.lock'),
+      );
+
+      const info = getInstallationInfo(launchDir, true);
+
+      expect(info.isGlobal).toBe(false);
+      expect(info.packageManager).toBe(PackageManager.YARN);
+      expect(info.updateMessage).toBe(
+        "Locally installed. Please update via your project's package.json.",
+      );
+    });
+
+    it('should NOT classify a global npm install launched from a project subdirectory as local', () => {
+      const launchDir = `${projectRoot}/src`;
+      const globalCliPath =
+        '/usr/local/lib/node_modules/@google/gemini-cli/dist/index.js';
+      process.argv[1] = globalCliPath;
+      mockedRealPathSync.mockReturnValue(globalCliPath);
+      mockedExecSync.mockImplementation(() => {
+        throw new Error('Command failed');
+      });
+      mockedExistsSync.mockReturnValue(false);
+
+      const info = getInstallationInfo(launchDir, true);
+
+      expect(info.isGlobal).toBe(true);
+      expect(info.packageManager).toBe(PackageManager.NPM);
+      expect(info.updateCommand).toBe(
+        'npm install -g @google/gemini-cli@latest',
+      );
+    });
+  });
+
   it('should default to global npm installation for unrecognized paths', () => {
     const globalPath = `/usr/local/bin/gemini`;
     process.argv[1] = globalPath;

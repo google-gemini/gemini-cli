@@ -188,16 +188,34 @@ export function getInstallationInfo(
     }
 
     // Check for local install
-    if (
-      normalizedProjectRoot &&
-      realPath.startsWith(`${normalizedProjectRoot}/node_modules`)
-    ) {
+    const firstNodeModulesIdx = realPath.indexOf('/node_modules/');
+    const localInstallRoot =
+      firstNodeModulesIdx !== -1
+        ? realPath.substring(0, firstNodeModulesIdx)
+        : null;
+
+    const isLocalInstall =
+      Boolean(normalizedProjectRoot) &&
+      (realPath.startsWith(`${normalizedProjectRoot}/node_modules`) ||
+        (localInstallRoot !== null &&
+          (normalizedProjectRoot === localInstallRoot ||
+            normalizedProjectRoot.startsWith(`${localInstallRoot}/`))));
+
+    if (isLocalInstall) {
       let pm = PackageManager.NPM;
-      if (fs.existsSync(path.join(projectRoot, 'yarn.lock'))) {
+      const checkDirs = [
+        ...(localInstallRoot ? [localInstallRoot] : []),
+        projectRoot,
+      ];
+      if (checkDirs.some((dir) => fs.existsSync(path.join(dir, 'yarn.lock')))) {
         pm = PackageManager.YARN;
-      } else if (fs.existsSync(path.join(projectRoot, 'pnpm-lock.yaml'))) {
+      } else if (
+        checkDirs.some((dir) => fs.existsSync(path.join(dir, 'pnpm-lock.yaml')))
+      ) {
         pm = PackageManager.PNPM;
-      } else if (fs.existsSync(path.join(projectRoot, 'bun.lockb'))) {
+      } else if (
+        checkDirs.some((dir) => fs.existsSync(path.join(dir, 'bun.lockb')))
+      ) {
         pm = PackageManager.BUN;
       }
       return {
