@@ -118,11 +118,18 @@ export class McpClientManager {
     serverName?: string,
   ): string {
     let formatted = message;
-    if (
-      serverName &&
-      !formatted.toLowerCase().includes(serverName.toLowerCase())
-    ) {
-      formatted = `[${serverName}] ${formatted}`;
+    if (serverName) {
+      const escapedServerName = serverName.replace(
+        /[.*+?^${}()|[\]\\]/g,
+        '\\$&',
+      );
+      const hasServerName = new RegExp(
+        `(^|[^\\w-])${escapedServerName}($|[^\\w-])`,
+        'i',
+      ).test(formatted);
+      if (!hasServerName) {
+        formatted = `[${serverName}] ${formatted}`;
+      }
     }
     if (error !== undefined && error !== null) {
       const errorMsg = sanitizeErrorMessage(getErrorMessage(error));
@@ -145,18 +152,19 @@ export class McpClientManager {
     error?: unknown,
     serverName?: string,
   ) {
+    const sanitizedMessage = sanitizeErrorMessage(message);
     const isInteractive = this.isInteractive();
     const formattedMessage =
       severity === 'error' || severity === 'warning' || !isInteractive
-        ? this.formatDiagnosticMessage(message, error, serverName)
-        : message;
+        ? this.formatDiagnosticMessage(sanitizedMessage, error, serverName)
+        : sanitizedMessage;
 
     // Capture error for later display if it's an error/warning
     if (severity === 'error' || severity === 'warning') {
       if (serverName) {
         this.lastErrors.set(
           serverName,
-          !isInteractive || error ? formattedMessage : message,
+          !isInteractive || error ? formattedMessage : sanitizedMessage,
         );
       }
     }
@@ -164,7 +172,7 @@ export class McpClientManager {
     // Deduplicate
     const diagnosticKey = !isInteractive
       ? `${severity}:${formattedMessage}`
-      : `${severity}:${message}`;
+      : `${severity}:${sanitizedMessage}`;
     const previousStatus = this.shownDiagnostics.get(diagnosticKey);
 
     // In headless / non-interactive mode, emit errors/warnings directly with underlying details
@@ -178,7 +186,9 @@ export class McpClientManager {
       }
       this.shownDiagnostics.set(diagnosticKey, 'verbose');
       debugLogger.log(`[MCP ${severity}] ${formattedMessage}`, error);
-      coreEvents.emitFeedback(severity, formattedMessage, error);
+      if (severity === 'error' || severity === 'warning') {
+        coreEvents.emitFeedback(severity, formattedMessage, error);
+      }
       return;
     }
 
@@ -191,7 +201,7 @@ export class McpClientManager {
         return;
       }
       this.shownDiagnostics.set(diagnosticKey, 'verbose');
-      coreEvents.emitFeedback(severity, message, error);
+      coreEvents.emitFeedback(severity, sanitizedMessage, error);
       return;
     }
 
@@ -203,7 +213,7 @@ export class McpClientManager {
     this.shownDiagnostics.set(diagnosticKey, 'silent');
 
     // Otherwise, be less annoying
-    debugLogger.log(`[MCP ${severity}] ${message}`, error);
+    debugLogger.log(`[MCP ${severity}] ${sanitizedMessage}`, error);
 
     if (severity === 'error' || severity === 'warning') {
       if (!this.hintShown) {

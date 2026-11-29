@@ -963,6 +963,61 @@ describe('McpClientManager', () => {
           timeoutError,
         );
       });
+
+      it('should prefix server name when it only appears as a substring inside another word', () => {
+        const manager = setupManager(new McpClientManager('0.0.1', mockConfig));
+        const pruneError = new Error('EACCES');
+
+        manager.emitDiagnostic(
+          'error',
+          'Pruning cache failed',
+          pruneError,
+          'run',
+        );
+
+        expect(coreEventsMock.emitFeedback).toHaveBeenCalledWith(
+          'error',
+          '[run] Pruning cache failed: EACCES',
+          pruneError,
+        );
+      });
+
+      it('should redact sensitive information from the diagnostic message itself', () => {
+        const manager = setupManager(new McpClientManager('0.0.1', mockConfig));
+
+        manager.emitDiagnostic(
+          'error',
+          'Failed with token ghp_1234567890abcdefghijklmnopqrstuvwxyz',
+          undefined,
+          'auth-server',
+        );
+
+        expect(coreEventsMock.emitFeedback).toHaveBeenCalledTimes(1);
+        const emittedMessage = (
+          coreEventsMock.emitFeedback as unknown as {
+            mock: { calls: Array<[string, string, unknown]> };
+          }
+        ).mock.calls[0][1];
+        expect(emittedMessage).not.toContain(
+          'ghp_1234567890abcdefghijklmnopqrstuvwxyz',
+        );
+        expect(manager.getLastError('auth-server')).not.toContain(
+          'ghp_1234567890abcdefghijklmnopqrstuvwxyz',
+        );
+      });
+
+      it('should not emit user feedback for info-level diagnostics in headless mode', () => {
+        const manager = setupManager(new McpClientManager('0.0.1', mockConfig));
+
+        manager.emitDiagnostic(
+          'info',
+          'Connected to server',
+          undefined,
+          'fixture',
+        );
+
+        expect(coreEventsMock.emitFeedback).not.toHaveBeenCalled();
+      });
     });
   });
 
