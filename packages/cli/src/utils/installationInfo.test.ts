@@ -712,6 +712,25 @@ describe('getInstallationInfo', () => {
         'npm install -g @google/gemini-cli@latest',
       );
     });
+
+    it('should NOT classify a root-level /node_modules/ install as local', () => {
+      const launchDir = `${projectRoot}/src`;
+      const rootCliPath = '/node_modules/@google/gemini-cli/dist/index.js';
+      process.argv[1] = rootCliPath;
+      mockedRealPathSync.mockReturnValue(rootCliPath);
+      mockedExecSync.mockImplementation(() => {
+        throw new Error('Command failed');
+      });
+      mockedExistsSync.mockReturnValue(false);
+
+      const info = getInstallationInfo(launchDir, true);
+
+      expect(info.isGlobal).toBe(true);
+      expect(info.packageManager).toBe(PackageManager.NPM);
+      expect(info.updateCommand).toBe(
+        'npm install -g @google/gemini-cli@latest',
+      );
+    });
   });
 
   it('should default to global npm installation for unrecognized paths', () => {

@@ -197,7 +197,7 @@ export function getInstallationInfo(
     const isLocalInstall =
       Boolean(normalizedProjectRoot) &&
       (realPath.startsWith(`${normalizedProjectRoot}/node_modules`) ||
-        (localInstallRoot !== null &&
+        (Boolean(localInstallRoot) &&
           (normalizedProjectRoot === localInstallRoot ||
             normalizedProjectRoot.startsWith(`${localInstallRoot}/`))));
 
@@ -205,7 +205,7 @@ export function getInstallationInfo(
       let pm = PackageManager.NPM;
       const checkDirs = [
         ...(localInstallRoot ? [localInstallRoot] : []),
-        projectRoot,
+        normalizedProjectRoot,
       ];
       if (checkDirs.some((dir) => fs.existsSync(path.join(dir, 'yarn.lock')))) {
         pm = PackageManager.YARN;
