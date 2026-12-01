@@ -807,9 +807,7 @@ describe('AcpSessionManager', () => {
       ).rejects.toThrow('Session ID is required');
 
       await expect(
-        manager.closeSession(
-          undefined as unknown as acp.CloseSessionRequest,
-        ),
+        manager.closeSession(undefined as unknown as acp.CloseSessionRequest),
       ).rejects.toThrow('Session ID is required');
     });
 

@@ -237,7 +237,9 @@ describe('ACP session/close support (Issue #30231)', () => {
       }),
     ).rejects.toSatisfy((err: unknown) => {
       const reqErr = err as acp.RequestError;
-      return reqErr.code === -32602 && reqErr.message.includes('Session not found');
+      return (
+        reqErr.code === -32602 && reqErr.message.includes('Session not found')
+      );
     });
   });
 

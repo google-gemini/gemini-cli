@@ -83,9 +83,7 @@ export class AcpSessionManager {
     try {
       await session.dispose();
     } catch (err) {
-      debugLogger.error(
-        `Error disposing session ${params.sessionId}: ${err}`,
-      );
+      debugLogger.error(`Error disposing session ${params.sessionId}: ${err}`);
     }
 
     return {};
