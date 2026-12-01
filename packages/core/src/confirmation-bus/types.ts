@@ -106,6 +106,7 @@ export type SerializableConfirmationDetails =
       fileDiff: string;
       originalContent: string | null;
       newContent: string;
+      isNewFile?: boolean;
       isModifying?: boolean;
       diffStat?: DiffStat;
       isBuildFile?: boolean;

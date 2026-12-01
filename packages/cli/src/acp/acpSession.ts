@@ -50,6 +50,7 @@ import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { CommandHandler } from './acpCommandHandler.js';
 import {
+  getAcpDiffKind,
   toToolCallContent,
   toPermissionOptions,
   toAcpToolKind,
@@ -759,11 +760,11 @@ export class Session {
             oldText: confirmationDetails.originalContent,
             newText: confirmationDetails.newContent,
             _meta: {
-              kind: !confirmationDetails.originalContent
-                ? 'add'
-                : confirmationDetails.newContent === ''
-                  ? 'delete'
-                  : 'modify',
+              kind: getAcpDiffKind(
+                confirmationDetails.originalContent,
+                confirmationDetails.newContent,
+                confirmationDetails.isNewFile,
+              ),
             },
           });
         }

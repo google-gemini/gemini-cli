@@ -1222,6 +1222,57 @@ function doIt() {
 
       calculateSpy.mockRestore();
     });
+
+    it('should set isNewFile to true when confirming creation of a new file', async () => {
+      const filePath = path.join(rootDir, 'confirm-new-file.txt');
+      const params: EditToolParams = {
+        file_path: filePath,
+        instruction: 'Create new file',
+        old_string: '',
+        new_string: 'hello',
+      };
+
+      const invocation = tool.build(params);
+      const confirmation = await invocation.shouldConfirmExecute(
+        new AbortController().signal,
+      );
+
+      expect(confirmation).toEqual(
+        expect.objectContaining({
+          type: 'edit',
+          filePath,
+          originalContent: null,
+          newContent: 'hello',
+          isNewFile: true,
+        }),
+      );
+    });
+
+    it('should set isNewFile to false when confirming an edit to an existing file', async () => {
+      const filePath = path.join(rootDir, 'confirm-existing-file.txt');
+      fs.writeFileSync(filePath, 'old', 'utf8');
+      const params: EditToolParams = {
+        file_path: filePath,
+        instruction: 'Update existing file',
+        old_string: 'old',
+        new_string: 'new',
+      };
+
+      const invocation = tool.build(params);
+      const confirmation = await invocation.shouldConfirmExecute(
+        new AbortController().signal,
+      );
+
+      expect(confirmation).toEqual(
+        expect.objectContaining({
+          type: 'edit',
+          filePath,
+          originalContent: 'old',
+          newContent: 'new',
+          isNewFile: false,
+        }),
+      );
+    });
   });
 
   describe('multiple file edits', () => {

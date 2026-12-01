@@ -77,6 +77,20 @@ function ansiOutputToPlainText(ansiOutput: AnsiOutput): string {
     .trim();
 }
 
+export type AcpDiffKind = 'add' | 'modify' | 'delete';
+
+export function getAcpDiffKind(
+  originalContent: string | null | undefined,
+  newContent: string,
+  isNewFile?: boolean,
+): AcpDiffKind {
+  const isAdd = isNewFile !== undefined ? isNewFile : originalContent == null;
+  if (isAdd) {
+    return 'add';
+  }
+  return newContent === '' && Boolean(originalContent) ? 'delete' : 'modify';
+}
+
 export function toToolCallContent(
   toolResult: ToolResult,
 ): acp.ToolCallContent | null {
@@ -108,11 +122,11 @@ export function toToolCallContent(
           oldText: toolResult.returnDisplay.originalContent,
           newText: toolResult.returnDisplay.newContent,
           _meta: {
-            kind: !toolResult.returnDisplay.originalContent
-              ? 'add'
-              : toolResult.returnDisplay.newContent === ''
-                ? 'delete'
-                : 'modify',
+            kind: getAcpDiffKind(
+              toolResult.returnDisplay.originalContent,
+              toolResult.returnDisplay.newContent,
+              toolResult.returnDisplay.isNewFile,
+            ),
           },
         };
       }

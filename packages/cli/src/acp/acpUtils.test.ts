@@ -110,22 +110,74 @@ describe('toToolCallContent', () => {
 
   describe('FileDiff returnDisplay', () => {
     it.each<{
+      name: string;
       kind: string;
       originalContent: string | null;
       newContent: string;
+      isNewFile?: boolean;
     }>([
-      { kind: 'add', originalContent: null, newContent: 'new' },
-      { kind: 'modify', originalContent: 'old', newContent: 'new' },
-      { kind: 'delete', originalContent: 'old', newContent: '' },
+      {
+        name: 'new file with null originalContent',
+        kind: 'add',
+        originalContent: null,
+        newContent: 'new',
+      },
+      {
+        name: 'new file with empty originalContent and isNewFile true',
+        kind: 'add',
+        originalContent: '',
+        newContent: 'new',
+        isNewFile: true,
+      },
+      {
+        name: 'new empty file with isNewFile true',
+        kind: 'add',
+        originalContent: '',
+        newContent: '',
+        isNewFile: true,
+      },
+      {
+        name: 'existing non-empty file modified',
+        kind: 'modify',
+        originalContent: 'old',
+        newContent: 'new',
+      },
+      {
+        name: 'existing empty file modified with isNewFile false',
+        kind: 'modify',
+        originalContent: '',
+        newContent: 'content',
+        isNewFile: false,
+      },
+      {
+        name: 'existing empty file modified without isNewFile',
+        kind: 'modify',
+        originalContent: '',
+        newContent: 'content',
+      },
+      {
+        name: 'existing empty file kept empty with isNewFile false',
+        kind: 'modify',
+        originalContent: '',
+        newContent: '',
+        isNewFile: false,
+      },
+      {
+        name: 'existing non-empty file cleared',
+        kind: 'delete',
+        originalContent: 'old',
+        newContent: '',
+      },
     ])(
-      'should return a diff with kind $kind',
-      ({ kind, originalContent, newContent }) => {
+      'should return a diff with kind $kind for $name',
+      ({ kind, originalContent, newContent, isNewFile }) => {
         const fileDiff: FileDiff = {
           fileDiff: 'diff',
           fileName: 'file.txt',
           filePath: '/path/to/file.txt',
           originalContent,
           newContent,
+          ...(isNewFile !== undefined ? { isNewFile } : {}),
         };
 
         expect(toToolCallContent(createToolResult(fileDiff))).toEqual({

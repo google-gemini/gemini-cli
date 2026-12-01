@@ -1366,6 +1366,112 @@ describe('Session', () => {
     );
   });
 
+  it.each<{
+    name: string;
+    originalContent: string | null;
+    newContent: string;
+    isNewFile?: boolean;
+    expectedKind: 'add' | 'modify' | 'delete';
+  }>([
+    {
+      name: 'existing empty file with isNewFile false',
+      originalContent: '',
+      newContent: 'content',
+      isNewFile: false,
+      expectedKind: 'modify',
+    },
+    {
+      name: 'new file with empty originalContent and isNewFile true',
+      originalContent: '',
+      newContent: 'content',
+      isNewFile: true,
+      expectedKind: 'add',
+    },
+    {
+      name: 'new file with null originalContent',
+      originalContent: null,
+      newContent: 'content',
+      expectedKind: 'add',
+    },
+    {
+      name: 'existing non-empty file cleared',
+      originalContent: 'old',
+      newContent: '',
+      isNewFile: false,
+      expectedKind: 'delete',
+    },
+  ])(
+    'should set diff _meta.kind to $expectedKind in permission preview for $name',
+    async ({ originalContent, newContent, isNewFile, expectedKind }) => {
+      mockTool.build.mockReturnValue({
+        getDescription: () => 'write_file(file_path: empty.txt)',
+        getDisplayTitle: () => 'write_file(file_path: empty.txt)',
+        getExplanation: () => '',
+        toolLocations: () => [],
+        shouldConfirmExecute: vi.fn().mockResolvedValue({
+          type: 'edit',
+          filePath: '/workspace/empty.txt',
+          originalContent,
+          newContent,
+          ...(isNewFile !== undefined ? { isNewFile } : {}),
+          onConfirm: vi.fn(),
+        }),
+        execute: vi.fn().mockResolvedValue({ llmContent: 'Tool Result' }),
+      });
+
+      mockConnection.requestPermission.mockResolvedValue({
+        outcome: {
+          outcome: 'selected',
+          optionId: 'proceed_once',
+        },
+      });
+
+      const stream1 = createMockStream([
+        {
+          type: GeminiEventType.ToolCallRequest,
+          value: {
+            callId: 'call-edit-kind',
+            name: 'test_tool',
+            args: {},
+            isClientInitiated: false,
+            prompt_id: 'prompt-1',
+          },
+        },
+      ]);
+      const stream2 = createMockStream([
+        {
+          type: GeminiEventType.Content,
+          value: '',
+        },
+      ]);
+
+      mockSendMessageStream
+        .mockReturnValueOnce(stream1)
+        .mockReturnValueOnce(stream2);
+
+      await session.prompt({
+        sessionId: 'session-1',
+        prompt: [{ type: 'text', text: 'Edit empty file' }],
+      });
+
+      expect(mockConnection.requestPermission).toHaveBeenCalledWith(
+        expect.objectContaining({
+          toolCall: expect.objectContaining({
+            content: [
+              expect.objectContaining({
+                type: 'diff',
+                path: '/workspace/empty.txt',
+                oldText: originalContent,
+                newText: newContent,
+                _meta: { kind: expectedKind },
+              }),
+            ],
+          }),
+        }),
+      );
+    },
+  );
+
   it('should add explanation to tool_call update content instead of thought chunk when no permission required', async () => {
     mockTool.build.mockReturnValue({
       getDescription: () => 'Test Tool',
