@@ -801,6 +801,18 @@ describe('AcpSessionManager', () => {
       ).rejects.toThrow('Session not found: non-existent');
     });
 
+    it('should throw RequestError when sessionId is missing or undefined', async () => {
+      await expect(
+        manager.closeSession({} as acp.CloseSessionRequest),
+      ).rejects.toThrow('Session ID is required');
+
+      await expect(
+        manager.closeSession(
+          undefined as unknown as acp.CloseSessionRequest,
+        ),
+      ).rejects.toThrow('Session ID is required');
+    });
+
     it('should catch disposal errors and still delete session on closeSession', async () => {
       mockConfig.getContentGeneratorConfig = vi.fn().mockReturnValue({
         apiKey: 'test-key',

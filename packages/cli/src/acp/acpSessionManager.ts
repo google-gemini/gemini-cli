@@ -66,6 +66,10 @@ export class AcpSessionManager {
   async closeSession(
     params: acp.CloseSessionRequest,
   ): Promise<acp.CloseSessionResponse> {
+    if (!params?.sessionId) {
+      throw new acp.RequestError(-32602, 'Session ID is required');
+    }
+
     const session = this.sessions.get(params.sessionId);
     if (!session) {
       throw new acp.RequestError(

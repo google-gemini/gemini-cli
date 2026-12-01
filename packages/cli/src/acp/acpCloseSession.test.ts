@@ -240,4 +240,31 @@ describe('ACP session/close support (Issue #30231)', () => {
       return reqErr.code === -32602 && reqErr.message.includes('Session not found');
     });
   });
+
+  it('should gracefully cancel in-flight prompt when session is closed', async () => {
+    const response = await manager.newSession(
+      {
+        cwd: '/tmp',
+        mcpServers: [],
+      },
+      {},
+    );
+
+    const session = manager.getSession(response.sessionId);
+    expect(session).toBeDefined();
+
+    // Trigger prompt and close session concurrently
+    const promptPromise = session!.prompt({
+      sessionId: response.sessionId,
+      prompt: [{ type: 'text', text: 'test query' }],
+    });
+
+    await manager.closeSession({
+      sessionId: response.sessionId,
+    });
+
+    const promptResult = await promptPromise;
+    expect(promptResult.stopReason).toBe('cancelled');
+    expect(manager.getSession(response.sessionId)).toBeUndefined();
+  });
 });
