@@ -206,6 +206,8 @@ export class Session {
   };
 
   async dispose(): Promise<void> {
+    this.pendingPrompt?.abort();
+    this.pendingPrompt = null;
     coreEvents.off(
       CoreEvent.ApprovalModeChanged,
       this.handleApprovalModeChanged,
