@@ -93,14 +93,15 @@ export const BACKGROUND_INITIAL_OUTPUT_MAX_CHARS = 5000;
 
 function formatBackgroundLlmContent(
   pid: number | undefined,
-  initialOutput: string,
+  initialOutput: string | undefined,
 ): string {
   const baseMessage = `Command moved to background (PID: ${pid}). Use read_background_output (pid: ${pid}) or list_background_processes to inspect status or output.`;
-  if (!initialOutput.trim()) {
+  const trimmedOutput = initialOutput?.trim() ?? '';
+  if (!trimmedOutput) {
     return `${baseMessage}\nNo initial output captured yet.`;
   }
   const truncatedOutput = truncateString(
-    initialOutput,
+    trimmedOutput,
     BACKGROUND_INITIAL_OUTPUT_MAX_CHARS,
   );
   return `${baseMessage}\nInitial output:\n${truncatedOutput}`;
@@ -1091,8 +1092,16 @@ export class ShellToolInvocation extends BaseToolInvocation<
           if (!completed) {
             const initialText =
               typeof cumulativeOutput === 'string' ? cumulativeOutput : '';
+            const outputSource = (await isRemoteContentCommandAsync(
+              strippedCommand,
+            ))
+              ? REMOTE_SHELL_OUTPUT_SOURCE
+              : undefined;
             return {
-              llmContent: formatBackgroundLlmContent(pid, initialText),
+              llmContent: wrapUntrusted(
+                formatBackgroundLlmContent(pid, initialText),
+                outputSource,
+              ),
               returnDisplay: `Background process started with PID ${pid}.`,
               data: {
                 pid,
