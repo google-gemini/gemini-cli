@@ -177,16 +177,20 @@ jobs:
               const linkedPRAuthorSet = new Set();
               const seenPRKeys = new Set();
 
+              // GitHub Timeline API emits PR cross-references with source.type === 'issue'
+              // and source.issue.pull_request populated, rather than source.type === 'pull_request'.
+              const isCrossReferencedPR = (event) =>
+                event.event === 'cross-referenced' &&
+                Boolean(
+                  event.source?.issue?.user &&
+                    event.source.issue.number &&
+                    event.source.issue.repository &&
+                    (event.source.issue.pull_request ||
+                      event.source.type === 'pull_request'),
+                );
+
               for (const event of timelineEvents) {
-                if (
-                  event.event !== 'cross-referenced' ||
-                  !event.source ||
-                  !event.source.issue ||
-                  (!event.source.issue.pull_request && event.source.type !== 'pull_request') ||
-                  !event.source.issue.user ||
-                  !event.source.issue.number ||
-                  !event.source.issue.repository
-                ) continue;
+                if (!isCrossReferencedPR(event)) continue;
 
                 const prOwner  = event.source.issue.repository.owner.login;
                 const prRepo   = event.source.issue.repository.name;
