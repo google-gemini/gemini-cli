@@ -348,7 +348,18 @@ export class Session {
 
     const promptId = Math.random().toString(16).slice(2);
 
-    const parts = await this.#resolvePrompt(params.prompt, pendingSend.signal);
+    let parts: Part[];
+    try {
+      parts = await this.#resolvePrompt(params.prompt, pendingSend.signal);
+    } catch (error) {
+      if (
+        pendingSend.signal.aborted ||
+        (error instanceof Error && error.name === 'AbortError')
+      ) {
+        return { stopReason: 'cancelled' };
+      }
+      throw error;
+    }
     if (pendingSend.signal.aborted) {
       return { stopReason: 'cancelled' };
     }

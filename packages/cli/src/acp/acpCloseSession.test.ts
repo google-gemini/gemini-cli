@@ -269,4 +269,37 @@ describe('ACP session/close support (Issue #30231)', () => {
     expect(promptResult.stopReason).toBe('cancelled');
     expect(manager.getSession(response.sessionId)).toBeUndefined();
   });
+
+  it('should gracefully handle abort when resolving prompt file resources', async () => {
+    const response = await manager.newSession(
+      {
+        cwd: '/tmp',
+        mcpServers: [],
+      },
+      {},
+    );
+
+    const session = manager.getSession(response.sessionId);
+    expect(session).toBeDefined();
+
+    mockConfig.getFileService = vi.fn().mockImplementation(() => {
+      void manager.closeSession({ sessionId: response.sessionId });
+      return {
+        shouldIgnoreFile: vi.fn().mockReturnValue(false),
+      };
+    });
+
+    const promptResult = await session!.prompt({
+      sessionId: response.sessionId,
+      prompt: [
+        {
+          type: 'resource_link',
+          uri: 'file:///tmp/test.txt',
+          name: 'test.txt',
+        },
+      ],
+    });
+
+    expect(promptResult.stopReason).toBe('cancelled');
+  });
 });
