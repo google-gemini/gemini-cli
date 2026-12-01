@@ -102,10 +102,10 @@ export class GCSTaskStore implements TaskStore {
     if (!persistedState) {
       throw new Error(`Task ${taskId} is missing persisted state in metadata.`);
     }
-    const workDir = process.cwd();
 
     const metadataObjectPath = this.getObjectPath(taskId, 'metadata');
     const workspaceObjectPath = this.getObjectPath(taskId, 'workspace');
+    const workDir = await setTargetDir(persistedState._agentSettings);
 
     const dataToStore = task.metadata;
 
