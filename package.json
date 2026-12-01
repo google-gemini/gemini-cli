@@ -84,7 +84,7 @@
     "cliui": {
       "wrap-ansi": "7.0.0"
     },
-    "glob": "14.0.3",
+    "glob": "14.0.6",
     "minimatch@^11.0.0": "11.0.2",
     "brace-expansion@^5.0.0": "5.0.12",
     "@isaacs/nonrecursive-glob-match": "1.0.2",
@@ -169,7 +169,7 @@
     "eslint-plugin-react": "7.37.5",
     "eslint-plugin-react-hooks": "5.2.0",
     "express": "5.1.0",
-    "glob": "14.0.3",
+    "glob": "14.0.6",
     "globals": "16.0.0",
     "google-artifactregistry-auth": "3.4.0",
     "husky": "9.1.7",
