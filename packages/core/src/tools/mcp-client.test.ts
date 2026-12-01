@@ -38,6 +38,9 @@ import {
   McpClient,
   populateMcpServerCommand,
   discoverPrompts,
+  discoverResources,
+  MAX_MCP_RESOURCE_PAGES,
+  MAX_MCP_RESOURCES,
   type McpContext,
 } from './mcp-client.js';
 import { McpComplianceTransport } from './mcp-compliance-transport.js';
@@ -1102,6 +1105,84 @@ describe('mcp-client', () => {
         undefined,
         'test-server',
       );
+    });
+
+    it('passes AbortSignal to resources/list during refreshResources', async () => {
+      let resourceListHandler:
+        | ((notification: unknown) => Promise<void> | void)
+        | undefined;
+      const seenSignals: Array<AbortSignal | undefined> = [];
+      const mockedClient = {
+        connect: vi.fn(),
+        discover: vi.fn(),
+        disconnect: vi.fn(),
+        getStatus: vi.fn(),
+        registerCapabilities: vi.fn(),
+        setRequestHandler: vi.fn(),
+        setNotificationHandler: vi.fn((schema, handler) => {
+          if (schema === ResourceListChangedNotificationSchema) {
+            resourceListHandler = handler;
+          }
+        }),
+        getServerCapabilities: vi
+          .fn()
+          .mockReturnValue({ resources: { listChanged: true } }),
+        request: vi.fn().mockImplementation(({ method }, _schema, opts) => {
+          if (method === 'resources/list') {
+            seenSignals.push(opts?.signal);
+            return Promise.resolve({
+              resources: [
+                {
+                  uri: `file:///tmp/res-${seenSignals.length}.txt`,
+                },
+              ],
+            });
+          }
+          return Promise.resolve({ prompts: [] });
+        }),
+      } as unknown as ClientLib.Client;
+      vi.mocked(ClientLib.Client).mockReturnValue(mockedClient);
+      vi.spyOn(SdkClientStdioLib, 'StdioClientTransport').mockReturnValue(
+        {} as SdkClientStdioLib.StdioClientTransport,
+      );
+      const mockedToolRegistry = {
+        registerTool: vi.fn(),
+        sortTools: vi.fn(),
+        getToolsByServer: vi.fn().mockReturnValue([]),
+        getMessageBus: vi.fn().mockReturnValue(undefined),
+      } as unknown as ToolRegistry;
+      const promptRegistry = {
+        registerPrompt: vi.fn(),
+        getPromptsByServer: vi.fn().mockReturnValue([]),
+        removePromptsByServer: vi.fn(),
+      } as unknown as PromptRegistry;
+      const resourceRegistry = {
+        getResourcesByServer: vi.fn().mockReturnValue([]),
+        setResourcesForServer: vi.fn(),
+        removeResourcesByServer: vi.fn(),
+      } as unknown as ResourceRegistry;
+      const client = new McpClient(
+        'test-server',
+        { command: 'test-command' },
+        workspaceContext,
+        MOCK_CONTEXT,
+        false,
+        '0.0.1',
+      );
+      await client.connect();
+      await client.discoverInto(MOCK_CONTEXT, {
+        toolRegistry: mockedToolRegistry,
+        promptRegistry,
+        resourceRegistry,
+      });
+
+      seenSignals.length = 0;
+      await resourceListHandler?.({
+        method: 'notifications/resources/list_changed',
+      });
+
+      expect(seenSignals.length).toBeGreaterThanOrEqual(1);
+      expect(seenSignals[0]).toBeInstanceOf(AbortSignal);
     });
 
     it('refreshes prompts when prompt list change notification is received', async () => {
@@ -3648,5 +3729,146 @@ describe('connectToMcpServer - OAuth with transport fallback', () => {
     expect(client).toBe(mockedClient);
     expect(mockedClient.connect).toHaveBeenCalledTimes(3);
     expect(mockAuthProvider.authenticate).toHaveBeenCalledOnce();
+  });
+});
+
+describe('discoverResources pagination and abort bounds', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const makeMockContext = (): McpContext => ({
+    sanitizationConfig: EMPTY_CONFIG,
+    emitMcpDiagnostic: vi.fn(),
+    setUserInteractedWithMcp: vi.fn(),
+    isTrustedFolder: vi.fn().mockReturnValue(true),
+  });
+
+  it('stops on repeated or cyclic nextCursor and emits a warning diagnostic', async () => {
+    const context = makeMockContext();
+    let calls = 0;
+    const mockClient = {
+      getServerCapabilities: vi.fn().mockReturnValue({ resources: {} }),
+      request: vi.fn().mockImplementation(async ({ params }) => {
+        calls += 1;
+        if (calls > 10) {
+          throw new Error('Runaway pagination loop');
+        }
+        if (!params?.cursor) {
+          return {
+            resources: [{ uri: 'file:///p1', name: 'p1' }],
+            nextCursor: 'c1',
+          };
+        }
+        if (params.cursor === 'c1') {
+          return {
+            resources: [{ uri: 'file:///p2', name: 'p2' }],
+            nextCursor: 'c2',
+          };
+        }
+        return {
+          resources: [{ uri: 'file:///p3', name: 'p3' }],
+          nextCursor: 'c1', // cycle back to seen cursor
+        };
+      }),
+    } as unknown as ClientLib.Client;
+
+    const result = await discoverResources('test-server', mockClient, context);
+
+    expect(calls).toBe(3);
+    expect(result).toHaveLength(3);
+    expect(context.emitMcpDiagnostic).toHaveBeenCalledWith(
+      'warning',
+      expect.stringContaining('repeated cursor'),
+      undefined,
+      'test-server',
+    );
+  });
+
+  it('stops when pagination exceeds MAX_MCP_RESOURCE_PAGES and emits a warning diagnostic', async () => {
+    const context = makeMockContext();
+    let calls = 0;
+    const mockClient = {
+      getServerCapabilities: vi.fn().mockReturnValue({ resources: {} }),
+      request: vi.fn().mockImplementation(async () => {
+        calls += 1;
+        if (calls > 105) {
+          throw new Error('Runaway pagination loop');
+        }
+        return {
+          resources: [{ uri: `file:///p${calls}`, name: `p${calls}` }],
+          nextCursor: `cursor-${calls}`,
+        };
+      }),
+    } as unknown as ClientLib.Client;
+
+    const result = await discoverResources('test-server', mockClient, context);
+
+    expect(calls).toBe(MAX_MCP_RESOURCE_PAGES);
+    expect(result).toHaveLength(MAX_MCP_RESOURCE_PAGES);
+    expect(context.emitMcpDiagnostic).toHaveBeenCalledWith(
+      'warning',
+      expect.stringContaining('page limit'),
+      undefined,
+      'test-server',
+    );
+  });
+
+  it('caps collected resources at MAX_MCP_RESOURCES and emits a warning diagnostic', async () => {
+    const context = makeMockContext();
+    let calls = 0;
+    const mockClient = {
+      getServerCapabilities: vi.fn().mockReturnValue({ resources: {} }),
+      request: vi.fn().mockImplementation(async () => {
+        calls += 1;
+        if (calls > 20) {
+          throw new Error('Runaway pagination loop');
+        }
+        const batch = Array.from({ length: 1500 }, (_, i) => ({
+          uri: `file:///p${calls}/r${i}`,
+          name: `r-${calls}-${i}`,
+        }));
+        return {
+          resources: batch,
+          nextCursor: `cursor-${calls}`,
+        };
+      }),
+    } as unknown as ClientLib.Client;
+
+    const result = await discoverResources('test-server', mockClient, context);
+
+    expect(calls).toBe(7); // 6 * 1500 = 9000, 7th truncated at 10000
+    expect(result).toHaveLength(MAX_MCP_RESOURCES);
+    expect(context.emitMcpDiagnostic).toHaveBeenCalledWith(
+      'warning',
+      expect.stringContaining('resource limit'),
+      undefined,
+      'test-server',
+    );
+  });
+
+  it('forwards AbortSignal to requests and rejects when aborted', async () => {
+    const context = makeMockContext();
+    const controller = new AbortController();
+    let calls = 0;
+    const mockClient = {
+      getServerCapabilities: vi.fn().mockReturnValue({ resources: {} }),
+      request: vi.fn().mockImplementation(async (_req, _schema, opts) => {
+        calls += 1;
+        expect(opts?.signal).toBe(controller.signal);
+        controller.abort(new Error('Discovery aborted'));
+        return {
+          resources: [{ uri: 'file:///p1', name: 'p1' }],
+          nextCursor: 'next',
+        };
+      }),
+    } as unknown as ClientLib.Client;
+
+    await expect(
+      discoverResources('test-server', mockClient, context, {
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow('Discovery aborted');
+    expect(calls).toBe(1);
   });
 });
