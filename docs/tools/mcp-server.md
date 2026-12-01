@@ -507,6 +507,11 @@ following properties:
   `*.example.com`). When omitted, only the default Google-operated hosts
   (`*.googleapis.com` and `run.app`) are allowed.
 
+  The allowlist is enforced per hop, not only at configuration time: any
+  authenticated MCP request that receives a 3xx redirect response fails instead
+  of following it, so the credential is never re-sent to a host the redirect
+  names.
+
 The CLI will use your local Application Default Credentials (ADC) to generate an
 OIDC ID token for the specified service account and audience. This token will
 then be used to authenticate with the MCP server.
