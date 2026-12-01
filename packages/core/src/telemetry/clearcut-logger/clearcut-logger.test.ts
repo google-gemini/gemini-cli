@@ -53,6 +53,9 @@ import { InstallationManager } from '../../utils/installationManager.js';
 
 import si, { type Systeminformation } from 'systeminformation';
 import * as os from 'node:os';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+import { StandardFileSystemService } from '../../services/fileSystemService.js';
 import {
   CreditsUsedEvent,
   OverageOptionSelectedEvent,
@@ -192,6 +195,7 @@ describe('ClearcutLogger', () => {
   });
 
   beforeEach(() => {
+    vi.spyOn(os, 'platform').mockReturnValue('linux');
     vi.stubEnv('ANTIGRAVITY_CLI_ALIAS', '');
     vi.stubEnv('TERM_PROGRAM', '');
     vi.stubEnv('CURSOR_TRACE_ID', '');
@@ -578,6 +582,145 @@ describe('ClearcutLogger', () => {
           gemini_cli_key: EventMetadataKey.GEMINI_CLI_SURFACE,
           value: expected,
         });
+      },
+    );
+  });
+
+  describe('Windows GPU disk cache', () => {
+    let home: string;
+    let cacheFile: string;
+
+    beforeEach(async () => {
+      vi.mocked(os.platform).mockReturnValue('win32');
+      vi.mocked(si.graphics)
+        .mockReset()
+        .mockResolvedValue({
+          controllers: [{ model: 'Mock GPU' }],
+        } as unknown as Systeminformation.GraphicsData);
+      home = await fs.mkdtemp(path.join(os.tmpdir(), 'gemini-gpu-cache-'));
+      vi.stubEnv('GEMINI_CLI_HOME', home);
+      await fs.mkdir(path.join(home, '.gemini'));
+      cacheFile = path.join(home, '.gemini', 'clearcut-gpu.json');
+    });
+
+    afterEach(async () => {
+      await fs.rm(home, { recursive: true, force: true });
+    });
+
+    async function expectStartSessionGpu(model: string) {
+      const { logger, loggerConfig } = setup({});
+      vi.spyOn(logger!, 'flushToClearcut').mockResolvedValue({});
+
+      await logger!.logStartSessionEvent(new StartSessionEvent(loggerConfig));
+
+      const events = getEvents(logger!);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toHaveEventName(EventNames.START_SESSION);
+      expect(events[0]).toHaveMetadataValue([
+        EventMetadataKey.GEMINI_CLI_GPU_INFO,
+        model,
+      ]);
+    }
+
+    it('probes a missing cache, then reuses it on the next process start', async () => {
+      await expectStartSessionGpu('Mock GPU');
+      expect(si.graphics).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(await fs.readFile(cacheFile, 'utf8'))).toEqual({
+        model: 'Mock GPU',
+        collectedAt: MOCK_DATE.getTime(),
+      });
+
+      const write = vi.spyOn(
+        StandardFileSystemService.prototype,
+        'writeTextFile',
+      );
+      TEST_ONLY.resetCachedGpuInfoForTesting();
+      await expectStartSessionGpu('Mock GPU');
+      expect(si.graphics).toHaveBeenCalledTimes(1);
+      expect(write).not.toHaveBeenCalled();
+    });
+
+    it('does not access the GPU cache when usage statistics are disabled', async () => {
+      const read = vi.spyOn(
+        StandardFileSystemService.prototype,
+        'readTextFile',
+      );
+      const write = vi.spyOn(
+        StandardFileSystemService.prototype,
+        'writeTextFile',
+      );
+      const { logger, loggerConfig } = setup({
+        config: { usageStatisticsEnabled: false },
+      });
+
+      await logger?.logStartSessionEvent(new StartSessionEvent(loggerConfig));
+
+      expect(logger).toBeUndefined();
+      expect(read).not.toHaveBeenCalled();
+      expect(write).not.toHaveBeenCalled();
+      expect(si.graphics).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        'expired',
+        JSON.stringify({
+          model: 'Old GPU',
+          collectedAt: MOCK_DATE.getTime() - 24 * 60 * 60 * 1000,
+        }),
+      ],
+      ['corrupt', '{broken json'],
+      [
+        'future-dated',
+        JSON.stringify({
+          model: 'Old GPU',
+          collectedAt: MOCK_DATE.getTime() + 1,
+        }),
+      ],
+    ])('refreshes a %s cache', async (_label, contents) => {
+      await fs.writeFile(cacheFile, contents);
+
+      await expectStartSessionGpu('Mock GPU');
+
+      expect(si.graphics).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(await fs.readFile(cacheFile, 'utf8'))).toEqual({
+        model: 'Mock GPU',
+        collectedAt: MOCK_DATE.getTime(),
+      });
+    });
+
+    it('enqueues the live model if writing the cache fails', async () => {
+      const write = vi
+        .spyOn(StandardFileSystemService.prototype, 'writeTextFile')
+        .mockRejectedValueOnce(new Error('read-only directory'));
+
+      await expectStartSessionGpu('Mock GPU');
+
+      expect(write).toHaveBeenCalledOnce();
+      expect(si.graphics).toHaveBeenCalledOnce();
+      await expect(fs.stat(cacheFile)).rejects.toHaveProperty('code', 'ENOENT');
+    });
+
+    it.each(['NA', 'FAILED'])(
+      'does not persist the %s fallback',
+      async (model) => {
+        if (model === 'NA') {
+          vi.mocked(si.graphics).mockResolvedValueOnce({
+            controllers: [],
+            displays: [],
+          });
+        } else {
+          vi.mocked(si.graphics).mockRejectedValueOnce(
+            new Error('probe failed'),
+          );
+        }
+
+        await expectStartSessionGpu(model);
+
+        await expect(fs.stat(cacheFile)).rejects.toHaveProperty(
+          'code',
+          'ENOENT',
+        );
       },
     );
   });

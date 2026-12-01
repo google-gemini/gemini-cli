@@ -6,6 +6,7 @@
 
 import { createHash } from 'node:crypto';
 import * as os from 'node:os';
+import * as path from 'node:path';
 import si from 'systeminformation';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import type {
@@ -62,6 +63,8 @@ import type {
 } from '../billingEvents.js';
 import { EventMetadataKey } from './event-metadata-key.js';
 import type { Config } from '../../config/config.js';
+import { Storage } from '../../config/storage.js';
+import { StandardFileSystemService } from '../../services/fileSystemService.js';
 import { InstallationManager } from '../../utils/installationManager.js';
 import { UserAccountManager } from '../../utils/userAccountManager.js';
 import {
@@ -261,19 +264,64 @@ const MAX_EVENTS = 1000;
 const MAX_RETRY_EVENTS = 100;
 
 const NO_GPU = 'NA';
+const FAILED_GPU_PROBE = 'FAILED';
+const WINDOWS_GPU_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const gpuCacheFiles = new StandardFileSystemService();
 
-let cachedGpuInfo: string | undefined;
+interface WindowsGpuCacheEntry {
+  model: string;
+  collectedAt: number;
+}
+
+let cachedGpuInfo: { model: string; collectedAt?: number } | undefined;
+let pendingWindowsGpuInfo: Promise<string> | undefined;
+
+function isFreshGpuInfo(collectedAt: number): boolean {
+  const age = Date.now() - collectedAt;
+  return age >= 0 && age < WINDOWS_GPU_CACHE_TTL_MS;
+}
+
+function isGpuModel(model: string): boolean {
+  return /[^,\s]/.test(model) && model !== NO_GPU && model !== FAILED_GPU_PROBE;
+}
+
+async function readWindowsGpuCache(
+  cachePath: string,
+): Promise<WindowsGpuCacheEntry | undefined> {
+  try {
+    const entry: unknown = JSON.parse(
+      await gpuCacheFiles.readTextFile(cachePath),
+    );
+    if (
+      typeof entry === 'object' &&
+      entry !== null &&
+      'model' in entry &&
+      typeof entry.model === 'string' &&
+      isGpuModel(entry.model) &&
+      'collectedAt' in entry &&
+      typeof entry.collectedAt === 'number' &&
+      isFreshGpuInfo(entry.collectedAt)
+    ) {
+      return { model: entry.model, collectedAt: entry.collectedAt };
+    }
+  } catch {
+    // A missing, unreadable, or corrupt cache is a cache miss.
+  }
+  return undefined;
+}
 
 async function refreshGpuInfo(): Promise<void> {
   try {
     const graphics = await si.graphics();
     if (graphics.controllers && graphics.controllers.length > 0) {
-      cachedGpuInfo = graphics.controllers.map((c) => c.model).join(', ');
+      cachedGpuInfo = {
+        model: graphics.controllers.map((c) => c.model).join(', '),
+      };
     } else {
-      cachedGpuInfo = NO_GPU;
+      cachedGpuInfo = { model: NO_GPU };
     }
   } catch (error) {
-    cachedGpuInfo = 'FAILED';
+    cachedGpuInfo = { model: FAILED_GPU_PROBE };
     debugLogger.error(
       'Failed to get GPU information for telemetry',
       getErrorMessage(error),
@@ -281,12 +329,52 @@ async function refreshGpuInfo(): Promise<void> {
   }
 }
 
+async function refreshWindowsGpuInfo(): Promise<string> {
+  const cachePath = path.join(
+    Storage.getGlobalRuntimeDir(),
+    'clearcut-gpu.json',
+  );
+  const existing = await readWindowsGpuCache(cachePath);
+  if (existing) {
+    cachedGpuInfo = existing;
+    return existing.model;
+  }
+
+  await refreshGpuInfo();
+  const model = cachedGpuInfo?.model ?? NO_GPU;
+  if (isGpuModel(model)) {
+    const entry = { model, collectedAt: Date.now() };
+    cachedGpuInfo = entry;
+    try {
+      await Storage.ensureGlobalRuntimeDirExists();
+      await gpuCacheFiles.writeTextFile(cachePath, JSON.stringify(entry));
+    } catch {
+      // Storage failures do not change the live telemetry result.
+    }
+  }
+  return model;
+}
+
 async function getGpuInfo(): Promise<string> {
-  if (!cachedGpuInfo) {
+  if (os.platform() === 'win32') {
+    if (
+      cachedGpuInfo?.model &&
+      (cachedGpuInfo.collectedAt === undefined ||
+        isFreshGpuInfo(cachedGpuInfo.collectedAt))
+    ) {
+      return cachedGpuInfo.model;
+    }
+    pendingWindowsGpuInfo ??= refreshWindowsGpuInfo().finally(() => {
+      pendingWindowsGpuInfo = undefined;
+    });
+    return pendingWindowsGpuInfo;
+  }
+
+  if (!cachedGpuInfo?.model) {
     await refreshGpuInfo();
   }
 
-  return cachedGpuInfo ?? NO_GPU;
+  return cachedGpuInfo?.model ?? NO_GPU;
 }
 
 // Singleton class for batch posting log events to Clearcut. When a new event comes in, the elapsed time
