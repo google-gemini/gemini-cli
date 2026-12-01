@@ -84,8 +84,7 @@ export function getAcpDiffKind(
   newContent: string,
   isNewFile?: boolean,
 ): AcpDiffKind {
-  const isAdd = isNewFile !== undefined ? isNewFile : originalContent == null;
-  if (isAdd) {
+  if (isNewFile ?? originalContent == null) {
     return 'add';
   }
   return newContent === '' && Boolean(originalContent) ? 'delete' : 'modify';
