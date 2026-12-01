@@ -85,6 +85,7 @@ describe('Telemetry SDK', () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     await shutdownTelemetry(mockConfig);
   });
 
@@ -555,22 +556,18 @@ describe('Telemetry SDK', () => {
 
   it('should only log GEMINI_MEMORY_MONITOR_INTERVAL when debug mode is enabled', async () => {
     vi.stubEnv('GEMINI_MEMORY_MONITOR_INTERVAL', '');
-    try {
-      await initializeTelemetry(mockConfig);
-      expect(debugLogger.log).not.toHaveBeenCalledWith(
-        expect.stringContaining('GEMINI_MEMORY_MONITOR_INTERVAL'),
-      );
+    await initializeTelemetry(mockConfig);
+    expect(debugLogger.log).not.toHaveBeenCalledWith(
+      expect.stringContaining('GEMINI_MEMORY_MONITOR_INTERVAL'),
+    );
 
-      await shutdownTelemetry(mockConfig);
-      vi.clearAllMocks();
-      vi.spyOn(mockConfig, 'getDebugMode').mockReturnValue(true);
+    await shutdownTelemetry(mockConfig);
+    vi.clearAllMocks();
+    vi.spyOn(mockConfig, 'getDebugMode').mockReturnValue(true);
 
-      await initializeTelemetry(mockConfig);
-      expect(debugLogger.log).toHaveBeenCalledWith(
-        expect.stringContaining('[TELEMETRY] GEMINI_MEMORY_MONITOR_INTERVAL:'),
-      );
-    } finally {
-      vi.unstubAllEnvs();
-    }
+    await initializeTelemetry(mockConfig);
+    expect(debugLogger.log).toHaveBeenCalledWith(
+      expect.stringContaining('[TELEMETRY] GEMINI_MEMORY_MONITOR_INTERVAL:'),
+    );
   });
 });
