@@ -42,6 +42,7 @@ import type { Config } from '../config/config.js';
 import { setSimulate429 } from '../utils/testUtils.js';
 import { DEFAULT_THINKING_MODE } from '../config/models.js';
 import { AuthType } from './contentGenerator.js';
+import { SYNTHETIC_BINARY_ACK_TEXT } from '../utils/historyHardening.js';
 import { TerminalQuotaError } from '../utils/googleQuotaErrors.js';
 import { type RetryOptions } from '../utils/retry.js';
 import { uiTelemetryService } from '../telemetry/uiTelemetry.js';
@@ -5165,6 +5166,59 @@ describe('GeminiChat', () => {
       );
       expect(stripped[0]).toHaveProperty('metadata', { some: 'value' });
     });
+
+    it('should preserve synthetic binary acknowledgment turns as plain text so functionResponse and inlineData do not coalesce (issue #30229)', () => {
+      const history: HistoryTurn[] = [
+        {
+          id: 'fr-1',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'call-1',
+                  name: 'read_file',
+                  response: { output: 'Binary content provided (1 item(s)).' },
+                },
+              },
+            ],
+          },
+        },
+        {
+          id: 'ack-1',
+          content: {
+            role: 'model',
+            parts: [
+              {
+                text: SYNTHETIC_BINARY_ACK_TEXT,
+                thought: true,
+                thoughtSignature: SYNTHETIC_THOUGHT_SIGNATURE,
+              } as unknown as Part,
+            ],
+          },
+        },
+        {
+          id: 'bin-1',
+          content: {
+            role: 'user',
+            parts: [{ inlineData: { mimeType: 'video/mp4', data: 'abc' } }],
+          },
+        },
+      ];
+
+      const result = coalesceConsecutiveRoles(stripThoughts(history));
+      expect(result).toHaveLength(3);
+      expect(result[0].content.role).toBe('user');
+      expect(result[0].content.parts).toHaveLength(1);
+      expect(result[1].content).toEqual({
+        role: 'model',
+        parts: [{ text: SYNTHETIC_BINARY_ACK_TEXT }],
+      });
+      expect(result[2].content).toEqual({
+        role: 'user',
+        parts: [{ inlineData: { mimeType: 'video/mp4', data: 'abc' } }],
+      });
+    });
   });
 
   describe('isValidContent via curated history', () => {
@@ -7320,7 +7374,7 @@ describe('GeminiChat', () => {
       }
 
       expect(capturedContents).toBeDefined();
-      expect(capturedContents).toHaveLength(5);
+      expect(capturedContents).toHaveLength(7);
       expect(capturedContents![2]).toEqual({
         role: 'user',
         parts: [
@@ -7331,6 +7385,15 @@ describe('GeminiChat', () => {
               response: { output: 'Binary content provided (1 item(s)).' },
             },
           },
+        ],
+      });
+      expect(capturedContents![3]).toEqual({
+        role: 'model',
+        parts: [{ text: SYNTHETIC_BINARY_ACK_TEXT }],
+      });
+      expect(capturedContents![4]).toEqual({
+        role: 'user',
+        parts: [
           {
             inlineData: {
               mimeType: 'image/png',
@@ -7339,11 +7402,11 @@ describe('GeminiChat', () => {
           },
         ],
       });
-      expect(capturedContents![3]).toEqual({
+      expect(capturedContents![5]).toEqual({
         role: 'model',
         parts: [{ text: INTERRUPTED_RESPONSE_PLACEHOLDER }],
       });
-      expect(capturedContents![4]).toEqual({
+      expect(capturedContents![6]).toEqual({
         role: 'user',
         parts: [{ text: 'Tell me more about it' }],
       });
