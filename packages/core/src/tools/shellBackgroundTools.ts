@@ -175,14 +175,47 @@ class ReadBackgroundOutputInvocation extends BaseToolInvocation<
 
       let content = '';
       let position = 0;
+      let startsAtLineBoundary = false;
       try {
         const stats = await fileHandle.stat();
         const readSize = Math.min(stats.size, MAX_BUFFER_LOAD_CAP_BYTES);
         position = Math.max(0, stats.size - readSize);
 
-        const buffer = Buffer.alloc(readSize);
-        await fileHandle.read(buffer, 0, readSize, position);
-        content = buffer.toString('utf-8');
+        if (readSize > 0) {
+          // Read 1 extra preceding byte when position > 0 to detect exact line boundaries
+          const readStart = position > 0 ? position - 1 : 0;
+          const totalBytesToRead = readSize + (position > 0 ? 1 : 0);
+          const rawBuffer = Buffer.alloc(totalBytesToRead);
+          const { bytesRead } = await fileHandle.read(
+            rawBuffer,
+            0,
+            totalBytesToRead,
+            readStart,
+          );
+          const actualBuffer = rawBuffer.subarray(0, bytesRead);
+
+          let dataBuffer = actualBuffer;
+          if (position > 0 && actualBuffer.length > 0) {
+            startsAtLineBoundary = actualBuffer[0] === 0x0a;
+            dataBuffer = actualBuffer.subarray(1);
+
+            if (!startsAtLineBoundary) {
+              // Skip any leading UTF-8 continuation bytes (10xxxxxx) from a split multi-byte char
+              let utf8Start = 0;
+              while (
+                utf8Start < dataBuffer.length &&
+                utf8Start < 3 &&
+                (dataBuffer[utf8Start] & 0xc0) === 0x80
+              ) {
+                utf8Start++;
+              }
+              if (utf8Start > 0) {
+                dataBuffer = dataBuffer.subarray(utf8Start);
+              }
+            }
+          }
+          content = dataBuffer.toString('utf-8');
+        }
       } finally {
         await fileHandle.close();
       }
@@ -199,19 +232,31 @@ class ReadBackgroundOutputInvocation extends BaseToolInvocation<
         logLines.pop();
       }
 
-      // Discard first line if we started reading from middle of file to avoid partial lines
-      if (position > 0 && logLines.length > 0) {
-        logLines.shift();
+      let isSingleOversizedLine = false;
+      if (position > 0 && !startsAtLineBoundary && logLines.length > 0) {
+        if (logLines.length > 1) {
+          // Discard partial first line when starting in the middle of a multi-line region
+          logLines.shift();
+        } else {
+          // Preserve the 64 KB tail when a single line exceeds MAX_BUFFER_LOAD_CAP_BYTES
+          isSingleOversizedLine = true;
+        }
       }
 
       const requestedLinesCount = this.params.lines ?? DEFAULT_TAIL_LINES_COUNT;
       const tailLines = logLines.slice(-requestedLinesCount);
       const output = tailLines.join('\n');
 
-      const header =
-        requestedLinesCount < logLines.length
-          ? `Showing last ${requestedLinesCount} of ${logLines.length} lines:\n`
-          : 'Full Log Output:\n';
+      let header: string;
+      if (isSingleOversizedLine) {
+        header = 'Showing truncated tail of oversized line (last 64 KB):\n';
+      } else if (requestedLinesCount < logLines.length) {
+        header = `Showing last ${requestedLinesCount} of ${logLines.length} lines:\n`;
+      } else if (position > 0) {
+        header = `Showing last ${logLines.length} lines (truncated to last 64 KB):\n`;
+      } else {
+        header = 'Full Log Output:\n';
+      }
 
       const responseContent = header + output;
 
