@@ -347,6 +347,30 @@ describe('GCSTaskStore', () => {
       expect(mockFile.save).not.toHaveBeenCalled();
       expect(mockTar.c).not.toHaveBeenCalled();
     });
+
+    it('should skip workspace save when setTargetDir reports missing directory while saving metadata', async () => {
+      const taskAgentSettings = {
+        kind: CoderAgentEvent.StateAgentSettingsEvent,
+        workspacePath: '/tmp/missing-workspace',
+      };
+      mockGetPersistedState.mockReturnValueOnce({
+        _agentSettings: taskAgentSettings,
+        _taskState: 'submitted',
+      });
+      mockSetTargetDir.mockRejectedValueOnce(
+        new Error('Workspace path /tmp/missing-workspace does not exist'),
+      );
+
+      const store = new GCSTaskStore(bucketName);
+      await store.save(mockTask);
+
+      expect(mockFile.save).toHaveBeenCalledTimes(1);
+      expect(mockFse.pathExists).not.toHaveBeenCalled();
+      expect(mockTar.c).not.toHaveBeenCalled();
+      expect(logger.info).toHaveBeenCalledWith(
+        expect.stringContaining('not found, skipping workspace save'),
+      );
+    });
   });
 
   describe('load', () => {
