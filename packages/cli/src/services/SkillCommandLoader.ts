@@ -9,24 +9,6 @@ import { CommandKind, type SlashCommand } from '../ui/commands/types.js';
 import { type ICommandLoader } from './types.js';
 
 /**
- * Constructs the prompt sent to the model following manual skill activation.
- *
- * When arguments are provided, the skill activation instruction is prepended so
- * the skill name is never dropped. When no arguments are provided, instructs the
- * model to continue the current task or explain what the skill does.
- */
-export function getSkillPostSubmitPrompt(
-  skillName: string,
-  args: string,
-): string {
-  const trimmedArgs = args.trim();
-  if (trimmedArgs.length > 0) {
-    return `Activate and use the skill "${skillName}" to complete the following task: ${trimmedArgs}`;
-  }
-  return `Activate and use the skill "${skillName}". If there is an active task in progress, continue it using this skill; otherwise, explain what this skill does and ask how to proceed.`;
-}
-
-/**
  * Loads Agent Skills as slash commands.
  */
 export class SkillCommandLoader implements ICommandLoader {
@@ -64,7 +46,10 @@ export class SkillCommandLoader implements ICommandLoader {
           type: 'tool',
           toolName: ACTIVATE_SKILL_TOOL_NAME,
           toolArgs: { name: skill.name },
-          postSubmitPrompt: getSkillPostSubmitPrompt(skill.name, args),
+          postSubmitPrompt:
+            args.trim().length > 0
+              ? args.trim()
+              : `Use the skill ${skill.name}`,
         }),
       };
     });

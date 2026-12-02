@@ -5,7 +5,10 @@
  */
 
 import { vi, describe, it, expect, beforeEach } from 'vitest';
-import { FatalInputError } from '@google/gemini-cli-core';
+import {
+  ACTIVATE_SKILL_TOOL_NAME,
+  FatalInputError,
+} from '@google/gemini-cli-core';
 import { handleSlashCommand } from './nonInteractiveCliCommands.js';
 import { CommandService } from './services/CommandService.js';
 import { CommandKind, type SlashCommand } from './ui/commands/types.js';
@@ -86,7 +89,7 @@ describe('handleSlashCommand (non-interactive)', () => {
     expect(result).toBe('hello model');
   });
 
-  it('forwards postSubmitPrompt for a tool action (skill activation)', async () => {
+  it('formats a non-interactive activation prompt for activate_skill without args', async () => {
     mockCommands([
       {
         name: 'my-skill',
@@ -95,10 +98,9 @@ describe('handleSlashCommand (non-interactive)', () => {
         autoExecute: true,
         action: async () => ({
           type: 'tool',
-          toolName: 'activate_skill',
+          toolName: ACTIVATE_SKILL_TOOL_NAME,
           toolArgs: { name: 'my-skill' },
-          postSubmitPrompt:
-            'Activate and use the skill "my-skill". If there is an active task in progress, continue it using this skill; otherwise, explain what this skill does and ask how to proceed.',
+          postSubmitPrompt: 'Use the skill my-skill',
         }),
       },
     ]);
@@ -114,7 +116,7 @@ describe('handleSlashCommand (non-interactive)', () => {
     );
   });
 
-  it('forwards postSubmitPrompt with arguments for a skill action', async () => {
+  it('preserves the skill name alongside task arguments for activate_skill', async () => {
     mockCommands([
       {
         name: 'my-skill',
@@ -123,9 +125,9 @@ describe('handleSlashCommand (non-interactive)', () => {
         autoExecute: true,
         action: async (_context, args) => ({
           type: 'tool',
-          toolName: 'activate_skill',
+          toolName: ACTIVATE_SKILL_TOOL_NAME,
           toolArgs: { name: 'my-skill' },
-          postSubmitPrompt: `Activate and use the skill "my-skill" to complete the following task: ${args.trim()}`,
+          postSubmitPrompt: args.trim(),
         }),
       },
     ]);
@@ -141,7 +143,7 @@ describe('handleSlashCommand (non-interactive)', () => {
     );
   });
 
-  it('falls back to toolArgs.name if postSubmitPrompt is absent', async () => {
+  it('works when postSubmitPrompt is absent on an activate_skill tool action', async () => {
     mockCommands([
       {
         name: 'my-skill',
@@ -150,7 +152,7 @@ describe('handleSlashCommand (non-interactive)', () => {
         autoExecute: true,
         action: async () => ({
           type: 'tool',
-          toolName: 'activate_skill',
+          toolName: ACTIVATE_SKILL_TOOL_NAME,
           toolArgs: { name: 'my-skill' },
         }),
       },
@@ -162,7 +164,34 @@ describe('handleSlashCommand (non-interactive)', () => {
       mockConfig,
       mockSettings,
     );
-    expect(result).toBe('Activate and use the skill "my-skill".');
+    expect(result).toBe(
+      'Activate and use the skill "my-skill". If there is an active task in progress, continue it using this skill; otherwise, explain what this skill does and ask how to proceed.',
+    );
+  });
+
+  it('throws FatalInputError for non-skill tool actions even with toolArgs.name or postSubmitPrompt', async () => {
+    mockCommands([
+      {
+        name: 'other-tool',
+        description: 'Non-skill tool command',
+        kind: CommandKind.BUILT_IN,
+        action: async () => ({
+          type: 'tool',
+          toolName: 'run_shell_command',
+          toolArgs: { name: 'should-not-activate-as-skill' },
+          postSubmitPrompt: 'should not bypass tool check',
+        }),
+      },
+    ]);
+
+    await expect(
+      handleSlashCommand(
+        '/other-tool',
+        abortController,
+        mockConfig,
+        mockSettings,
+      ),
+    ).rejects.toThrow(FatalInputError);
   });
 
   it('throws FatalInputError for tool action without postSubmitPrompt or skill name', async () => {
@@ -197,7 +226,7 @@ describe('handleSlashCommand (non-interactive)', () => {
         kind: CommandKind.SKILL,
         action: async () => ({
           type: 'tool',
-          toolName: 'activate_skill',
+          toolName: ACTIVATE_SKILL_TOOL_NAME,
           toolArgs: { name: '   ' },
         }),
       },

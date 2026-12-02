@@ -7,6 +7,7 @@
 import type { PartListUnion } from '@google/genai';
 import { parseSlashCommand } from './utils/commands.js';
 import {
+  ACTIVATE_SKILL_TOOL_NAME,
   FatalInputError,
   Logger,
   uiTelemetryService,
@@ -35,6 +36,18 @@ function isNamedToolArgs(args: unknown): args is NamedToolArgs {
     typeof args.name === 'string' &&
     args.name.trim().length > 0
   );
+}
+
+/**
+ * Builds the non-interactive prompt for triggering a skill when `type: 'tool'`
+ * actions cannot be pre-scheduled client-side.
+ */
+function formatSkillActivationPrompt(skillName: string, args: string): string {
+  const trimmedArgs = args.trim();
+  if (trimmedArgs.length > 0) {
+    return `Activate and use the skill "${skillName}" to complete the following task: ${trimmedArgs}`;
+  }
+  return `Activate and use the skill "${skillName}". If there is an active task in progress, continue it using this skill; otherwise, explain what this skill does and ask how to proceed.`;
 }
 
 /**
@@ -108,11 +121,11 @@ export const handleSlashCommand = async (
           case 'submit_prompt':
             return result.content;
           case 'tool':
-            if (result.postSubmitPrompt) {
-              return result.postSubmitPrompt;
-            }
-            if (isNamedToolArgs(result.toolArgs)) {
-              return `Activate and use the skill "${result.toolArgs.name}".`;
+            if (
+              result.toolName === ACTIVATE_SKILL_TOOL_NAME &&
+              isNamedToolArgs(result.toolArgs)
+            ) {
+              return formatSkillActivationPrompt(result.toolArgs.name, args);
             }
             throw new FatalInputError(
               'Exiting due to command result that is not supported in non-interactive mode.',
