@@ -154,6 +154,7 @@ describe('Session', () => {
       waitForMcpInit: vi.fn(),
       getDisableAlwaysAllow: vi.fn().mockReturnValue(false),
       getMaxSessionTurns: vi.fn().mockReturnValue(-1),
+      getLastRetrievedQuota: vi.fn().mockReturnValue(undefined),
       geminiClient: {
         sendMessageStream: mockSendMessageStream,
         getChat: vi.fn().mockReturnValue(mockChat),
@@ -412,6 +413,34 @@ describe('Session', () => {
         sessionUpdate: 'usage_update',
         used: 165,
         size: expect.any(Number),
+      },
+    });
+  });
+
+  it('should include the account quota in PromptResponse _meta', async () => {
+    const buckets = [
+      {
+        modelId: 'gemini-2.5-flash',
+        remainingFraction: 0.4,
+        resetTime: '2026-12-03T00:00:00Z',
+        tokenType: 'REQUESTS',
+      },
+    ];
+    mockConfig.getLastRetrievedQuota.mockReturnValue({ buckets });
+    mockSendMessageStream.mockReturnValue(
+      createMockStream([{ type: GeminiEventType.Content, value: 'Hello' }]),
+    );
+
+    const result = await session.prompt({
+      sessionId: 'session-1',
+      prompt: [{ type: 'text', text: 'Hi' }],
+    });
+
+    // The account quota sits beside the token counts of the prompt.
+    expect(result._meta).toMatchObject({
+      quota: {
+        token_count: { input_tokens: 5, output_tokens: 10 },
+        buckets,
       },
     });
   });

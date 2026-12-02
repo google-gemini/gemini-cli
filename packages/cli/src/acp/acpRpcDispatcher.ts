@@ -16,7 +16,7 @@ import { SettingScope, type LoadedSettings } from '../config/settings.js';
 import type { CliArgs } from '../config/config.js';
 import { getAcpErrorMessage } from './acpErrors.js';
 import { AcpSessionManager, type AuthDetails } from './acpSessionManager.js';
-import { hasMeta } from './acpUtils.js';
+import { accountQuotaMeta, hasMeta } from './acpUtils.js';
 
 export class GeminiAgent {
   private apiKey: string | undefined;
@@ -106,7 +106,9 @@ export class GeminiAgent {
     };
   }
 
-  async authenticate(req: acp.AuthenticateRequest): Promise<void> {
+  async authenticate(
+    req: acp.AuthenticateRequest,
+  ): Promise<acp.AuthenticateResponse> {
     const { methodId } = req;
     const method = z.nativeEnum(AuthType).parse(methodId);
     const selectedAuthType = this.settings.merged.security.auth.selectedType;
@@ -167,6 +169,9 @@ export class GeminiAgent {
       'security.auth.selectedType',
       method,
     );
+    // refreshAuth has already fetched the account quota, if there is one.
+    const quota = accountQuotaMeta(this.context.config);
+    return quota.buckets ? { _meta: { quota } } : {};
   }
 
   private getAuthDetails(): AuthDetails {
