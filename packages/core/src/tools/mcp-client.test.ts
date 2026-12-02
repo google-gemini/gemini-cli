@@ -30,6 +30,7 @@ import {
 import type { DiscoveredMCPTool } from './mcp-tool.js';
 
 import { WorkspaceContext } from '../utils/workspaceContext.js';
+import { UnauthorizedError } from '../utils/errors.js';
 import {
   connectToMcpServer,
   createTransport,
@@ -3426,6 +3427,107 @@ describe('connectToMcpServer with OAuth', () => {
       }),
       serverUrl,
     );
+  });
+
+  it('prompts for /mcp auth and throws UnauthorizedError when DynamicStoredOAuthProvider aborts on revoked stored token without oauth.enabled', async () => {
+    const serverUrl = 'https://mcp.example.com/mcp';
+
+    vi.mocked(mockTokenStorage.getCredentials).mockResolvedValue({
+      serverName: 'test-server',
+      clientId: 'test-client',
+      token: {
+        accessToken: 'revoked-token',
+        tokenType: 'Bearer',
+      },
+      updatedAt: Date.now(),
+    });
+    vi.mocked(mockAuthProvider.getValidToken).mockResolvedValue(
+      'revoked-token',
+    );
+
+    vi.mocked(mockedClient.connect).mockImplementationOnce(
+      async (transport) => {
+        const inner = unwrap(transport) as unknown as {
+          _authProvider?: { discoveryState?: () => never };
+        };
+        inner._authProvider?.discoveryState?.();
+      },
+    );
+
+    await expect(
+      connectToMcpServer(
+        '0.0.1',
+        'test-server',
+        { httpUrl: serverUrl },
+        false,
+        workspaceContext,
+        MOCK_CONTEXT,
+      ),
+    ).rejects.toThrow(UnauthorizedError);
+
+    expect(MOCK_CONTEXT.emitMcpDiagnostic).toHaveBeenCalledWith(
+      'info',
+      "MCP server 'test-server' rejected stored OAuth token. Please re-authenticate using: /mcp auth test-server",
+      undefined,
+      'test-server',
+    );
+    expect(OAuthUtils.discoverOAuthFromWWWAuthenticate).not.toHaveBeenCalled();
+    expect(OAuthUtils.discoverOAuthConfig).not.toHaveBeenCalled();
+    expect(mockAuthProvider.authenticate).not.toHaveBeenCalled();
+  });
+
+  it('triggers automatic OAuth re-authentication when DynamicStoredOAuthProvider aborts with oauth.enabled', async () => {
+    const serverUrl = 'https://mcp.example.com/mcp';
+    const authUrl = 'https://auth.example.com/auth';
+    const tokenUrl = 'https://auth.example.com/token';
+
+    vi.mocked(mockTokenStorage.getCredentials).mockResolvedValue({
+      serverName: 'test-server',
+      clientId: 'test-client',
+      token: {
+        accessToken: 'revoked-token',
+        tokenType: 'Bearer',
+      },
+      updatedAt: Date.now(),
+    });
+    vi.mocked(mockAuthProvider.getValidToken).mockResolvedValue(
+      'fresh-access-token',
+    );
+    vi.mocked(OAuthUtils.discoverOAuthConfig).mockResolvedValue({
+      authorizationUrl: authUrl,
+      tokenUrl,
+      scopes: ['read'],
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(new Response(null, { status: 401 })),
+    );
+
+    vi.mocked(mockedClient.connect)
+      .mockImplementationOnce(async (transport) => {
+        const inner = unwrap(transport) as unknown as {
+          _authProvider?: { discoveryState?: () => never };
+        };
+        inner._authProvider?.discoveryState?.();
+      })
+      .mockResolvedValueOnce(undefined);
+
+    try {
+      const client = await connectToMcpServer(
+        '0.0.1',
+        'test-server',
+        { httpUrl: serverUrl, oauth: { enabled: true } },
+        false,
+        workspaceContext,
+        MOCK_CONTEXT,
+      );
+
+      expect(client).toBe(mockedClient);
+      expect(mockAuthProvider.authenticate).toHaveBeenCalledOnce();
+      expect(mockedClient.connect).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 
