@@ -3847,6 +3847,52 @@ describe('discoverResources pagination and abort bounds', () => {
     );
   });
 
+  it('returns exact MAX_MCP_RESOURCES without warning when no nextCursor is present', async () => {
+    const context = makeMockContext();
+    const batch = Array.from({ length: MAX_MCP_RESOURCES }, (_, i) => ({
+      uri: `file:///exact/r${i}`,
+      name: `r-${i}`,
+    }));
+    const mockClient = {
+      getServerCapabilities: vi.fn().mockReturnValue({ resources: {} }),
+      request: vi.fn().mockResolvedValue({
+        resources: batch,
+      }),
+    } as unknown as ClientLib.Client;
+
+    const result = await discoverResources('test-server', mockClient, context);
+
+    expect(result).toHaveLength(MAX_MCP_RESOURCES);
+    expect(mockClient.request).toHaveBeenCalledTimes(1);
+    expect(context.emitMcpDiagnostic).not.toHaveBeenCalled();
+  });
+
+  it('stops without fetching nextCursor and emits warning when exact MAX_MCP_RESOURCES has more pages', async () => {
+    const context = makeMockContext();
+    const batch = Array.from({ length: MAX_MCP_RESOURCES }, (_, i) => ({
+      uri: `file:///exact-more/r${i}`,
+      name: `r-${i}`,
+    }));
+    const mockClient = {
+      getServerCapabilities: vi.fn().mockReturnValue({ resources: {} }),
+      request: vi.fn().mockResolvedValue({
+        resources: batch,
+        nextCursor: 'page-2',
+      }),
+    } as unknown as ClientLib.Client;
+
+    const result = await discoverResources('test-server', mockClient, context);
+
+    expect(result).toHaveLength(MAX_MCP_RESOURCES);
+    expect(mockClient.request).toHaveBeenCalledTimes(1);
+    expect(context.emitMcpDiagnostic).toHaveBeenCalledWith(
+      'warning',
+      expect.stringContaining('reached the resource limit'),
+      undefined,
+      'test-server',
+    );
+  });
+
   it('forwards AbortSignal to requests and rejects when aborted', async () => {
     const context = makeMockContext();
     const controller = new AbortController();

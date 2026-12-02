@@ -1740,40 +1740,34 @@ async function listResources(
   try {
     do {
       options?.signal?.throwIfAborted();
-      const requestParams = {
-        method: 'resources/list',
-        params: cursor ? { cursor } : {},
-      };
-      const response = await (options
-        ? mcpClient.request(requestParams, ListResourcesResultSchema, options)
-        : mcpClient.request(requestParams, ListResourcesResultSchema));
+      const response = await mcpClient.request(
+        {
+          method: 'resources/list',
+          params: cursor ? { cursor } : {},
+        },
+        ListResourcesResultSchema,
+        options,
+      );
       pageCount += 1;
 
       const pageItems = response.resources ?? [];
-      if (resources.length + pageItems.length > MAX_MCP_RESOURCES) {
-        const remaining = MAX_MCP_RESOURCES - resources.length;
+      const nextCursor = response.nextCursor || undefined;
+      const remaining = MAX_MCP_RESOURCES - resources.length;
+      if (pageItems.length >= remaining) {
         resources.push(...pageItems.slice(0, remaining));
-        cliConfig.emitMcpDiagnostic(
-          'warning',
-          `Resource discovery for '${mcpServerName}' reached the resource limit (${MAX_MCP_RESOURCES}); truncating remaining resources.`,
-          undefined,
-          mcpServerName,
-        );
+        if (pageItems.length > remaining || nextCursor) {
+          cliConfig.emitMcpDiagnostic(
+            'warning',
+            `Resource discovery for '${mcpServerName}' reached the resource limit (${MAX_MCP_RESOURCES}); truncating remaining resources.`,
+            undefined,
+            mcpServerName,
+          );
+        }
         break;
       }
       resources.push(...pageItems);
 
-      const nextCursor = response.nextCursor || undefined;
       if (!nextCursor) {
-        break;
-      }
-      if (resources.length >= MAX_MCP_RESOURCES) {
-        cliConfig.emitMcpDiagnostic(
-          'warning',
-          `Resource discovery for '${mcpServerName}' reached the resource limit (${MAX_MCP_RESOURCES}); truncating remaining resources.`,
-          undefined,
-          mcpServerName,
-        );
         break;
       }
       if (seenCursors.has(nextCursor)) {
