@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { parseAndFormatApiError } from './errorParsing.js';
 import { DEFAULT_GEMINI_FLASH_MODEL } from '../config/models.js';
 import { UserTierId } from '../code_assist/types.js';
@@ -128,28 +128,16 @@ describe('parseAndFormatApiError', () => {
 });
 
 describe('parseAndFormatApiError with CONSUMER_INVALID project errors', () => {
-  const originalProject = process.env['GOOGLE_CLOUD_PROJECT'];
-  const originalProjectId = process.env['GOOGLE_CLOUD_PROJECT_ID'];
-
   afterEach(() => {
-    if (originalProject === undefined) {
-      delete process.env['GOOGLE_CLOUD_PROJECT'];
-    } else {
-      process.env['GOOGLE_CLOUD_PROJECT'] = originalProject;
-    }
-    if (originalProjectId === undefined) {
-      delete process.env['GOOGLE_CLOUD_PROJECT_ID'];
-    } else {
-      process.env['GOOGLE_CLOUD_PROJECT_ID'] = originalProjectId;
-    }
+    vi.unstubAllEnvs();
   });
 
   const consumerInvalidError =
     'got status: 403 Forbidden. {"error":{"code":403,"message":"Permission denied on resource project Gemini Project.","status":"PERMISSION_DENIED","details":[{"reason":"CONSUMER_INVALID"}]}}';
 
   it('should append a set-the-env-var hint when the project env var is missing', () => {
-    delete process.env['GOOGLE_CLOUD_PROJECT'];
-    delete process.env['GOOGLE_CLOUD_PROJECT_ID'];
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', undefined);
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT_ID', undefined);
     const result = parseAndFormatApiError(consumerInvalidError);
     expect(result).toContain(
       '[API Error: Permission denied on resource project Gemini Project. (Status: PERMISSION_DENIED)]',
@@ -163,7 +151,7 @@ describe('parseAndFormatApiError with CONSUMER_INVALID project errors', () => {
   });
 
   it('should append a check-the-value hint when the project env var is set', () => {
-    process.env['GOOGLE_CLOUD_PROJECT'] = 'my-project-123';
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'my-project-123');
     const result = parseAndFormatApiError(consumerInvalidError);
     expect(result).toContain('missing or invalid');
     expect(result).toContain('not the numeric project number');
@@ -182,8 +170,8 @@ describe('parseAndFormatApiError with CONSUMER_INVALID project errors', () => {
       message: 'Permission denied (CONSUMER_INVALID) on resource project.',
       status: 403,
     };
-    delete process.env['GOOGLE_CLOUD_PROJECT'];
-    delete process.env['GOOGLE_CLOUD_PROJECT_ID'];
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', undefined);
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT_ID', undefined);
     const result = parseAndFormatApiError(error);
     expect(result).toContain(
       'GOOGLE_CLOUD_PROJECT (or GOOGLE_CLOUD_PROJECT_ID) is not set',
@@ -191,8 +179,8 @@ describe('parseAndFormatApiError with CONSUMER_INVALID project errors', () => {
   });
 
   it('should give free-tier users a re-auth hint instead of env-var advice', () => {
-    delete process.env['GOOGLE_CLOUD_PROJECT'];
-    delete process.env['GOOGLE_CLOUD_PROJECT_ID'];
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', undefined);
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT_ID', undefined);
     const result = parseAndFormatApiError(
       consumerInvalidError,
       undefined,
