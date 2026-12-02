@@ -703,6 +703,7 @@ export interface ConfigParameters {
   maxAttempts?: number;
   enableShellOutputEfficiency?: boolean;
   shellToolInactivityTimeout?: number;
+  toolCallTimeout?: number;
   fakeResponses?: string;
   fakeResponsesNonStrict?: string;
   recordResponses?: string;
@@ -941,6 +942,7 @@ export class Config implements McpContext, AgentLoopContext {
   private readonly maxAttempts: number;
   private readonly enableShellOutputEfficiency: boolean;
   private readonly shellToolInactivityTimeout: number;
+  private readonly toolCallTimeout: number;
   readonly fakeResponses?: string;
   readonly fakeResponsesNonStrict?: string;
   readonly recordResponses?: string;
@@ -1320,6 +1322,7 @@ export class Config implements McpContext, AgentLoopContext {
       params.enableShellOutputEfficiency ?? true;
     this.shellToolInactivityTimeout =
       (params.shellToolInactivityTimeout ?? 300) * 1000; // 5 minutes
+    this.toolCallTimeout = Math.max(0, (params.toolCallTimeout ?? 0) * 1000);
     this.extensionManagement = params.extensionManagement ?? true;
     this.extensionRegistryURI = params.extensionRegistryURI;
     this.enableExtensionReloading = params.enableExtensionReloading ?? false;
@@ -3849,6 +3852,10 @@ export class Config implements McpContext, AgentLoopContext {
 
   getShellToolInactivityTimeout(): number {
     return this.shellToolInactivityTimeout;
+  }
+
+  getToolCallTimeout(): number {
+    return this.toolCallTimeout;
   }
 
   getShellExecutionConfig(): ShellExecutionConfig {

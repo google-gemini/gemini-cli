@@ -7,10 +7,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { ToolExecutor } from './tool-executor.js';
 import {
+  ToolErrorType,
   type Config,
   type ToolResult,
   type AnyToolInvocation,
 } from '../index.js';
+import { Kind } from '../tools/tools.js';
 import { makeFakeConfig } from '../test-utils/config.js';
 import { MockTool } from '../test-utils/mock-tool.js';
 import { CoreToolCallStatus, type ScheduledToolCall } from './types.js';
@@ -997,6 +999,326 @@ describe('ToolExecutor', () => {
         // Valid round-trip UTF-8 encoding
         expect(Buffer.from(output, 'utf8').toString('utf8')).toBe(output);
       }
+    });
+  });
+
+  describe('tool call timeout', () => {
+    it('should abort execution, preserve partial output, and return TOOL_CALL_TIMEOUT', async () => {
+      vi.useFakeTimers();
+      try {
+        vi.spyOn(config, 'getToolCallTimeout').mockReturnValue(50);
+
+        const mockTool = new MockTool({
+          name: 'slowTool',
+          displayName: 'Slow Tool',
+        });
+        const invocation = mockTool.build({});
+
+        vi.mocked(coreToolHookTriggers.executeToolWithHooks).mockImplementation(
+          async (_inv, _name, signal) =>
+            new Promise((resolve) => {
+              signal.addEventListener(
+                'abort',
+                () => {
+                  resolve({
+                    llmContent: 'Partial stdout before timeout',
+                    returnDisplay: 'Partial display',
+                  } as ToolResult);
+                },
+                { once: true },
+              );
+            }),
+        );
+
+        const scheduledCall: ScheduledToolCall = {
+          status: CoreToolCallStatus.Scheduled,
+          request: {
+            callId: 'call-timeout-partial',
+            name: 'slowTool',
+            args: {},
+            isClientInitiated: false,
+            prompt_id: 'prompt-timeout',
+          },
+          tool: mockTool,
+          invocation: invocation as unknown as AnyToolInvocation,
+          startTime: Date.now(),
+        };
+
+        const execPromise = executor.execute({
+          call: scheduledCall,
+          signal: new AbortController().signal,
+          onUpdateToolCall: vi.fn(),
+        });
+
+        await vi.advanceTimersByTimeAsync(60);
+        const result = await execPromise;
+
+        expect(result.status).toBe(CoreToolCallStatus.Error);
+        if (result.status === CoreToolCallStatus.Error) {
+          expect(result.response.errorType).toBe(
+            ToolErrorType.TOOL_CALL_TIMEOUT,
+          );
+          expect(result.response.resultDisplay).toBe('Partial display');
+          const respObj = result.response.responseParts[0]?.functionResponse
+            ?.response as Record<string, unknown>;
+          expect(respObj['output']).toBe('Partial stdout before timeout');
+          expect(String(respObj['error'])).toContain('timed out');
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('should return TOOL_CALL_TIMEOUT after grace period when tool ignores AbortSignal', async () => {
+      vi.useFakeTimers();
+      try {
+        vi.spyOn(config, 'getToolCallTimeout').mockReturnValue(50);
+
+        const mockTool = new MockTool({
+          name: 'unresponsiveTool',
+          displayName: 'Unresponsive Tool',
+        });
+        const invocation = mockTool.build({});
+
+        vi.mocked(coreToolHookTriggers.executeToolWithHooks).mockImplementation(
+          async () =>
+            new Promise((resolve) => {
+              setTimeout(() => {
+                resolve({ llmContent: 'Too late' } as ToolResult);
+              }, 30000);
+            }),
+        );
+
+        const scheduledCall: ScheduledToolCall = {
+          status: CoreToolCallStatus.Scheduled,
+          request: {
+            callId: 'call-timeout-unresponsive',
+            name: 'unresponsiveTool',
+            args: {},
+            isClientInitiated: false,
+            prompt_id: 'prompt-timeout-unresponsive',
+          },
+          tool: mockTool,
+          invocation: invocation as unknown as AnyToolInvocation,
+          startTime: Date.now(),
+        };
+
+        const execPromise = executor.execute({
+          call: scheduledCall,
+          signal: new AbortController().signal,
+          onUpdateToolCall: vi.fn(),
+        });
+
+        await vi.advanceTimersByTimeAsync(50 + 250 + 10);
+        const result = await execPromise;
+
+        expect(result.status).toBe(CoreToolCallStatus.Error);
+        if (result.status === CoreToolCallStatus.Error) {
+          expect(result.response.errorType).toBe(
+            ToolErrorType.TOOL_CALL_TIMEOUT,
+          );
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('should not time out during post-execution work once onExecutionSettled is called', async () => {
+      vi.useFakeTimers();
+      try {
+        vi.spyOn(config, 'getToolCallTimeout').mockReturnValue(50);
+
+        const mockTool = new MockTool({
+          name: 'hookDelayTool',
+          displayName: 'Hook Delay Tool',
+        });
+        const invocation = mockTool.build({});
+
+        vi.mocked(coreToolHookTriggers.executeToolWithHooks).mockImplementation(
+          async (
+            _inv,
+            _name,
+            signal,
+            _tool,
+            _live,
+            _opts,
+            _cfg,
+            _orig,
+            _skip,
+            onExecutionSettled,
+          ) => {
+            onExecutionSettled?.();
+            await new Promise((resolve) => setTimeout(resolve, 150));
+            expect(signal.aborted).toBe(false);
+            return { llmContent: 'Completed before hook' } as ToolResult;
+          },
+        );
+
+        const scheduledCall: ScheduledToolCall = {
+          status: CoreToolCallStatus.Scheduled,
+          request: {
+            callId: 'call-hook-delay',
+            name: 'hookDelayTool',
+            args: {},
+            isClientInitiated: false,
+            prompt_id: 'prompt-hook-delay',
+          },
+          tool: mockTool,
+          invocation: invocation as unknown as AnyToolInvocation,
+          startTime: Date.now(),
+        };
+
+        const execPromise = executor.execute({
+          call: scheduledCall,
+          signal: new AbortController().signal,
+          onUpdateToolCall: vi.fn(),
+        });
+
+        await vi.advanceTimersByTimeAsync(200);
+        const result = await execPromise;
+
+        expect(result.status).toBe(CoreToolCallStatus.Success);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('should exempt Kind.Agent tools from tools.callTimeout', async () => {
+      vi.useFakeTimers();
+      try {
+        vi.spyOn(config, 'getToolCallTimeout').mockReturnValue(20);
+
+        const agentTool = new MockTool({
+          name: 'subagentTool',
+          displayName: 'Subagent Tool',
+          kind: Kind.Agent,
+        });
+        const invocation = agentTool.build({});
+
+        vi.mocked(coreToolHookTriggers.executeToolWithHooks).mockImplementation(
+          async (_inv, _name, signal) => {
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            expect(signal.aborted).toBe(false);
+            return { llmContent: 'Subagent finished' } as ToolResult;
+          },
+        );
+
+        const scheduledCall: ScheduledToolCall = {
+          status: CoreToolCallStatus.Scheduled,
+          request: {
+            callId: 'call-agent-exempt',
+            name: 'subagentTool',
+            args: {},
+            isClientInitiated: false,
+            prompt_id: 'prompt-agent',
+          },
+          tool: agentTool,
+          invocation: invocation as unknown as AnyToolInvocation,
+          startTime: Date.now(),
+        };
+
+        const execPromise = executor.execute({
+          call: scheduledCall,
+          signal: new AbortController().signal,
+          onUpdateToolCall: vi.fn(),
+        });
+
+        await vi.advanceTimersByTimeAsync(120);
+        const result = await execPromise;
+
+        expect(result.status).toBe(CoreToolCallStatus.Success);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('should report Cancelled instead of TOOL_CALL_TIMEOUT when user aborts', async () => {
+      vi.useFakeTimers();
+      try {
+        vi.spyOn(config, 'getToolCallTimeout').mockReturnValue(100);
+
+        const mockTool = new MockTool({
+          name: 'cancelTool',
+          displayName: 'Cancel Tool',
+        });
+        const invocation = mockTool.build({});
+        const userController = new AbortController();
+
+        vi.mocked(coreToolHookTriggers.executeToolWithHooks).mockImplementation(
+          async (_inv, _name, signal) =>
+            new Promise((resolve) => {
+              signal.addEventListener(
+                'abort',
+                () => resolve({ llmContent: 'Cancelled output' } as ToolResult),
+                { once: true },
+              );
+            }),
+        );
+
+        const scheduledCall: ScheduledToolCall = {
+          status: CoreToolCallStatus.Scheduled,
+          request: {
+            callId: 'call-user-cancel',
+            name: 'cancelTool',
+            args: {},
+            isClientInitiated: false,
+            prompt_id: 'prompt-cancel',
+          },
+          tool: mockTool,
+          invocation: invocation as unknown as AnyToolInvocation,
+          startTime: Date.now(),
+        };
+
+        const execPromise = executor.execute({
+          call: scheduledCall,
+          signal: userController.signal,
+          onUpdateToolCall: vi.fn(),
+        });
+
+        userController.abort();
+        await vi.advanceTimersByTimeAsync(200);
+        const result = await execPromise;
+
+        expect(result.status).toBe(CoreToolCallStatus.Cancelled);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('should clamp huge timeout values so they do not fire immediately', async () => {
+      vi.spyOn(config, 'getToolCallTimeout').mockReturnValue(999_999_999_999);
+
+      const mockTool = new MockTool({
+        name: 'hugeTimeoutTool',
+        displayName: 'Huge Timeout Tool',
+      });
+      const invocation = mockTool.build({});
+
+      vi.mocked(coreToolHookTriggers.executeToolWithHooks).mockResolvedValue({
+        llmContent: 'Completed',
+      } as ToolResult);
+
+      const scheduledCall: ScheduledToolCall = {
+        status: CoreToolCallStatus.Scheduled,
+        request: {
+          callId: 'call-huge-timeout',
+          name: 'hugeTimeoutTool',
+          args: {},
+          isClientInitiated: false,
+          prompt_id: 'prompt-huge',
+        },
+        tool: mockTool,
+        invocation: invocation as unknown as AnyToolInvocation,
+        startTime: Date.now(),
+      };
+
+      const result = await executor.execute({
+        call: scheduledCall,
+        signal: new AbortController().signal,
+        onUpdateToolCall: vi.fn(),
+      });
+
+      expect(result.status).toBe(CoreToolCallStatus.Success);
     });
   });
 });
