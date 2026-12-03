@@ -69,10 +69,14 @@ RUN apt-get update && apt-get dist-upgrade -y && apt-get install -y --no-install
   ca-certificates \
   && npm install -g npm@^11 --no-audit --no-fund \
   && mkdir -p /tmp/npm-deps \
-  && npm install --prefix /tmp/npm-deps glob@14.0.3 minimatch@11.0.2 --no-save --no-audit --no-fund \
-  && rm -rf /usr/local/lib/node_modules/npm/node_modules/glob /usr/local/lib/node_modules/npm/node_modules/minimatch \
+  && npm install --prefix /tmp/npm-deps glob@14.0.6 minimatch@11.0.6 brace-expansion@5.0.12 @isaacs/nonrecursive-glob-match@1.1.0 cross-spawn@7.0.6 --no-save --no-audit --no-fund \
+  && rm -rf /usr/local/lib/node_modules/npm/node_modules/glob /usr/local/lib/node_modules/npm/node_modules/minimatch /usr/local/lib/node_modules/npm/node_modules/brace-expansion /usr/local/lib/node_modules/npm/node_modules/@isaacs/nonrecursive-glob-match /usr/local/lib/node_modules/npm/node_modules/cross-spawn \
   && cp -r /tmp/npm-deps/node_modules/glob /usr/local/lib/node_modules/npm/node_modules/glob \
   && cp -r /tmp/npm-deps/node_modules/minimatch /usr/local/lib/node_modules/npm/node_modules/minimatch \
+  && cp -r /tmp/npm-deps/node_modules/brace-expansion /usr/local/lib/node_modules/npm/node_modules/brace-expansion \
+  && mkdir -p /usr/local/lib/node_modules/npm/node_modules/@isaacs \
+  && cp -r /tmp/npm-deps/node_modules/@isaacs/nonrecursive-glob-match /usr/local/lib/node_modules/npm/node_modules/@isaacs/nonrecursive-glob-match \
+  && cp -r /tmp/npm-deps/node_modules/cross-spawn /usr/local/lib/node_modules/npm/node_modules/cross-spawn \
   && for extra in /tmp/npm-deps/node_modules/* /tmp/npm-deps/node_modules/@isaacs/*; do \
        [ -e "$extra" ] || continue; \
        rel="${extra#/tmp/npm-deps/node_modules/}"; \

@@ -55,7 +55,7 @@ SOFTWARE.
 
 
 ============================================================
-ajv@6.14.0
+ajv@6.15.0
 (https://github.com/ajv-validator/ajv.git)
 
 The MIT License (MIT)
