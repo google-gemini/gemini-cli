@@ -63,6 +63,32 @@ export class AcpSessionManager {
     this.sessions.clear();
   }
 
+  async closeSession(
+    params: acp.CloseSessionRequest,
+  ): Promise<acp.CloseSessionResponse> {
+    if (!params?.sessionId) {
+      throw new acp.RequestError(-32602, 'Session ID is required');
+    }
+
+    const session = this.sessions.get(params.sessionId);
+    if (!session) {
+      throw new acp.RequestError(
+        -32602,
+        `Session not found: ${params.sessionId}`,
+      );
+    }
+
+    this.sessions.delete(params.sessionId);
+
+    try {
+      await session.dispose();
+    } catch (err) {
+      debugLogger.error(`Error disposing session ${params.sessionId}: ${err}`);
+    }
+
+    return {};
+  }
+
   async newSession(
     { cwd, mcpServers }: acp.NewSessionRequest,
     authDetails: AuthDetails,
