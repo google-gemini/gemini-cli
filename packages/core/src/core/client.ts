@@ -48,6 +48,7 @@ import {
   ChatCompressionService,
   calculateHistoryByteSize,
   COLLAPSE_HISTORY_BYTE_THRESHOLD,
+  COLLAPSE_MIN_RECLAIMABLE_BYTES,
   collapseOlderFunctionResponses,
 } from '../context/chatCompressionService.js';
 import { AgentHistoryProvider } from '../context/agentHistoryProvider.js';
@@ -1350,7 +1351,10 @@ export class GeminiClient {
       calculateHistoryByteSize(updatedHistory) >=
       COLLAPSE_HISTORY_BYTE_THRESHOLD
     ) {
-      const collapsedHistory = collapseOlderFunctionResponses(updatedHistory);
+      const collapsedHistory = collapseOlderFunctionResponses(updatedHistory, {
+        minReclaimableBytes:
+          result.maskedCount > 0 ? 0 : COLLAPSE_MIN_RECLAIMABLE_BYTES,
+      });
       if (collapsedHistory !== updatedHistory) {
         updatedHistory = collapsedHistory;
       }
