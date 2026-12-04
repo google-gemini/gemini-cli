@@ -692,6 +692,39 @@ Hidden`,
       expect(result.errors).toHaveLength(0);
     });
 
+    describe.skipIf(process.platform === 'win32')('symlinks', () => {
+      it('should load agents from symlinked Markdown files', async () => {
+        const target = await writeAgentMarkdown(
+          `---
+name: linked-agent
+description: Linked
+---
+Prompt`,
+          'real.md.txt',
+        );
+        await fs.symlink(target, path.join(tempDir, 'linked.md'));
+
+        const result = await loadAgentsFromDirectory(tempDir);
+        expect(result.errors).toHaveLength(0);
+        expect(result.agents).toHaveLength(1);
+        expect(result.agents[0].name).toBe('linked-agent');
+      });
+
+      it('should skip dangling and directory symlinks without errors', async () => {
+        await fs.symlink(
+          path.join(tempDir, 'missing.md'),
+          path.join(tempDir, 'dangling.md'),
+        );
+        const subDir = path.join(tempDir, 'subdir');
+        await fs.mkdir(subDir);
+        await fs.symlink(subDir, path.join(tempDir, 'dir.md'));
+
+        const result = await loadAgentsFromDirectory(tempDir);
+        expect(result.agents).toHaveLength(0);
+        expect(result.errors).toHaveLength(0);
+      });
+    });
+
     it('should return empty result if directory does not exist', async () => {
       const nonExistentDir = path.join(tempDir, 'does-not-exist');
       const result = await loadAgentsFromDirectory(nonExistentDir);
