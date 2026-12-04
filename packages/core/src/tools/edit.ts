@@ -139,6 +139,27 @@ function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); // $& means the whole matched string
 }
 
+/**
+ * The line-based strategies (flexible, regex, fuzzy) keep the newline of the
+ * last matched line themselves. A trailing newline on `old_string` or
+ * `new_string` is that same line break, not an extra empty line, so it is
+ * split off before matching and replacing.
+ */
+function splitTrailingNewline(
+  search: string,
+  replace: string,
+): { search: string; replace: string; searchEndsWithNewline: boolean } {
+  const searchEndsWithNewline = search.endsWith('\n') && search.trim() !== '';
+  if (!searchEndsWithNewline) {
+    return { search, replace, searchEndsWithNewline };
+  }
+  return {
+    search: search.slice(0, -1),
+    replace: replace.endsWith('\n') ? replace.slice(0, -1) : replace,
+    searchEndsWithNewline,
+  };
+}
+
 async function calculateExactReplacement(
   context: ReplacementContext,
 ): Promise<ReplacementResult | null> {
@@ -188,11 +209,13 @@ async function calculateFlexibleReplacement(
   const normalizedSearch = old_string.replace(/\r\n/g, '\n');
   const normalizedReplace = new_string.replace(/\r\n/g, '\n');
 
+  const lineSearch = splitTrailingNewline(normalizedSearch, normalizedReplace);
+
   const sourceLines = normalizedCode.match(/.*(?:\n|$)/g)?.slice(0, -1) ?? [];
-  const searchLinesStripped = normalizedSearch
+  const searchLinesStripped = lineSearch.search
     .split('\n')
     .map((line: string) => line.trim());
-  const replaceLines = normalizedReplace.split('\n');
+  const replaceLines = lineSearch.replace.split('\n');
 
   let flexibleOccurrences = 0;
   let i = 0;
@@ -268,9 +291,16 @@ async function calculateRegexReplacement(
   // Join tokens with `\s*` to allow for flexible whitespace between them.
   const pattern = escapedTokens.join('\\s*');
 
+  // When old_string ends with a newline it covers whole lines, so the match
+  // must end at a line end (only trailing spaces may follow) and takes the
+  // line break too. The replacement puts it back unless the lines are being
+  // deleted.
+  const lineSearch = splitTrailingNewline(normalizedSearch, normalizedReplace);
+  const lineEnd = lineSearch.searchEndsWithNewline ? '[ \\t]*(\\n|$)' : '()';
+
   // The final pattern captures leading whitespace (indentation) and then matches the token pattern.
   // 'm' flag enables multi-line mode, so '^' matches the start of any line.
-  const finalPattern = `^([ \t]*)${pattern}`;
+  const finalPattern = `^([ \t]*)${pattern}${lineEnd}`;
 
   // Always use a global regex to count all potential occurrences for accurate validation.
   const globalRegex = new RegExp(finalPattern, 'gm');
@@ -281,7 +311,7 @@ async function calculateRegexReplacement(
   }
 
   const occurrences = matches.length;
-  const newLines = normalizedReplace.split('\n');
+  const newLines = lineSearch.replace.split('\n');
 
   // Use the appropriate regex for replacement based on allow_multiple.
   const replaceRegex = new RegExp(
@@ -291,8 +321,12 @@ async function calculateRegexReplacement(
 
   const modifiedCode = currentContent.replace(
     replaceRegex,
-    (_match, indentation) =>
-      applyIndentation(newLines, indentation || '').join('\n'),
+    (_match, indentation: string | undefined, lineBreak: string) => {
+      const replacement = applyIndentation(newLines, indentation || '').join(
+        '\n',
+      );
+      return new_string === '' ? replacement : replacement + lineBreak;
+    },
   );
 
   return {
@@ -1531,7 +1565,13 @@ async function calculateFuzzyReplacement(
     // so that indices remain valid
     selectedMatches.sort((a, b) => b.index - a.index);
 
-    const newLines = normalizedReplace.split('\n');
+    // searchLines above already exclude old_string's trailing newline, and the
+    // newline of the last matched line is re-added below.
+    const newLines = (
+      normalizedReplace.endsWith('\n')
+        ? normalizedReplace.slice(0, -1)
+        : normalizedReplace
+    ).split('\n');
 
     for (const match of selectedMatches) {
       // If we want to preserve the indentation of the first line of the match:
@@ -1544,7 +1584,11 @@ async function calculateFuzzyReplacement(
       let replacementText = indentedReplaceLines.join('\n');
       // If the last line of the match had a newline, preserve it in the replacement
       // to avoid merging with the next line or losing a blank line separator.
-      if (sourceLines[match.index + N - 1].endsWith('\n')) {
+      // A deletion removes the matched lines entirely, including that newline.
+      if (
+        normalizedReplace !== '' &&
+        sourceLines[match.index + N - 1].endsWith('\n')
+      ) {
         replacementText += '\n';
       }
 
