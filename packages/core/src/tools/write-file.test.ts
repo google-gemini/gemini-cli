@@ -462,6 +462,62 @@ describe('WriteFileTool', () => {
       );
     });
 
+    it('should set aggressiveUnescape to false for future Gemini 5+ models and dynamic gemini-4 family models', async () => {
+      const filePath = path.join(rootDir, 'gemini5_file.txt');
+      const proposedContent = 'const str = "line1\\nline2";';
+      const abortSignal = new AbortController().signal;
+
+      const mockGemini5Config = {
+        // eslint-disable-next-line @typescript-eslint/no-misused-spread
+        ...mockConfig,
+        getActiveModel: () => 'gemini-5-pro',
+      } as unknown as Config;
+
+      mockEnsureCorrectFileContent.mockResolvedValue(proposedContent);
+
+      await getCorrectedFileContent(
+        mockGemini5Config,
+        filePath,
+        proposedContent,
+        abortSignal,
+      );
+
+      expect(mockEnsureCorrectFileContent).toHaveBeenLastCalledWith(
+        proposedContent,
+        mockBaseLlmClientInstance,
+        abortSignal,
+        true,
+        false, // aggressiveUnescape
+      );
+
+      const mockDynamicGemini4Config = {
+        // eslint-disable-next-line @typescript-eslint/no-misused-spread
+        ...mockConfig,
+        getActiveModel: () => 'gemini-argon',
+        getExperimentalDynamicModelConfiguration: () => true,
+        modelConfigService: {
+          resolveModelId: (m: string) => m,
+          getModelDefinition: (m: string) =>
+            m === 'gemini-argon' ? { family: 'gemini-4.5' } : undefined,
+        },
+      } as unknown as Config;
+
+      await getCorrectedFileContent(
+        mockDynamicGemini4Config,
+        filePath,
+        proposedContent,
+        abortSignal,
+      );
+
+      expect(mockEnsureCorrectFileContent).toHaveBeenLastCalledWith(
+        proposedContent,
+        mockBaseLlmClientInstance,
+        abortSignal,
+        true,
+        false, // aggressiveUnescape
+      );
+    });
+
     it('should call ensureCorrectFileContent for an existing file', async () => {
       const filePath = path.join(rootDir, 'existing_corrected_file.txt');
       const originalContent = 'Original existing content.';

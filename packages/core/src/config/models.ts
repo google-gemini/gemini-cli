@@ -561,6 +561,9 @@ export function isProModel(
   return model.toLowerCase().includes('pro');
 }
 
+const GEMINI_4_MODEL_REGEX = /^gemini-4(\.|-|$)/;
+const MODERN_GEMINI_MODEL_REGEX = /^gemini-([3-9]|[1-9]\d+)(\.|-|$)/;
+
 /**
  * Checks if the model is a Gemini 4 model.
  *
@@ -574,12 +577,12 @@ export function isGemini4Model(
 ): boolean {
   const resolved = resolveModel(model, false, false, true, config);
   if (config?.getExperimentalDynamicModelConfiguration?.() === true) {
-    const definition = config.modelConfigService.getModelDefinition(resolved);
+    const definition = config.modelConfigService?.getModelDefinition(resolved);
     if (definition?.family) {
-      return definition.family === 'gemini-4';
+      return GEMINI_4_MODEL_REGEX.test(definition.family);
     }
   }
-  return /^gemini-4(\.|-|$)/.test(resolved);
+  return GEMINI_4_MODEL_REGEX.test(resolved);
 }
 
 /**
@@ -658,15 +661,40 @@ export function isCustomModel(
 }
 
 /**
- * Checks if the model should be treated as a modern model.
- * This includes Gemini 3, Gemini 4, and any custom models.
+ * Checks if the model is a Gemini 3 or newer model (Gemini 3, Gemini 4, and future generations).
  *
  * @param model The model name to check.
+ * @param config Optional config object for dynamic model configuration.
+ * @returns True if the model is Gemini 3 or newer.
+ */
+export function isModernGeminiModel(
+  model: string,
+  config?: ModelCapabilityContext,
+): boolean {
+  const resolved = resolveModel(model, false, false, true, config);
+  if (config?.getExperimentalDynamicModelConfiguration?.() === true) {
+    const definition = config.modelConfigService?.getModelDefinition(resolved);
+    if (definition?.family) {
+      return MODERN_GEMINI_MODEL_REGEX.test(definition.family);
+    }
+  }
+  return MODERN_GEMINI_MODEL_REGEX.test(resolved);
+}
+
+/**
+ * Checks if the model should be treated as a modern model.
+ * This includes Gemini 3+ models (Gemini 3, Gemini 4, and future generations) and any custom models.
+ *
+ * @param model The model name to check.
+ * @param config Optional config object for dynamic model configuration.
  * @returns True if the model supports modern features like thoughts.
  */
-export function supportsModernFeatures(model: string): boolean {
-  if (isGemini3Model(model) || isGemini4Model(model)) return true;
-  return isCustomModel(model);
+export function supportsModernFeatures(
+  model: string,
+  config?: ModelCapabilityContext,
+): boolean {
+  if (isModernGeminiModel(model, config)) return true;
+  return isCustomModel(model, config);
 }
 
 /**
@@ -692,7 +720,7 @@ export function isAutoModel(
 
 /**
  * Checks if the model supports multimodal function responses (multimodal data nested within function response).
- * This is supported in Gemini 3 and Gemini 4.
+ * This is supported in Gemini 3 and newer models.
  *
  * @param model The model name to check.
  * @returns True if the model supports multimodal function responses.
@@ -710,12 +738,15 @@ export function supportsMultimodalFunctionResponse(
     config,
   );
   if (config?.getExperimentalDynamicModelConfiguration?.() === true) {
-    const definition = config.modelConfigService.getModelDefinition(resolved);
+    const definition = config.modelConfigService?.getModelDefinition(resolved);
     if (definition?.features?.multimodalToolUse !== undefined) {
       return definition.features.multimodalToolUse;
     }
+    if (definition?.family) {
+      return MODERN_GEMINI_MODEL_REGEX.test(definition.family);
+    }
   }
-  return /^gemini-[34](\.|-|$)/.test(resolved);
+  return MODERN_GEMINI_MODEL_REGEX.test(resolved);
 }
 
 /**

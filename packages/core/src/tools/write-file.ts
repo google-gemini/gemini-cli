@@ -57,10 +57,8 @@ import { resolveToolDeclaration } from './definitions/resolver.js';
 import { detectOmissionPlaceholders } from './omissionPlaceholderDetector.js';
 import { resolveAndValidatePlanPath } from '../utils/planUtils.js';
 import {
-  isGemini4Model,
-  isGemini3Model,
+  supportsModernFeatures,
   isGemini2Model,
-  isCustomModel,
   resolveModel,
 } from '../config/models.js';
 import { discoverJitContext, appendJitContext } from './jit-context.js';
@@ -209,10 +207,8 @@ export async function getCorrectedFileContent(
     const resolvedModel = resolveModel(activeModel, false, false, true, config);
 
     const aggressiveUnescape =
-      !isGemini4Model(resolvedModel, config) &&
-      !isGemini3Model(resolvedModel, config) &&
-      !isGemini2Model(resolvedModel, config) &&
-      !isCustomModel(resolvedModel, config);
+      !supportsModernFeatures(resolvedModel, config) &&
+      !isGemini2Model(resolvedModel, config);
 
     correctedContent = await ensureCorrectFileContent(
       proposedContent,
