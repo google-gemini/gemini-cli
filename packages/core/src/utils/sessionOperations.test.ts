@@ -10,9 +10,12 @@ import path from 'node:path';
 import * as os from 'node:os';
 import {
   deleteSessionArtifactsAsync,
+  deleteSessionFileAndArtifacts,
+  deleteStoredSession,
   deleteSubagentSessionDirAndArtifactsAsync,
   validateAndSanitizeSessionId,
 } from './sessionOperations.js';
+import type { Config } from '../config/config.js';
 
 describe('sessionOperations', () => {
   let tempDir: string;
@@ -140,6 +143,71 @@ describe('sessionOperations', () => {
         deleteSubagentSessionDirAndArtifactsAsync(
           'non-existent-parent',
           chatsDir,
+          tempDir,
+        ),
+      ).resolves.toBeUndefined();
+    });
+  });
+
+  describe('deleteSessionFileAndArtifacts & deleteStoredSession error propagation (#30583)', () => {
+    it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+      'should propagate non-ENOENT error when unlinking the primary session file fails',
+      async () => {
+        await fs.mkdir(chatsDir, { recursive: true });
+        const file = 'session-2026-12-01T00-00-12345678.json';
+        const filePath = path.join(chatsDir, file);
+        await fs.writeFile(
+          filePath,
+          JSON.stringify({ sessionId: '12345678-aaaa-bbbb-cccc-ddddeeeeffff' }),
+        );
+
+        await fs.chmod(chatsDir, 0o555);
+        try {
+          await expect(
+            deleteSessionFileAndArtifacts(chatsDir, file, tempDir),
+          ).rejects.toThrow(/EACCES|EPERM|permission denied/i);
+        } finally {
+          await fs.chmod(chatsDir, 0o755);
+        }
+      },
+    );
+
+    it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+      'should propagate non-ENOENT error when artifact deletion fails while still unlinking the primary file',
+      async () => {
+        await fs.mkdir(chatsDir, { recursive: true });
+        const logsDir = path.join(tempDir, 'logs');
+        await fs.mkdir(logsDir, { recursive: true });
+        const sessionId = '12345678-aaaa-bbbb-cccc-ddddeeeeffff';
+        const file = 'session-2026-12-01T00-00-12345678.json';
+        const filePath = path.join(chatsDir, file);
+        const logFile = path.join(logsDir, `session-${sessionId}.jsonl`);
+        await fs.writeFile(filePath, JSON.stringify({ sessionId }));
+        await fs.writeFile(logFile, '{}');
+
+        const mockConfig = {
+          storage: { getProjectTempDir: () => tempDir },
+        } as unknown as Config;
+
+        await fs.chmod(logsDir, 0o555);
+        try {
+          await expect(deleteStoredSession(mockConfig, file)).rejects.toThrow(
+            /EACCES|EPERM|permission denied/i,
+          );
+          // Best-effort cleanup still attempted unlinking the primary file.
+          await expect(fs.stat(filePath)).rejects.toThrow();
+        } finally {
+          await fs.chmod(logsDir, 0o755);
+        }
+      },
+    );
+
+    it('should still ignore ENOENT when session file was concurrently removed', async () => {
+      await fs.mkdir(chatsDir, { recursive: true });
+      await expect(
+        deleteSessionFileAndArtifacts(
+          chatsDir,
+          'session-2026-12-01T00-00-deadbeef.json',
           tempDir,
         ),
       ).resolves.toBeUndefined();
