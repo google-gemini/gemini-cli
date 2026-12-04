@@ -609,6 +609,20 @@ function doIt() {
           'function compute() {\n  const value = 2;\n  return value;\n}\nnext();\n',
         );
       });
+
+      it('removes the whole block when deleting in fuzzy replacement', async () => {
+        const content =
+          'keep();\nfunction compute() {\n  const value = 1;\n  return value;\n}\nnext();\n';
+        const result = await replace(
+          content,
+          // Typo ("valeu") so that only the fuzzy strategy matches.
+          'function compute() {\n  const valeu = 1;\n  return value;\n}\n',
+          '',
+        );
+
+        expect(result.strategy).toBe('fuzzy');
+        expect(result.newContent).toBe('keep();\nnext();\n');
+      });
     });
 
     it('should correctly increment loop index in flexible replacement when allow_multiple is true (regression)', async () => {

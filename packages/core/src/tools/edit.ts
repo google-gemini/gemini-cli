@@ -1583,7 +1583,11 @@ async function calculateFuzzyReplacement(
       let replacementText = indentedReplaceLines.join('\n');
       // If the last line of the match had a newline, preserve it in the replacement
       // to avoid merging with the next line or losing a blank line separator.
-      if (sourceLines[match.index + N - 1].endsWith('\n')) {
+      // A deletion removes the matched lines entirely, including that newline.
+      if (
+        normalizedReplace !== '' &&
+        sourceLines[match.index + N - 1].endsWith('\n')
+      ) {
         replacementText += '\n';
       }
 
