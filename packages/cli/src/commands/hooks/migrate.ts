@@ -136,24 +136,21 @@ function migrateClaudeHooks(claudeConfig: unknown): Record<string, unknown> {
       continue;
     }
 
-    // Migrate each hook definition
-    const migratedDefinitions = eventConfig.map((def: unknown) => {
+    // Migrate each hook definition. Trigger-based events (SessionStart, etc.)
+    // use exact-string matching natively, so a Claude matcher that is a regex
+    // alternation (e.g. "startup|resume") is split into one literal entry per
+    // alternative. Tool events keep regex matchers (native supports regex).
+    const isToolEvent =
+      geminiEventName === 'BeforeTool' || geminiEventName === 'AfterTool';
+
+    const migratedDefinitions = eventConfig.flatMap((def: unknown) => {
       if (!def || typeof def !== 'object') {
-        return def;
+        return [def];
       }
 
       // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
       const definition = def as Record<string, unknown>;
       const migratedDef: Record<string, unknown> = {};
-
-      // Transform matcher
-      if (
-        'matcher' in definition &&
-        // eslint-disable-next-line no-restricted-syntax
-        typeof definition['matcher'] === 'string'
-      ) {
-        migratedDef['matcher'] = transformMatcher(definition['matcher']);
-      }
 
       // Copy sequential flag
       if ('sequential' in definition) {
@@ -165,7 +162,45 @@ function migrateClaudeHooks(claudeConfig: unknown): Record<string, unknown> {
         migratedDef['hooks'] = definition['hooks'].map(migrateClaudeHook);
       }
 
-      return migratedDef;
+      // eslint-disable-next-line no-restricted-syntax
+      const rawMatcher =
+        'matcher' in definition && typeof definition['matcher'] === 'string'
+          ? (definition['matcher'] as string)
+          : undefined;
+
+      if (rawMatcher === undefined) {
+        return [migratedDef];
+      }
+
+      // Trigger events: split simple alternations into literal entries.
+      if (!isToolEvent && rawMatcher.includes('|')) {
+        const alternatives = rawMatcher
+          .split('|')
+          .map((a) => a.trim())
+          .filter((a) => a.length > 0);
+        const isSimpleLiteral = (a: string) => /^[A-Za-z0-9_-]+$/.test(a);
+        const supported = alternatives.filter(isSimpleLiteral);
+        const unsupported = alternatives.filter((a) => !isSimpleLiteral(a));
+
+        if (unsupported.length > 0) {
+          debugLogger.warn(
+            `Unsupported trigger matcher alternatives in ${eventName}: ${unsupported.join(', ')}`,
+          );
+        }
+
+        if (supported.length === 0) {
+          migratedDef['matcher'] = transformMatcher(rawMatcher);
+          return [migratedDef];
+        }
+
+        return supported.map((alt) => ({
+          ...migratedDef,
+          matcher: transformMatcher(alt),
+        }));
+      }
+
+      migratedDef['matcher'] = transformMatcher(rawMatcher);
+      return [migratedDef];
     });
 
     geminiHooks[geminiEventName] = [
