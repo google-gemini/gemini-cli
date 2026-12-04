@@ -532,6 +532,85 @@ function doIt() {
       );
     });
 
+    describe('old_string ending with a newline', () => {
+      const replace = (
+        content: string,
+        old_string: string,
+        new_string: string,
+      ) =>
+        calculateReplacement(mockConfig, {
+          params: { file_path: 'test.ts', old_string, new_string },
+          currentContent: content,
+          abortSignal,
+        });
+
+      it('keeps the blank line after the block in flexible replacement', async () => {
+        const content =
+          'class A {\n  foo() {\n    return 1;\n  }\n\n  bar() {}\n}\n';
+        const result = await replace(
+          content,
+          'foo() {\n  return 1;\n}\n',
+          'foo() {\n  return 2;\n}\n',
+        );
+
+        expect(result.newContent).toBe(
+          'class A {\n  foo() {\n    return 2;\n  }\n\n  bar() {}\n}\n',
+        );
+        expect(result.occurrences).toBe(1);
+      });
+
+      it('does not add a blank line when the next line is not blank', async () => {
+        const content =
+          'class A {\n  foo() {\n    return 1;\n  }\n  bar() {}\n}\n';
+        const result = await replace(
+          content,
+          'foo() {\n  return 1;\n}\n',
+          'foo() {\n  return 2;\n}\n',
+        );
+
+        expect(result.newContent).toBe(
+          'class A {\n  foo() {\n    return 2;\n  }\n  bar() {}\n}\n',
+        );
+        expect(result.occurrences).toBe(1);
+      });
+
+      it('does not add a blank line in regex replacement', async () => {
+        const content = 'const  limit = 1;\nnext();\n';
+        const result = await replace(
+          content,
+          'const limit = 1;\n',
+          'const limit = 2;\n',
+        );
+
+        expect(result.newContent).toBe('const limit = 2;\nnext();\n');
+        expect(result.occurrences).toBe(1);
+      });
+
+      it('removes the whole line when deleting in regex replacement', async () => {
+        const content = 'keep();\nconst  limit = 1;\nnext();\n';
+        const result = await replace(content, 'const limit = 1;\n', '');
+
+        expect(result.newContent).toBe('keep();\nnext();\n');
+        expect(result.occurrences).toBe(1);
+      });
+
+      it('does not add a blank line in fuzzy replacement', async () => {
+        const content =
+          'function compute() {\n  const value = 1;\n  return value;\n}\nnext();\n';
+        const result = await replace(
+          content,
+          // Typo ("valeu") so that only the fuzzy strategy matches.
+          'function compute() {\n  const valeu = 1;\n  return value;\n}\n',
+          'function compute() {\n  const value = 2;\n  return value;\n}\n',
+        );
+
+        expect(result.strategy).toBe('fuzzy');
+        expect(result.newContent).toBe(
+          'function compute() {\n  const value = 2;\n  return value;\n}\nnext();\n',
+        );
+      });
+    });
+
     it('should correctly increment loop index in flexible replacement when allow_multiple is true (regression)', async () => {
       const content = '  match1\n  match2\n  match1\n  match2\n';
       const result = await calculateReplacement(mockConfig, {
