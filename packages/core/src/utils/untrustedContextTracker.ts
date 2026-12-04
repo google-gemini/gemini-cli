@@ -279,8 +279,85 @@ const BARE_DASHES_REGEX = /^--+$/;
 const BARE_SHELL_VARIABLE_REGEX =
   /^\$(?:[a-zA-Z_][a-zA-Z0-9_]*|\{[a-zA-Z_][a-zA-Z0-9_]*\})$/;
 const EXECUTABLE_SCRIPT_REGEX = /\.(sh|bash|zsh|ps1|bat|cmd|exe)$/i;
+const ENV_ASSIGNMENT_REGEX = /^[a-zA-Z_][a-zA-Z0-9_]*=/;
+
+/**
+ * Standard POSIX null device path that cannot execute code or exfiltrate data.
+ */
+const SAFE_VIRTUAL_DEVICE_PATHS: ReadonlySet<string> = new Set(['/dev/null']);
+
+/**
+ * Strictly read-only inspection binaries allowed when invoked directly in
+ * command position via `/bin/<name>` or `/usr/bin/<name>`.
+ */
+const SAFE_READONLY_SYSTEM_BINARIES: ReadonlySet<string> = new Set([
+  'ls',
+  'cat',
+  'pwd',
+  'echo',
+  'head',
+  'tail',
+  'wc',
+  'grep',
+  'egrep',
+  'fgrep',
+  'which',
+  'stat',
+  'basename',
+  'dirname',
+  'realpath',
+  'true',
+  'false',
+  'test',
+  'uname',
+  'date',
+  'id',
+  'whoami',
+  'tr',
+  'cut',
+  'sort',
+  'uniq',
+  'diff',
+  'cmp',
+  'comm',
+  'file',
+  'readlink',
+]);
+
+const SAFE_READONLY_SYSTEM_BINARY_REGEX = /^\/(?:usr\/)?bin\/([a-z0-9_-]+)$/;
+
+/**
+ * Commands for which `-e` specifies a search pattern rather than code to
+ * evaluate (unlike `node -e`, `perl -e`, `ruby -e`, `sed -e`, `awk -e`, etc.).
+ */
+const SAFE_PATTERN_FLAG_COMMANDS: ReadonlySet<string> = new Set([
+  'grep',
+  'egrep',
+  'fgrep',
+  'rg',
+]);
+
+/** Shell operators that begin a new command segment. */
+const COMMAND_SEPARATOR_OPS: ReadonlySet<string> = new Set([
+  '|',
+  '||',
+  '&&',
+  ';',
+  '&',
+  '\n',
+  '(',
+  ')',
+]);
+
+function isSafeReadOnlySystemBinary(token: string): boolean {
+  const match = SAFE_READONLY_SYSTEM_BINARY_REGEX.exec(token);
+  return match !== null && SAFE_READONLY_SYSTEM_BINARIES.has(match[1]);
+}
 
 function isHighRiskPatternToken(token: string): boolean {
+  if (SAFE_VIRTUAL_DEVICE_PATHS.has(token)) {
+    return false;
+  }
   return (
     token.startsWith('http://') ||
     token.startsWith('https://') ||
@@ -483,25 +560,64 @@ export function findUntrustedFlags(
     parsed = command.trim().split(/\s+/);
   }
 
-  const rawTokens = parsed
-    .flatMap((x) => {
-      if (typeof x === 'string') return [x];
-      if (x && typeof x === 'object') {
-        const tokens: string[] = [];
-        if ('pattern' in x && typeof x.pattern === 'string') {
-          tokens.push(x.pattern);
-        }
-        if ('file' in x && typeof x.file === 'string') {
-          tokens.push(x.file);
-        }
-        return tokens;
-      }
-      return [];
-    })
-    .filter(Boolean);
+  interface ParsedToken {
+    token: string;
+    commandRoot: string | undefined;
+    isCommandPosition: boolean;
+  }
 
-  for (let i = 0; i < rawTokens.length; i++) {
-    const token = rawTokens[i];
+  const parsedTokens: ParsedToken[] = [];
+  let currentCommand: string | undefined;
+
+  for (const entry of parsed) {
+    if (
+      entry &&
+      typeof entry === 'object' &&
+      'op' in entry &&
+      typeof entry.op === 'string'
+    ) {
+      if (COMMAND_SEPARATOR_OPS.has(entry.op)) {
+        currentCommand = undefined;
+      }
+      continue;
+    }
+
+    const segmentTokens: string[] = [];
+    if (typeof entry === 'string') {
+      segmentTokens.push(entry);
+    } else if (entry && typeof entry === 'object') {
+      if ('pattern' in entry && typeof entry.pattern === 'string') {
+        segmentTokens.push(entry.pattern);
+      }
+      if ('file' in entry && typeof entry.file === 'string') {
+        segmentTokens.push(entry.file);
+      }
+    }
+
+    for (const token of segmentTokens) {
+      if (!token) {
+        continue;
+      }
+      let isCommandPosition = false;
+      if (currentCommand === undefined) {
+        if (!ENV_ASSIGNMENT_REGEX.test(token) && !token.startsWith('-')) {
+          const normalized = normalizeCommand(token);
+          if (!COMMAND_WRAPPER_ROOTS.has(normalized)) {
+            currentCommand = normalized;
+            isCommandPosition = true;
+          }
+        }
+      }
+      parsedTokens.push({
+        token,
+        commandRoot: currentCommand,
+        isCommandPosition,
+      });
+    }
+  }
+
+  for (let i = 0; i < parsedTokens.length; i++) {
+    const { token, commandRoot, isCommandPosition } = parsedTokens[i];
     const lowerToken = token.toLowerCase();
 
     // Check 1: Flags (starting with '-' or '--')
@@ -523,12 +639,19 @@ export function findUntrustedFlags(
         valToCheck = lowerToken.substring(eqIdx + 1);
       }
 
+      const isSafePatternFlag =
+        rawFlagName === '-e' &&
+        commandRoot !== undefined &&
+        SAFE_PATTERN_FLAG_COMMANDS.has(commandRoot);
       const isSafeFlag =
-        SAFE_SHORT_FLAGS.has(rawFlagName) || SAFE_LONG_FLAGS.has(flagToCheck);
+        isSafePatternFlag ||
+        SAFE_SHORT_FLAGS.has(rawFlagName) ||
+        SAFE_LONG_FLAGS.has(flagToCheck);
       const isHighRiskFlag =
-        HIGH_RISK_VALUE_FLAGS.has(rawFlagName) ||
-        (rawFlagName.startsWith('--') &&
-          HIGH_RISK_VALUE_FLAGS.has(flagToCheck));
+        !isSafePatternFlag &&
+        (HIGH_RISK_VALUE_FLAGS.has(rawFlagName) ||
+          (rawFlagName.startsWith('--') &&
+            HIGH_RISK_VALUE_FLAGS.has(flagToCheck)));
 
       const isShortFlag =
         rawFlagName.startsWith('-') && !rawFlagName.startsWith('--');
@@ -572,7 +695,11 @@ export function findUntrustedFlags(
 
       // Check 1C: Space-separated argument for high-risk value-taking flags
       if (!token.includes('=') && isHighRiskFlag) {
-        const nextToken = rawTokens[i + 1];
+        const nextEntry = parsedTokens[i + 1];
+        const nextToken =
+          nextEntry && !nextEntry.isCommandPosition
+            ? nextEntry.token
+            : undefined;
         if (
           nextToken &&
           !nextToken.startsWith('-') &&
@@ -589,7 +716,11 @@ export function findUntrustedFlags(
     } else {
       // Check 2: Non-flag arguments. Flag high-risk values (e.g. URLs, absolute paths,
       // relative script executions) sourced from untrusted context.
-      if (token.length <= 1 || BARE_SHELL_VARIABLE_REGEX.test(token)) {
+      if (
+        token.length <= 1 ||
+        BARE_SHELL_VARIABLE_REGEX.test(token) ||
+        (isCommandPosition && isSafeReadOnlySystemBinary(token))
+      ) {
         continue;
       }
 
