@@ -73,14 +73,17 @@ describe('resolveToolDeclaration', () => {
 });
 
 describe('getToolFamily', () => {
-  it('should return gemini-3 for Gemini 3 and newer models', () => {
+  it('should return gemini-3 for Gemini 3 and Gemini 4 models', () => {
     expect(getToolFamily('gemini-3-pro-preview')).toBe('gemini-3');
-    expect(getToolFamily('gemini-4-pro')).toBe('gemini-3');
-    expect(getToolFamily('gemini-4.0-pro')).toBe('gemini-3');
+    expect(getToolFamily('gemini-4-argon')).toBe('gemini-3');
+    expect(getToolFamily('gemini-4-carbon')).toBe('gemini-3');
+    expect(getToolFamily('gemini-4-neon')).toBe('gemini-3');
+    expect(getToolFamily('gemini-4-hydrogen')).toBe('gemini-3');
   });
 
   it('should return default-legacy for older, custom, or missing models', () => {
     expect(getToolFamily('gemini-2.5-pro')).toBe('default-legacy');
+    expect(getToolFamily('gemma-4-31b-it')).toBe('default-legacy');
     expect(getToolFamily('custom-model')).toBe('default-legacy');
     expect(getToolFamily(undefined)).toBe('default-legacy');
   });

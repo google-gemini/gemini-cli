@@ -8,8 +8,8 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import {
   resolveModel,
   resolveClassifierModel,
+  isGemini4Model,
   isGemini3Model,
-  isModernGeminiModel,
   isGemini2Model,
   isCustomModel,
   supportsModernFeatures,
@@ -205,6 +205,14 @@ describe('Dynamic Configuration Parity', () => {
     }
   });
 
+  it('isGemini4Model should match legacy behavior', () => {
+    for (const model of modelsToTest) {
+      const legacy = isGemini4Model(model, legacyConfig);
+      const dynamic = isGemini4Model(model, dynamicConfig);
+      expect(dynamic).toBe(legacy);
+    }
+  });
+
   it('isGemini3Model should match legacy behavior', () => {
     for (const model of modelsToTest) {
       const legacy = isGemini3Model(model, legacyConfig);
@@ -303,12 +311,13 @@ describe('isCustomModel', () => {
 });
 
 describe('supportsModernFeatures', () => {
-  it('should return true for Gemini 3 and newer models', () => {
+  it('should return true for Gemini 3 and Gemini 4 models', () => {
     expect(supportsModernFeatures('gemini-3-pro-preview')).toBe(true);
     expect(supportsModernFeatures('gemini-3-flash-preview')).toBe(true);
-    expect(supportsModernFeatures('gemini-4-pro')).toBe(true);
-    expect(supportsModernFeatures('gemini-4.0-pro')).toBe(true);
-    expect(supportsModernFeatures('gemini-10-pro')).toBe(true);
+    expect(supportsModernFeatures('gemini-4-argon')).toBe(true);
+    expect(supportsModernFeatures('gemini-4-carbon')).toBe(true);
+    expect(supportsModernFeatures('gemini-4-neon')).toBe(true);
+    expect(supportsModernFeatures('gemini-4-hydrogen')).toBe(true);
   });
 
   it('should return true for custom models', () => {
@@ -323,6 +332,7 @@ describe('supportsModernFeatures', () => {
     expect(supportsModernFeatures('gemini-1.5-pro')).toBe(false);
     expect(supportsModernFeatures('gemini-1.0-pro')).toBe(false);
     expect(supportsModernFeatures('gemini-3x-model')).toBe(false);
+    expect(supportsModernFeatures('gemini-4x-model')).toBe(false);
   });
 
   it('should return true for modern aliases', () => {
@@ -331,7 +341,23 @@ describe('supportsModernFeatures', () => {
   });
 });
 
-describe('isModernGeminiModel', () => {
+describe('isGemini4Model', () => {
+  it('should return true for gemini-4 models', () => {
+    expect(isGemini4Model('gemini-4-argon')).toBe(true);
+    expect(isGemini4Model('gemini-4-carbon')).toBe(true);
+    expect(isGemini4Model('gemini-4-neon')).toBe(true);
+    expect(isGemini4Model('gemini-4-hydrogen')).toBe(true);
+    expect(isGemini4Model('gemini-4')).toBe(true);
+  });
+
+  it('should return false for non-gemini-4 models', () => {
+    expect(isGemini4Model('gemini-3-pro-preview')).toBe(false);
+    expect(isGemini4Model('gemini-2.5-pro')).toBe(false);
+    expect(isGemini4Model('gemma-4-31b-it')).toBe(false);
+    expect(isGemini4Model('gemini-4x-model')).toBe(false);
+    expect(isGemini4Model('gpt-4')).toBe(false);
+  });
+
   it('should respect dynamic model definition family when enabled', () => {
     const customDynamicConfig = {
       getExperimentalDynamicModelConfiguration: () => true,
@@ -340,19 +366,15 @@ describe('isModernGeminiModel', () => {
         getModelDefinition: (m: string) =>
           m === 'custom-v4-alias'
             ? { family: 'gemini-4' }
-            : m === 'custom-v2-alias'
-              ? { family: 'gemini-2.5' }
+            : m === 'custom-v3-alias'
+              ? { family: 'gemini-3' }
               : undefined,
       },
     } as unknown as Config;
 
-    expect(isModernGeminiModel('custom-v4-alias', customDynamicConfig)).toBe(
-      true,
-    );
-    expect(isModernGeminiModel('custom-v2-alias', customDynamicConfig)).toBe(
-      false,
-    );
-    expect(isModernGeminiModel('gemini-4-pro', customDynamicConfig)).toBe(true);
+    expect(isGemini4Model('custom-v4-alias', customDynamicConfig)).toBe(true);
+    expect(isGemini4Model('custom-v3-alias', customDynamicConfig)).toBe(false);
+    expect(isGemini4Model('gemini-4-hydrogen', customDynamicConfig)).toBe(true);
   });
 });
 
@@ -376,7 +398,7 @@ describe('isGemini3Model', () => {
 
   it('should return false for arbitrary strings', () => {
     expect(isGemini3Model('gpt-4')).toBe(false);
-    expect(isGemini3Model('gemini-4-pro')).toBe(false);
+    expect(isGemini3Model('gemini-4-hydrogen')).toBe(false);
   });
 
   it('should fall back to prefix check when dynamic config has no model definition for a gemini-3 variant', () => {
@@ -519,7 +541,7 @@ describe('supportsMultimodalFunctionResponse', () => {
     ).toBe(false);
   });
 
-  it('should fall back to gemini-3+ prefix check when dynamic config has no model definition for a modern Gemini variant', () => {
+  it('should fall back to gemini-3/4 prefix check when dynamic config has no model definition for a variant', () => {
     expect(
       supportsMultimodalFunctionResponse('gemini-3-flash', dynamicConfig),
     ).toBe(true);
@@ -527,10 +549,11 @@ describe('supportsMultimodalFunctionResponse', () => {
       supportsMultimodalFunctionResponse('gemini-3.0-pro', dynamicConfig),
     ).toBe(true);
     expect(
-      supportsMultimodalFunctionResponse('gemini-4-pro', dynamicConfig),
+      supportsMultimodalFunctionResponse('gemini-4-argon', dynamicConfig),
     ).toBe(true);
-    expect(supportsMultimodalFunctionResponse('gemini-4-pro')).toBe(true);
-    expect(supportsMultimodalFunctionResponse('gemini-4.0-pro')).toBe(true);
+    expect(supportsMultimodalFunctionResponse('gemini-4-carbon')).toBe(true);
+    expect(supportsMultimodalFunctionResponse('gemini-4-neon')).toBe(true);
+    expect(supportsMultimodalFunctionResponse('gemini-4-hydrogen')).toBe(true);
     expect(
       supportsMultimodalFunctionResponse('gemini-2.5-pro', dynamicConfig),
     ).toBe(false);

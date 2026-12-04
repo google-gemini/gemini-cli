@@ -441,7 +441,7 @@ describe('WriteFileTool', () => {
       const mockGemini4Config = {
         // eslint-disable-next-line @typescript-eslint/no-misused-spread
         ...mockConfig,
-        getActiveModel: () => 'gemini-4-pro',
+        getActiveModel: () => 'gemini-4-hydrogen',
       } as unknown as Config;
 
       mockEnsureCorrectFileContent.mockResolvedValue(proposedContent);

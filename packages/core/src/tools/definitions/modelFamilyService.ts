@@ -8,7 +8,7 @@
  * Single source of truth for mapping model IDs to tool families.
  */
 
-import { isModernGeminiModel } from '../../config/models.js';
+import { isGemini3Model, isGemini4Model } from '../../config/models.js';
 import { type ToolFamily } from './types.js';
 
 /**
@@ -23,8 +23,8 @@ export function getToolFamily(modelId?: string): ToolFamily {
     return 'default-legacy';
   }
 
-  // Explicit mapping for Gemini 3+ models
-  if (isModernGeminiModel(modelId)) {
+  // Explicit mapping for Gemini 3 and Gemini 4 models
+  if (isGemini3Model(modelId) || isGemini4Model(modelId)) {
     return 'gemini-3';
   }
 
