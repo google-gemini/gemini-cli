@@ -89,13 +89,26 @@ export function getDiffStatFromPatch(patch: string): DiffStat {
   let removedChars = 0;
 
   const lines = patch.split('\n');
+  let inHunk = false;
+
   for (const line of lines) {
-    // Only count lines that are additions or removals,
-    // excluding the diff headers (--- and +++) and metadata (\)
-    if (line.startsWith('+') && !line.startsWith('+++')) {
+    if (line.startsWith('@@')) {
+      inHunk = true;
+      continue;
+    }
+    if (line.startsWith('diff --git ') || line.startsWith('Index: ')) {
+      inHunk = false;
+      continue;
+    }
+
+    if (!inHunk || line.startsWith('\\')) {
+      continue;
+    }
+
+    if (line.startsWith('+')) {
       addedLines++;
       addedChars += line.length - 1;
-    } else if (line.startsWith('-') && !line.startsWith('---')) {
+    } else if (line.startsWith('-')) {
       removedLines++;
       removedChars += line.length - 1;
     }
