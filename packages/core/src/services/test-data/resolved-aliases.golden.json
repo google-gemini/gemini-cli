@@ -324,7 +324,7 @@
     }
   },
   "loop-detection-double-check": {
-    "model": "gemini-3-pro-preview",
+    "model": "gemini-3.1-pro-preview",
     "generateContentConfig": {
       "temperature": 0,
       "topP": 1
@@ -356,7 +356,7 @@
     }
   },
   "chat-compression-3-pro": {
-    "model": "gemini-3-pro-preview",
+    "model": "gemini-3.1-pro-preview",
     "generateContentConfig": {}
   },
   "chat-compression-3-flash": {
@@ -380,7 +380,7 @@
     "generateContentConfig": {}
   },
   "chat-compression-default": {
-    "model": "gemini-3-pro-preview",
+    "model": "gemini-3.1-pro-preview",
     "generateContentConfig": {}
   },
   "agent-history-provider-summarizer": {

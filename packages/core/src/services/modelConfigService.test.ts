@@ -1185,4 +1185,19 @@ describe('ModelConfigService', () => {
       );
     });
   });
+
+  describe('DEFAULT_MODEL_CONFIGS internal utility aliases', () => {
+    it('should resolve Pro utility aliases to active gemini-3.1-pro-preview', () => {
+      const service = new ModelConfigService(DEFAULT_MODEL_CONFIGS);
+      for (const alias of [
+        'loop-detection-double-check',
+        'chat-compression-3-pro',
+        'chat-compression-default',
+      ]) {
+        expect(service.getResolvedConfig({ model: alias }).model).toBe(
+          'gemini-3.1-pro-preview',
+        );
+      }
+    });
+  });
 });
