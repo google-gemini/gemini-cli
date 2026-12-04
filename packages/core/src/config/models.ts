@@ -649,10 +649,13 @@ export function isModernGeminiModel(
   model: string,
   config?: ModelCapabilityContext,
 ): boolean {
-  if (isGemini3Model(model, config)) {
-    return true;
-  }
   const resolved = resolveModel(model, false, false, true, config);
+  if (config?.getExperimentalDynamicModelConfiguration?.() === true) {
+    const definition = config.modelConfigService.getModelDefinition(resolved);
+    if (definition?.family) {
+      return MODERN_GEMINI_MODEL_REGEX.test(definition.family);
+    }
+  }
   return MODERN_GEMINI_MODEL_REGEX.test(resolved);
 }
 

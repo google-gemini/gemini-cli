@@ -9,6 +9,7 @@ import {
   resolveModel,
   resolveClassifierModel,
   isGemini3Model,
+  isModernGeminiModel,
   isGemini2Model,
   isCustomModel,
   supportsModernFeatures,
@@ -327,6 +328,31 @@ describe('supportsModernFeatures', () => {
   it('should return true for modern aliases', () => {
     expect(supportsModernFeatures(GEMINI_MODEL_ALIAS_PRO)).toBe(true);
     expect(supportsModernFeatures(GEMINI_MODEL_ALIAS_AUTO)).toBe(true);
+  });
+});
+
+describe('isModernGeminiModel', () => {
+  it('should respect dynamic model definition family when enabled', () => {
+    const customDynamicConfig = {
+      getExperimentalDynamicModelConfiguration: () => true,
+      modelConfigService: {
+        resolveModelId: (m: string) => m,
+        getModelDefinition: (m: string) =>
+          m === 'custom-v4-alias'
+            ? { family: 'gemini-4' }
+            : m === 'custom-v2-alias'
+              ? { family: 'gemini-2.5' }
+              : undefined,
+      },
+    } as unknown as Config;
+
+    expect(isModernGeminiModel('custom-v4-alias', customDynamicConfig)).toBe(
+      true,
+    );
+    expect(isModernGeminiModel('custom-v2-alias', customDynamicConfig)).toBe(
+      false,
+    );
+    expect(isModernGeminiModel('gemini-4-pro', customDynamicConfig)).toBe(true);
   });
 });
 
