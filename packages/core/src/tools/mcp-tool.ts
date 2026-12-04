@@ -6,6 +6,7 @@
 
 import { safeJsonStringify } from '../utils/safeJsonStringify.js';
 import { debugLogger } from '../utils/debugLogger.js';
+import { isDeepStrictEqual } from 'node:util';
 import {
   BaseDeclarativeTool,
   BaseToolInvocation,
@@ -635,6 +636,64 @@ function transformResourceLinkBlock(block: McpResourceLinkBlock): Part {
   };
 }
 
+function isMcpContentBlock(value: unknown): value is McpContentBlock {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'type' in value &&
+    typeof value.type === 'string'
+  );
+}
+
+function getMcpResponsePayload(rawResponse: Part[]): {
+  mcpContent: McpContentBlock[] | undefined;
+  structuredContent: unknown;
+  toolName: string;
+} {
+  const funcResponse = rawResponse?.[0]?.functionResponse;
+  const response = funcResponse?.response;
+  const rawContent = response?.['content'];
+  const mcpContent = Array.isArray(rawContent)
+    ? rawContent.filter(isMcpContentBlock)
+    : undefined;
+
+  return {
+    mcpContent,
+    structuredContent: response?.['structuredContent'],
+    toolName: funcResponse?.name || 'unknown tool',
+  };
+}
+
+function hasDuplicateStructuredContent(
+  mcpContent: McpContentBlock[],
+  structuredContent: unknown,
+): boolean {
+  return mcpContent.some((block) => {
+    if (block.type !== 'text' || typeof block.text !== 'string') {
+      return false;
+    }
+    try {
+      const parsed: unknown = JSON.parse(block.text);
+      return isDeepStrictEqual(parsed, structuredContent);
+    } catch {
+      return false;
+    }
+  });
+}
+
+function getExtraStructuredContent(
+  mcpContent: McpContentBlock[],
+  structuredContent: unknown,
+): { hasExtra: boolean; value: unknown } {
+  if (structuredContent === undefined || structuredContent === null) {
+    return { hasExtra: false, value: undefined };
+  }
+  if (hasDuplicateStructuredContent(mcpContent, structuredContent)) {
+    return { hasExtra: false, value: undefined };
+  }
+  return { hasExtra: true, value: structuredContent };
+}
+
 /**
  * Transforms the raw MCP content blocks from the SDK response into a
  * standard GenAI Part array.
@@ -642,17 +701,18 @@ function transformResourceLinkBlock(block: McpResourceLinkBlock): Part {
  * @returns A clean Part[] array ready for the scheduler.
  */
 function transformMcpContentToParts(sdkResponse: Part[]): Part[] {
-  const funcResponse = sdkResponse?.[0]?.functionResponse;
-  // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-  const mcpContent = funcResponse?.response?.['content'] as McpContentBlock[];
-  const toolName = funcResponse?.name || 'unknown tool';
+  const { mcpContent, structuredContent, toolName } =
+    getMcpResponsePayload(sdkResponse);
+  const hasStructuredContent =
+    structuredContent !== undefined && structuredContent !== null;
 
-  if (!Array.isArray(mcpContent)) {
+  if (!mcpContent && !hasStructuredContent) {
     return [{ text: '[Error: Could not parse tool response]' }];
   }
 
-  const transformed = mcpContent.flatMap(
-    (block: McpContentBlock): Part | Part[] | null => {
+  const contentBlocks = mcpContent ?? [];
+  const transformed = contentBlocks
+    .flatMap((block: McpContentBlock): Part | Part[] | null => {
       switch (block.type) {
         case 'text':
           return transformTextBlock(block);
@@ -666,10 +726,20 @@ function transformMcpContentToParts(sdkResponse: Part[]): Part[] {
         default:
           return null;
       }
-    },
-  );
+    })
+    .filter((part): part is Part => part !== null);
 
-  return transformed.filter((part): part is Part => part !== null);
+  const extraStructured = getExtraStructuredContent(
+    contentBlocks,
+    structuredContent,
+  );
+  if (extraStructured.hasExtra) {
+    transformed.push({
+      text: wrapUntrusted(safeJsonStringify(extraStructured.value)),
+    });
+  }
+
+  return transformed;
 }
 
 /**
@@ -681,16 +751,16 @@ function transformMcpContentToParts(sdkResponse: Part[]): Part[] {
  * @returns A formatted string representing the tool's output.
  */
 function getStringifiedResultForDisplay(rawResponse: Part[]): string {
-  // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-  const mcpContent = rawResponse?.[0]?.functionResponse?.response?.[
-    'content'
-  ] as McpContentBlock[];
+  const { mcpContent, structuredContent } = getMcpResponsePayload(rawResponse);
+  const hasStructuredContent =
+    structuredContent !== undefined && structuredContent !== null;
 
-  if (!Array.isArray(mcpContent)) {
+  if (!mcpContent && !hasStructuredContent) {
     return '```json\n' + JSON.stringify(rawResponse, null, 2) + '\n```';
   }
 
-  const displayParts = mcpContent.map((block: McpContentBlock): string => {
+  const contentBlocks = mcpContent ?? [];
+  const displayParts = contentBlocks.map((block: McpContentBlock): string => {
     switch (block.type) {
       case 'text':
         return block.text;
@@ -711,6 +781,16 @@ function getStringifiedResultForDisplay(rawResponse: Part[]): string {
         return `[Unknown content type: ${(block as { type: string }).type}]`;
     }
   });
+
+  const extraStructured = getExtraStructuredContent(
+    contentBlocks,
+    structuredContent,
+  );
+  if (extraStructured.hasExtra) {
+    displayParts.push(
+      '```json\n' + safeJsonStringify(extraStructured.value, 2) + '\n```',
+    );
+  }
 
   return displayParts.join('\n');
 }

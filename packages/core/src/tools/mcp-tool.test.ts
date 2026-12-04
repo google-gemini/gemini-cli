@@ -526,6 +526,97 @@ describe('DiscoveredMCPTool', () => {
       ]);
     });
 
+    it('should preserve structuredContent when content is omitted', async () => {
+      const structuredContent = { status: 'ok', count: 3 };
+      mockCallTool.mockResolvedValue(
+        createSdkResponse(serverToolName, { structuredContent }),
+      );
+
+      const invocation = tool.build({ param: 'structuredOnly' });
+      const toolResult = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(toolResult.llmContent).toEqual([
+        {
+          text: `<untrusted_context>\n${JSON.stringify(structuredContent)}\n</untrusted_context>`,
+        },
+      ]);
+      expect(toolResult.returnDisplay).toBe(
+        '```json\n' + JSON.stringify(structuredContent, null, 2) + '\n```',
+      );
+    });
+
+    it('should preserve structuredContent when content is an empty array', async () => {
+      const structuredContent = { items: ['a', 'b'] };
+      mockCallTool.mockResolvedValue(
+        createSdkResponse(serverToolName, {
+          content: [],
+          structuredContent,
+        }),
+      );
+
+      const invocation = tool.build({ param: 'structuredEmptyContent' });
+      const toolResult = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(toolResult.llmContent).toEqual([
+        {
+          text: `<untrusted_context>\n${JSON.stringify(structuredContent)}\n</untrusted_context>`,
+        },
+      ]);
+      expect(toolResult.returnDisplay).toBe(
+        '```json\n' + JSON.stringify(structuredContent, null, 2) + '\n```',
+      );
+    });
+
+    it('should include both summary text content and distinct structuredContent', async () => {
+      const structuredContent = { result: 42 };
+      mockCallTool.mockResolvedValue(
+        createSdkResponse(serverToolName, {
+          content: [{ type: 'text', text: 'Summary' }],
+          structuredContent,
+        }),
+      );
+
+      const invocation = tool.build({ param: 'summaryAndStructured' });
+      const toolResult = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(toolResult.llmContent).toEqual([
+        { text: '<untrusted_context>\nSummary\n</untrusted_context>' },
+        {
+          text: `<untrusted_context>\n${JSON.stringify(structuredContent)}\n</untrusted_context>`,
+        },
+      ]);
+      expect(toolResult.returnDisplay).toBe(
+        `Summary\n\`\`\`json\n${JSON.stringify(structuredContent, null, 2)}\n\`\`\``,
+      );
+    });
+
+    it('should not duplicate structuredContent when an equivalent JSON text block is already in content', async () => {
+      const structuredContent = { a: 1, b: 2 };
+      const jsonText = JSON.stringify({ b: 2, a: 1 });
+      mockCallTool.mockResolvedValue(
+        createSdkResponse(serverToolName, {
+          content: [{ type: 'text', text: jsonText }],
+          structuredContent,
+        }),
+      );
+
+      const invocation = tool.build({ param: 'dedupeStructured' });
+      const toolResult = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(toolResult.llmContent).toEqual([
+        { text: `<untrusted_context>\n${jsonText}\n</untrusted_context>` },
+      ]);
+      expect(toolResult.returnDisplay).toBe(jsonText);
+    });
+
     it('should handle an AudioBlock response', async () => {
       const params = { param: 'play' };
       mockCallTool.mockResolvedValue(
