@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { isDeepStrictEqual } from 'node:util';
 import { safeJsonStringify } from '../utils/safeJsonStringify.js';
 import { debugLogger } from '../utils/debugLogger.js';
 import {
@@ -641,17 +642,44 @@ function transformResourceLinkBlock(block: McpResourceLinkBlock): Part {
  * @param sdkResponse The raw Part[] array from `mcpTool.callTool()`.
  * @returns A clean Part[] array ready for the scheduler.
  */
+function isStructuredContentDuplicatedInText(
+  mcpContent: McpContentBlock[],
+  structuredContent: unknown,
+): boolean {
+  return mcpContent.some((block) => {
+    if (block.type !== 'text') {
+      return false;
+    }
+    try {
+      const parsed: unknown = JSON.parse(block.text);
+      return isDeepStrictEqual(parsed, structuredContent);
+    } catch {
+      return false;
+    }
+  });
+}
+
 function transformMcpContentToParts(sdkResponse: Part[]): Part[] {
   const funcResponse = sdkResponse?.[0]?.functionResponse;
+  const responseObj = funcResponse?.response;
   // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-  const mcpContent = funcResponse?.response?.['content'] as McpContentBlock[];
+  const mcpContent = responseObj?.['content'] as McpContentBlock[] | undefined;
+  const hasStructuredContent =
+    responseObj !== undefined &&
+    Object.prototype.hasOwnProperty.call(responseObj, 'structuredContent') &&
+    responseObj['structuredContent'] !== undefined;
+  const structuredContent = hasStructuredContent
+    ? responseObj['structuredContent']
+    : undefined;
   const toolName = funcResponse?.name || 'unknown tool';
 
-  if (!Array.isArray(mcpContent)) {
+  if (!Array.isArray(mcpContent) && !hasStructuredContent) {
     return [{ text: '[Error: Could not parse tool response]' }];
   }
 
-  const transformed = mcpContent.flatMap(
+  const unknownTypes: string[] = [];
+  const contentBlocks = Array.isArray(mcpContent) ? mcpContent : [];
+  const transformed = contentBlocks.flatMap(
     (block: McpContentBlock): Part | Part[] | null => {
       switch (block.type) {
         case 'text':
@@ -664,12 +692,32 @@ function transformMcpContentToParts(sdkResponse: Part[]): Part[] {
         case 'resource_link':
           return transformResourceLinkBlock(block);
         default:
+          unknownTypes.push((block as { type?: string }).type || 'unknown');
           return null;
       }
     },
   );
 
-  return transformed.filter((part): part is Part => part !== null);
+  const parts = transformed.filter((part): part is Part => part !== null);
+
+  if (
+    hasStructuredContent &&
+    !isStructuredContentDuplicatedInText(contentBlocks, structuredContent)
+  ) {
+    parts.push({
+      text: wrapUntrusted(safeJsonStringify(structuredContent)),
+    });
+  }
+
+  if (parts.length === 0 && unknownTypes.length > 0) {
+    return [
+      {
+        text: `[Error: Tool '${toolName}' returned only unsupported content block type(s): ${unknownTypes.join(', ')}]`,
+      },
+    ];
+  }
+
+  return parts;
 }
 
 /**
@@ -681,12 +729,21 @@ function transformMcpContentToParts(sdkResponse: Part[]): Part[] {
  * @returns A formatted string representing the tool's output.
  */
 function getStringifiedResultForDisplay(rawResponse: Part[]): string {
+  const responseObj = rawResponse?.[0]?.functionResponse?.response;
   // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-  const mcpContent = rawResponse?.[0]?.functionResponse?.response?.[
-    'content'
-  ] as McpContentBlock[];
+  const mcpContent = responseObj?.['content'] as McpContentBlock[] | undefined;
+  const hasStructuredContent =
+    responseObj !== undefined &&
+    Object.prototype.hasOwnProperty.call(responseObj, 'structuredContent') &&
+    responseObj['structuredContent'] !== undefined;
+  const structuredContent = hasStructuredContent
+    ? responseObj['structuredContent']
+    : undefined;
 
   if (!Array.isArray(mcpContent)) {
+    if (hasStructuredContent) {
+      return '```json\n' + JSON.stringify(structuredContent, null, 2) + '\n```';
+    }
     return '```json\n' + JSON.stringify(rawResponse, null, 2) + '\n```';
   }
 
@@ -711,6 +768,15 @@ function getStringifiedResultForDisplay(rawResponse: Part[]): string {
         return `[Unknown content type: ${(block as { type: string }).type}]`;
     }
   });
+
+  if (
+    hasStructuredContent &&
+    !isStructuredContentDuplicatedInText(mcpContent, structuredContent)
+  ) {
+    displayParts.push(
+      '```json\n' + JSON.stringify(structuredContent, null, 2) + '\n```',
+    );
+  }
 
   return displayParts.join('\n');
 }
