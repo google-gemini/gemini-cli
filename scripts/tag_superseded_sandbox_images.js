@@ -19,6 +19,7 @@ export const LIFECYCLE_TAG_PREFIXES = [
 const OCI_MANIFEST_MEDIA_TYPE = 'application/vnd.oci.image.manifest.v1+json';
 const GCLOUD_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const DEFAULT_TAG_PREFIX = 'update-available';
+export const DEFAULT_LIST_LIMIT = 100;
 const DEFAULT_LOOKUP_ATTEMPTS = 3;
 const DEFAULT_RETRY_DELAY_MS = 5000;
 
@@ -145,25 +146,29 @@ export function selectSupersededImages(
   return { foundPushedImage: true, pushedImage, candidates };
 }
 
-function defaultListImages(imageRepo) {
-  const stdout = execFileSync(
-    'gcloud',
-    [
-      'artifacts',
-      'docker',
-      'images',
-      'list',
-      imageRepo,
-      '--include-tags',
-      '--format=json',
-      '--quiet',
-    ],
-    {
-      encoding: 'utf-8',
-      maxBuffer: GCLOUD_MAX_BUFFER_BYTES,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    },
-  );
+export function buildListImagesArgs(imageRepo, limit = DEFAULT_LIST_LIMIT) {
+  const args = [
+    'artifacts',
+    'docker',
+    'images',
+    'list',
+    imageRepo,
+    '--include-tags',
+    '--sort-by=~createTime',
+  ];
+  if (limit > 0) {
+    args.push(`--limit=${limit}`);
+  }
+  args.push('--format=json', '--quiet');
+  return args;
+}
+
+function defaultListImages(imageRepo, limit = DEFAULT_LIST_LIMIT) {
+  const stdout = execFileSync('gcloud', buildListImagesArgs(imageRepo, limit), {
+    encoding: 'utf-8',
+    maxBuffer: GCLOUD_MAX_BUFFER_BYTES,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
   const parsed = JSON.parse(stdout || '[]');
   return Array.isArray(parsed) ? parsed : [];
 }
@@ -194,6 +199,7 @@ function defaultSleep(ms) {
 export async function tagSupersededImages({
   imageUri,
   tagPrefix = DEFAULT_TAG_PREFIX,
+  limit = DEFAULT_LIST_LIMIT,
   dryRun = false,
   lookupAttempts = DEFAULT_LOOKUP_ATTEMPTS,
   retryDelayMs = DEFAULT_RETRY_DELAY_MS,
@@ -213,7 +219,7 @@ export async function tagSupersededImages({
 
   let selection = { foundPushedImage: false, candidates: [] };
   for (let attempt = 1; attempt <= lookupAttempts; attempt++) {
-    const images = listImages(imageRepo);
+    const images = listImages(imageRepo, limit);
     selection = selectSupersededImages(images, pushedTag, tagPrefix);
     if (selection.foundPushedImage) {
       break;
@@ -278,9 +284,10 @@ export async function tagSupersededImages({
   return { skipped: false, tagged, failed, candidates };
 }
 
-function parseCliArgs(argv) {
+export function parseCliArgs(argv) {
   let imageUri = '';
   let tagPrefix = DEFAULT_TAG_PREFIX;
+  let limit = DEFAULT_LIST_LIMIT;
   let dryRun = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -293,6 +300,10 @@ function parseCliArgs(argv) {
       tagPrefix = argv[++i];
     } else if (arg.startsWith('--tag-prefix=')) {
       tagPrefix = arg.slice('--tag-prefix='.length);
+    } else if (arg === '--limit' && i + 1 < argv.length) {
+      limit = parseLimit(argv[++i]);
+    } else if (arg.startsWith('--limit=')) {
+      limit = parseLimit(arg.slice('--limit='.length));
     } else if (arg === '--dry-run') {
       dryRun = true;
     } else {
@@ -306,7 +317,16 @@ function parseCliArgs(argv) {
     );
   }
 
-  return { imageUri, tagPrefix, dryRun };
+  return { imageUri, tagPrefix, limit, dryRun };
+}
+
+function parseLimit(rawValue) {
+  if (!/^[1-9]\d*$/.test(rawValue)) {
+    throw new Error(
+      `Invalid --limit value "${rawValue}": must be a positive integer.`,
+    );
+  }
+  return Number.parseInt(rawValue, 10);
 }
 
 const isMainModule =
@@ -316,8 +336,15 @@ const isMainModule =
 
 if (isMainModule) {
   try {
-    const { imageUri, tagPrefix, dryRun } = parseCliArgs(process.argv.slice(2));
-    const result = await tagSupersededImages({ imageUri, tagPrefix, dryRun });
+    const { imageUri, tagPrefix, limit, dryRun } = parseCliArgs(
+      process.argv.slice(2),
+    );
+    const result = await tagSupersededImages({
+      imageUri,
+      tagPrefix,
+      limit,
+      dryRun,
+    });
     if (result.failed > 0) {
       process.exit(1);
     }

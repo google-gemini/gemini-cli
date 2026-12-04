@@ -74,7 +74,8 @@ steps:
         FINAL_IMAGE_URI=$$(cat /workspace/final_image_uri.txt)
 
         echo "Tagging superseded sandbox images older than: $${FINAL_IMAGE_URI}"
-        node scripts/tag_superseded_sandbox_images.js --image "$${FINAL_IMAGE_URI}"
+        node scripts/tag_superseded_sandbox_images.js --image "$${FINAL_IMAGE_URI}" || \
+          echo "Warning: Failed to tag superseded sandbox images; continuing without blocking release." >&2
 
 options:
   defaultLogsBucketBehavior: 'REGIONAL_USER_OWNED_BUCKET'

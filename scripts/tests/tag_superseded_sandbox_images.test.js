@@ -6,6 +6,9 @@
 
 import { describe, it, expect, vi } from 'vitest';
 import {
+  DEFAULT_LIST_LIMIT,
+  buildListImagesArgs,
+  parseCliArgs,
   parseImageUri,
   normalizeTags,
   hasLifecycleTag,
@@ -118,6 +121,14 @@ describe('tag_superseded_sandbox_images', () => {
           mediaType: 'application/vnd.docker.distribution.manifest.v2+json',
         },
       },
+      {
+        version: 'sha256:00006666',
+        createTime: '2026-11-30T01:30:00Z',
+        tags: [],
+        metadata: {
+          mediaType: 'application/vnd.docker.distribution.manifest.v2+json',
+        },
+      },
     ];
 
     it('selects only older images without lifecycle tags and skips OCI attachments and newer builds', () => {
@@ -139,6 +150,12 @@ describe('tag_superseded_sandbox_images', () => {
           existingTags: ['0.72.0-preview.1'],
           lifecycleTag: 'update-available-ffff5555',
         },
+        {
+          version: 'sha256:00006666',
+          createTime: '2026-11-30T01:30:00Z',
+          existingTags: [],
+          lifecycleTag: 'update-available-00006666',
+        },
       ]);
     });
 
@@ -146,6 +163,69 @@ describe('tag_superseded_sandbox_images', () => {
       const result = selectSupersededImages(baseImages, 'missing-tag');
       expect(result.foundPushedImage).toBe(false);
       expect(result.candidates).toEqual([]);
+    });
+  });
+
+  describe('buildListImagesArgs', () => {
+    it('sorts by createTime descending and applies the default limit', () => {
+      expect(
+        buildListImagesArgs(
+          'us-docker.pkg.dev/gemini-code-dev/gemini-cli/sandbox',
+        ),
+      ).toEqual([
+        'artifacts',
+        'docker',
+        'images',
+        'list',
+        'us-docker.pkg.dev/gemini-code-dev/gemini-cli/sandbox',
+        '--include-tags',
+        '--sort-by=~createTime',
+        `--limit=${DEFAULT_LIST_LIMIT}`,
+        '--format=json',
+        '--quiet',
+      ]);
+    });
+
+    it('respects a custom limit', () => {
+      expect(
+        buildListImagesArgs(
+          'us-docker.pkg.dev/gemini-code-dev/gemini-cli/sandbox',
+          25,
+        ),
+      ).toContain('--limit=25');
+    });
+  });
+
+  describe('parseCliArgs', () => {
+    it('parses required and optional arguments', () => {
+      expect(
+        parseCliArgs([
+          '--image',
+          'us-docker.pkg.dev/gemini-code-dev/gemini-cli/sandbox:0.73.0',
+          '--limit=50',
+          '--dry-run',
+        ]),
+      ).toEqual({
+        imageUri: 'us-docker.pkg.dev/gemini-code-dev/gemini-cli/sandbox:0.73.0',
+        tagPrefix: 'update-available',
+        limit: 50,
+        dryRun: true,
+      });
+    });
+
+    it('rejects non-positive --limit values', () => {
+      expect(() =>
+        parseCliArgs([
+          '--image=us-docker.pkg.dev/gemini-code-dev/gemini-cli/sandbox:0.73.0',
+          '--limit=0',
+        ]),
+      ).toThrow(/Invalid --limit/);
+      expect(() =>
+        parseCliArgs([
+          '--image=us-docker.pkg.dev/gemini-code-dev/gemini-cli/sandbox:0.73.0',
+          '--limit=abc',
+        ]),
+      ).toThrow(/Invalid --limit/);
     });
   });
 
