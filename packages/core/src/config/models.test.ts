@@ -302,9 +302,12 @@ describe('isCustomModel', () => {
 });
 
 describe('supportsModernFeatures', () => {
-  it('should return true for Gemini 3 models', () => {
+  it('should return true for Gemini 3 and newer models', () => {
     expect(supportsModernFeatures('gemini-3-pro-preview')).toBe(true);
     expect(supportsModernFeatures('gemini-3-flash-preview')).toBe(true);
+    expect(supportsModernFeatures('gemini-4-pro')).toBe(true);
+    expect(supportsModernFeatures('gemini-4.0-pro')).toBe(true);
+    expect(supportsModernFeatures('gemini-10-pro')).toBe(true);
   });
 
   it('should return true for custom models', () => {
@@ -318,6 +321,7 @@ describe('supportsModernFeatures', () => {
     expect(supportsModernFeatures('gemini-2.0-flash')).toBe(false);
     expect(supportsModernFeatures('gemini-1.5-pro')).toBe(false);
     expect(supportsModernFeatures('gemini-1.0-pro')).toBe(false);
+    expect(supportsModernFeatures('gemini-3x-model')).toBe(false);
   });
 
   it('should return true for modern aliases', () => {
@@ -346,6 +350,7 @@ describe('isGemini3Model', () => {
 
   it('should return false for arbitrary strings', () => {
     expect(isGemini3Model('gpt-4')).toBe(false);
+    expect(isGemini3Model('gemini-4-pro')).toBe(false);
   });
 
   it('should fall back to prefix check when dynamic config has no model definition for a gemini-3 variant', () => {
@@ -488,13 +493,18 @@ describe('supportsMultimodalFunctionResponse', () => {
     ).toBe(false);
   });
 
-  it('should fall back to gemini-3 prefix check when dynamic config has no model definition for a gemini-3 variant', () => {
+  it('should fall back to gemini-3+ prefix check when dynamic config has no model definition for a modern Gemini variant', () => {
     expect(
       supportsMultimodalFunctionResponse('gemini-3-flash', dynamicConfig),
     ).toBe(true);
     expect(
       supportsMultimodalFunctionResponse('gemini-3.0-pro', dynamicConfig),
     ).toBe(true);
+    expect(
+      supportsMultimodalFunctionResponse('gemini-4-pro', dynamicConfig),
+    ).toBe(true);
+    expect(supportsMultimodalFunctionResponse('gemini-4-pro')).toBe(true);
+    expect(supportsMultimodalFunctionResponse('gemini-4.0-pro')).toBe(true);
     expect(
       supportsMultimodalFunctionResponse('gemini-2.5-pro', dynamicConfig),
     ).toBe(false);

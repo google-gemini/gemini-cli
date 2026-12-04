@@ -7,6 +7,7 @@
 import { describe, it, expect } from 'vitest';
 import { Type } from '@google/genai';
 import { resolveToolDeclaration } from './resolver.js';
+import { getToolFamily } from './modelFamilyService.js';
 import type { ToolDefinition } from './types.js';
 
 describe('resolveToolDeclaration', () => {
@@ -68,5 +69,19 @@ describe('resolveToolDeclaration', () => {
   it('should return the base definition when a modelId is provided but no overrides exist', () => {
     const result = resolveToolDeclaration(mockDefinition, 'gemini-1.5-pro');
     expect(result).toEqual(mockDefinition.base);
+  });
+});
+
+describe('getToolFamily', () => {
+  it('should return gemini-3 for Gemini 3 and newer models', () => {
+    expect(getToolFamily('gemini-3-pro-preview')).toBe('gemini-3');
+    expect(getToolFamily('gemini-4-pro')).toBe('gemini-3');
+    expect(getToolFamily('gemini-4.0-pro')).toBe('gemini-3');
+  });
+
+  it('should return default-legacy for older, custom, or missing models', () => {
+    expect(getToolFamily('gemini-2.5-pro')).toBe('default-legacy');
+    expect(getToolFamily('custom-model')).toBe('default-legacy');
+    expect(getToolFamily(undefined)).toBe('default-legacy');
   });
 });

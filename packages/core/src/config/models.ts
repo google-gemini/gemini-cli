@@ -636,15 +636,35 @@ export function isCustomModel(
   return !resolved.startsWith('gemini-');
 }
 
+const MODERN_GEMINI_MODEL_REGEX = /^gemini-([3-9]|[1-9]\d+)(\.|-|$)/;
+
+/**
+ * Checks if the model is a Gemini 3 or newer model.
+ *
+ * @param model The model name to check.
+ * @param config Optional config object for dynamic model configuration.
+ * @returns True if the model is Gemini 3 or newer.
+ */
+export function isModernGeminiModel(
+  model: string,
+  config?: ModelCapabilityContext,
+): boolean {
+  if (isGemini3Model(model, config)) {
+    return true;
+  }
+  const resolved = resolveModel(model, false, false, true, config);
+  return MODERN_GEMINI_MODEL_REGEX.test(resolved);
+}
+
 /**
  * Checks if the model should be treated as a modern model.
- * This includes Gemini 3 models and any custom models.
+ * This includes Gemini 3+ models and any custom models.
  *
  * @param model The model name to check.
  * @returns True if the model supports modern features like thoughts.
  */
 export function supportsModernFeatures(model: string): boolean {
-  if (isGemini3Model(model)) return true;
+  if (isModernGeminiModel(model)) return true;
   return isCustomModel(model);
 }
 
@@ -694,7 +714,7 @@ export function supportsMultimodalFunctionResponse(
       return definition.features.multimodalToolUse;
     }
   }
-  return /^gemini-3(\.|-|$)/.test(resolved);
+  return MODERN_GEMINI_MODEL_REGEX.test(resolved);
 }
 
 /**

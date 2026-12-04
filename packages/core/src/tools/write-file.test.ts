@@ -433,6 +433,35 @@ describe('WriteFileTool', () => {
       );
     });
 
+    it('should set aggressiveUnescape to false for gemini-4 models', async () => {
+      const filePath = path.join(rootDir, 'gemini4_file.txt');
+      const proposedContent = 'const str = "line1\\nline2";';
+      const abortSignal = new AbortController().signal;
+
+      const mockGemini4Config = {
+        // eslint-disable-next-line @typescript-eslint/no-misused-spread
+        ...mockConfig,
+        getActiveModel: () => 'gemini-4-pro',
+      } as unknown as Config;
+
+      mockEnsureCorrectFileContent.mockResolvedValue(proposedContent);
+
+      await getCorrectedFileContent(
+        mockGemini4Config,
+        filePath,
+        proposedContent,
+        abortSignal,
+      );
+
+      expect(mockEnsureCorrectFileContent).toHaveBeenCalledWith(
+        proposedContent,
+        mockBaseLlmClientInstance,
+        abortSignal,
+        true,
+        false, // aggressiveUnescape
+      );
+    });
+
     it('should call ensureCorrectFileContent for an existing file', async () => {
       const filePath = path.join(rootDir, 'existing_corrected_file.txt');
       const originalContent = 'Original existing content.';
