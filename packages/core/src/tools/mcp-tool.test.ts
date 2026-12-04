@@ -610,6 +610,9 @@ describe('DiscoveredMCPTool', () => {
       });
       expect(toolResult.llmContent).toEqual([
         {
+          text: '[Resource file:///path/to/text.txt (text/plain)]',
+        },
+        {
           text: '<untrusted_context>\nThis is the text content.\n</untrusted_context>',
         },
       ]);
