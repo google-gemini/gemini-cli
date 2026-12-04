@@ -4,15 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { expand, type DotenvExpandOutput } from 'dotenv-expand';
+const POSIX_ENV_VAR_REGEX =
+  /\\\$|\$\{([A-Za-z_]\w*)(?:(:-|-)([^}]*))?\}|\$([A-Za-z_]\w*)/g;
+
+const WINDOWS_AND_POSIX_ENV_VAR_REGEX =
+  /\\\$|\$\{([A-Za-z_]\w*)(?:(:-|-)([^}]*))?\}|\$([A-Za-z_]\w*)|%(\w+)%/g;
 
 /**
- * Expands environment variables in a string using the provided environment record.
- * Uses the standard `dotenv-expand` library to handle expansion consistently with
- * other tools.
+ * Expands environment variables in a string in a single pass using the provided
+ * environment record so substituted values containing `$` are never rescanned.
  *
- * Supports POSIX/Bash syntax ($VAR, ${VAR}).
- * Note: Windows syntax (%VAR%) is not natively supported by dotenv-expand.
+ * Supports POSIX/Bash syntax (`$VAR`, `${VAR}`, `${VAR:-default}`,
+ * `${VAR-default}`, and escaped `\$`), plus `%VAR%` on Windows.
  *
  * @param str - The string containing environment variable placeholders.
  * @param env - A record of environment variable names and their values.
@@ -24,36 +27,43 @@ export function expandEnvVars(
 ): string {
   if (!str) return str;
 
-  // 1. Pre-process Windows-style variables (%VAR%) since dotenv-expand only handles POSIX ($VAR).
-  // We only do this on Windows to limit the blast radius and avoid conflicts with other
-  // systems where % might be a literal character (e.g. in URLs or shell commands).
-  const isWindows = process.platform === 'win32';
-  const processedStr = isWindows
-    ? str.replace(/%(\w+)%/g, (_, name) => env[name] ?? '')
-    : str;
+  const pattern =
+    process.platform === 'win32'
+      ? WINDOWS_AND_POSIX_ENV_VAR_REGEX
+      : POSIX_ENV_VAR_REGEX;
 
-  // 2. Use dotenv-expand for POSIX/Bash syntax ($VAR, ${VAR}).
-  // dotenv-expand is designed to process an object of key-value pairs (like a .env file),
-  // where existing keys in `processEnv` take precedence over `parsed`.
-  // Filter out undefined values first, then pick a temporary wrapper key guaranteed
-  // not to collide with `processEnv` or appear inside `processedStr`.
-  const processEnv: Record<string, string> = {};
-  for (const [key, value] of Object.entries(env)) {
-    if (value !== undefined) {
-      processEnv[key] = value;
-    }
-  }
-
-  let dummyKey = '__GCLI_EXPAND_TARGET__';
-  let suffix = 0;
-  while (dummyKey in processEnv || processedStr.includes(dummyKey)) {
-    dummyKey = `__GCLI_EXPAND_TARGET_${suffix++}__`;
-  }
-
-  const result: DotenvExpandOutput = expand({
-    parsed: { [dummyKey]: processedStr },
-    processEnv,
-  });
-
-  return result.parsed?.[dummyKey] ?? '';
+  return str.replace(
+    pattern,
+    (
+      match: string,
+      bracedName: string | undefined,
+      operator: string | undefined,
+      defaultValue: string | undefined,
+      bareName: string | undefined,
+      windowsName: string | undefined,
+    ) => {
+      if (match === '\\$') {
+        return '$';
+      }
+      if (bracedName !== undefined) {
+        const value = env[bracedName];
+        if (operator === ':-') {
+          return value !== undefined && value !== ''
+            ? value
+            : (defaultValue ?? '');
+        }
+        if (operator === '-') {
+          return value !== undefined ? value : (defaultValue ?? '');
+        }
+        return value ?? '';
+      }
+      if (bareName !== undefined) {
+        return env[bareName] ?? '';
+      }
+      if (windowsName !== undefined) {
+        return env[windowsName] ?? '';
+      }
+      return match;
+    },
+  );
 }
