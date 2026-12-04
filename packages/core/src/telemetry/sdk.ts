@@ -392,7 +392,7 @@ export async function initializeTelemetry(
     resource,
     spanProcessors: [spanProcessor],
     logRecordProcessors: [logRecordProcessor],
-    metricReader,
+    metricReaders: [metricReader],
     instrumentations: [new HttpInstrumentation()],
   });
 
@@ -406,9 +406,11 @@ export async function initializeTelemetry(
 
     // Start memory monitoring if interval is specified via environment variable
     const monitorInterval = process.env['GEMINI_MEMORY_MONITOR_INTERVAL'];
-    debugLogger.log(
-      `[TELEMETRY] GEMINI_MEMORY_MONITOR_INTERVAL: ${monitorInterval}`,
-    );
+    if (config.getDebugMode()) {
+      debugLogger.log(
+        `[TELEMETRY] GEMINI_MEMORY_MONITOR_INTERVAL: ${monitorInterval}`,
+      );
+    }
     if (monitorInterval) {
       const intervalMs = parseInt(monitorInterval, 10);
       if (!isNaN(intervalMs) && intervalMs > 0) {
