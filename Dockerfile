@@ -65,7 +65,7 @@ RUN rm -rf /usr/local/lib/node_modules/corepack /usr/local/bin/corepack /usr/loc
        && cp -r /tmp/npm-deps/node_modules/@isaacs/nonrecursive-glob-match /usr/local/lib/node_modules/npm/node_modules/@isaacs/nonrecursive-glob-match \
        && cp -r /tmp/npm-deps/node_modules/tar /usr/local/lib/node_modules/npm/node_modules/tar \
        && rm -rf /tmp/npm-deps/node_modules/glob /tmp/npm-deps/node_modules/minimatch /tmp/npm-deps/node_modules/brace-expansion /tmp/npm-deps/node_modules/@isaacs/nonrecursive-glob-match /tmp/npm-deps/node_modules/tar \
-       && for extra in /tmp/npm-deps/node_modules/* /tmp/npm-deps/node_modules/@isaacs/*; do \
+       && for extra in /tmp/npm-deps/node_modules/* /tmp/npm-deps/node_modules/@*/*; do \
             [ -e "$extra" ] || continue; \
             rel="${extra#/tmp/npm-deps/node_modules/}"; \
             case "$rel" in @*/*) ;; @*) continue ;; esac; \
