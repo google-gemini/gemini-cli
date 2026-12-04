@@ -292,10 +292,11 @@ async function calculateRegexReplacement(
   const pattern = escapedTokens.join('\\s*');
 
   // When old_string ends with a newline it covers whole lines, so the match
-  // takes the line break too, and the replacement puts it back unless the
-  // lines are being deleted.
+  // must end at a line end (only trailing spaces may follow) and takes the
+  // line break too. The replacement puts it back unless the lines are being
+  // deleted.
   const lineSearch = splitTrailingNewline(normalizedSearch, normalizedReplace);
-  const lineEnd = lineSearch.searchEndsWithNewline ? '[ \\t]*(\\n?)' : '()';
+  const lineEnd = lineSearch.searchEndsWithNewline ? '[ \\t]*(\\n|$)' : '()';
 
   // The final pattern captures leading whitespace (indentation) and then matches the token pattern.
   // 'm' flag enables multi-line mode, so '^' matches the start of any line.

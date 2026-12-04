@@ -594,6 +594,31 @@ function doIt() {
         expect(result.occurrences).toBe(1);
       });
 
+      it('does not match part of a line in regex replacement when old_string ends with a newline', async () => {
+        const content = 'run_tests --fast  # quick mode\nnext();\n';
+        const result = await replace(
+          content,
+          'run_tests --fast\n',
+          'run_tests --full\n',
+        );
+
+        // The line goes on past old_string, so it is not a whole-line match.
+        expect(result.newContent).toBe(content);
+        expect(result.occurrences).toBe(0);
+      });
+
+      it('matches a last line without a line break in regex replacement', async () => {
+        const content = 'keep();\nconst  limit = 1;';
+        const result = await replace(
+          content,
+          'const limit = 1;\n',
+          'const limit = 2;\n',
+        );
+
+        expect(result.newContent).toBe('keep();\nconst limit = 2;');
+        expect(result.occurrences).toBe(1);
+      });
+
       it('does not add a blank line in fuzzy replacement', async () => {
         const content =
           'function compute() {\n  const value = 1;\n  return value;\n}\nnext();\n';
