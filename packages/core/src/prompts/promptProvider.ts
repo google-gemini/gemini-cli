@@ -78,7 +78,7 @@ export class PromptProvider {
       context.config,
       context.config.hasGemini35FlashGAAccess?.() ?? false,
     );
-    const isModernModel = supportsModernFeatures(desiredModel);
+    const isModernModel = supportsModernFeatures(desiredModel, context.config);
     const activeSnippets = isModernModel ? snippets : legacySnippets;
     const contextFilenames = getAllGeminiMdFilenames();
 
@@ -302,7 +302,7 @@ export class PromptProvider {
       context.config,
       context.config.hasGemini35FlashGAAccess?.() ?? false,
     );
-    const isModernModel = supportsModernFeatures(desiredModel);
+    const isModernModel = supportsModernFeatures(desiredModel, context.config);
     const activeSnippets = isModernModel ? snippets : legacySnippets;
     return activeSnippets.getCompressionPrompt(
       context.config.getApprovedPlanPath(),
