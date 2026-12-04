@@ -574,6 +574,7 @@ describe('WriteFileTool', () => {
           title: `Confirm Write: ${path.basename(filePath)}`,
           fileName: 'confirm_new_file.txt',
           fileDiff: expect.stringContaining(correctedContent),
+          isNewFile: true,
         }),
       );
       expect(confirmation.fileDiff).toMatch(
@@ -612,10 +613,33 @@ describe('WriteFileTool', () => {
           title: `Confirm Write: ${path.basename(filePath)}`,
           fileName: 'confirm_existing_file.txt',
           fileDiff: expect.stringContaining(correctedProposedContent),
+          isNewFile: false,
         }),
       );
       expect(confirmation.fileDiff).toMatch(
         originalContent.replace(/[.*+?^${}()|[\\]\\]/g, '\\$&'),
+      );
+    });
+
+    it('should set isNewFile to false when confirming a write to an existing empty file', async () => {
+      const filePath = path.join(rootDir, 'confirm_existing_empty.txt');
+      fs.writeFileSync(filePath, '', 'utf8');
+      mockEnsureCorrectFileContent.mockResolvedValue('new content');
+
+      const params = { file_path: filePath, content: 'new content' };
+      const invocation = tool.build(params);
+      const confirmation = (await invocation.shouldConfirmExecute(
+        abortSignal,
+      )) as ToolEditConfirmationDetails;
+
+      expect(confirmation).toEqual(
+        expect.objectContaining({
+          type: 'edit',
+          fileName: 'confirm_existing_empty.txt',
+          originalContent: '',
+          newContent: 'new content',
+          isNewFile: false,
+        }),
       );
     });
 

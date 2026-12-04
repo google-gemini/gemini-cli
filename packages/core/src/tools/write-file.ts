@@ -319,7 +319,8 @@ class WriteFileToolInvocation extends BaseToolInvocation<
       return false;
     }
 
-    const { originalContent, correctedContent } = correctedContentResult;
+    const { originalContent, correctedContent, fileExists } =
+      correctedContentResult;
     const relativePath = makeRelative(
       this.resolvedPath,
       resolveActiveWorkspaceDir(this.config, this.params.file_path),
@@ -349,6 +350,7 @@ class WriteFileToolInvocation extends BaseToolInvocation<
       fileDiff,
       originalContent,
       newContent: correctedContent,
+      isNewFile: !fileExists,
       onConfirm: async (_outcome: ToolConfirmationOutcome) => {
         // Mode transitions (e.g. AUTO_EDIT) and policy updates are now
         // handled centrally by the scheduler.

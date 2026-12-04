@@ -999,6 +999,7 @@ export interface ToolEditConfirmationDetails {
   fileDiff: string;
   originalContent: string | null;
   newContent: string;
+  isNewFile?: boolean;
   isModifying?: boolean;
   diffStat?: DiffStat;
   ideConfirmation?: Promise<DiffUpdateResult>;
