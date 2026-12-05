@@ -105,7 +105,10 @@ describe('MemoryContextManager', () => {
       expect(memoryContextManager.getEnvironmentMemory()).toContain(
         'Env Content',
       );
-      expect(memoryContextManager.getEnvironmentMemory()).toContain(
+      expect(memoryContextManager.getEnvironmentMemory()).not.toContain(
+        'MCP Instructions',
+      );
+      expect(memoryContextManager.getMcpInstructions()).toBe(
         'MCP Instructions',
       );
 
@@ -145,6 +148,7 @@ describe('MemoryContextManager', () => {
 
       expect(memoryDiscovery.getEnvironmentMemoryPaths).not.toHaveBeenCalled();
       expect(memoryContextManager.getEnvironmentMemory()).toBe('');
+      expect(memoryContextManager.getMcpInstructions()).toBe('');
       expect(memoryContextManager.getGlobalMemory()).toContain(
         'Global Content',
       );
