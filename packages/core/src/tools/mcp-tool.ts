@@ -665,7 +665,8 @@ function transformMcpContentToParts(sdkResponse: Part[]): Part[] {
   // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
   const mcpContent = responseObj?.['content'] as McpContentBlock[] | undefined;
   const hasStructuredContent =
-    responseObj !== undefined &&
+    responseObj !== null &&
+    typeof responseObj === 'object' &&
     Object.prototype.hasOwnProperty.call(responseObj, 'structuredContent') &&
     responseObj['structuredContent'] !== undefined;
   const structuredContent = hasStructuredContent
@@ -712,7 +713,9 @@ function transformMcpContentToParts(sdkResponse: Part[]): Part[] {
   if (parts.length === 0 && unknownTypes.length > 0) {
     return [
       {
-        text: `[Error: Tool '${toolName}' returned only unsupported content block type(s): ${unknownTypes.join(', ')}]`,
+        text: wrapUntrusted(
+          `[Error: Tool '${toolName}' returned only unsupported content block type(s): ${unknownTypes.join(', ')}]`,
+        ),
       },
     ];
   }
@@ -733,7 +736,8 @@ function getStringifiedResultForDisplay(rawResponse: Part[]): string {
   // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
   const mcpContent = responseObj?.['content'] as McpContentBlock[] | undefined;
   const hasStructuredContent =
-    responseObj !== undefined &&
+    responseObj !== null &&
+    typeof responseObj === 'object' &&
     Object.prototype.hasOwnProperty.call(responseObj, 'structuredContent') &&
     responseObj['structuredContent'] !== undefined;
   const structuredContent = hasStructuredContent

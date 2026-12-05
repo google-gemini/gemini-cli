@@ -807,12 +807,32 @@ describe('DiscoveredMCPTool', () => {
 
       expect(toolResult.llmContent).toEqual([
         {
-          text: `[Error: Tool '${serverToolName}' returned only unsupported content block type(s): future_block]`,
+          text: `<untrusted_context>\n[Error: Tool '${serverToolName}' returned only unsupported content block type(s): future_block]\n</untrusted_context>`,
         },
       ]);
       expect(toolResult.returnDisplay).toBe(
         '[Unknown content type: future_block]',
       );
+    });
+
+    it('should handle null functionResponse.response safely without throwing', async () => {
+      mockCallTool.mockResolvedValue([
+        {
+          functionResponse: {
+            name: serverToolName,
+            response: null as unknown as Record<string, unknown>,
+          },
+        },
+      ]);
+
+      const invocation = tool.build({ param: 'null-response' });
+      const toolResult = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(toolResult.llmContent).toEqual([
+        { text: '[Error: Could not parse tool response]' },
+      ]);
     });
 
     it('should handle a complex mix of content block types', async () => {
