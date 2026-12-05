@@ -113,6 +113,7 @@ export async function deleteSessionArtifactsAsync(
       `Error deleting session artifacts for ${sessionId}:`,
       error,
     );
+    throw error;
   }
 }
 
@@ -162,9 +163,10 @@ export async function deleteSubagentSessionDirAndArtifactsAsync(
       `Error cleaning up subagents for parent ${parentSessionId}:`,
       error,
     );
-    // If directory listing fails, we still try to remove the directory if it exists,
-    // or let the error propagate if it's a critical failure.
+    // If directory listing or artifact cleanup fails, still attempt to remove
+    // the directory best-effort before propagating the original failure.
     await fs.rm(subagentDir, { recursive: true, force: true }).catch(() => {});
+    throw error;
   }
 }
 
@@ -220,6 +222,8 @@ export async function deleteSessionFileAndArtifacts(
   const filePath = path.join(chatsDir, file);
   let fullSessionId: string | undefined;
 
+  const errors: unknown[] = [];
+
   try {
     const CHUNK_SIZE = 4096;
     const buffer = Buffer.alloc(CHUNK_SIZE);
@@ -264,31 +268,70 @@ export async function deleteSessionFileAndArtifacts(
     }
 
     if (fullSessionId) {
-      await deleteSessionArtifactsAsync(fullSessionId, tempDir);
-      await deleteSubagentSessionDirAndArtifactsAsync(
-        fullSessionId,
-        chatsDir,
-        tempDir,
-      );
+      try {
+        await deleteSessionArtifactsAsync(fullSessionId, tempDir);
+      } catch (error) {
+        if (!isNodeError(error) || error.code !== 'ENOENT') {
+          debugLogger.error(
+            `Error deleting artifacts for session file ${file}:`,
+            error,
+          );
+          errors.push(error);
+        }
+      }
+
+      try {
+        await deleteSubagentSessionDirAndArtifactsAsync(
+          fullSessionId,
+          chatsDir,
+          tempDir,
+        );
+      } catch (error) {
+        if (!isNodeError(error) || error.code !== 'ENOENT') {
+          debugLogger.error(
+            `Error deleting subagent artifacts for session file ${file}:`,
+            error,
+          );
+          errors.push(error);
+        }
+      }
     }
   } catch (error) {
     // ENOENT here is most likely a concurrent deletion race (another caller
     // unlinked the file between `getMatchingSessionFiles` returning it and
-    // our `fs.open`). Don't log that as an error to avoid noise.
+    // our `fs.open`). Don't log or propagate that as an error.
     if (!isNodeError(error) || error.code !== 'ENOENT') {
       debugLogger.error(
         `Error deleting artifacts for session file ${file}:`,
         error,
       );
+      errors.push(error);
     }
-  } finally {
+  }
+
+  // Only unlink the primary session file when artifact cleanup succeeded so a
+  // retry can still locate the session and finish cleaning up remaining files.
+  if (errors.length === 0) {
     try {
       await fs.unlink(filePath);
     } catch (error) {
-      if (isNodeError(error) && error.code !== 'ENOENT') {
+      if (!isNodeError(error) || error.code !== 'ENOENT') {
         debugLogger.error(`Error unlinking session file ${file}:`, error);
+        errors.push(error);
       }
     }
+  }
+
+  if (errors.length === 1) {
+    throw errors[0];
+  }
+  if (errors.length > 1) {
+    const details = errors
+      .map((err) => (err instanceof Error ? err.message : String(err)))
+      .join('; ');
+    throw new Error(
+      `Failed to delete session file ${file} and its artifacts: ${details}`,
+    );
   }
 }
 
