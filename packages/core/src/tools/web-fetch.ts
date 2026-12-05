@@ -17,7 +17,9 @@ import {
 } from './tools.js';
 import type { MessageBus } from '../confirmation-bus/message-bus.js';
 import { ToolErrorType } from './tool-error.js';
-import { getErrorMessage } from '../utils/errors.js';
+import { getErrorMessage, isAbortError } from '../utils/errors.js';
+import { abortable } from '../utils/abortable.js';
+import { createAbortError } from '../utils/delay.js';
 import { getResponseText } from '../utils/partUtils.js';
 import { fetchWithTimeout, isPrivateIp } from '../utils/fetch.js';
 import { truncateString, wrapUntrusted } from '../utils/textUtils.js';
@@ -40,6 +42,13 @@ import { LRUCache } from 'mnemonist';
 import type { AgentLoopContext } from '../config/agent-loop-context.js';
 
 const URL_FETCH_TIMEOUT_MS = 10000;
+/**
+ * Upper bound for one web_fetch invocation, covering primary model retries,
+ * fallback HTTP fetch retries, response body reads, and fallback model
+ * processing. Without it, a stalled request or retry loop can block the agent
+ * for many minutes or indefinitely until the user cancels.
+ */
+const WEB_FETCH_TIMEOUT_MS = 120_000;
 const MAX_CONTENT_LENGTH = 250000;
 const MAX_EXPERIMENTAL_FETCH_SIZE = 10 * 1024 * 1024; // 10MB
 const USER_AGENT =
@@ -294,8 +303,11 @@ class WebFetchToolInvocation extends BaseToolInvocation<
     urlStr: string,
     signal: AbortSignal,
   ): Promise<string> {
+    if (signal.aborted) {
+      throw createAbortError();
+    }
     const url = convertGithubUrlToRaw(urlStr);
-    if (await this.isBlockedHost(url)) {
+    if (await abortable(this.isBlockedHost(url), signal)) {
       debugLogger.warn(`[WebFetchTool] Blocked access to host: ${url}`);
       throw new Error(
         `Access to blocked or private host ${url} is not allowed.`,
@@ -304,12 +316,15 @@ class WebFetchToolInvocation extends BaseToolInvocation<
 
     const response = await retryWithBackoff(
       async () => {
-        const res = await fetchWithTimeout(url, URL_FETCH_TIMEOUT_MS, {
+        const res = await abortable(
+          fetchWithTimeout(url, URL_FETCH_TIMEOUT_MS, {
+            signal,
+            headers: {
+              'User-Agent': USER_AGENT,
+            },
+          }),
           signal,
-          headers: {
-            'User-Agent': USER_AGENT,
-          },
-        });
+        );
         if (!res.ok) {
           const error = new Error(
             `Request failed with status code ${res.status} ${res.statusText}`,
@@ -330,6 +345,7 @@ class WebFetchToolInvocation extends BaseToolInvocation<
     const bodyBuffer = await this.readResponseWithLimit(
       response,
       MAX_EXPERIMENTAL_FETCH_SIZE,
+      signal,
     );
     const rawContent = bodyBuffer.toString('utf8');
     const contentType = response.headers.get('content-type') || '';
@@ -360,7 +376,10 @@ class WebFetchToolInvocation extends BaseToolInvocation<
     return textContent;
   }
 
-  private async filterAndValidateUrls(urls: string[]): Promise<{
+  private async filterAndValidateUrls(
+    urls: string[],
+    signal: AbortSignal,
+  ): Promise<{
     toFetch: string[];
     skipped: string[];
   }> {
@@ -369,7 +388,10 @@ class WebFetchToolInvocation extends BaseToolInvocation<
     const skipped: string[] = [];
 
     for (const url of uniqueUrls) {
-      if (await this.isBlockedHost(url)) {
+      if (signal.aborted) {
+        throw createAbortError();
+      }
+      if (await abortable(this.isBlockedHost(url), signal)) {
         debugLogger.warn(
           `[WebFetchTool] Skipped private or local host: ${url}`,
         );
@@ -379,6 +401,9 @@ class WebFetchToolInvocation extends BaseToolInvocation<
         );
         skipped.push(`[Blocked Host] ${url}`);
         continue;
+      }
+      if (signal.aborted) {
+        throw createAbortError();
       }
       if (!checkRateLimit(url).allowed) {
         debugLogger.warn(`[WebFetchTool] Rate limit exceeded for host: ${url}`);
@@ -399,10 +424,16 @@ class WebFetchToolInvocation extends BaseToolInvocation<
     const errors: Array<{ url: string; message: string }> = [];
 
     for (const url of uniqueUrls) {
+      if (signal.aborted) {
+        throw createAbortError();
+      }
       try {
         const content = await this.executeFallbackForUrl(url, signal);
         successes.push({ url, content });
       } catch (e) {
+        if (signal.aborted || isAbortError(e)) {
+          throw e;
+        }
         errors.push({ url, message: getErrorMessage(e) });
       }
     }
@@ -476,11 +507,14 @@ I was unable to access the URL(s) directly using the primary fetch tool. Instead
 ${aggregatedContent}
 </content>
 `;
-      const result = await geminiClient.generateContent(
-        { model: 'web-fetch-fallback' },
-        [{ role: 'user', parts: [{ text: fallbackPrompt }] }],
+      const result = await abortable(
+        geminiClient.generateContent(
+          { model: 'web-fetch-fallback' },
+          [{ role: 'user', parts: [{ text: fallbackPrompt }] }],
+          signal,
+          LlmRole.UTILITY_TOOL,
+        ),
         signal,
-        LlmRole.UTILITY_TOOL,
       );
 
       debugLogger.debug(
@@ -503,6 +537,9 @@ ${aggregatedContent}
         returnDisplay: `Content for ${urls.length} URL(s) processed using fallback fetch.`,
       };
     } catch (e) {
+      if (signal.aborted || isAbortError(e)) {
+        throw e;
+      }
       const errorMessage = `Error during fallback processing: ${getErrorMessage(e)}`;
       debugLogger.error(`[WebFetchTool] Fallback failed: ${errorMessage}`);
       return {
@@ -565,6 +602,7 @@ ${aggregatedContent}
   private async readResponseWithLimit(
     response: Response,
     limit: number,
+    signal?: AbortSignal,
   ): Promise<Buffer> {
     const contentLength = response.headers.get('content-length');
     if (contentLength && parseInt(contentLength, 10) > limit) {
@@ -575,12 +613,26 @@ ${aggregatedContent}
       return Buffer.alloc(0);
     }
 
+    if (signal?.aborted) {
+      if (typeof response.body.cancel === 'function') {
+        await response.body.cancel().catch(() => {});
+      }
+      throw createAbortError();
+    }
+
     const reader = response.body.getReader();
+    const onAbort = () => {
+      void reader.cancel().catch(() => {});
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
     const chunks: Uint8Array[] = [];
     let totalLength = 0;
     try {
       while (true) {
-        const { done, value } = await reader.read();
+        const { done, value } = signal
+          ? await abortable(reader.read(), signal)
+          : await reader.read();
         if (done) break;
         totalLength += value.length;
         if (totalLength > limit) {
@@ -591,7 +643,12 @@ ${aggregatedContent}
         chunks.push(value);
       }
     } finally {
-      reader.releaseLock();
+      signal?.removeEventListener('abort', onAbort);
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore if a reader still has a pending read after abort.
+      }
     }
     return Buffer.concat(chunks);
   }
@@ -625,7 +682,7 @@ ${aggregatedContent}
     // Convert GitHub blob URL to raw URL
     url = convertGithubUrlToRaw(url);
 
-    if (await this.isBlockedHost(url)) {
+    if (await abortable(this.isBlockedHost(url), signal)) {
       const errorMessage = `Access to blocked or private host ${url} is not allowed.`;
       debugLogger.warn(
         `[WebFetchTool] Blocked experimental fetch to host: ${url}`,
@@ -643,14 +700,17 @@ ${aggregatedContent}
     try {
       const response = await retryWithBackoff(
         async () => {
-          const res = await fetchWithTimeout(url, URL_FETCH_TIMEOUT_MS, {
+          const res = await abortable(
+            fetchWithTimeout(url, URL_FETCH_TIMEOUT_MS, {
+              signal,
+              headers: {
+                Accept:
+                  'text/markdown, text/plain;q=0.9, application/json;q=0.9, text/html;q=0.8, application/pdf;q=0.7, video/*;q=0.7, */*;q=0.5',
+                'User-Agent': USER_AGENT,
+              },
+            }),
             signal,
-            headers: {
-              Accept:
-                'text/markdown, text/plain;q=0.9, application/json;q=0.9, text/html;q=0.8, application/pdf;q=0.7, video/*;q=0.7, */*;q=0.5',
-              'User-Agent': USER_AGENT,
-            },
-          });
+          );
           return res;
         },
         {
@@ -666,6 +726,7 @@ ${aggregatedContent}
       const bodyBuffer = await this.readResponseWithLimit(
         response,
         MAX_EXPERIMENTAL_FETCH_SIZE,
+        signal,
       );
 
       if (status >= 400) {
@@ -757,6 +818,9 @@ Response: ${rawResponseText}`;
         returnDisplay: `Fetched ${contentType || 'unknown'} content from ${url}`,
       };
     } catch (e) {
+      if (signal.aborted || isAbortError(e)) {
+        throw e;
+      }
       const errorMessage = `Error during experimental fetch for ${url}: ${getErrorMessage(e)}`;
       debugLogger.error(
         `[WebFetchTool] Experimental fetch error: ${errorMessage}`,
@@ -772,14 +836,14 @@ Response: ${rawResponseText}`;
     }
   }
 
-  async execute({ abortSignal: signal }: ExecuteOptions): Promise<ToolResult> {
-    if (this.context.config.getDirectWebFetch()) {
-      return this.executeExperimental(signal);
-    }
+  private async executeStandard(signal: AbortSignal): Promise<ToolResult> {
     const userPrompt = this.params.prompt!;
     const { validUrls } = parsePrompt(userPrompt);
 
-    const { toFetch, skipped } = await this.filterAndValidateUrls(validUrls);
+    const { toFetch, skipped } = await this.filterAndValidateUrls(
+      validUrls,
+      signal,
+    );
 
     // If everything was skipped, fail early
     if (toFetch.length === 0 && skipped.length > 0) {
@@ -807,11 +871,14 @@ ${sanitizeXml(userPrompt)}
 ${toFetch.join('\n')}
 </authorized_urls>
 `;
-      const response = await geminiClient.generateContent(
-        { model: 'web-fetch' },
-        [{ role: 'user', parts: [{ text: sanitizedPrompt }] }],
+      const response = await abortable(
+        geminiClient.generateContent(
+          { model: 'web-fetch' },
+          [{ role: 'user', parts: [{ text: sanitizedPrompt }] }],
+          signal,
+          LlmRole.UTILITY_TOOL,
+        ),
         signal,
-        LlmRole.UTILITY_TOOL,
       );
 
       debugLogger.debug(
@@ -884,6 +951,9 @@ ${toFetch.join('\n')}
         returnDisplay: `Content processed from prompt.`,
       };
     } catch (error: unknown) {
+      if (signal.aborted || isAbortError(error)) {
+        throw error;
+      }
       debugLogger.warn(
         `[WebFetchTool] Primary fetch failed, falling back: ${getErrorMessage(error)}`,
       );
@@ -893,6 +963,60 @@ ${toFetch.join('\n')}
       );
       // Simple All-or-Nothing Fallback
       return this.executeFallback(toFetch, signal);
+    }
+  }
+
+  async execute({ abortSignal: signal }: ExecuteOptions): Promise<ToolResult> {
+    if (signal.aborted) {
+      return {
+        llmContent: 'Web fetch was cancelled.',
+        returnDisplay: 'Web fetch cancelled.',
+      };
+    }
+
+    // One deadline covers the whole fetch, retries and fallback included. A
+    // local AbortController avoids AbortSignal.any (Node >= 20.3) and lets us
+    // clear the timer on completion without aborting the signal. `abortable`
+    // returns control at the deadline even if a lower layer ignores the signal.
+    const requestController = new AbortController();
+    let timedOut = false;
+    const onCallerAbort = () => requestController.abort();
+    signal.addEventListener('abort', onCallerAbort, { once: true });
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      requestController.abort();
+    }, WEB_FETCH_TIMEOUT_MS);
+
+    try {
+      return await (this.context.config.getDirectWebFetch()
+        ? this.executeExperimental(requestController.signal)
+        : this.executeStandard(requestController.signal));
+    } catch (error: unknown) {
+      if (requestController.signal.aborted || isAbortError(error)) {
+        // If the user cancelled as well, report the cancellation instead.
+        if (timedOut && !signal.aborted) {
+          const timeoutMessage = `Web fetch timed out after ${
+            WEB_FETCH_TIMEOUT_MS / 1000
+          } seconds.`;
+          debugLogger.warn(`[WebFetchTool] ${timeoutMessage}`);
+          return {
+            llmContent: `Error: ${timeoutMessage}`,
+            returnDisplay: 'Web fetch timed out.',
+            error: {
+              message: timeoutMessage,
+              type: ToolErrorType.WEB_FETCH_PROCESSING_ERROR,
+            },
+          };
+        }
+        return {
+          llmContent: 'Web fetch was cancelled.',
+          returnDisplay: 'Web fetch cancelled.',
+        };
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeoutId);
+      signal.removeEventListener('abort', onCallerAbort);
     }
   }
 }
