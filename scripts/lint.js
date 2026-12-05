@@ -257,25 +257,26 @@ export function runSensitiveKeywordLinter() {
 
   function getChangedFiles() {
     const baseRef = process.env.GITHUB_BASE_REF || 'main';
+    // Use NUL-separated output (-z): git does not quote or escape pathnames in
+    // -z mode, and NUL is the only byte that cannot appear in a path, so names
+    // containing spaces, quotes, backslashes, newlines or non-ASCII characters
+    // are returned verbatim and can be opened on disk.
+    const diffNames = (range) =>
+      execSync(`git diff --name-only -z ${range}`)
+        .toString()
+        .split('\0')
+        .filter(Boolean);
     try {
       execSync(`git fetch origin ${baseRef}`);
       const mergeBase = execSync(`git merge-base HEAD origin/${baseRef}`)
         .toString()
         .trim();
-      return execSync(`git diff --name-only ${mergeBase}..HEAD`)
-        .toString()
-        .trim()
-        .split('\n')
-        .filter(Boolean);
+      return diffNames(`${mergeBase}..HEAD`);
     } catch {
       console.error(`Could not get changed files against origin/${baseRef}.`);
       try {
         console.log('Falling back to diff against HEAD~1');
-        return execSync(`git diff --name-only HEAD~1..HEAD`)
-          .toString()
-          .trim()
-          .split('\n')
-          .filter(Boolean);
+        return diffNames('HEAD~1..HEAD');
       } catch {
         console.error('Could not get changed files against HEAD~1 either.');
         process.exit(1);
