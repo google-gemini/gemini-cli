@@ -49,6 +49,7 @@ import {
   calculateHistoryByteSize,
   COLLAPSE_HISTORY_BYTE_THRESHOLD,
   collapseOlderFunctionResponses,
+  DEFAULT_COMPRESSION_TOKEN_THRESHOLD,
 } from '../context/chatCompressionService.js';
 import { AgentHistoryProvider } from '../context/agentHistoryProvider.js';
 import type { ContextManager } from '../context/contextManager.js';
@@ -97,6 +98,9 @@ type BeforeAgentHookReturn =
   | { additionalContext: string | undefined }
   | undefined;
 
+const MAX_CONSECUTIVE_NON_CONVERGENT_COMPRESSIONS = 3;
+const COMPRESSION_CONVERGENCE_TARGET_RATIO = 0.8;
+
 export class GeminiClient {
   private chat?: GeminiChat;
   private sessionTurnCount = 0;
@@ -116,6 +120,12 @@ export class GeminiClient {
    * being forced and did it fail?
    */
   private hasFailedCompressionAttempt = false;
+
+  /**
+   * Counts consecutive automatic compressions that succeeded but left context
+   * too close to the trigger threshold to converge.
+   */
+  private consecutiveNonConvergentCompressions = 0;
 
   constructor(private readonly context: AgentLoopContext) {
     this.loopDetector = new LoopDetectionService(this.config);
@@ -344,6 +354,7 @@ export class GeminiClient {
   }
 
   async resetChat(): Promise<void> {
+    this.consecutiveNonConvergentCompressions = 0;
     this.chat = await this.startChat();
     this.updateTelemetryTokenCount();
     // Reset JIT context loaded paths so subdirectory context can be
@@ -364,6 +375,7 @@ export class GeminiClient {
     history: ReadonlyArray<Content | HistoryTurn>,
     resumedSessionData?: ResumedSessionData,
   ): Promise<void> {
+    this.consecutiveNonConvergentCompressions = 0;
     if (resumedSessionData?.filePath) {
       const previousRecordingService = this.chat?.getChatRecordingService?.();
       if (
@@ -1320,6 +1332,33 @@ export class GeminiClient {
         this.chat = await this.startChat(newHistory, resumedData);
         this.updateTelemetryTokenCount();
         this.forceFullIdeContext = true;
+
+        if (force) {
+          this.consecutiveNonConvergentCompressions = 0;
+        } else {
+          const threshold =
+            (await this.config.getCompressionThreshold()) ??
+            DEFAULT_COMPRESSION_TOKEN_THRESHOLD;
+          const triggerLimit = threshold * tokenLimit(model);
+          if (
+            triggerLimit > 0 &&
+            info.newTokenCount >
+              triggerLimit * COMPRESSION_CONVERGENCE_TARGET_RATIO
+          ) {
+            this.consecutiveNonConvergentCompressions++;
+            if (
+              this.consecutiveNonConvergentCompressions >=
+              MAX_CONSECUTIVE_NON_CONVERGENT_COMPRESSIONS
+            ) {
+              debugLogger.warn(
+                `Auto-compression failed to converge after ${this.consecutiveNonConvergentCompressions} consecutive low-yield attempts (${info.newTokenCount} / ${Math.round(triggerLimit)} trigger tokens); pausing automatic summarization.`,
+              );
+              this.hasFailedCompressionAttempt = true;
+            }
+          } else {
+            this.consecutiveNonConvergentCompressions = 0;
+          }
+        }
       }
     } else if (info.compressionStatus === CompressionStatus.CONTENT_TRUNCATED) {
       if (newHistory) {

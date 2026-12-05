@@ -695,6 +695,69 @@ describe('Gemini Client (client.ts)', () => {
       ).toBe(true);
     });
 
+    it('should latch hasFailedCompressionAttempt after consecutive low-yield auto-compressions (#30561)', async () => {
+      vi.mocked(mockConfig.getCompressionThreshold).mockResolvedValue(0.15);
+      vi.mocked(tokenLimit).mockReturnValue(1_000_000);
+      // With 1M token limit and 0.15 threshold, trigger is 150,000.
+      // Compressing 160,000 -> 130,000 stays above 80% of trigger (120,000).
+      const { client, mockOriginalChat } = setup({
+        originalTokenCount: 160_000,
+        newTokenCount: 130_000,
+        compressionStatus: CompressionStatus.COMPRESSED,
+      });
+      vi.spyOn(client, 'startChat').mockImplementation(async () => {
+        (
+          client as unknown as { hasFailedCompressionAttempt: boolean }
+        ).hasFailedCompressionAttempt = false;
+        return mockOriginalChat as unknown as GeminiChat;
+      });
+
+      await client.tryCompressChat('prompt-low-yield-1', false);
+      expect(
+        (client as unknown as { hasFailedCompressionAttempt: boolean })
+          .hasFailedCompressionAttempt,
+      ).toBe(false);
+
+      await client.tryCompressChat('prompt-low-yield-2', false);
+      expect(
+        (client as unknown as { hasFailedCompressionAttempt: boolean })
+          .hasFailedCompressionAttempt,
+      ).toBe(false);
+
+      await client.tryCompressChat('prompt-low-yield-3', false);
+      expect(
+        (client as unknown as { hasFailedCompressionAttempt: boolean })
+          .hasFailedCompressionAttempt,
+      ).toBe(true);
+    });
+
+    it('should reset consecutive low-yield compression counter on resumeChat', async () => {
+      vi.mocked(mockConfig.getCompressionThreshold).mockResolvedValue(0.15);
+      vi.mocked(tokenLimit).mockReturnValue(1_000_000);
+      const { client, mockOriginalChat } = setup({
+        originalTokenCount: 160_000,
+        newTokenCount: 130_000,
+        compressionStatus: CompressionStatus.COMPRESSED,
+      });
+      vi.spyOn(client, 'startChat').mockImplementation(async () => {
+        (
+          client as unknown as { hasFailedCompressionAttempt: boolean }
+        ).hasFailedCompressionAttempt = false;
+        return mockOriginalChat as unknown as GeminiChat;
+      });
+
+      await client.tryCompressChat('session-a-1', false);
+      await client.tryCompressChat('session-a-2', false);
+
+      await client.resumeChat([]);
+
+      await client.tryCompressChat('session-b-1', false);
+      expect(
+        (client as unknown as { hasFailedCompressionAttempt: boolean })
+          .hasFailedCompressionAttempt,
+      ).toBe(false);
+    });
+
     it('should not trigger summarization if token count is below threshold', async () => {
       const MOCKED_TOKEN_LIMIT = 1000;
       const originalTokenCount = MOCKED_TOKEN_LIMIT * 0.699;
