@@ -4,7 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect, vi, beforeEach, type Mock } from 'vitest';
+import {
+  describe,
+  it,
+  expect,
+  vi,
+  beforeEach,
+  afterEach,
+  type Mock,
+} from 'vitest';
 import {
   WebFetchTool,
   parsePrompt,
@@ -45,6 +53,8 @@ vi.mock('html-to-text', () => ({
 vi.mock('../telemetry/index.js', () => ({
   logWebFetchFallbackAttempt: vi.fn(),
   WebFetchFallbackAttemptEvent: vi.fn((reason) => ({ reason })),
+  logNetworkRetryAttempt: vi.fn(),
+  NetworkRetryAttemptEvent: vi.fn(),
 }));
 
 vi.mock('../utils/fetch.js', async (importOriginal) => {
@@ -1195,6 +1205,422 @@ describe('WebFetchTool', () => {
       expect(result.llmContent).toContain(
         '[Content truncated due to size limit]',
       );
+    });
+  });
+
+  describe('time limit and cancellation', () => {
+    const WEB_FETCH_TIMEOUT_MS = 120_000;
+    const neverSettles = () => new Promise<never>(() => {});
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.spyOn(fetchUtils, 'isPrivateIp').mockResolvedValue(false);
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('should return a timeout error without falling back when primary request never settles', async () => {
+      mockGenerateContent.mockImplementation(neverSettles);
+      const tool = new WebFetchTool(mockConfig, bus);
+      const invocation = tool.build({
+        prompt: 'summarize https://stalled-primary.example.com',
+      });
+
+      const resultPromise = invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+      await vi.advanceTimersByTimeAsync(WEB_FETCH_TIMEOUT_MS);
+      const result = await resultPromise;
+
+      expect(result.error?.type).toBe(ToolErrorType.WEB_FETCH_PROCESSING_ERROR);
+      expect(result.llmContent).toBe(
+        `Error: Web fetch timed out after ${WEB_FETCH_TIMEOUT_MS / 1000} seconds.`,
+      );
+      expect(result.returnDisplay).toBe('Web fetch timed out.');
+      expect(fetchUtils.fetchWithTimeout).not.toHaveBeenCalled();
+      expect(logWebFetchFallbackAttempt).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('should abort the underlying request signal when the time limit is reached', async () => {
+      mockGenerateContent.mockImplementation(neverSettles);
+      const tool = new WebFetchTool(mockConfig, bus);
+      const invocation = tool.build({
+        prompt: 'summarize https://deadline-signal.example.com',
+      });
+
+      const resultPromise = invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+      // Allow filterAndValidateUrls microtask to finish and start primary generateContent.
+      await vi.advanceTimersByTimeAsync(0);
+      const requestSignal = mockGenerateContent.mock.calls[0][2] as AbortSignal;
+
+      await vi.advanceTimersByTimeAsync(WEB_FETCH_TIMEOUT_MS - 1);
+      expect(requestSignal.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(requestSignal.aborted).toBe(true);
+      await resultPromise;
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('should cap retries across fallback fetch attempts at the overall time limit', async () => {
+      vi.spyOn(mockConfig, 'getRetryFetchErrors').mockReturnValue(true);
+      mockGenerateContent.mockRejectedValueOnce(new Error('primary failed'));
+      vi.mocked(fetchUtils.fetchWithTimeout).mockImplementation(
+        (_url, timeout) =>
+          new Promise((_, reject) => {
+            setTimeout(() => {
+              reject(new fetchUtils.FetchError('timed out', 'ETIMEDOUT'));
+            }, timeout);
+          }),
+      );
+
+      const tool = new WebFetchTool(mockConfig, bus);
+      const invocation = tool.build({
+        prompt: 'summarize https://retry-loop.example.com',
+      });
+      const resultPromise = invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      await vi.advanceTimersByTimeAsync(WEB_FETCH_TIMEOUT_MS);
+      const result = await resultPromise;
+      const callsAtDeadline = vi.mocked(fetchUtils.fetchWithTimeout).mock.calls
+        .length;
+
+      expect(result.error?.type).toBe(ToolErrorType.WEB_FETCH_PROCESSING_ERROR);
+      expect(result.llmContent).toBe(
+        `Error: Web fetch timed out after ${WEB_FETCH_TIMEOUT_MS / 1000} seconds.`,
+      );
+      expect(result.returnDisplay).toBe('Web fetch timed out.');
+      expect(callsAtDeadline).toBeGreaterThan(0);
+
+      // Ensure no further retry attempts fire after the deadline.
+      await vi.advanceTimersByTimeAsync(WEB_FETCH_TIMEOUT_MS);
+      expect(fetchUtils.fetchWithTimeout).toHaveBeenCalledTimes(
+        callsAtDeadline,
+      );
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('should time out and cancel the reader when a fallback response body stalls', async () => {
+      mockGenerateContent.mockRejectedValueOnce(new Error('primary failed'));
+      const cancelMock = vi.fn().mockResolvedValue(undefined);
+      const releaseLockMock = vi.fn();
+      mockFetch('https://slow-body.example.com/', {
+        status: 200,
+        headers: new Headers({ 'content-type': 'text/plain' }),
+        body: {
+          getReader: () => ({
+            read: neverSettles,
+            cancel: cancelMock,
+            releaseLock: releaseLockMock,
+          }),
+        } as unknown as ReadableStream,
+      });
+
+      const tool = new WebFetchTool(mockConfig, bus);
+      const invocation = tool.build({
+        prompt: 'summarize https://slow-body.example.com',
+      });
+      const resultPromise = invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      await vi.advanceTimersByTimeAsync(WEB_FETCH_TIMEOUT_MS);
+      const result = await resultPromise;
+
+      expect(result.error?.type).toBe(ToolErrorType.WEB_FETCH_PROCESSING_ERROR);
+      expect(result.returnDisplay).toBe('Web fetch timed out.');
+      expect(cancelMock).toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('should time out when the fallback summarization model call stalls', async () => {
+      mockGenerateContent
+        .mockRejectedValueOnce(new Error('primary failed'))
+        .mockImplementationOnce(neverSettles);
+      mockFetch('https://fallback-llm-stall.example.com/', {
+        text: () => Promise.resolve('page content'),
+      });
+
+      const tool = new WebFetchTool(mockConfig, bus);
+      const invocation = tool.build({
+        prompt: 'summarize https://fallback-llm-stall.example.com',
+      });
+      const resultPromise = invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      await vi.advanceTimersByTimeAsync(WEB_FETCH_TIMEOUT_MS);
+      const result = await resultPromise;
+
+      expect(result.error?.type).toBe(ToolErrorType.WEB_FETCH_PROCESSING_ERROR);
+      expect(result.returnDisplay).toBe('Web fetch timed out.');
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('should stop fetching remaining URLs when the time limit expires during multi-URL fallback', async () => {
+      mockGenerateContent.mockRejectedValueOnce(new Error('primary failed'));
+      vi.mocked(fetchUtils.fetchWithTimeout).mockImplementation(neverSettles);
+
+      const tool = new WebFetchTool(mockConfig, bus);
+      const invocation = tool.build({
+        prompt:
+          'summarize https://multi-timeout-1.example.com and https://multi-timeout-2.example.com',
+      });
+      const resultPromise = invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      await vi.advanceTimersByTimeAsync(WEB_FETCH_TIMEOUT_MS);
+      const result = await resultPromise;
+
+      expect(result.error?.type).toBe(ToolErrorType.WEB_FETCH_PROCESSING_ERROR);
+      expect(fetchUtils.fetchWithTimeout).toHaveBeenCalledTimes(1);
+      expect(fetchUtils.fetchWithTimeout).toHaveBeenCalledWith(
+        'https://multi-timeout-1.example.com/',
+        expect.any(Number),
+        expect.any(Object),
+      );
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('should enforce the overall time limit in direct (experimental) fetch mode', async () => {
+      vi.spyOn(mockConfig, 'getDirectWebFetch').mockReturnValue(true);
+      vi.mocked(fetchUtils.fetchWithTimeout).mockImplementation(neverSettles);
+
+      const tool = new WebFetchTool(mockConfig, bus);
+      const invocation = tool.build({
+        url: 'https://direct-timeout.example.com',
+      });
+      const resultPromise = invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      await vi.advanceTimersByTimeAsync(WEB_FETCH_TIMEOUT_MS);
+      const result = await resultPromise;
+
+      expect(result.error?.type).toBe(ToolErrorType.WEB_FETCH_PROCESSING_ERROR);
+      expect(result.llmContent).toBe(
+        `Error: Web fetch timed out after ${WEB_FETCH_TIMEOUT_MS / 1000} seconds.`,
+      );
+      expect(result.returnDisplay).toBe('Web fetch timed out.');
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('should time out and cancel the reader when a direct fetch body stalls', async () => {
+      vi.spyOn(mockConfig, 'getDirectWebFetch').mockReturnValue(true);
+      const cancelMock = vi.fn().mockResolvedValue(undefined);
+      mockFetch('https://direct-slow-body.example.com/', {
+        status: 200,
+        headers: new Headers({ 'content-type': 'text/plain' }),
+        body: {
+          getReader: () => ({
+            read: neverSettles,
+            cancel: cancelMock,
+            releaseLock: vi.fn(),
+          }),
+        } as unknown as ReadableStream,
+      });
+
+      const tool = new WebFetchTool(mockConfig, bus);
+      const invocation = tool.build({
+        url: 'https://direct-slow-body.example.com',
+      });
+      const resultPromise = invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      await vi.advanceTimersByTimeAsync(WEB_FETCH_TIMEOUT_MS);
+      const result = await resultPromise;
+
+      expect(result.error?.type).toBe(ToolErrorType.WEB_FETCH_PROCESSING_ERROR);
+      expect(result.returnDisplay).toBe('Web fetch timed out.');
+      expect(cancelMock).toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('should report cancellation when caller aborts during direct (experimental) fetch', async () => {
+      vi.spyOn(mockConfig, 'getDirectWebFetch').mockReturnValue(true);
+      const controller = new AbortController();
+      vi.mocked(fetchUtils.fetchWithTimeout).mockImplementation(neverSettles);
+
+      const tool = new WebFetchTool(mockConfig, bus);
+      const invocation = tool.build({
+        url: 'https://direct-cancel.example.com',
+      });
+      const resultPromise = invocation.execute({
+        abortSignal: controller.signal,
+      });
+
+      await vi.advanceTimersByTimeAsync(0);
+      controller.abort();
+      const result = await resultPromise;
+
+      expect(result.llmContent).toBe('Web fetch was cancelled.');
+      expect(result.returnDisplay).toBe('Web fetch cancelled.');
+      expect(result.error).toBeUndefined();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('should clean up timer and abort listener without aborting request signal on error', async () => {
+      const controller = new AbortController();
+      const addEventListener = vi.spyOn(controller.signal, 'addEventListener');
+      const removeEventListener = vi.spyOn(
+        controller.signal,
+        'removeEventListener',
+      );
+      mockGenerateContent.mockRejectedValueOnce(new Error('primary fail'));
+      mockFetch('https://cleanup-err.example.com/', new Error('fetch fail'));
+
+      const tool = new WebFetchTool(mockConfig, bus);
+      const invocation = tool.build({
+        prompt: 'summarize https://cleanup-err.example.com',
+      });
+      const result = await invocation.execute({
+        abortSignal: controller.signal,
+      });
+      const requestSignal = mockGenerateContent.mock.calls[0][2] as AbortSignal;
+
+      expect(result.error?.type).toBe(ToolErrorType.WEB_FETCH_FALLBACK_FAILED);
+      expect(requestSignal.aborted).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(removeEventListener).toHaveBeenCalledWith(
+        'abort',
+        addEventListener.mock.calls[0][1],
+      );
+    });
+
+    it('should clean up timer and abort listener without aborting request signal on success', async () => {
+      const controller = new AbortController();
+      const addEventListener = vi.spyOn(controller.signal, 'addEventListener');
+      const removeEventListener = vi.spyOn(
+        controller.signal,
+        'removeEventListener',
+      );
+      mockGenerateContent.mockResolvedValueOnce({
+        candidates: [{ content: { parts: [{ text: 'fetched summary' }] } }],
+      });
+
+      const tool = new WebFetchTool(mockConfig, bus);
+      const invocation = tool.build({
+        prompt: 'summarize https://cleanup-ok.example.com',
+      });
+      const result = await invocation.execute({
+        abortSignal: controller.signal,
+      });
+      const requestSignal = mockGenerateContent.mock.calls[0][2] as AbortSignal;
+
+      expect(result.error).toBeUndefined();
+      expect(requestSignal.aborted).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(removeEventListener).toHaveBeenCalledWith(
+        'abort',
+        addEventListener.mock.calls[0][1],
+      );
+    });
+
+    it('should report cancellation and skip fallback when caller aborts during primary request', async () => {
+      const controller = new AbortController();
+      mockGenerateContent.mockImplementation(neverSettles);
+
+      const tool = new WebFetchTool(mockConfig, bus);
+      const invocation = tool.build({
+        prompt: 'summarize https://cancel-primary.example.com',
+      });
+      const resultPromise = invocation.execute({
+        abortSignal: controller.signal,
+      });
+
+      await vi.advanceTimersByTimeAsync(0);
+      controller.abort();
+      const result = await resultPromise;
+
+      expect(result.llmContent).toBe('Web fetch was cancelled.');
+      expect(result.returnDisplay).toBe('Web fetch cancelled.');
+      expect(result.error).toBeUndefined();
+      expect(fetchUtils.fetchWithTimeout).not.toHaveBeenCalled();
+      expect(logWebFetchFallbackAttempt).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('should stop fallback URL iteration immediately when caller aborts during fallback', async () => {
+      const controller = new AbortController();
+      mockGenerateContent.mockRejectedValueOnce(new Error('primary failed'));
+      vi.mocked(fetchUtils.fetchWithTimeout).mockImplementation(neverSettles);
+
+      const tool = new WebFetchTool(mockConfig, bus);
+      const invocation = tool.build({
+        prompt:
+          'summarize https://cancel-fb-1.example.com and https://cancel-fb-2.example.com',
+      });
+      const resultPromise = invocation.execute({
+        abortSignal: controller.signal,
+      });
+
+      await vi.advanceTimersByTimeAsync(0);
+      controller.abort();
+      const result = await resultPromise;
+
+      expect(result.llmContent).toBe('Web fetch was cancelled.');
+      expect(result.returnDisplay).toBe('Web fetch cancelled.');
+      expect(result.error).toBeUndefined();
+      expect(fetchUtils.fetchWithTimeout).toHaveBeenCalledTimes(1);
+      expect(mockGenerateContent).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('should prefer user cancellation when both timeout and caller abort fire together', async () => {
+      const controller = new AbortController();
+      mockGenerateContent.mockImplementation(neverSettles);
+
+      const tool = new WebFetchTool(mockConfig, bus);
+      const invocation = tool.build({
+        prompt: 'summarize https://race-cancel.example.com',
+      });
+      const resultPromise = invocation.execute({
+        abortSignal: controller.signal,
+      });
+
+      await vi.advanceTimersByTimeAsync(0);
+      const requestSignal = mockGenerateContent.mock.calls[0][2] as AbortSignal;
+      requestSignal.addEventListener('abort', () => controller.abort(), {
+        once: true,
+      });
+
+      await vi.advanceTimersByTimeAsync(WEB_FETCH_TIMEOUT_MS);
+      const result = await resultPromise;
+
+      expect(result.llmContent).toBe('Web fetch was cancelled.');
+      expect(result.returnDisplay).toBe('Web fetch cancelled.');
+      expect(result.error).toBeUndefined();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('should return cancelled immediately when caller signal is already aborted', async () => {
+      const controller = new AbortController();
+      controller.abort();
+
+      const tool = new WebFetchTool(mockConfig, bus);
+      const invocation = tool.build({
+        prompt: 'summarize https://pre-aborted.example.com',
+      });
+      const result = await invocation.execute({
+        abortSignal: controller.signal,
+      });
+
+      expect(result.llmContent).toBe('Web fetch was cancelled.');
+      expect(result.returnDisplay).toBe('Web fetch cancelled.');
+      expect(result.error).toBeUndefined();
+      expect(fetchUtils.isPrivateIp).not.toHaveBeenCalled();
+      expect(mockGenerateContent).not.toHaveBeenCalled();
+      expect(fetchUtils.fetchWithTimeout).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
     });
   });
 });
