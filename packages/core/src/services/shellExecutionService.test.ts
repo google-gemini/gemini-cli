@@ -39,6 +39,7 @@ const mockCreateWriteStream = vi.hoisted(() => vi.fn());
 const mockStatSync = vi.hoisted(() => vi.fn());
 const mockFstatSync = vi.hoisted(() => vi.fn());
 const mockCloseSync = vi.hoisted(() => vi.fn());
+const mockRealpathSync = vi.hoisted(() => vi.fn());
 const mockGetPty = vi.hoisted(() => vi.fn());
 const mockSerializeTerminalToObject = vi.hoisted(() => vi.fn());
 const mockResolveExecutable = vi.hoisted(() => vi.fn());
@@ -72,12 +73,14 @@ vi.mock('node:fs', async (importOriginal) => {
       statSync: mockStatSync,
       fstatSync: mockFstatSync,
       closeSync: mockCloseSync,
+      realpathSync: mockRealpathSync,
     },
     mkdirSync: mockMkdirSync,
     createWriteStream: mockCreateWriteStream,
     statSync: mockStatSync,
     fstatSync: mockFstatSync,
     closeSync: mockCloseSync,
+    realpathSync: mockRealpathSync,
   };
 });
 vi.mock('../utils/shell-utils.js', async (importOriginal) => {
@@ -1543,6 +1546,7 @@ describe('ShellExecutionService', () => {
     it('synchronously closes the matching slave fd when platform is darwin', () => {
       mockPlatform.mockReturnValue('darwin');
       mockCloseSync.mockClear();
+      mockRealpathSync.mockClear();
       const targetRdev = 0xdead;
       mockStatSync.mockReturnValue({
         rdev: targetRdev,
@@ -1554,11 +1558,44 @@ describe('ShellExecutionService', () => {
         }
         return { rdev: 0x1234, isCharacterDevice: () => true };
       });
+      mockRealpathSync.mockImplementation((p: string) => {
+        if (p === '/dev/ttys001' || p === '/dev/fd/12') {
+          return '/dev/ttys001';
+        }
+        return '/dev/other';
+      });
 
       const result = closeOrphanSlaveFd(10, '/dev/ttys001');
       expect(result).toBe(12);
       expect(mockCloseSync).toHaveBeenCalledTimes(1);
       expect(mockCloseSync).toHaveBeenCalledWith(12);
+    });
+
+    it('skips candidate fd when its realpath does not match target ptsName on darwin', () => {
+      mockPlatform.mockReturnValue('darwin');
+      mockCloseSync.mockClear();
+      mockRealpathSync.mockClear();
+      const targetRdev = 0xdead;
+      mockStatSync.mockReturnValue({
+        rdev: targetRdev,
+        isCharacterDevice: () => true,
+      });
+      mockFstatSync.mockImplementation((fd: number) => {
+        if (fd === 12) {
+          return { rdev: targetRdev, isCharacterDevice: () => true };
+        }
+        return { rdev: 0x1234, isCharacterDevice: () => true };
+      });
+      mockRealpathSync.mockImplementation((p: string) => {
+        if (p === '/dev/ttys001') {
+          return '/dev/ttys001';
+        }
+        return '/dev/ttys099';
+      });
+
+      const result = closeOrphanSlaveFd(10, '/dev/ttys001');
+      expect(result).toBeUndefined();
+      expect(mockCloseSync).not.toHaveBeenCalled();
     });
 
     it('returns undefined on non-darwin platforms without probing fds', () => {
