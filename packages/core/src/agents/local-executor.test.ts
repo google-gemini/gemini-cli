@@ -119,7 +119,11 @@ import {
 } from '../scheduler/types.js';
 
 import { CompressionStatus } from '../core/turn.js';
-import { ChatCompressionService } from '../context/chatCompressionService.js';
+import {
+  ChatCompressionService,
+  COLLAPSE_HISTORY_BYTE_THRESHOLD,
+  RECENT_TURNS_PROTECTED,
+} from '../context/chatCompressionService.js';
 import type {
   ModelConfigKey,
   ResolvedModelConfig,
@@ -3552,6 +3556,65 @@ describe('LocalAgentExecutor', () => {
         },
       ]);
     };
+
+    it.each([
+      { promptTokens: 100, oldBytes: 4096, rewrites: false },
+      { promptTokens: 100, oldBytes: 128 * 1024 + 4096, rewrites: true },
+      { promptTokens: Number.MAX_SAFE_INTEGER, oldBytes: 4096, rewrites: true },
+    ])(
+      'issue #30537 batches with $promptTokens prompt tokens and $oldBytes older bytes',
+      async ({ promptTokens, oldBytes, rewrites }) => {
+        const executor = await LocalAgentExecutor.create(
+          createTestDefinition(),
+          mockConfig,
+          onActivity,
+        );
+        const history: Content[] = [
+          {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: 'shell',
+                  response: { output: 'a'.repeat(oldBytes) },
+                },
+              },
+            ],
+          },
+          ...Array.from({ length: RECENT_TURNS_PROTECTED }, () => ({
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: 'shell',
+                  response: { output: 'recent' },
+                },
+              },
+            ],
+          })),
+          {
+            role: 'model',
+            parts: [{ text: 'p'.repeat(COLLAPSE_HISTORY_BYTE_THRESHOLD) }],
+          },
+        ];
+        const chat = {
+          getHistory: vi.fn().mockReturnValue(history),
+          getLastPromptTokenCount: vi.fn().mockReturnValue(promptTokens),
+          setHistory: vi.fn<(turns: Array<{ content: Content }>) => void>(),
+        } as unknown as GeminiChat;
+
+        await executor['tryCompressChat'](chat, 'prompt-id', signal);
+
+        expect(chat.setHistory).toHaveBeenCalledTimes(rewrites ? 1 : 0);
+        if (rewrites) {
+          const first = vi.mocked(chat.setHistory).mock.calls[0][0][0];
+          const turn = 'content' in first ? first.content : first;
+          expect(
+            turn.parts?.[0]?.functionResponse?.response?.['output'],
+          ).toContain('Tool output collapsed');
+        }
+      },
+    );
 
     it('should attempt to compress chat history on each turn', async () => {
       const definition = createTestDefinition();

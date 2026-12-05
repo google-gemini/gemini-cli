@@ -99,8 +99,41 @@ export const MAX_EXEMPT_RETRIEVAL_HISTORY_BYTES = 64 * 1024; // 64 KB
  */
 export const COLLAPSE_HISTORY_BYTE_THRESHOLD = 256 * 1024; // 256 KB
 
+/** Minimum bytes to reclaim before rewriting history for memory pressure alone. */
+export const COLLAPSE_MIN_RECLAIMABLE_BYTES = 128 * 1024;
+
+export interface CollapseOlderFunctionResponsesOptions {
+  maxBytesPerOldResponse?: number;
+  segmenter?: Intl.Segmenter;
+  protectedTurns?: number;
+  exemptTools?: ReadonlySet<string>;
+  minReclaimableBytes?: number;
+}
+
 const OMITTED_BINARY_MESSAGE =
   '[Binary content omitted from previous turn to conserve memory]';
+
+function formatCollapsedOutputMarker(omittedBytes: number): string {
+  return `\n... [Tool output collapsed from previous turn: ${omittedBytes} bytes omitted to conserve memory] ...`;
+}
+
+const COLLAPSED_OUTPUT_MARKER_REGEX =
+  /\n\.\.\. \[Tool output collapsed from previous turn: (\d+) bytes omitted to conserve memory\] \.\.\.$/;
+
+function calculateFunctionResponsePartsByteSize(
+  parts?: readonly Part[],
+): number {
+  let bytes = 0;
+  for (const part of parts ?? []) {
+    if (typeof part?.text === 'string') {
+      bytes += Buffer.byteLength(part.text, 'utf8');
+    }
+    if (part?.inlineData?.data) {
+      bytes += Buffer.byteLength(part.inlineData.data, 'utf8');
+    }
+  }
+  return bytes;
+}
 
 /**
  * Computes the total byte size of text and payload content across all turns in history.
@@ -125,22 +158,9 @@ export function calculateHistoryByteSize(history: readonly Content[]): number {
             }
           }
         }
-        if (part.functionResponse?.parts) {
-          for (const nestedPart of part.functionResponse.parts) {
-            if (nestedPart && typeof nestedPart === 'object') {
-              if (
-                'text' in nestedPart &&
-                typeof nestedPart.text === 'string' &&
-                nestedPart.text
-              ) {
-                bytes += Buffer.byteLength(nestedPart.text, 'utf8');
-              }
-              if (nestedPart.inlineData?.data) {
-                bytes += Buffer.byteLength(nestedPart.inlineData.data, 'utf8');
-              }
-            }
-          }
-        }
+        bytes += calculateFunctionResponsePartsByteSize(
+          part.functionResponse?.parts,
+        );
         if (part.inlineData?.data) {
           bytes += Buffer.byteLength(part.inlineData.data, 'utf8');
         }
@@ -162,25 +182,37 @@ const defaultGraphemeSegmenter = new Intl.Segmenter(undefined, {
  */
 export function collapseOlderFunctionResponses(
   history: Content[],
-  maxBytesPerOldResponse?: number,
+  maxBytesOrOptions?: number | CollapseOlderFunctionResponsesOptions,
   segmenter?: Intl.Segmenter,
   protectedTurns?: number,
   exemptTools?: ReadonlySet<string>,
 ): Content[];
 export function collapseOlderFunctionResponses(
   history: readonly Content[],
-  maxBytesPerOldResponse?: number,
+  maxBytesOrOptions?: number | CollapseOlderFunctionResponsesOptions,
   segmenter?: Intl.Segmenter,
   protectedTurns?: number,
   exemptTools?: ReadonlySet<string>,
 ): readonly Content[];
 export function collapseOlderFunctionResponses(
   history: readonly Content[],
-  maxBytesPerOldResponse: number = COLLAPSED_FUNCTION_RESPONSE_MAX_BYTES,
+  maxBytesOrOptions?: number | CollapseOlderFunctionResponsesOptions,
   segmenter: Intl.Segmenter = defaultGraphemeSegmenter,
   protectedTurns: number = RECENT_TURNS_PROTECTED,
   exemptTools: ReadonlySet<string> = RETRIEVAL_TOOL_NAMES_EXEMPT_FROM_COLLAPSE,
 ): readonly Content[] {
+  const options =
+    maxBytesOrOptions !== null && typeof maxBytesOrOptions === 'object'
+      ? maxBytesOrOptions
+      : { maxBytesPerOldResponse: maxBytesOrOptions };
+  const {
+    maxBytesPerOldResponse = COLLAPSED_FUNCTION_RESPONSE_MAX_BYTES,
+    segmenter: graphemeSegmenter = segmenter,
+    protectedTurns: turnsToProtect = protectedTurns,
+    exemptTools: retrievalTools = exemptTools,
+    minReclaimableBytes = 0,
+  } = options;
+
   // Find all indices of user messages that contain functionResponse
   const toolIndices: number[] = [];
   for (let i = 0; i < history.length; i++) {
@@ -192,13 +224,14 @@ export function collapseOlderFunctionResponses(
     }
   }
 
-  if (toolIndices.length <= protectedTurns) {
+  if (toolIndices.length <= turnsToProtect) {
     return history;
   }
 
   // The last N tool indices represent recent tool turns that must be protected.
   // Only prior tool indices are older completed turns eligible for collapsing.
-  const cutoffToolIndex = toolIndices[toolIndices.length - protectedTurns];
+  const cutoffToolIndex =
+    toolIndices[toolIndices.length - turnsToProtect] ?? history.length;
 
   // Prioritize preserving the most recent older retrieval tool turns up to MAX_EXEMPT_RETRIEVAL_HISTORY_BYTES.
   let remainingExemptBytes = MAX_EXEMPT_RETRIEVAL_HISTORY_BYTES;
@@ -214,7 +247,7 @@ export function collapseOlderFunctionResponses(
     const hasExemptPart = turn.parts.some(
       (p) =>
         p.functionResponse &&
-        isExemptRetrievalTool(p.functionResponse.name, exemptTools),
+        isExemptRetrievalTool(p.functionResponse.name, retrievalTools),
     );
     if (!hasExemptPart) {
       continue;
@@ -229,27 +262,49 @@ export function collapseOlderFunctionResponses(
     }
   }
 
+  let bytesReclaimed = 0;
   const collapseString = (str: string): string => {
     const totalBytes = Buffer.byteLength(str, 'utf8');
     if (totalBytes <= maxBytesPerOldResponse) {
       return str;
     }
 
-    const previewBytes = maxBytesPerOldResponse;
+    // Older versions appended the marker after filling the preview budget.
+    const markerMatch = COLLAPSED_OUTPUT_MARKER_REGEX.exec(str);
+    if (
+      markerMatch &&
+      Number(markerMatch[1]) > 0 &&
+      Buffer.byteLength(str.slice(0, markerMatch.index), 'utf8') <=
+        maxBytesPerOldResponse
+    ) {
+      return str;
+    }
+
+    const maxMarkerBytes = Buffer.byteLength(
+      formatCollapsedOutputMarker(totalBytes),
+      'utf8',
+    );
+    const previewBytes = Math.max(0, maxBytesPerOldResponse - maxMarkerBytes);
     let preview = '';
     let currentBytes = 0;
 
-    for (const { segment } of segmenter.segment(str)) {
-      const segmentBytes = Buffer.byteLength(segment, 'utf8');
-      if (currentBytes + segmentBytes > previewBytes) {
-        break;
+    if (previewBytes > 0) {
+      for (const { segment } of graphemeSegmenter.segment(str)) {
+        const segmentBytes = Buffer.byteLength(segment, 'utf8');
+        if (currentBytes + segmentBytes > previewBytes) {
+          break;
+        }
+        preview += segment;
+        currentBytes += segmentBytes;
       }
-      preview += segment;
-      currentBytes += segmentBytes;
     }
 
     const omittedBytes = totalBytes - currentBytes;
-    return `${preview}\n... [Tool output collapsed from previous turn: ${omittedBytes} bytes omitted to conserve memory] ...`;
+    const collapsed = preview + formatCollapsedOutputMarker(omittedBytes);
+    if (Buffer.byteLength(collapsed, 'utf8') >= totalBytes) {
+      return str;
+    }
+    return collapsed;
   };
 
   const collapseValue = (val: unknown): unknown => {
@@ -306,7 +361,7 @@ export function collapseOlderFunctionResponses(
         };
       }
 
-      if (!part.functionResponse?.response) {
+      if (!part.functionResponse) {
         return part;
       }
 
@@ -315,7 +370,7 @@ export function collapseOlderFunctionResponses(
       // Exempt retrieval and file reading tools from text collapsing while within the exempt byte budget,
       // but still strip any nested multimodal inlineData parts from older turns.
       if (
-        isExemptRetrievalTool(part.functionResponse.name, exemptTools) &&
+        isExemptRetrievalTool(part.functionResponse.name, retrievalTools) &&
         preservedExemptTurns.has(idx)
       ) {
         if (hasNestedParts) {
@@ -331,7 +386,7 @@ export function collapseOlderFunctionResponses(
       }
 
       const resp: unknown = part.functionResponse.response;
-      const newResp = collapseValue(resp);
+      const newResp = resp !== undefined ? collapseValue(resp) : resp;
 
       if (newResp !== resp || hasNestedParts) {
         partsModified = true;
@@ -339,11 +394,14 @@ export function collapseOlderFunctionResponses(
           part.functionResponse;
         return {
           ...part,
-          functionResponse: {
-            ...cleanFunctionResponse,
-            // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-            response: newResp as Record<string, unknown>,
-          },
+          functionResponse:
+            newResp !== undefined
+              ? {
+                  ...cleanFunctionResponse,
+                  // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
+                  response: newResp as Record<string, unknown>,
+                }
+              : cleanFunctionResponse,
         };
       }
 
@@ -352,12 +410,20 @@ export function collapseOlderFunctionResponses(
 
     if (partsModified) {
       modified = true;
-      return { ...content, parts: newParts };
+      const updatedTurn = { ...content, parts: newParts };
+      if (minReclaimableBytes > 0) {
+        bytesReclaimed +=
+          calculateHistoryByteSize([content]) -
+          calculateHistoryByteSize([updatedTurn]);
+      }
+      return updatedTurn;
     }
     return content;
   });
 
-  return modified ? newHistory : history;
+  return !modified || bytesReclaimed < minReclaimableBytes
+    ? history
+    : newHistory;
 }
 
 /**
