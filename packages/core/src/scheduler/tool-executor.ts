@@ -20,6 +20,7 @@ import {
 import { isAbortError } from '../utils/errors.js';
 import { SHELL_TOOL_NAME } from '../tools/tool-names.js';
 import { DiscoveredMCPTool } from '../tools/mcp-tool.js';
+import { Kind } from '../tools/tools.js';
 import { ToolOutputDistillationService } from '../context/toolDistillationService.js';
 import { executeToolWithHooks } from '../core/coreToolHookTriggers.js';
 import {
@@ -48,6 +49,10 @@ import {
   GEN_AI_TOOL_DESCRIPTION,
   GEN_AI_TOOL_NAME,
 } from '../telemetry/constants.js';
+
+const MAX_TIMEOUT_DELAY_MS = 2_147_483_647; // 2^31 - 1 ms (Node.js setTimeout max)
+const ABORT_SETTLE_GRACE_MS = 250;
+const TIMED_OUT_UNSETTLED = Symbol('TIMED_OUT_UNSETTLED');
 
 export interface ToolExecutionContext {
   call: ToolCall;
@@ -103,6 +108,25 @@ export class ToolExecutor {
 
         let completedToolCall: CompletedToolCall;
 
+        const configuredTimeoutMs = this.config.getToolCallTimeout?.() ?? 0;
+        const effectiveTimeoutMs =
+          configuredTimeoutMs > 0 && tool.kind !== Kind.Agent
+            ? Math.min(configuredTimeoutMs, MAX_TIMEOUT_DELAY_MS)
+            : 0;
+
+        let didTimeout = false;
+        let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+        let graceTimer: ReturnType<typeof setTimeout> | undefined;
+        let timeoutController: AbortController | undefined;
+        let onParentAbort: (() => void) | undefined;
+
+        const clearDeadline = () => {
+          if (timeoutTimer !== undefined) {
+            clearTimeout(timeoutTimer);
+            timeoutTimer = undefined;
+          }
+        };
+
         try {
           const setExecutionIdCallback = (executionId: number) => {
             const executingCall: ExecutingToolCall = {
@@ -116,10 +140,42 @@ export class ToolExecutor {
             onUpdateToolCall(executingCall);
           };
 
+          let executionSignal = signal;
+          let deadlineRacePromise: Promise<typeof TIMED_OUT_UNSETTLED> | null =
+            null;
+
+          if (effectiveTimeoutMs > 0 && !signal.aborted) {
+            const controller = new AbortController();
+            timeoutController = controller;
+            executionSignal = controller.signal;
+
+            onParentAbort = () => {
+              clearDeadline();
+              controller.abort(signal.reason);
+            };
+            signal.addEventListener('abort', onParentAbort, { once: true });
+
+            deadlineRacePromise = new Promise<typeof TIMED_OUT_UNSETTLED>(
+              (resolve) => {
+                timeoutTimer = setTimeout(() => {
+                  timeoutTimer = undefined;
+                  if (!signal.aborted) {
+                    didTimeout = true;
+                    controller.abort();
+                    graceTimer = setTimeout(() => {
+                      graceTimer = undefined;
+                      resolve(TIMED_OUT_UNSETTLED);
+                    }, ABORT_SETTLE_GRACE_MS);
+                  }
+                }, effectiveTimeoutMs);
+              },
+            );
+          }
+
           const promise = executeToolWithHooks(
             invocation,
             toolName,
-            signal,
+            executionSignal,
             tool,
             liveOutputCallback,
             {
@@ -131,48 +187,67 @@ export class ToolExecutor {
             this.config,
             request.originalRequestName,
             true, // skipBeforeHook
+            clearDeadline,
           );
 
-          const toolResult: ToolResult = await promise;
+          const raceResult: ToolResult | typeof TIMED_OUT_UNSETTLED =
+            deadlineRacePromise
+              ? await Promise.race([promise, deadlineRacePromise])
+              : await promise;
 
-          if (call.request.inputModifiedByHook) {
-            const modificationMsg = `\n\n[System] Tool input parameters were modified by a hook before execution.`;
-            if (typeof toolResult.llmContent === 'string') {
-              toolResult.llmContent += modificationMsg;
-            } else if (Array.isArray(toolResult.llmContent)) {
-              toolResult.llmContent.push({ text: modificationMsg });
-            } else if (toolResult.llmContent) {
-              toolResult.llmContent = [
-                toolResult.llmContent,
-                { text: modificationMsg },
-              ];
-            }
-          }
-
-          if (signal.aborted) {
-            completedToolCall = await this.createCancelledResult(
+          if (raceResult === TIMED_OUT_UNSETTLED) {
+            completedToolCall = await this.createTimeoutResult(
               call,
-              'User cancelled tool execution.',
-              toolResult,
-            );
-          } else if (toolResult.error === undefined) {
-            completedToolCall = await this.createSuccessResult(
-              call,
-              toolResult,
+              configuredTimeoutMs,
             );
           } else {
-            const displayText =
-              typeof toolResult.returnDisplay === 'string'
-                ? toolResult.returnDisplay
-                : undefined;
-            completedToolCall = this.createErrorResult(
-              call,
-              new Error(toolResult.error.message),
-              toolResult.error.type,
-              displayText,
-              toolResult.tailToolCallRequest,
-              toolResult.display,
-            );
+            const toolResult = raceResult;
+
+            if (call.request.inputModifiedByHook) {
+              const modificationMsg = `\n\n[System] Tool input parameters were modified by a hook before execution.`;
+              if (typeof toolResult.llmContent === 'string') {
+                toolResult.llmContent += modificationMsg;
+              } else if (Array.isArray(toolResult.llmContent)) {
+                toolResult.llmContent.push({ text: modificationMsg });
+              } else if (toolResult.llmContent) {
+                toolResult.llmContent = [
+                  toolResult.llmContent,
+                  { text: modificationMsg },
+                ];
+              }
+            }
+
+            if (signal.aborted) {
+              completedToolCall = await this.createCancelledResult(
+                call,
+                'User cancelled tool execution.',
+                toolResult,
+              );
+            } else if (didTimeout) {
+              completedToolCall = await this.createTimeoutResult(
+                call,
+                configuredTimeoutMs,
+                toolResult,
+              );
+            } else if (toolResult.error === undefined) {
+              completedToolCall = await this.createSuccessResult(
+                call,
+                toolResult,
+              );
+            } else {
+              const displayText =
+                typeof toolResult.returnDisplay === 'string'
+                  ? toolResult.returnDisplay
+                  : undefined;
+              completedToolCall = this.createErrorResult(
+                call,
+                new Error(toolResult.error.message),
+                toolResult.error.type,
+                displayText,
+                toolResult.tailToolCallRequest,
+                toolResult.display,
+              );
+            }
           }
         } catch (executionError: unknown) {
           spanMetadata.error = executionError;
@@ -181,7 +256,19 @@ export class ToolExecutor {
             (executionError instanceof Error &&
               executionError.message.includes('Operation cancelled by user'));
 
-          if (signal.aborted || abortedByError) {
+          if (signal.aborted) {
+            completedToolCall = await this.createCancelledResult(
+              call,
+              isAbortError(executionError)
+                ? 'Operation cancelled.'
+                : 'User cancelled tool execution.',
+            );
+          } else if (didTimeout) {
+            completedToolCall = await this.createTimeoutResult(
+              call,
+              configuredTimeoutMs,
+            );
+          } else if (abortedByError) {
             completedToolCall = await this.createCancelledResult(
               call,
               isAbortError(executionError)
@@ -199,6 +286,15 @@ export class ToolExecutor {
               ToolErrorType.UNHANDLED_EXCEPTION,
             );
           }
+        } finally {
+          clearDeadline();
+          if (graceTimer !== undefined) {
+            clearTimeout(graceTimer);
+          }
+          if (onParentAbort) {
+            signal.removeEventListener('abort', onParentAbort);
+          }
+          void timeoutController;
         }
 
         spanMetadata.output = completedToolCall;
@@ -589,6 +685,86 @@ export class ToolExecutor {
       endTime: Date.now(),
       outcome: call.outcome,
       tailToolCallRequest: toolResult.tailToolCallRequest,
+    };
+  }
+
+  private async createTimeoutResult(
+    call: ToolCall,
+    timeoutMs: number,
+    toolResult?: ToolResult,
+  ): Promise<ErroredToolCall> {
+    const seconds = timeoutMs / 1000;
+    const isRemoteMcp =
+      'tool' in call && call.tool instanceof DiscoveredMCPTool;
+    const message = isRemoteMcp
+      ? `Tool execution timed out after ${seconds} second${seconds === 1 ? '' : 's'} while waiting for remote MCP tool "${call.request.name}" (configured via "tools.callTimeout"). Local waiting stopped, though the remote operation may still have completed.`
+      : `Tool execution timed out after ${seconds} second${seconds === 1 ? '' : 's'} and was aborted (configured via "tools.callTimeout"). Consider breaking the work into smaller steps or increasing the timeout.`;
+
+    let responseParts: Part[];
+    let outputFile: string | undefined;
+
+    if (toolResult?.llmContent) {
+      const { truncatedContent: output, outputFile: truncatedOutputFile } =
+        await this.truncateOutputIfNeeded(call, toolResult.llmContent);
+
+      outputFile = truncatedOutputFile;
+      responseParts = convertToFunctionResponse(
+        call.request.originalRequestName ?? call.request.name,
+        call.request.callId,
+        output,
+        this.config.getActiveModel(),
+        this.config,
+      );
+      if (!this.config.isContextManagementEnabled()) {
+        responseParts = responseParts.map((part) =>
+          truncateFunctionResponsePart(
+            part,
+            MAX_STORED_TOOL_OUTPUT_BYTES,
+            outputFile,
+          ),
+        );
+      }
+
+      const mainPart = responseParts[0];
+      if (mainPart?.functionResponse?.response) {
+        mainPart.functionResponse.response['error'] = message;
+      }
+    } else {
+      responseParts = [
+        {
+          functionResponse: {
+            id: call.request.callId,
+            name: call.request.originalRequestName || call.request.name,
+            response: { error: message },
+          },
+        },
+      ];
+    }
+
+    const displayText =
+      typeof toolResult?.returnDisplay === 'string'
+        ? toolResult.returnDisplay
+        : message;
+    const startTime = 'startTime' in call ? call.startTime : undefined;
+
+    return {
+      status: CoreToolCallStatus.Error,
+      request: call.request,
+      response: {
+        callId: call.request.callId,
+        error: new Error(message),
+        display: toolResult?.display,
+        responseParts,
+        resultDisplay: displayText,
+        errorType: ToolErrorType.TOOL_CALL_TIMEOUT,
+        outputFile,
+        contentLength: displayText.length,
+      },
+      tool: 'tool' in call ? call.tool : undefined,
+      durationMs: startTime ? Date.now() - startTime : undefined,
+      startTime,
+      endTime: Date.now(),
+      outcome: call.outcome,
     };
   }
 

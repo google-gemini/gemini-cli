@@ -1887,6 +1887,12 @@ their corresponding top-level category object in your `settings.json` file.
   - **Default:** `undefined`
   - **Requires restart:** Yes
 
+- **`tools.callTimeout`** (number):
+
+  - **Description:** Maximum duration in seconds for a single tool call before
+    it is timed out (0 = disabled).
+  - **Default:** `0`
+
 - **`tools.useRipgrep`** (boolean):
 
   - **Description:** Use ripgrep for file content search instead of the fallback
