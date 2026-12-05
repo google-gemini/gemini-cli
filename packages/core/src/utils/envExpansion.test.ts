@@ -121,6 +121,56 @@ describe('expandEnvVars', () => {
       expect(callerEnv).toEqual(snapshot);
       expect('__GCLI_EXPAND_TARGET_0__' in callerEnv).toBe(false);
     });
+
+    it('should not rescan or truncate expanded values containing $ (#30540)', () => {
+      const env = {
+        DATABASE_URL: 'postgres://app:pa$word@db/prod',
+        A: '$B',
+        B: 'x',
+        P2: 'pa$$w0rd',
+        P3: 'pa$&w0rd',
+        EMPTY: '',
+      };
+
+      expect(expandEnvVars('$DATABASE_URL', env)).toBe(
+        'postgres://app:pa$word@db/prod',
+      );
+      expect(expandEnvVars('${DATABASE_URL}', env)).toBe(
+        'postgres://app:pa$word@db/prod',
+      );
+      expect(expandEnvVars('$A', env)).toBe('$B');
+      expect(expandEnvVars('$P2', env)).toBe('pa$$w0rd');
+      expect(expandEnvVars('$P3', env)).toBe('pa$&w0rd');
+      expect(expandEnvVars('\\$DATABASE_URL', env)).toBe('$DATABASE_URL');
+      expect(expandEnvVars('${MISSING:-fallback}', env)).toBe('fallback');
+      expect(expandEnvVars('${EMPTY:-fallback}', env)).toBe('fallback');
+      expect(expandEnvVars('${EMPTY-fallback}', env)).toBe('');
+    });
+
+    it('should support :+ and + alternative-value operators and nested defaults without rescanning env values', () => {
+      const env = {
+        TOKEN: 'abc',
+        EMPTY: '',
+        FALLBACK: 'fb',
+        DOLLAR_FALLBACK: 'pa$word',
+      };
+
+      expect(expandEnvVars('${TOKEN:+Bearer }${TOKEN}', env)).toBe(
+        'Bearer abc',
+      );
+      expect(expandEnvVars('${TOKEN:+Bearer ${TOKEN}}', env)).toBe(
+        'Bearer abc',
+      );
+      expect(expandEnvVars('${EMPTY:+nonempty}', env)).toBe('');
+      expect(expandEnvVars('${MISSING:+nonempty}', env)).toBe('');
+      expect(expandEnvVars('${EMPTY+set}', env)).toBe('set');
+      expect(expandEnvVars('${MISSING+set}', env)).toBe('');
+      expect(expandEnvVars('${MISSING:-$FALLBACK}', env)).toBe('fb');
+      expect(expandEnvVars('${MISSING:-${FALLBACK}}', env)).toBe('fb');
+      expect(expandEnvVars('${MISSING:-${DOLLAR_FALLBACK}}', env)).toBe(
+        'pa$word',
+      );
+    });
   });
 
   describe('Windows behavior', () => {
