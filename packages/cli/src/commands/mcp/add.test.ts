@@ -107,6 +107,46 @@ describe('mcp add command', () => {
     );
   });
 
+  it('should preserve "=" in env var values and allow empty values', async () => {
+    await parser.parseAsync(
+      'add -e "TOKEN=abc=def==" -e "DSN=postgres://u:p@h/db?sslmode=require&timeout=5" -e "EMPTY=" my-server /path/to/server',
+    );
+
+    expect(mockSetValue).toHaveBeenCalledWith(
+      SettingScope.Workspace,
+      'mcpServers',
+      {
+        'my-server': {
+          command: '/path/to/server',
+          args: [],
+          env: {
+            TOKEN: 'abc=def==',
+            DSN: 'postgres://u:p@h/db?sslmode=require&timeout=5',
+            EMPTY: '',
+          },
+        },
+      },
+    );
+  });
+
+  it('should ignore malformed env var entries without a key or "=" separator', async () => {
+    await parser.parseAsync(
+      'add -e "=missing-key" -e "NO_EQUALS" -e "VALID=ok" my-server /path/to/server',
+    );
+
+    expect(mockSetValue).toHaveBeenCalledWith(
+      SettingScope.Workspace,
+      'mcpServers',
+      {
+        'my-server': {
+          command: '/path/to/server',
+          args: [],
+          env: { VALID: 'ok' },
+        },
+      },
+    );
+  });
+
   it('should add an sse server to user settings', async () => {
     await parser.parseAsync(
       'add --transport sse --scope user -H "X-API-Key: your-key" sse-server https://example.com/sse-endpoint',
