@@ -9,12 +9,14 @@ import { authCommand } from './authCommand.js';
 import { type CommandContext } from './types.js';
 import { createMockCommandContext } from '../../test-utils/mockCommandContext.js';
 import { SettingScope } from '../../config/settings.js';
+import { MessageType } from '../types.js';
 import type { GeminiClient } from '@google/gemini-cli-core';
 
 vi.mock('@google/gemini-cli-core', async () => {
   const actual = await vi.importActual('@google/gemini-cli-core');
   return {
     ...actual,
+    clearApiKey: vi.fn().mockResolvedValue(undefined),
     clearCachedCredentialFile: vi.fn().mockResolvedValue(undefined),
   };
 });
@@ -74,17 +76,62 @@ describe('authCommand', () => {
   });
 
   describe('auth signout subcommand', () => {
-    it('should clear cached credentials', async () => {
+    it('should clear both cached OAuth credentials and saved API key', async () => {
       const logoutCommand = authCommand.subCommands?.[1];
       expect(logoutCommand?.name).toBe('signout');
 
-      const { clearCachedCredentialFile } = await import(
+      const { clearApiKey, clearCachedCredentialFile } = await import(
         '@google/gemini-cli-core'
       );
 
       await logoutCommand!.action!(mockContext, '');
 
       expect(clearCachedCredentialFile).toHaveBeenCalledOnce();
+      expect(clearApiKey).toHaveBeenCalledOnce();
+    });
+
+    it('should still clear API key and surface error when clearing OAuth credentials fails', async () => {
+      const logoutCommand = authCommand.subCommands?.[1];
+      const { clearApiKey, clearCachedCredentialFile } = await import(
+        '@google/gemini-cli-core'
+      );
+      vi.mocked(clearCachedCredentialFile).mockRejectedValueOnce(
+        new Error('OAuth permission denied'),
+      );
+
+      const result = await logoutCommand!.action!(mockContext, '');
+
+      expect(clearApiKey).toHaveBeenCalledOnce();
+      expect(mockContext.ui.addItem).toHaveBeenCalledWith(
+        {
+          type: MessageType.ERROR,
+          text: 'Failed to clear OAuth credentials: OAuth permission denied',
+        },
+        expect.any(Number),
+      );
+      expect(result).toEqual({ type: 'logout' });
+    });
+
+    it('should surface error when clearing saved API key fails', async () => {
+      const logoutCommand = authCommand.subCommands?.[1];
+      const { clearApiKey, clearCachedCredentialFile } = await import(
+        '@google/gemini-cli-core'
+      );
+      vi.mocked(clearApiKey).mockRejectedValueOnce(
+        new Error('Keychain locked'),
+      );
+
+      const result = await logoutCommand!.action!(mockContext, '');
+
+      expect(clearCachedCredentialFile).toHaveBeenCalledOnce();
+      expect(mockContext.ui.addItem).toHaveBeenCalledWith(
+        {
+          type: MessageType.ERROR,
+          text: 'Failed to clear cached API key: Keychain locked',
+        },
+        expect.any(Number),
+      );
+      expect(result).toEqual({ type: 'logout' });
     });
 
     it('should clear selectedAuthType setting', async () => {
