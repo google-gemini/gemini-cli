@@ -146,6 +146,31 @@ describe('expandEnvVars', () => {
       expect(expandEnvVars('${EMPTY:-fallback}', env)).toBe('fallback');
       expect(expandEnvVars('${EMPTY-fallback}', env)).toBe('');
     });
+
+    it('should support :+ and + alternative-value operators and nested defaults without rescanning env values', () => {
+      const env = {
+        TOKEN: 'abc',
+        EMPTY: '',
+        FALLBACK: 'fb',
+        DOLLAR_FALLBACK: 'pa$word',
+      };
+
+      expect(expandEnvVars('${TOKEN:+Bearer }${TOKEN}', env)).toBe(
+        'Bearer abc',
+      );
+      expect(expandEnvVars('${TOKEN:+Bearer ${TOKEN}}', env)).toBe(
+        'Bearer abc',
+      );
+      expect(expandEnvVars('${EMPTY:+nonempty}', env)).toBe('');
+      expect(expandEnvVars('${MISSING:+nonempty}', env)).toBe('');
+      expect(expandEnvVars('${EMPTY+set}', env)).toBe('set');
+      expect(expandEnvVars('${MISSING+set}', env)).toBe('');
+      expect(expandEnvVars('${MISSING:-$FALLBACK}', env)).toBe('fb');
+      expect(expandEnvVars('${MISSING:-${FALLBACK}}', env)).toBe('fb');
+      expect(expandEnvVars('${MISSING:-${DOLLAR_FALLBACK}}', env)).toBe(
+        'pa$word',
+      );
+    });
   });
 
   describe('Windows behavior', () => {
