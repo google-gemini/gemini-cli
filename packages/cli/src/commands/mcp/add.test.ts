@@ -500,4 +500,62 @@ describe('mcp add command', () => {
       expect(debugLoggerErrorSpy).not.toHaveBeenCalled();
     });
   });
+
+  describe('when handling --include-tools and --exclude-tools', () => {
+    it('should split comma-separated --include-tools and --exclude-tools lists', async () => {
+      await parser.parseAsync(
+        'add my-server /path/to/server --include-tools tool1,tool2 --exclude-tools tool3,tool4',
+      );
+
+      expect(mockSetValue).toHaveBeenCalledWith(
+        SettingScope.Workspace,
+        'mcpServers',
+        {
+          'my-server': {
+            command: '/path/to/server',
+            args: [],
+            includeTools: ['tool1', 'tool2'],
+            excludeTools: ['tool3', 'tool4'],
+          },
+        },
+      );
+    });
+
+    it('should trim whitespace and support combining repeated flags with commas', async () => {
+      await parser.parseAsync(
+        'add my-server /path/to/server --include-tools " tool1 , tool2 " --include-tools tool3 --exclude-tools "tool4, ,tool5"',
+      );
+
+      expect(mockSetValue).toHaveBeenCalledWith(
+        SettingScope.Workspace,
+        'mcpServers',
+        {
+          'my-server': {
+            command: '/path/to/server',
+            args: [],
+            includeTools: ['tool1', 'tool2', 'tool3'],
+            excludeTools: ['tool4', 'tool5'],
+          },
+        },
+      );
+    });
+
+    it('should split comma-separated tool lists for http and sse transports', async () => {
+      await parser.parseAsync(
+        'add --transport http http-server https://example.com/mcp --exclude-tools dangerous1,dangerous2',
+      );
+
+      expect(mockSetValue).toHaveBeenCalledWith(
+        SettingScope.Workspace,
+        'mcpServers',
+        {
+          'http-server': {
+            url: 'https://example.com/mcp',
+            type: 'http',
+            excludeTools: ['dangerous1', 'dangerous2'],
+          },
+        },
+      );
+    });
+  });
 });

@@ -14,6 +14,17 @@ import {
 import { debugLogger, type MCPServerConfig } from '@google/gemini-cli-core';
 import { exitCli } from '../utils.js';
 
+function parseToolList(tools: string[] | undefined): string[] | undefined {
+  if (!tools) {
+    return undefined;
+  }
+  const parsed = tools
+    .flatMap((entry) => entry.split(','))
+    .map((tool) => tool.trim())
+    .filter((tool) => tool.length > 0);
+  return parsed.length > 0 ? parsed : undefined;
+}
+
 async function addMcpServer(
   name: string,
   commandOrUrl: string,
@@ -80,6 +91,9 @@ async function addMcpServer(
     {} as Record<string, string>,
   );
 
+  const normalizedIncludeTools = parseToolList(includeTools);
+  const normalizedExcludeTools = parseToolList(excludeTools);
+
   switch (transport) {
     case 'sse':
       newServer = {
@@ -89,8 +103,8 @@ async function addMcpServer(
         timeout,
         trust,
         description,
-        includeTools,
-        excludeTools,
+        includeTools: normalizedIncludeTools,
+        excludeTools: normalizedExcludeTools,
       };
       break;
     case 'http':
@@ -101,8 +115,8 @@ async function addMcpServer(
         timeout,
         trust,
         description,
-        includeTools,
-        excludeTools,
+        includeTools: normalizedIncludeTools,
+        excludeTools: normalizedExcludeTools,
       };
       break;
     case 'stdio':
@@ -123,8 +137,8 @@ async function addMcpServer(
         timeout,
         trust,
         description,
-        includeTools,
-        excludeTools,
+        includeTools: normalizedIncludeTools,
+        excludeTools: normalizedExcludeTools,
       };
       break;
   }
