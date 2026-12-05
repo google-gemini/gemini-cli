@@ -335,4 +335,125 @@ describe('Background Tools', () => {
 
     fs.unlinkSync(logPath);
   });
+
+  it('read_background_output should preserve tail of oversized single-line logs (> 64 KB)', async () => {
+    const pid = 77778;
+    const logPath = ShellExecutionService.getLogFilePath(pid);
+    const logDir = ShellExecutionService.getLogDir();
+
+    const history = new Map();
+    history.set(pid, {
+      command: 'oversized single line',
+      status: 'running',
+      startTime: Date.now(),
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (ShellExecutionService as any).backgroundProcessHistory.set(
+      'default',
+      history,
+    );
+
+    fs.mkdirSync(logDir, { recursive: true });
+    // 70,000 ASCII chars + newline (70,001 bytes > 64 KB cap)
+    const payload = 'x'.repeat(69995) + 'TAIL!\n';
+    fs.writeFileSync(logPath, payload);
+
+    try {
+      const invocation = readTool.build({ pid });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (invocation as any).context = {
+        config: { getSessionId: () => 'default' },
+      };
+      const result = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(result.error).toBeUndefined();
+      expect(result.llmContent).toContain(
+        'Showing truncated tail of oversized line (last 64 KB):',
+      );
+      expect(result.llmContent).toContain('TAIL!');
+      expect(typeof result.llmContent).toBe('string');
+      expect((result.llmContent as string).length).toBeGreaterThan(64 * 1024);
+    } finally {
+      fs.unlinkSync(logPath);
+    }
+  });
+
+  it('read_background_output should keep first line when 64 KB window aligns on newline boundary', async () => {
+    const pid = 77779;
+    const logPath = ShellExecutionService.getLogFilePath(pid);
+    const logDir = ShellExecutionService.getLogDir();
+
+    const history = new Map();
+    history.set(pid, {
+      command: 'aligned boundary',
+      status: 'running',
+      startTime: Date.now(),
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (ShellExecutionService as any).backgroundProcessHistory.set(
+      'default',
+      history,
+    );
+
+    fs.mkdirSync(logDir, { recursive: true });
+    const prefix = 'p'.repeat(100) + '\n';
+    const secondLine = 'KEEP_ME_' + 'y'.repeat(65536 - 8 - 1) + '\n';
+    fs.writeFileSync(logPath, prefix + secondLine);
+
+    try {
+      const invocation = readTool.build({ pid });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (invocation as any).context = {
+        config: { getSessionId: () => 'default' },
+      };
+      const result = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(result.llmContent).toContain('KEEP_ME_');
+      expect(result.llmContent).not.toContain('pppp');
+    } finally {
+      fs.unlinkSync(logPath);
+    }
+  });
+
+  it('read_background_output should not emit replacement char when 64 KB window splits a multi-byte UTF-8 character', async () => {
+    const pid = 77780;
+    const logPath = ShellExecutionService.getLogFilePath(pid);
+    const logDir = ShellExecutionService.getLogDir();
+
+    const history = new Map();
+    history.set(pid, {
+      command: 'utf8 boundary',
+      status: 'running',
+      startTime: Date.now(),
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (ShellExecutionService as any).backgroundProcessHistory.set(
+      'default',
+      history,
+    );
+
+    fs.mkdirSync(logDir, { recursive: true });
+    // 4-byte emoji repeated so total size = 80,001 bytes (position = 14,465, mid-emoji)
+    fs.writeFileSync(logPath, '🚀'.repeat(20000) + '\n');
+
+    try {
+      const invocation = readTool.build({ pid });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (invocation as any).context = {
+        config: { getSessionId: () => 'default' },
+      };
+      const result = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(result.llmContent).toContain('🚀');
+      expect(result.llmContent).not.toContain('\uFFFD');
+    } finally {
+      fs.unlinkSync(logPath);
+    }
+  });
 });
