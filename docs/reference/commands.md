@@ -456,7 +456,8 @@ Slash commands provide meta-level control over the CLI itself.
 ### `/terminal-setup`
 
 - **Description:** Configure terminal keybindings for multiline input (VS Code,
-  Cursor, Windsurf).
+  Cursor, Windsurf). The command supports comments and trailing commas in
+  `keybindings.json` and preserves existing comments when it adds shortcuts.
 
 ### `/theme`
 
