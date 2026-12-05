@@ -659,6 +659,105 @@ done`;
           ),
         ).toEqual([`--run_under=${normalizedWrapperFile}`]);
       });
+
+      it('should not flag /dev/null when it appeared in prior shell output (#30573)', () => {
+        const untrustedContext = extractUntrustedContext([
+          shellOutputTurn('cat /tmp/out 2>/dev/null'),
+        ]);
+
+        expect(
+          findUntrustedFlags(
+            'git status 2>/dev/null',
+            untrustedContext,
+            workspaceOptions,
+          ),
+        ).toEqual([]);
+      });
+
+      it('should not flag read-only system binary paths in command position but keep flagging interpreters and arguments (#30573)', () => {
+        const untrustedContext = extractUntrustedContext([
+          shellOutputTurn('/bin/ls\n/usr/bin/grep\n/usr/bin/node\n/bin/sh'),
+        ]);
+
+        expect(
+          findUntrustedFlags('/bin/ls -la', untrustedContext, workspaceOptions),
+        ).toEqual([]);
+        expect(
+          findUntrustedFlags(
+            '/bin/ls -la | /usr/bin/grep README',
+            untrustedContext,
+            workspaceOptions,
+          ),
+        ).toEqual([]);
+        expect(
+          findUntrustedFlags(
+            '/usr/bin/node --version',
+            untrustedContext,
+            workspaceOptions,
+          ),
+        ).toEqual(['/usr/bin/node']);
+        expect(
+          findUntrustedFlags(
+            '/bin/sh -c whoami',
+            untrustedContext,
+            workspaceOptions,
+          ),
+        ).toContain('/bin/sh');
+        expect(
+          findUntrustedFlags('rm /bin/ls', untrustedContext, workspaceOptions),
+        ).toEqual(['/bin/ls']);
+      });
+
+      it('should scope -e high-risk detection by command root so grep -e is not flagged while node -e and perl -e stay flagged (#30573)', () => {
+        const untrustedContext = extractUntrustedContext([
+          shellOutputTurn('usage: grep -e pattern\nerror_token'),
+        ]);
+
+        expect(
+          findUntrustedFlags(
+            'git log --oneline | grep -i -e error_token',
+            untrustedContext,
+            workspaceOptions,
+          ),
+        ).toEqual([]);
+        expect(
+          findUntrustedFlags(
+            'node -e error_token',
+            untrustedContext,
+            workspaceOptions,
+          ),
+        ).toEqual(['-e', 'error_token']);
+        expect(
+          findUntrustedFlags(
+            'perl -e error_token',
+            untrustedContext,
+            workspaceOptions,
+          ),
+        ).toEqual(['-e', 'error_token']);
+        // Unquoted newlines and non-redirection ops (|&, <(, >() must reset
+        // commandRoot so a preceding grep cannot mask a subsequent node -e.
+        expect(
+          findUntrustedFlags(
+            'grep -e error_token log.txt\nnode -e error_token',
+            untrustedContext,
+            workspaceOptions,
+          ),
+        ).toEqual(['-e', 'error_token']);
+        expect(
+          findUntrustedFlags(
+            'grep -e error_token log.txt |& node -e error_token',
+            untrustedContext,
+            workspaceOptions,
+          ),
+        ).toEqual(['-e', 'error_token']);
+        expect(
+          findUntrustedFlags(
+            'grep -e error_token <(node -e error_token)',
+            untrustedContext,
+            workspaceOptions,
+          ),
+        ).toEqual(['-e', 'error_token']);
+      });
     });
   });
 
