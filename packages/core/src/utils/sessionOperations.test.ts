@@ -173,12 +173,18 @@ describe('sessionOperations', () => {
     );
 
     it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
-      'should propagate non-ENOENT error when artifact deletion fails while still unlinking the primary file',
+      'should still clean subagent dir, keep primary file on artifact failure, and succeed on retry',
       async () => {
         await fs.mkdir(chatsDir, { recursive: true });
         const logsDir = path.join(tempDir, 'logs');
         await fs.mkdir(logsDir, { recursive: true });
         const sessionId = '12345678-aaaa-bbbb-cccc-ddddeeeeffff';
+        const subagentDir = path.join(chatsDir, sessionId);
+        await fs.mkdir(subagentDir, { recursive: true });
+        await fs.writeFile(
+          path.join(subagentDir, 'subagent-1.json'),
+          JSON.stringify({ sessionId: 'sub-1' }),
+        );
         const file = 'session-2026-12-01T00-00-12345678.json';
         const filePath = path.join(chatsDir, file);
         const logFile = path.join(logsDir, `session-${sessionId}.jsonl`);
@@ -194,11 +200,20 @@ describe('sessionOperations', () => {
           await expect(deleteStoredSession(mockConfig, file)).rejects.toThrow(
             /EACCES|EPERM|permission denied/i,
           );
-          // Best-effort cleanup still attempted unlinking the primary file.
-          await expect(fs.stat(filePath)).rejects.toThrow();
+          // Subagent cleanup still ran even though artifact deletion failed.
+          await expect(fs.stat(subagentDir)).rejects.toThrow();
+          // Primary session file is preserved so a retry can finish cleanup.
+          await expect(fs.stat(filePath)).resolves.toBeDefined();
         } finally {
           await fs.chmod(logsDir, 0o755);
         }
+
+        // Retrying after permissions recover completes the deletion cleanly.
+        await expect(
+          deleteStoredSession(mockConfig, file),
+        ).resolves.toBeUndefined();
+        await expect(fs.stat(logFile)).rejects.toThrow();
+        await expect(fs.stat(filePath)).rejects.toThrow();
       },
     );
 

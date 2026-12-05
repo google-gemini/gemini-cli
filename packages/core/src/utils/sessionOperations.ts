@@ -268,12 +268,33 @@ export async function deleteSessionFileAndArtifacts(
     }
 
     if (fullSessionId) {
-      await deleteSessionArtifactsAsync(fullSessionId, tempDir);
-      await deleteSubagentSessionDirAndArtifactsAsync(
-        fullSessionId,
-        chatsDir,
-        tempDir,
-      );
+      try {
+        await deleteSessionArtifactsAsync(fullSessionId, tempDir);
+      } catch (error) {
+        if (!isNodeError(error) || error.code !== 'ENOENT') {
+          debugLogger.error(
+            `Error deleting artifacts for session file ${file}:`,
+            error,
+          );
+          errors.push(error);
+        }
+      }
+
+      try {
+        await deleteSubagentSessionDirAndArtifactsAsync(
+          fullSessionId,
+          chatsDir,
+          tempDir,
+        );
+      } catch (error) {
+        if (!isNodeError(error) || error.code !== 'ENOENT') {
+          debugLogger.error(
+            `Error deleting subagent artifacts for session file ${file}:`,
+            error,
+          );
+          errors.push(error);
+        }
+      }
     }
   } catch (error) {
     // ENOENT here is most likely a concurrent deletion race (another caller
@@ -286,7 +307,11 @@ export async function deleteSessionFileAndArtifacts(
       );
       errors.push(error);
     }
-  } finally {
+  }
+
+  // Only unlink the primary session file when artifact cleanup succeeded so a
+  // retry can still locate the session and finish cleaning up remaining files.
+  if (errors.length === 0) {
     try {
       await fs.unlink(filePath);
     } catch (error) {
