@@ -337,17 +337,70 @@ const SAFE_PATTERN_FLAG_COMMANDS: ReadonlySet<string> = new Set([
   'rg',
 ]);
 
-/** Shell operators that begin a new command segment. */
-const COMMAND_SEPARATOR_OPS: ReadonlySet<string> = new Set([
-  '|',
-  '||',
-  '&&',
-  ';',
-  '&',
-  '\n',
-  '(',
-  ')',
+/** Shell redirection operators that stay within the current command segment. */
+const REDIRECTION_OPS: ReadonlySet<string> = new Set([
+  '>',
+  '>>',
+  '<',
+  '<<',
+  '<<<',
+  '<>',
+  '>&',
+  '<&',
+  '>|',
+  '&>',
+  '&>>',
 ]);
+
+/**
+ * Splits a shell command on unquoted newlines (`shell-quote` skips newlines
+ * like whitespace rather than emitting a separator op). Escaped newlines
+ * (`\\\n`) are treated as line continuations, not command boundaries.
+ */
+function splitUnquotedNewlines(command: string): string[] {
+  const segments: string[] = [];
+  let current = '';
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && !inSingle) {
+      escaped = true;
+      current += ch;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      current += ch;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      current += ch;
+      continue;
+    }
+    if ((ch === '\n' || ch === '\r') && !inSingle && !inDouble) {
+      if (current.trim().length > 0) {
+        segments.push(current);
+      }
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+
+  if (current.trim().length > 0) {
+    segments.push(current);
+  }
+  return segments;
+}
 
 function isSafeReadOnlySystemBinary(token: string): boolean {
   const match = SAFE_READONLY_SYSTEM_BINARY_REGEX.exec(token);
@@ -547,19 +600,6 @@ export function findUntrustedFlags(
 
   const detected = new Set<string>();
 
-  // Parse the command safely using shell-quote to handle quotes and escapes correctly.
-  // Pass an env lookup function so shell variables (e.g. "$repo") are preserved
-  // as "$repo" instead of expanding to empty strings and shifting positional tokens.
-  let parsed: ReturnType<typeof shellParse>;
-  try {
-    const normalizedCommand =
-      process.platform === 'win32' ? command.replace(/\\(?!")/g, '/') : command;
-    parsed = shellParse(normalizedCommand, (key) => `$${key}`);
-  } catch {
-    // Fallback to whitespace split if parsing fails
-    parsed = command.trim().split(/\s+/);
-  }
-
   interface ParsedToken {
     token: string;
     commandRoot: string | undefined;
@@ -567,52 +607,70 @@ export function findUntrustedFlags(
   }
 
   const parsedTokens: ParsedToken[] = [];
-  let currentCommand: string | undefined;
 
-  for (const entry of parsed) {
-    if (
-      entry &&
-      typeof entry === 'object' &&
-      'op' in entry &&
-      typeof entry.op === 'string'
-    ) {
-      if (COMMAND_SEPARATOR_OPS.has(entry.op)) {
-        currentCommand = undefined;
-      }
-      continue;
+  for (const lineSegment of splitUnquotedNewlines(command)) {
+    // Parse each line segment safely using shell-quote to handle quotes and escapes correctly.
+    // Pass an env lookup function so shell variables (e.g. "$repo") are preserved
+    // as "$repo" instead of expanding to empty strings and shifting positional tokens.
+    let parsed: ReturnType<typeof shellParse>;
+    try {
+      const normalizedCommand =
+        process.platform === 'win32'
+          ? lineSegment.replace(/\\(?!")/g, '/')
+          : lineSegment;
+      parsed = shellParse(normalizedCommand, (key) => `$${key}`);
+    } catch {
+      // Fallback to whitespace split if parsing fails
+      parsed = lineSegment.trim().split(/\s+/);
     }
 
-    const segmentTokens: string[] = [];
-    if (typeof entry === 'string') {
-      segmentTokens.push(entry);
-    } else if (entry && typeof entry === 'object') {
-      if ('pattern' in entry && typeof entry.pattern === 'string') {
-        segmentTokens.push(entry.pattern);
-      }
-      if ('file' in entry && typeof entry.file === 'string') {
-        segmentTokens.push(entry.file);
-      }
-    }
+    let currentCommand: string | undefined;
 
-    for (const token of segmentTokens) {
-      if (!token) {
+    for (const entry of parsed) {
+      if (
+        entry &&
+        typeof entry === 'object' &&
+        'op' in entry &&
+        typeof entry.op === 'string'
+      ) {
+        if (!REDIRECTION_OPS.has(entry.op)) {
+          currentCommand = undefined;
+        }
         continue;
       }
-      let isCommandPosition = false;
-      if (currentCommand === undefined) {
-        if (!ENV_ASSIGNMENT_REGEX.test(token) && !token.startsWith('-')) {
-          const normalized = normalizeCommand(token);
-          if (!COMMAND_WRAPPER_ROOTS.has(normalized)) {
-            currentCommand = normalized;
-            isCommandPosition = true;
-          }
+
+      const segmentTokens: string[] = [];
+      if (typeof entry === 'string') {
+        segmentTokens.push(entry);
+      } else if (entry && typeof entry === 'object') {
+        if ('pattern' in entry && typeof entry.pattern === 'string') {
+          segmentTokens.push(entry.pattern);
+        }
+        if ('file' in entry && typeof entry.file === 'string') {
+          segmentTokens.push(entry.file);
         }
       }
-      parsedTokens.push({
-        token,
-        commandRoot: currentCommand,
-        isCommandPosition,
-      });
+
+      for (const token of segmentTokens) {
+        if (!token) {
+          continue;
+        }
+        let isCommandPosition = false;
+        if (currentCommand === undefined) {
+          if (!ENV_ASSIGNMENT_REGEX.test(token) && !token.startsWith('-')) {
+            const normalized = normalizeCommand(token);
+            if (!COMMAND_WRAPPER_ROOTS.has(normalized)) {
+              currentCommand = normalized;
+              isCommandPosition = true;
+            }
+          }
+        }
+        parsedTokens.push({
+          token,
+          commandRoot: currentCommand,
+          isCommandPosition,
+        });
+      }
     }
   }
 

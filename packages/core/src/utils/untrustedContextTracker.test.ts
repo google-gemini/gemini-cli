@@ -734,6 +734,29 @@ done`;
             workspaceOptions,
           ),
         ).toEqual(['-e', 'error_token']);
+        // Unquoted newlines and non-redirection ops (|&, <(, >() must reset
+        // commandRoot so a preceding grep cannot mask a subsequent node -e.
+        expect(
+          findUntrustedFlags(
+            'grep -e error_token log.txt\nnode -e error_token',
+            untrustedContext,
+            workspaceOptions,
+          ),
+        ).toEqual(['-e', 'error_token']);
+        expect(
+          findUntrustedFlags(
+            'grep -e error_token log.txt |& node -e error_token',
+            untrustedContext,
+            workspaceOptions,
+          ),
+        ).toEqual(['-e', 'error_token']);
+        expect(
+          findUntrustedFlags(
+            'grep -e error_token <(node -e error_token)',
+            untrustedContext,
+            workspaceOptions,
+          ),
+        ).toEqual(['-e', 'error_token']);
       });
     });
   });
