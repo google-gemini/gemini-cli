@@ -103,6 +103,8 @@ import {
 } from '../services/shellExecutionService.js';
 
 export const MCP_DEFAULT_TIMEOUT_MSEC = 10 * 60 * 1000; // default to 10 minutes
+export const MAX_MCP_RESOURCE_PAGES = 100;
+export const MAX_MCP_RESOURCES = 10_000;
 
 export type DiscoveredMCPPrompt = Prompt & {
   serverName: string;
@@ -368,9 +370,16 @@ export class McpClient implements McpProgressReporter {
     );
   }
 
-  private async discoverResources(): Promise<Resource[]> {
+  private async discoverResources(options?: {
+    signal?: AbortSignal;
+  }): Promise<Resource[]> {
     this.assertConnected();
-    return discoverResources(this.serverName, this.client!, this.cliConfig);
+    return discoverResources(
+      this.serverName,
+      this.client!,
+      this.cliConfig,
+      options,
+    );
   }
 
   private updateResourceRegistry(
@@ -527,7 +536,9 @@ export class McpClient implements McpProgressReporter {
 
         let newResources;
         try {
-          newResources = await this.discoverResources();
+          newResources = await this.discoverResources({
+            signal: abortController.signal,
+          });
 
           for (const registries of this.registeredRegistries) {
             // Verification Retry: If no resources are found or resources didn't change,
@@ -548,7 +559,9 @@ export class McpClient implements McpProgressReporter {
               );
               const retryDelay = 500;
               await new Promise((resolve) => setTimeout(resolve, retryDelay));
-              newResources = await this.discoverResources();
+              newResources = await this.discoverResources({
+                signal: abortController.signal,
+              });
             }
 
             this.updateResourceRegistry(
@@ -1699,12 +1712,18 @@ export async function discoverResources(
   mcpServerName: string,
   mcpClient: Client,
   cliConfig: McpContext,
+  options?: { signal?: AbortSignal },
 ): Promise<Resource[]> {
   if (mcpClient.getServerCapabilities()?.resources == null) {
     return [];
   }
 
-  const resources = await listResources(mcpServerName, mcpClient, cliConfig);
+  const resources = await listResources(
+    mcpServerName,
+    mcpClient,
+    cliConfig,
+    options,
+  );
   return resources;
 }
 
@@ -1712,20 +1731,65 @@ async function listResources(
   mcpServerName: string,
   mcpClient: Client,
   cliConfig: McpContext,
+  options?: { signal?: AbortSignal },
 ): Promise<Resource[]> {
   const resources: Resource[] = [];
+  const seenCursors = new Set<string>();
   let cursor: string | undefined;
+  let pageCount = 0;
   try {
     do {
+      options?.signal?.throwIfAborted();
       const response = await mcpClient.request(
         {
           method: 'resources/list',
           params: cursor ? { cursor } : {},
         },
         ListResourcesResultSchema,
+        options,
       );
-      resources.push(...(response.resources ?? []));
-      cursor = response.nextCursor ?? undefined;
+      pageCount += 1;
+
+      const pageItems = response.resources ?? [];
+      const nextCursor = response.nextCursor || undefined;
+      const remaining = MAX_MCP_RESOURCES - resources.length;
+      if (pageItems.length >= remaining) {
+        resources.push(...pageItems.slice(0, remaining));
+        if (pageItems.length > remaining || nextCursor) {
+          cliConfig.emitMcpDiagnostic(
+            'warning',
+            `Resource discovery for '${mcpServerName}' reached the resource limit (${MAX_MCP_RESOURCES}); truncating remaining resources.`,
+            undefined,
+            mcpServerName,
+          );
+        }
+        break;
+      }
+      resources.push(...pageItems);
+
+      if (!nextCursor) {
+        break;
+      }
+      if (seenCursors.has(nextCursor)) {
+        cliConfig.emitMcpDiagnostic(
+          'warning',
+          `Resource discovery for '${mcpServerName}' stopped due to a repeated cursor.`,
+          undefined,
+          mcpServerName,
+        );
+        break;
+      }
+      if (pageCount >= MAX_MCP_RESOURCE_PAGES) {
+        cliConfig.emitMcpDiagnostic(
+          'warning',
+          `Resource discovery for '${mcpServerName}' reached the page limit (${MAX_MCP_RESOURCE_PAGES}); stopping pagination.`,
+          undefined,
+          mcpServerName,
+        );
+        break;
+      }
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
     } while (cursor);
   } catch (error) {
     if (isMcpMethodNotFoundError(error)) {
