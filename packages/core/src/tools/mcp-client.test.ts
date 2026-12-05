@@ -3650,3 +3650,69 @@ describe('connectToMcpServer - OAuth with transport fallback', () => {
     expect(mockAuthProvider.authenticate).toHaveBeenCalledOnce();
   });
 });
+
+describe('redirect safety for authenticated MCP requests', () => {
+  it('sets redirect: manual when an Authorization header is present', async () => {
+    const { withManualRedirectForAuthorizedRequests } = await import(
+      './mcp-client.js'
+    );
+    const init = {
+      method: 'POST',
+      headers: { Authorization: 'Bearer sa-token' },
+    };
+    const out = withManualRedirectForAuthorizedRequests(init as RequestInit);
+    expect(out).not.toBe(init);
+    expect((out as RequestInit).redirect).toBe('manual');
+  });
+
+  it('detects Authorization in Headers instances', async () => {
+    const { withManualRedirectForAuthorizedRequests } = await import(
+      './mcp-client.js'
+    );
+    const init = {
+      method: 'POST',
+      headers: new Headers({ authorization: 'Bearer sa-token' }),
+    };
+    const out = withManualRedirectForAuthorizedRequests(init as RequestInit);
+    expect(out).not.toBe(init);
+    expect((out as RequestInit).redirect).toBe('manual');
+  });
+
+  it('leaves init untouched when no Authorization header is present', async () => {
+    const { withManualRedirectForAuthorizedRequests } = await import(
+      './mcp-client.js'
+    );
+    const init = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    };
+    expect(withManualRedirectForAuthorizedRequests(init as RequestInit)).toBe(
+      init,
+    );
+    expect(withManualRedirectForAuthorizedRequests(undefined)).toBe(undefined);
+  });
+
+  it('leaves init untouched when redirect is already manual', async () => {
+    const { withManualRedirectForAuthorizedRequests } = await import(
+      './mcp-client.js'
+    );
+    const init = {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { Authorization: 'Bearer sa-token' },
+    };
+    expect(withManualRedirectForAuthorizedRequests(init as RequestInit)).toBe(
+      init,
+    );
+  });
+
+  it('isRedirectStatus recognizes 3xx only', async () => {
+    const { isRedirectStatus } = await import('./mcp-client.js');
+    expect(isRedirectStatus(200)).toBe(false);
+    expect(isRedirectStatus(299)).toBe(false);
+    expect(isRedirectStatus(300)).toBe(true);
+    expect(isRedirectStatus(302)).toBe(true);
+    expect(isRedirectStatus(399)).toBe(true);
+    expect(isRedirectStatus(400)).toBe(false);
+  });
+});

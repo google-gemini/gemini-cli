@@ -2370,6 +2370,54 @@ export async function connectToMcpServer(
   }
 }
 
+function hasAuthorizationHeader(init: RequestInit | undefined): boolean {
+  const headers = init?.headers;
+  if (!headers) {
+    return false;
+  }
+  if (typeof Headers !== 'undefined' && headers instanceof Headers) {
+    return headers.has('Authorization');
+  }
+  if (Array.isArray(headers)) {
+    return headers.some(
+      (entry) =>
+        Array.isArray(entry) &&
+        String(entry[0]).toLowerCase() === 'authorization',
+    );
+  }
+  if (typeof headers === 'object') {
+    return Object.keys(headers).some(
+      (key) => key.toLowerCase() === 'authorization',
+    );
+  }
+  return false;
+}
+
+/**
+ * Authorization-bearing requests must never follow redirects: a 3xx response
+ * would re-send the Authorization header to whatever host the redirect names,
+ * bypassing any recipient allowlist validated at config time. Returns a new
+ * RequestInit with `redirect: 'manual'` for such requests, otherwise the
+ * original init unchanged.
+ * Visible for Testing.
+ */
+export function withManualRedirectForAuthorizedRequests(
+  init: RequestInit | undefined,
+): RequestInit | undefined {
+  if (!init || init.redirect === 'manual' || !hasAuthorizationHeader(init)) {
+    return init;
+  }
+  return { ...init, redirect: 'manual' };
+}
+
+/**
+ * Returns true for HTTP redirect status codes (3xx).
+ * Visible for Testing.
+ */
+export function isRedirectStatus(status: number): boolean {
+  return status >= 300 && status < 400;
+}
+
 /**
  * Helper function to create the appropriate transport based on config
  * This handles the logic for httpUrl/url/type consistently
@@ -2392,6 +2440,9 @@ function createUrlTransport(
   // 2. Treat GET 404 as 405 so servers that do not support the
   //    optional SSE GET stream (e.g. n8n native MCP) are handled gracefully.
   // The SDK already silently ignores 405; 404 is semantically equivalent here.
+  // 3. Refuse to follow redirects on Authorization-bearing requests: a 3xx
+  //    would re-send the Authorization header to whatever host the redirect
+  //    names, bypassing any recipient allowlist validated at config time.
   const baseFetch =
     (transportOptions as StreamableHTTPClientTransportOptions).fetch ??
     globalThis.fetch;
@@ -2402,12 +2453,20 @@ function createUrlTransport(
       // If we have an explicit NO_PROXY, we use a proxy-aware dispatcher.
       // We use the global fetch but pass a custom dispatcher in the init options.
       // This avoids manual response reconstruction and dangerous type casts.
+      const requestInit = withManualRedirectForAuthorizedRequests(init);
+
       const res = noProxy
         ? await globalThis.fetch(url, {
-            ...init,
+            ...requestInit,
             dispatcher: agent,
           } as RequestInit)
-        : await baseFetch(url, init);
+        : await baseFetch(url, requestInit);
+
+      if (requestInit !== init && isRedirectStatus(res.status)) {
+        throw new Error(
+          `MCP server '${mcpServerName}': authenticated request to ${String(url)} was redirected (HTTP ${res.status}). Refusing to follow redirects on authenticated requests so the credential is not re-sent to the redirect target.`,
+        );
+      }
 
       return init?.method === 'GET' && res.status === 404
         ? new Response(null, { status: 405, statusText: 'Method Not Allowed' })
