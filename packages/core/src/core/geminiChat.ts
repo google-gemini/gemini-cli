@@ -1183,7 +1183,8 @@ export class GeminiChat {
       }
 
       let contentsToUse: Content[] =
-        supportsModernFeatures(modelToUse) || isGemini2Model(modelToUse)
+        supportsModernFeatures(modelToUse, this.context.config) ||
+        isGemini2Model(modelToUse, this.context.config)
           ? [...contentsForPreviewModel]
           : [...requestContents];
 
@@ -1233,7 +1234,8 @@ export class GeminiChat {
           lastModelToUse = modelToUse;
           // Re-evaluate contentsToUse based on the new model's feature support
           contentsToUse =
-            supportsModernFeatures(modelToUse) || isGemini2Model(modelToUse)
+            supportsModernFeatures(modelToUse, this.context.config) ||
+            isGemini2Model(modelToUse, this.context.config)
               ? [...contentsForPreviewModel]
               : [...requestContents];
           if (nudgeMessage) {
@@ -1409,7 +1411,10 @@ export class GeminiChat {
     }
 
     const model = this.context.config.getModel();
-    if (isGemini2Model(model) || supportsModernFeatures(model)) {
+    if (
+      isGemini2Model(model, this.context.config) ||
+      supportsModernFeatures(model, this.context.config)
+    ) {
       return coalesceConsecutiveRoles(stripThoughts(history));
     }
 
