@@ -591,57 +591,64 @@ describe('gemini.tsx main function kitty protocol', () => {
     );
   });
 
-  it('should not emit terminal compatibility warnings to stderr in headless JSON mode without TERM/COLORTERM', async () => {
-    vi.stubEnv('TERM', '');
-    vi.stubEnv('COLORTERM', '');
-    vi.stubEnv('NO_COLOR', '1');
-    vi.stubEnv('TERM_PROGRAM', '');
-    vi.stubEnv('GEMINI_API_KEY', 'test-key');
+  describe('headless JSON mode terminal compatibility warnings', () => {
+    beforeEach(() => {
+      vi.stubEnv('TERM', '');
+      vi.stubEnv('COLORTERM', '');
+      vi.stubEnv('NO_COLOR', '1');
+      vi.stubEnv('TERM_PROGRAM', '');
+      vi.stubEnv('GEMINI_API_KEY', 'test-key');
+    });
 
-    const stderrSpy = vi
-      .spyOn(process.stderr, 'write')
-      .mockImplementation(() => true);
-    const processExitSpy = vi
-      .spyOn(process, 'exit')
-      .mockImplementation((code) => {
-        throw new MockProcessExitError(code);
-      });
-
-    vi.mocked(loadCliConfig).mockResolvedValue(
-      createMockConfig({
-        isInteractive: () => false,
-        getQuestion: () => 'Reply OK',
-        getSandbox: () => undefined,
-      }),
-    );
-    vi.mocked(loadSettings).mockReturnValue(
-      createMockSettings({
-        merged: {
-          advanced: {},
-          security: { auth: {} },
-          ui: {},
-        },
-      }),
-    );
-    vi.mocked(parseArguments).mockResolvedValue({
-      prompt: 'Reply OK',
-      outputFormat: 'json',
-    } as unknown as CliArgs);
-
-    try {
-      await main();
-    } catch (e) {
-      if (!(e instanceof MockProcessExitError)) throw e;
-    } finally {
-      processExitSpy.mockRestore();
+    afterEach(() => {
       vi.unstubAllEnvs();
-    }
+    });
 
-    const stderrOutput = stderrSpy.mock.calls
-      .map(([chunk]) => String(chunk))
-      .join('');
-    stderrSpy.mockRestore();
-    expect(stderrOutput).not.toContain('256-color support not detected');
+    it('should not emit terminal compatibility warnings to stderr in headless JSON mode without TERM/COLORTERM', async () => {
+      const stderrSpy = vi
+        .spyOn(process.stderr, 'write')
+        .mockImplementation(() => true);
+      const processExitSpy = vi
+        .spyOn(process, 'exit')
+        .mockImplementation((code) => {
+          throw new MockProcessExitError(code);
+        });
+
+      vi.mocked(loadCliConfig).mockResolvedValue(
+        createMockConfig({
+          isInteractive: () => false,
+          getQuestion: () => 'Reply OK',
+          getSandbox: () => undefined,
+        }),
+      );
+      vi.mocked(loadSettings).mockReturnValue(
+        createMockSettings({
+          merged: {
+            advanced: {},
+            security: { auth: {} },
+            ui: {},
+          },
+        }),
+      );
+      vi.mocked(parseArguments).mockResolvedValue({
+        prompt: 'Reply OK',
+        outputFormat: 'json',
+      } as unknown as CliArgs);
+
+      try {
+        await main();
+      } catch (e) {
+        if (!(e instanceof MockProcessExitError)) throw e;
+      } finally {
+        processExitSpy.mockRestore();
+      }
+
+      const stderrOutput = stderrSpy.mock.calls
+        .map(([chunk]) => String(chunk))
+        .join('');
+      stderrSpy.mockRestore();
+      expect(stderrOutput).not.toContain('256-color support not detected');
+    });
   });
 
   it('should call process.stdin.resume when isInteractive is true to protect against implicit Node pause', async () => {
