@@ -55,7 +55,7 @@ SOFTWARE.
 
 
 ============================================================
-ajv@6.14.0
+ajv@6.15.0
 (https://github.com/ajv-validator/ajv.git)
 
 The MIT License (MIT)
@@ -345,7 +345,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
 ============================================================
-cross-spawn@7.0.6
+cross-spawn@7.1.0
 (git@github.com:moxystudio/node-cross-spawn.git)
 
 The MIT License (MIT)

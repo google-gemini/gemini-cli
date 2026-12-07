@@ -7,6 +7,10 @@ node_modules
 # Package-level node_modules - reinstalled inside container
 packages/*/node_modules
 
+# Built bundle artifacts - generated inside builder stage
+bundle
+packages/*/dist
+
 # Development and IDE files
 .github
 .vscode
