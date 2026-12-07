@@ -329,3 +329,57 @@ to the context, and then invoke your command:
 ```
 
 Gemini CLI will then execute the multi-line prompt defined in your TOML file.
+
+---
+
+## Example: Delegating to an external CLI agent
+
+A custom command can also call another terminal agent and feed its answer back
+into the conversation. This is useful when a second opinion helps: a review pass
+from a different agent, an independent fix attempt, or a check the current model
+is weak at.
+
+The pattern is the same `!{...}` injection described above. Run the other agent
+in headless mode, and inject its stdout:
+
+```toml
+# In: ~/.gemini/commands/peer/review.toml
+# Invoked via: /peer:review
+
+description = "Ask AtomCode to review the staged diff, then summarize its findings."
+
+prompt = """
+A second agent reviewed the staged diff and reported the following:
+
+!{atomcode -p "Review the staged diff and list only actionable risks: $(git diff --staged)"}
+
+Summarize these findings and propose the smallest fix for each.
+"""
+```
+
+Three things make this work reliably:
+
+1. **Use a headless flag.** Every CLI agent needs a non-interactive mode,
+   otherwise the shell injection blocks forever. AtomCode uses
+   `atomcode -p "<prompt>"`; other agents use their own equivalent.
+2. **Keep the command output bounded.** The injected text goes into the prompt
+   verbatim, so prefer a mode that prints a short report. If the agent supports
+   a structured or JSON output format, pass it and parse what you need in a
+   small script instead of injecting everything.
+3. **Expect a confirmation prompt.** Gemini CLI shows the resolved command
+   before running it, which is the place to confirm that `{{args}}` substitution
+   produced what you intended.
+
+### Authenticate the external agent first
+
+The delegated agent uses its own credentials, not Gemini CLI's. Sign it in
+before you rely on the command locally, otherwise the injected output is an
+authentication error rather than a review.
+
+Note that some subcommands need more than the interactive login provides. For
+example, `atomcode review` resolves its provider through `base_url` and fails
+under an OAuth-only provider with
+`missing base URL: pass --base-url, set $ATOMCODE_BASE_URL, or add base_url to the config provider`,
+while `atomcode -p` works with the same login. When you hit a message like that,
+either supply the missing value or switch the command to the agent's general
+headless lane, as the example above does.
