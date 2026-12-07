@@ -1067,7 +1067,7 @@ describe('DiscoveredMCPTool', () => {
     });
 
     it('should return false if tool is allowlisted and definition consented', async () => {
-      const toolAllowlistKey = `${serverName}.${serverToolName}`;
+      const toolAllowListKey = `${serverName}.${serverToolName}`;
       const invocation = tool.build({ param: 'mock' }) as any;
       invocation.constructor.allowlist.add(toolAllowListKey);
       const first = await invocation.shouldConfirmExecute(
@@ -1133,7 +1133,7 @@ describe('DiscoveredMCPTool', () => {
     ])(
       'should $description',
       async ({ outcome, shouldAddServer, shouldAddTool }) => {
-        const toolAllowlistKey = `${serverName}.${serverToolName}`;
+        const toolAllowListKey = `${serverName}.${serverToolName}`;
         const invocation = tool.build({ param: 'mock' }) as any;
         const confirmation = await invocation.shouldConfirmExecute(
           new AbortController().signal,
@@ -1150,7 +1150,7 @@ describe('DiscoveredMCPTool', () => {
           expect(invocation.constructor.allowlist.has(serverName)).toBe(
             shouldAddServer,
           );
-          expect(invocation.constructor.allowlist.has(toolAllowlistKey)).toBe(
+          expect(invocation.constructor.allowlist.has(toolAllowListKey)).toBe(
             shouldAddTool,
           );
         } else {
