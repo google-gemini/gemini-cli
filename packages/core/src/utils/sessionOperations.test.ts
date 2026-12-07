@@ -152,9 +152,9 @@ describe('sessionOperations', () => {
     it('should derive shortId for names shorter than 8 characters', () => {
       expect(deriveSessionShortId('abc')).toBe('abc');
       expect(deriveSessionShortId('session-2026-11-14T10-00-abc')).toBe('abc');
-      expect(
-        deriveSessionShortId('session-2026-11-14T10-00-abc.jsonl'),
-      ).toBe('abc');
+      expect(deriveSessionShortId('session-2026-11-14T10-00-abc.jsonl')).toBe(
+        'abc',
+      );
     });
 
     it('should derive shortId for names containing hyphens', () => {
@@ -173,9 +173,7 @@ describe('sessionOperations', () => {
 
     it('should throw for empty or invalid basename shortIds', () => {
       expect(() => deriveSessionShortId('')).toThrow();
-      expect(() =>
-        deriveSessionShortId('session-2026-11-14T10-00-'),
-      ).toThrow();
+      expect(() => deriveSessionShortId('session-2026-11-14T10-00-')).toThrow();
       expect(() =>
         deriveSessionShortId('session-2026-11-14T10-00-toolong123'),
       ).toThrow();
@@ -213,6 +211,45 @@ describe('sessionOperations', () => {
       ]);
       expect(await getMatchingSessionFiles(chatsDir, '12345678')).toEqual([
         'session-2026-11-14T10-03-1-12345678.jsonl',
+      ]);
+    });
+
+    it('should match collision-indexed files for short ids', async () => {
+      await fs.mkdir(chatsDir, { recursive: true });
+      await fs.writeFile(
+        path.join(chatsDir, 'session-2026-11-14T10-00-1-abc.jsonl'),
+        '{}',
+      );
+      await fs.writeFile(
+        path.join(chatsDir, 'session-2026-11-14T10-01-2-abc.jsonl'),
+        '{}',
+      );
+      await fs.writeFile(
+        path.join(chatsDir, 'session-2026-11-14T10-02-abc.jsonl'),
+        '{}',
+      );
+
+      const matched = await getMatchingSessionFiles(chatsDir, 'abc');
+      expect(matched.sort()).toEqual([
+        'session-2026-11-14T10-00-1-abc.jsonl',
+        'session-2026-11-14T10-01-2-abc.jsonl',
+        'session-2026-11-14T10-02-abc.jsonl',
+      ]);
+    });
+
+    it('should still match a session whose id starts with a digit and hyphen', async () => {
+      await fs.mkdir(chatsDir, { recursive: true });
+      await fs.writeFile(
+        path.join(chatsDir, 'session-2026-11-14T10-00-1-abc.jsonl'),
+        '{}',
+      );
+      await fs.writeFile(
+        path.join(chatsDir, 'session-2026-11-14T10-01-abc.jsonl'),
+        '{}',
+      );
+
+      expect(await getMatchingSessionFiles(chatsDir, '1-abc')).toEqual([
+        'session-2026-11-14T10-00-1-abc.jsonl',
       ]);
     });
   });

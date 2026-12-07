@@ -205,6 +205,24 @@ export function deriveSessionShortId(sessionIdOrBasename: string): string {
 }
 
 /**
+ * Returns true if a basename suffix (everything after `session-<timestamp>-`)
+ * identifies the given short id.
+ *
+ * Collision-indexed files (`session-<timestamp>-<collisionIndex>-<shortId>`)
+ * are ambiguous with custom session ids that themselves start with
+ * `<digits>-`, so a suffix matches either verbatim or with the collision index
+ * stripped. Verbatim matches win, which keeps a session literally named
+ * `1-abc` addressable by its own id.
+ */
+function matchesSessionShortId(rawSuffix: string, shortId: string): boolean {
+  if (rawSuffix === shortId) {
+    return true;
+  }
+  const collisionMatch = rawSuffix.match(/^\d+-(.*)$/);
+  return collisionMatch ? collisionMatch[1] === shortId : false;
+}
+
+/**
  * Returns the list of stored session file names in `chatsDir` whose suffix
  * matches the given short id.
  */
@@ -220,11 +238,9 @@ export async function getMatchingSessionFiles(
     ) {
       return false;
     }
-    try {
-      return deriveSessionShortId(f) === shortId;
-    } catch {
-      return false;
-    }
+    const withoutExt = f.replace(/\.jsonl?$/, '');
+    const fileMatch = withoutExt.match(SESSION_FILE_BASENAME_REGEX);
+    return fileMatch ? matchesSessionShortId(fileMatch[1], shortId) : false;
   });
 }
 
