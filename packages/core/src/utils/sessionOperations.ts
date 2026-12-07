@@ -168,24 +168,37 @@ export async function deleteSubagentSessionDirAndArtifactsAsync(
   }
 }
 
+const SESSION_FILE_TIMESTAMP_PATTERN =
+  '(?:\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}(?:-\\d{2})?|\\d{8})';
+const SESSION_FILE_BASENAME_REGEX = new RegExp(
+  `^${SESSION_FILE_PREFIX}${SESSION_FILE_TIMESTAMP_PATTERN}-(.*)$`,
+);
+
 /**
- * Derives an 8-character short id from either a raw session id or a stored
+ * Derives a 1-to-8-character short id from either a raw session id or a stored
  * session file basename. Throws if the input cannot produce a valid short id.
  */
 export function deriveSessionShortId(sessionIdOrBasename: string): string {
-  let shortId = sessionIdOrBasename;
-  if (sessionIdOrBasename.startsWith(SESSION_FILE_PREFIX)) {
-    const withoutExt = sessionIdOrBasename.replace(/\.jsonl?$/, '');
-    const parts = withoutExt.split('-');
-    shortId = parts[parts.length - 1];
-  } else if (sessionIdOrBasename.length >= 8) {
-    shortId = sessionIdOrBasename.slice(0, 8);
-  } else {
+  if (!sessionIdOrBasename) {
     throw new Error('Invalid sessionId or basename provided for deletion');
   }
 
-  if (shortId.length !== 8) {
-    throw new Error('Derived shortId must be exactly 8 characters');
+  const withoutExt = sessionIdOrBasename.replace(/\.jsonl?$/, '');
+  const fileMatch = withoutExt.match(SESSION_FILE_BASENAME_REGEX);
+  let shortId: string;
+  if (fileMatch) {
+    const rawSuffix = fileMatch[1];
+    const collisionMatch =
+      rawSuffix.length > 8
+        ? rawSuffix.match(/^\d+-([a-zA-Z0-9_-]{1,8})$/)
+        : null;
+    shortId = collisionMatch ? collisionMatch[1] : rawSuffix;
+  } else {
+    shortId = sanitizeFilenamePart(sessionIdOrBasename).slice(0, 8);
+  }
+
+  if (!/^[a-zA-Z0-9_-]{1,8}$/.test(shortId)) {
+    throw new Error('Derived shortId must be 1 to 8 valid characters');
   }
 
   return shortId;
@@ -193,18 +206,26 @@ export function deriveSessionShortId(sessionIdOrBasename: string): string {
 
 /**
  * Returns the list of stored session file names in `chatsDir` whose suffix
- * matches the given 8-character short id.
+ * matches the given short id.
  */
 export async function getMatchingSessionFiles(
   chatsDir: string,
   shortId: string,
 ): Promise<string[]> {
   const files = await fs.readdir(chatsDir);
-  return files.filter(
-    (f) =>
-      f.startsWith(SESSION_FILE_PREFIX) &&
-      (f.endsWith(`-${shortId}.json`) || f.endsWith(`-${shortId}.jsonl`)),
-  );
+  return files.filter((f) => {
+    if (
+      !f.startsWith(SESSION_FILE_PREFIX) ||
+      (!f.endsWith('.json') && !f.endsWith('.jsonl'))
+    ) {
+      return false;
+    }
+    try {
+      return deriveSessionShortId(f) === shortId;
+    } catch {
+      return false;
+    }
+  });
 }
 
 /**
