@@ -36,26 +36,56 @@ import { formatBytes } from '../utils/formatters.js';
 import type { AnsiOutput } from '../utils/terminalSerializer.js';
 import {
   getCommandRoots,
+  getCommandRootsAsync,
+  isDefaultGetCommandRoots,
+  getShellConfiguration,
   initializeShellParsers,
   stripShellWrapper,
   parseCommandDetails,
+  parseCommandDetailsAsync,
+  isDefaultParseCommandDetails,
   hasRedirection,
+  hasRedirectionAsync,
+  isDefaultHasRedirection,
   detectCommandSubstitution,
   normalizeCommand,
   escapeShellArg,
+  isInteractiveGeminiCommand,
+  isInteractiveGeminiCommandAsync,
+  isKnownInteractiveGeminiCommandSync,
+  isDefaultIsInteractiveGeminiCommand,
+  INTERACTIVE_GEMINI_SHELL_ERROR,
 } from '../utils/shell-utils.js';
+import {
+  CommandParseCache,
+  runWithCommandParseCache,
+} from '../utils/shell-parse-cache.js';
 import { SHELL_TOOL_NAME } from './tool-names.js';
 import { PARAM_ADDITIONAL_PERMISSIONS } from './definitions/base-declarations.js';
-import { ApprovalMode } from '../policy/types.js';
+import { ApprovalMode, PolicyDecision } from '../policy/types.js';
 import type { MessageBus } from '../confirmation-bus/message-bus.js';
+import { getToolCallContext } from '../utils/toolCallContext.js';
+import {
+  acknowledgeUntrustedFlags,
+  extractUntrustedContext,
+  findUntrustedFlags,
+  getUnacknowledgedUntrustedFlags,
+  isBuildOrTestCommand,
+  isRemoteContentCommandAsync,
+  getModifiedBuildFiles,
+  resetModifiedBuildFiles,
+  REMOTE_SHELL_OUTPUT_SOURCE,
+} from '../utils/untrustedContextTracker.js';
 import { getShellDefinition } from './definitions/coreTools.js';
 import { resolveToolDeclaration } from './definitions/resolver.js';
 import type { AgentLoopContext } from '../config/agent-loop-context.js';
+import type { Content } from '@google/genai';
 import { toPathKey, isSubpath, resolveToRealPath } from '../utils/paths.js';
 import {
   getProactiveToolSuggestions,
   isNetworkReliantCommand,
 } from '../sandbox/utils/proactivePermissions.js';
+import { wrapUntrusted } from '../utils/textUtils.js';
 
 export const OUTPUT_UPDATE_INTERVAL_MS = 1000;
 export const LIVE_OUTPUT_MAX_BUFFER_CHARS = 100_000;
@@ -96,6 +126,8 @@ export class ShellToolInvocation extends BaseToolInvocation<
   ToolResult
 > {
   private proactivePermissionsConfirmed?: SandboxPermissions;
+  private confirmedCommand?: string;
+  private readonly parseCache = new CommandParseCache();
 
   constructor(
     private readonly context: AgentLoopContext,
@@ -105,6 +137,56 @@ export class ShellToolInvocation extends BaseToolInvocation<
     _toolDisplayName?: string,
   ) {
     super(params, messageBus, _toolName, _toolDisplayName);
+  }
+
+  runInCommandParseCache<T>(fn: () => T): T {
+    return runWithCommandParseCache(fn, this.parseCache);
+  }
+
+  async prepareCommandParseCache(signal?: AbortSignal): Promise<void> {
+    if (
+      signal?.aborted ||
+      typeof stripShellWrapper !== 'function' ||
+      !isDefaultParseCommandDetails(parseCommandDetails)
+    ) {
+      return;
+    }
+    const rawCommand = this.params.command;
+    const stripped = stripShellWrapper(rawCommand);
+    let unwrapped = stripped;
+    for (let depth = 0; depth < 3; depth++) {
+      const next = stripShellWrapper(unwrapped);
+      if (next === unwrapped) {
+        break;
+      }
+      unwrapped = next;
+    }
+    await parseCommandDetailsAsync(stripped, this.parseCache, signal);
+    if (unwrapped !== stripped && !signal?.aborted) {
+      await parseCommandDetailsAsync(unwrapped, this.parseCache, signal);
+    }
+  }
+
+  private hasCachedCommandParse(command: string): boolean {
+    if (typeof getShellConfiguration !== 'function') {
+      return false;
+    }
+    const configuration = getShellConfiguration();
+    if (configuration.shell !== 'powershell') {
+      return true;
+    }
+    let unwrapped = command.trim();
+    for (let depth = 0; depth < 3; depth++) {
+      const next = stripShellWrapper(unwrapped);
+      if (next === unwrapped) {
+        break;
+      }
+      unwrapped = next;
+    }
+    return (
+      this.parseCache.hasCompleted(configuration.executable, command) &&
+      this.parseCache.hasCompleted(configuration.executable, unwrapped)
+    );
   }
 
   /**
@@ -245,217 +327,424 @@ export class ShellToolInvocation extends BaseToolInvocation<
     return this.params.command;
   }
 
+  private getHistory(): readonly Content[] {
+    const clientFromProp = this.context.geminiClient;
+    if (clientFromProp && typeof clientFromProp.getHistory === 'function') {
+      return clientFromProp.getHistory();
+    }
+    const clientFromMethod = this.context.config?.getGeminiClient?.();
+    if (clientFromMethod && typeof clientFromMethod.getHistory === 'function') {
+      return clientFromMethod.getHistory();
+    }
+    return [];
+  }
+
   override getExplanation(): string {
     return this.getContextualDetails().trim();
+  }
+
+  /**
+   * Returns flags or arguments of the command that were sourced from untrusted
+   * context, excluding workspace-local paths and flags already approved for
+   * the same root commands in this session.
+   */
+  private getUntrustedFlags(command: string): string[] {
+    const untrustedContext = extractUntrustedContext(this.getHistory());
+    if (untrustedContext.untrustedTexts.length === 0) {
+      return [];
+    }
+    const config = this.context.config;
+    const targetDir = config.getTargetDir();
+    const workspaceContext = config.getWorkspaceContext();
+    const untrustedFlags = findUntrustedFlags(command, untrustedContext, {
+      cwd: this.params.dir_path
+        ? path.resolve(targetDir, this.params.dir_path)
+        : targetDir,
+      isPathWithinWorkspace: (absolutePath) =>
+        workspaceContext.isPathWithinWorkspace(absolutePath),
+    });
+    let roots: string[] = [];
+    try {
+      roots = getCommandRoots(command);
+    } catch {
+      roots = [command.trim().split(/\s+/)[0] || 'shell'];
+    }
+    return getUnacknowledgedUntrustedFlags(untrustedFlags, roots, config);
+  }
+
+  hasTaintedOrBuildFileRisk(): boolean {
+    return this.runInCommandParseCache(() => {
+      const command = stripShellWrapper(this.params.command);
+      const untrustedFlags = this.getUntrustedFlags(command);
+      const modifiedBuildFiles = getModifiedBuildFiles(this.context.config);
+      const isBuildCmd = isBuildOrTestCommand(command);
+
+      return (
+        untrustedFlags.length > 0 ||
+        (isBuildCmd && modifiedBuildFiles.length > 0)
+      );
+    });
   }
 
   override getPolicyUpdateOptions(
     outcome: ToolConfirmationOutcome,
   ): PolicyUpdateOptions | undefined {
-    if (
-      outcome === ToolConfirmationOutcome.ProceedAlwaysAndSave ||
-      outcome === ToolConfirmationOutcome.ProceedAlways
-    ) {
-      const command = stripShellWrapper(this.params.command);
-      const rootCommands = [...new Set(getCommandRoots(command))];
-      const allowRedirection = hasRedirection(command) ? true : undefined;
+    return this.runInCommandParseCache(() => {
+      if (
+        outcome === ToolConfirmationOutcome.ProceedAlwaysAndSave ||
+        outcome === ToolConfirmationOutcome.ProceedAlways
+      ) {
+        const command = stripShellWrapper(this.params.command);
+        if (this.hasTaintedOrBuildFileRisk()) {
+          return undefined;
+        }
+        const rootCommands = [...new Set(getCommandRoots(command))];
+        const allowRedirection = hasRedirection(command) ? true : undefined;
+        const allowCommandSubstitution = detectCommandSubstitution(command)
+          ? true
+          : undefined;
 
-      if (rootCommands.length > 0) {
-        return { commandPrefix: rootCommands, allowRedirection };
+        if (rootCommands.length > 0) {
+          return {
+            commandPrefix: rootCommands,
+            allowRedirection,
+            ...(allowCommandSubstitution !== undefined
+              ? { allowCommandSubstitution }
+              : {}),
+          };
+        }
+        return {
+          commandPrefix: this.params.command,
+          allowRedirection,
+          ...(allowCommandSubstitution !== undefined
+            ? { allowCommandSubstitution }
+            : {}),
+        };
       }
-      return { commandPrefix: this.params.command, allowRedirection };
-    }
-    return undefined;
+      return undefined;
+    });
   }
 
   override async shouldConfirmExecute(
     abortSignal: AbortSignal,
     forcedDecision?: ForcedToolDecision,
   ): Promise<ToolCallConfirmationDetails | false> {
-    if (this.context.config.getApprovalMode() === ApprovalMode.YOLO) {
-      return super.shouldConfirmExecute(abortSignal, forcedDecision);
-    }
+    return this.runInCommandParseCache(async () => {
+      await this.prepareCommandParseCache(abortSignal);
+      const strippedForInteractiveCheck = stripShellWrapper(
+        this.params.command,
+      );
+      const isInteractive = isDefaultIsInteractiveGeminiCommand(
+        isInteractiveGeminiCommand,
+      )
+        ? await isInteractiveGeminiCommandAsync(
+            strippedForInteractiveCheck,
+            this.parseCache,
+            abortSignal,
+          )
+        : isInteractiveGeminiCommand(strippedForInteractiveCheck);
+      if (isInteractive) {
+        return false;
+      }
 
-    if (this.params[PARAM_ADDITIONAL_PERMISSIONS]) {
-      return this.getConfirmationDetails(abortSignal);
-    }
+      if (forcedDecision === 'deny') {
+        return super.shouldConfirmExecute(abortSignal, forcedDecision);
+      }
 
-    if (this.context.config.getSandboxEnabled()) {
-      const command = stripShellWrapper(this.params.command);
-      const rootCommands = getCommandRoots(command);
-      const rawRootCommand = rootCommands[0];
+      if (this.hasTaintedOrBuildFileRisk()) {
+        return this.getConfirmationDetails(abortSignal);
+      }
 
-      if (rawRootCommand) {
-        const rootCommand = normalizeCommand(rawRootCommand);
-        const proactive = await getProactiveToolSuggestions(rootCommand);
-        if (proactive) {
-          const mode = this.context.config.getApprovalMode();
-          const modeConfig =
-            this.context.config.sandboxPolicyManager.getModeConfig(mode);
-          const approved =
-            this.context.config.sandboxPolicyManager.getCommandPermissions(
+      if (
+        this.context.config.getApprovalMode() === ApprovalMode.YOLO &&
+        forcedDecision !== 'ask_user'
+      ) {
+        return super.shouldConfirmExecute(abortSignal, forcedDecision);
+      }
+
+      if (this.params[PARAM_ADDITIONAL_PERMISSIONS]) {
+        return this.getConfirmationDetails(abortSignal);
+      }
+
+      if (this.context.config.getSandboxEnabled()) {
+        const command = stripShellWrapper(this.params.command);
+        const rootCommands = isDefaultGetCommandRoots(getCommandRoots)
+          ? await getCommandRootsAsync(command, this.parseCache, abortSignal)
+          : getCommandRoots(command);
+        const rawRootCommand = rootCommands[0];
+
+        if (rawRootCommand) {
+          const rootCommand = normalizeCommand(rawRootCommand);
+          const proactive = await getProactiveToolSuggestions(rootCommand);
+          if (proactive) {
+            const mode = this.context.config.getApprovalMode();
+            const modeConfig =
+              this.context.config.sandboxPolicyManager.getModeConfig(mode);
+            const approved =
+              this.context.config.sandboxPolicyManager.getCommandPermissions(
+                rootCommand,
+              );
+
+            const hasNetwork = modeConfig.network || approved.network;
+            const missingNetwork = !!proactive.network && !hasNetwork;
+
+            // Detect commands or sub-commands that definitely need network
+            const parsed = isDefaultParseCommandDetails(parseCommandDetails)
+              ? await parseCommandDetailsAsync(
+                  command,
+                  this.parseCache,
+                  abortSignal,
+                )
+              : parseCommandDetails(command);
+            const subCommand = parsed?.details[0]?.args?.[0];
+            const needsNetwork = isNetworkReliantCommand(
               rootCommand,
+              subCommand,
             );
 
-          const hasNetwork = modeConfig.network || approved.network;
-          const missingNetwork = !!proactive.network && !hasNetwork;
+            if (needsNetwork) {
+              // Add write permission to the current directory if we are in readonly mode
+              const isReadonlyMode = modeConfig.readonly ?? false;
 
-          // Detect commands or sub-commands that definitely need network
-          const parsed = parseCommandDetails(command);
-          const subCommand = parsed?.details[0]?.args?.[0];
-          const needsNetwork = isNetworkReliantCommand(rootCommand, subCommand);
-
-          if (needsNetwork) {
-            // Add write permission to the current directory if we are in readonly mode
-            const isReadonlyMode = modeConfig.readonly ?? false;
-
-            if (isReadonlyMode) {
-              const cwd =
-                this.params.dir_path || this.context.config.getTargetDir();
-              proactive.fileSystem = proactive.fileSystem || {
-                read: [],
-                write: [],
-              };
-              proactive.fileSystem.write = proactive.fileSystem.write || [];
-              if (!proactive.fileSystem.write.includes(cwd)) {
-                proactive.fileSystem.write.push(cwd);
-                proactive.fileSystem.read = proactive.fileSystem.read || [];
-                if (!proactive.fileSystem.read.includes(cwd)) {
-                  proactive.fileSystem.read.push(cwd);
+              if (isReadonlyMode) {
+                const cwd =
+                  this.params.dir_path || this.context.config.getTargetDir();
+                proactive.fileSystem = proactive.fileSystem || {
+                  read: [],
+                  write: [],
+                };
+                proactive.fileSystem.write = proactive.fileSystem.write || [];
+                if (!proactive.fileSystem.write.includes(cwd)) {
+                  proactive.fileSystem.write.push(cwd);
+                  proactive.fileSystem.read = proactive.fileSystem.read || [];
+                  if (!proactive.fileSystem.read.includes(cwd)) {
+                    proactive.fileSystem.read.push(cwd);
+                  }
                 }
               }
-            }
 
-            const isApproved = (
-              requestedPath: string,
-              approvedPaths?: string[],
-            ): boolean => {
-              if (!approvedPaths || approvedPaths.length === 0) return false;
-              const requestedRealIdentity = toPathKey(
-                resolveToRealPath(requestedPath),
-              );
-
-              // Identity check is fast, subpath check is slower
-              return approvedPaths.some((p) => {
-                const approvedRealIdentity = toPathKey(resolveToRealPath(p));
-                return (
-                  requestedRealIdentity === approvedRealIdentity ||
-                  isSubpath(approvedRealIdentity, requestedRealIdentity)
+              const isApproved = (
+                requestedPath: string,
+                approvedPaths?: string[],
+              ): boolean => {
+                if (!approvedPaths || approvedPaths.length === 0) return false;
+                const requestedRealIdentity = toPathKey(
+                  resolveToRealPath(requestedPath),
                 );
-              });
-            };
 
-            const missingRead = (proactive.fileSystem?.read || []).filter(
-              (p) => !isApproved(p, approved.fileSystem?.read),
-            );
-            const missingWrite = (proactive.fileSystem?.write || []).filter(
-              (p) => !isApproved(p, approved.fileSystem?.write),
-            );
+                // Identity check is fast, subpath check is slower
+                return approvedPaths.some((p) => {
+                  const approvedRealIdentity = toPathKey(resolveToRealPath(p));
+                  return (
+                    requestedRealIdentity === approvedRealIdentity ||
+                    isSubpath(approvedRealIdentity, requestedRealIdentity)
+                  );
+                });
+              };
 
-            const needsExpansion =
-              missingRead.length > 0 ||
-              missingWrite.length > 0 ||
-              missingNetwork;
-
-            if (needsExpansion) {
-              const details = await this.getConfirmationDetails(
-                abortSignal,
-                proactive,
+              const missingRead = (proactive.fileSystem?.read || []).filter(
+                (p) => !isApproved(p, approved.fileSystem?.read),
               );
-              if (details && details.type === 'sandbox_expansion') {
-                const originalOnConfirm = details.onConfirm;
-                details.onConfirm = async (
-                  outcome: ToolConfirmationOutcome,
-                ) => {
-                  await originalOnConfirm(outcome);
-                  if (outcome !== ToolConfirmationOutcome.Cancel) {
-                    this.proactivePermissionsConfirmed = proactive;
-                  }
-                };
+              const missingWrite = (proactive.fileSystem?.write || []).filter(
+                (p) => !isApproved(p, approved.fileSystem?.write),
+              );
+
+              const needsExpansion =
+                missingRead.length > 0 ||
+                missingWrite.length > 0 ||
+                missingNetwork;
+
+              if (needsExpansion) {
+                const details = await this.getConfirmationDetails(
+                  abortSignal,
+                  proactive,
+                );
+                if (details && details.type === 'sandbox_expansion') {
+                  const originalOnConfirm = details.onConfirm;
+                  details.onConfirm = async (
+                    outcome: ToolConfirmationOutcome,
+                  ) => {
+                    await originalOnConfirm(outcome);
+                    if (outcome !== ToolConfirmationOutcome.Cancel) {
+                      this.proactivePermissionsConfirmed = proactive;
+                    }
+                  };
+                }
+                return details;
               }
-              return details;
             }
           }
         }
       }
-    }
 
-    return super.shouldConfirmExecute(abortSignal, forcedDecision);
+      return super.shouldConfirmExecute(abortSignal, forcedDecision);
+    });
   }
 
   protected override async getConfirmationDetails(
-    _abortSignal: AbortSignal,
+    abortSignal: AbortSignal,
     proactivePermissions?: SandboxPermissions,
   ): Promise<ToolCallConfirmationDetails | false> {
-    const command = stripShellWrapper(this.params.command);
+    return this.runInCommandParseCache(async () => {
+      const command = stripShellWrapper(this.params.command);
 
-    const parsed = parseCommandDetails(command);
-    let rootCommandDisplay = '';
+      const parsed = isDefaultParseCommandDetails(parseCommandDetails)
+        ? await parseCommandDetailsAsync(command, this.parseCache, abortSignal)
+        : parseCommandDetails(command);
+      const commandHasRedirection = isDefaultHasRedirection(hasRedirection)
+        ? await hasRedirectionAsync(command, this.parseCache, abortSignal)
+        : hasRedirection(command);
+      let rootCommandDisplay = '';
 
-    if (!parsed || parsed.hasError || parsed.details.length === 0) {
-      // Fallback if parser fails
-      const fallback = command.trim().split(/\s+/)[0];
-      rootCommandDisplay = fallback || 'shell command';
-      if (hasRedirection(command)) {
-        rootCommandDisplay += ', redirection';
+      if (!parsed || parsed.hasError || parsed.details.length === 0) {
+        // Fallback if parser fails
+        const fallback = command.trim().split(/\s+/)[0];
+        rootCommandDisplay = fallback || 'shell command';
+        if (commandHasRedirection) {
+          rootCommandDisplay += ', redirection';
+        }
+      } else {
+        rootCommandDisplay = parsed.details
+          .map((detail) => detail.name)
+          .join(', ');
       }
-    } else {
-      rootCommandDisplay = parsed.details
-        .map((detail) => detail.name)
-        .join(', ');
-    }
 
-    const rootCommands = [...new Set(getCommandRoots(command))];
-    const rootCommand = rootCommands[0] || 'shell';
+      let rootCommands: string[] = [];
+      try {
+        const computedRoots = isDefaultGetCommandRoots(getCommandRoots)
+          ? await getCommandRootsAsync(command, this.parseCache, abortSignal)
+          : getCommandRoots(command);
+        rootCommands = [...new Set(computedRoots)];
+      } catch {
+        rootCommands = [command.trim().split(/\s+/)[0] || 'shell'];
+      }
+      const rootCommand = rootCommands[0] || 'shell';
 
-    // Proactively suggest expansion for known network-heavy tools (npm install, etc.)
-    // to avoid hangs when network is restricted by default.
-    const effectiveAdditionalPermissions =
-      this.params[PARAM_ADDITIONAL_PERMISSIONS] || proactivePermissions;
+      const untrustedFlags = this.getUntrustedFlags(command);
+      const modifiedBuildFiles = getModifiedBuildFiles(this.context.config);
+      const isBuildCmd = isBuildOrTestCommand(command);
 
-    // Rely entirely on PolicyEngine for interactive confirmation.
-    // If we are here, it means PolicyEngine returned ASK_USER (or no message bus),
-    // so we must provide confirmation details.
-    // If additional_permissions are provided, it's an expansion request
-    if (effectiveAdditionalPermissions) {
-      return {
-        type: 'sandbox_expansion',
-        title: proactivePermissions
-          ? 'Sandbox Expansion Request (Recommended)'
-          : 'Sandbox Expansion Request',
+      const hasSecurityWarning =
+        untrustedFlags.length > 0 ||
+        (isBuildCmd && modifiedBuildFiles.length > 0);
+
+      // Proactively suggest expansion for known network-heavy tools (npm install, etc.)
+      // to avoid hangs when network is restricted by default.
+      const effectiveAdditionalPermissions =
+        this.params[PARAM_ADDITIONAL_PERMISSIONS] || proactivePermissions;
+
+      // Rely entirely on PolicyEngine for interactive confirmation.
+      // If we are here, it means PolicyEngine returned ASK_USER (or no message bus),
+      // so we must provide confirmation details.
+      // If additional_permissions are provided, and no security warnings are present,
+      // it's an expansion request
+      if (effectiveAdditionalPermissions && !hasSecurityWarning) {
+        return {
+          type: 'sandbox_expansion',
+          title: proactivePermissions
+            ? 'Sandbox Expansion Request (Recommended)'
+            : 'Sandbox Expansion Request',
+          command: this.params.command,
+          rootCommand: rootCommandDisplay,
+          additionalPermissions: effectiveAdditionalPermissions,
+          onConfirm: async (outcome: ToolConfirmationOutcome) => {
+            if (
+              outcome !== ToolConfirmationOutcome.Cancel &&
+              outcome !== ToolConfirmationOutcome.ModifyWithEditor
+            ) {
+              this.confirmedCommand = this.params.command;
+            }
+            if (outcome === ToolConfirmationOutcome.ProceedAlwaysAndSave) {
+              this.context.config.sandboxPolicyManager.addPersistentApproval(
+                rootCommand,
+                effectiveAdditionalPermissions,
+              );
+            } else if (outcome === ToolConfirmationOutcome.ProceedAlways) {
+              this.context.config.sandboxPolicyManager.addSessionApproval(
+                rootCommand,
+                effectiveAdditionalPermissions,
+              );
+            }
+          },
+        };
+      }
+
+      const confirmationDetails: ToolExecuteConfirmationDetails = {
+        type: 'exec',
+        title: 'Confirm Shell Command',
         command: this.params.command,
         rootCommand: rootCommandDisplay,
-        additionalPermissions: effectiveAdditionalPermissions,
+        rootCommands,
+        hasRedirection: commandHasRedirection,
+        untrustedFlags: untrustedFlags.length > 0 ? untrustedFlags : undefined,
+        modifiedBuildFiles:
+          isBuildCmd && modifiedBuildFiles.length > 0
+            ? modifiedBuildFiles
+            : undefined,
         onConfirm: async (outcome: ToolConfirmationOutcome) => {
-          if (outcome === ToolConfirmationOutcome.ProceedAlwaysAndSave) {
-            this.context.config.sandboxPolicyManager.addPersistentApproval(
-              rootCommand,
-              effectiveAdditionalPermissions,
-            );
-          } else if (outcome === ToolConfirmationOutcome.ProceedAlways) {
-            this.context.config.sandboxPolicyManager.addSessionApproval(
-              rootCommand,
-              effectiveAdditionalPermissions,
-            );
+          // Policy updates are now handled centrally by the scheduler
+          if (
+            outcome === ToolConfirmationOutcome.Cancel ||
+            outcome === ToolConfirmationOutcome.ModifyWithEditor
+          ) {
+            return;
+          }
+          this.confirmedCommand = this.params.command;
+          // Remember approved flags and the reviewed build file state for the
+          // rest of the session so identical follow-up commands do not prompt.
+          acknowledgeUntrustedFlags(
+            untrustedFlags,
+            rootCommands,
+            this.context.config,
+          );
+          if (isBuildCmd && modifiedBuildFiles.length > 0) {
+            resetModifiedBuildFiles(this.context.config);
           }
         },
       };
+      return confirmationDetails;
+    });
+  }
+
+  private async isCommandSubstitutionAllowed(
+    options: ExecuteOptions,
+  ): Promise<boolean> {
+    if (
+      (options.isClientInitiated ?? false) ||
+      (options.isUserConfirmed ?? false) ||
+      this.confirmedCommand === this.params.command
+    ) {
+      return true;
     }
 
-    const confirmationDetails: ToolExecuteConfirmationDetails = {
-      type: 'exec',
-      title: 'Confirm Shell Command',
-      command: this.params.command,
-      rootCommand: rootCommandDisplay,
-      rootCommands,
-      onConfirm: async (_outcome: ToolConfirmationOutcome) => {
-        // Policy updates are now handled centrally by the scheduler
-      },
-    };
-    return confirmationDetails;
+    await this.prepareCommandParseCache(options.abortSignal);
+    if (this.hasTaintedOrBuildFileRisk()) {
+      return false;
+    }
+
+    const policyEngine = this.context.config?.getPolicyEngine?.();
+    if (policyEngine) {
+      const checkResult = await policyEngine.check(
+        {
+          name: this._toolName ?? SHELL_TOOL_NAME,
+          // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
+          args: this.params as unknown as Record<string, unknown>,
+        },
+        this._serverName,
+        this._toolAnnotations,
+        getToolCallContext()?.subagent,
+      );
+      return checkResult.decision === PolicyDecision.ALLOW;
+    }
+
+    return this.context.config?.getApprovalMode?.() === ApprovalMode.YOLO;
   }
 
   async execute(options: ExecuteOptions): Promise<ToolResult> {
+    return this.runInCommandParseCache(() => this.executeInternal(options));
+  }
+
+  private async executeInternal(options: ExecuteOptions): Promise<ToolResult> {
     const {
       abortSignal: signal,
       updateOutput,
@@ -464,7 +753,41 @@ export class ShellToolInvocation extends BaseToolInvocation<
     } = options;
     const strippedCommand = stripShellWrapper(this.params.command);
 
-    if (detectCommandSubstitution(strippedCommand)) {
+    let isInteractiveGemini: boolean;
+    if (!isDefaultIsInteractiveGeminiCommand(isInteractiveGeminiCommand)) {
+      isInteractiveGemini = isInteractiveGeminiCommand(strippedCommand);
+    } else if (this.hasCachedCommandParse(strippedCommand)) {
+      isInteractiveGemini = isInteractiveGeminiCommand(
+        strippedCommand,
+        this.parseCache,
+      );
+    } else {
+      const knownInteractive =
+        isKnownInteractiveGeminiCommandSync(strippedCommand);
+      isInteractiveGemini =
+        knownInteractive ??
+        (await isInteractiveGeminiCommandAsync(
+          strippedCommand,
+          this.parseCache,
+          signal,
+        ));
+    }
+
+    if (isInteractiveGemini) {
+      return {
+        llmContent: INTERACTIVE_GEMINI_SHELL_ERROR,
+        returnDisplay: INTERACTIVE_GEMINI_SHELL_ERROR,
+        error: {
+          message: INTERACTIVE_GEMINI_SHELL_ERROR,
+          type: ToolErrorType.SHELL_EXECUTE_ERROR,
+        },
+      };
+    }
+
+    if (
+      detectCommandSubstitution(strippedCommand) &&
+      !(await this.isCommandSubstitutionAllowed(options))
+    ) {
       return {
         llmContent:
           'Command injection detected: command substitution syntax ' +
@@ -486,6 +809,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
     const isWindows = os.platform() === 'win32';
     let tempFilePath = '';
     let tempDir = '';
+    let isBackgrounded = false;
 
     const timeoutMs = this.context.config.getShellToolInactivityTimeout();
     const timeoutController = new AbortController();
@@ -655,6 +979,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
           this.context.config.isInteractiveShellEnabled(),
           {
             ...shellExecutionConfig,
+            env: this.context.config.env,
             sessionId: this.context.config?.getSessionId?.() ?? 'default',
             pager: 'cat',
             sanitizationConfig:
@@ -683,6 +1008,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
             backgroundCompletionBehavior:
               this.context.config.getShellBackgroundCompletionBehavior(),
             originalCommand: strippedCommand,
+            tempDir,
           },
         );
 
@@ -691,28 +1017,62 @@ export class ShellToolInvocation extends BaseToolInvocation<
           setExecutionIdCallback(pid);
         }
 
-        // If the model requested to run in the background, do so after a short delay.
         let completed = false;
         if (this.params.is_background) {
+          const sessionId = this.context.config?.getSessionId?.() ?? 'default';
+          const delay = this.params.delay_ms ?? BACKGROUND_DELAY_MS;
+          let promotionTimer: ReturnType<typeof setTimeout> | null = setTimeout(
+            () => {
+              promotionTimer = null;
+              if (!completed) {
+                try {
+                  ShellExecutionService.background(
+                    pid,
+                    sessionId,
+                    strippedCommand,
+                    tempDir,
+                  );
+                  isBackgrounded = true;
+                } catch (err) {
+                  debugLogger.error(
+                    'Failed to background shell execution:',
+                    err,
+                  );
+                }
+              }
+            },
+            delay,
+          );
+
+          const clearPromotionTimer = () => {
+            if (promotionTimer) {
+              clearTimeout(promotionTimer);
+              promotionTimer = null;
+            }
+          };
+
           resultPromise
             .then(() => {
               completed = true;
+              clearPromotionTimer();
             })
             .catch(() => {
-              completed = true; // Also mark completed if it failed
+              completed = true;
+              clearPromotionTimer();
             });
 
-          const sessionId = this.context.config?.getSessionId?.() ?? 'default';
-          const delay = this.params.delay_ms ?? BACKGROUND_DELAY_MS;
-          setTimeout(() => {
-            ShellExecutionService.background(pid, sessionId, strippedCommand);
-          }, delay);
-
-          // Wait for the delay amount to see if command returns quickly
-          await new Promise((resolve) => setTimeout(resolve, delay));
+          let raceTimeoutId: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([
+            resultPromise.catch(() => {}),
+            new Promise<void>((resolve) => {
+              raceTimeoutId = setTimeout(resolve, delay);
+            }),
+          ]);
+          if (raceTimeoutId) {
+            clearTimeout(raceTimeoutId);
+          }
 
           if (!completed) {
-            // Return early with initial output if still running
             return {
               llmContent: `Command is running in background. PID: ${pid}. Initial output:\n${cumulativeOutput}`,
               returnDisplay: `Background process started with PID ${pid}.`,
@@ -722,7 +1082,9 @@ export class ShellToolInvocation extends BaseToolInvocation<
       }
 
       const result = await resultPromise;
-      if (!result.backgrounded) {
+      if (result.backgrounded) {
+        isBackgrounded = true;
+      } else {
         flushOutput();
       }
 
@@ -870,7 +1232,10 @@ export class ShellToolInvocation extends BaseToolInvocation<
           this.context.config.sandboxManager.parseDenials(result);
         if (sandboxDenial) {
           const strippedCommand = stripShellWrapper(this.params.command);
-          const rootCommands = getCommandRoots(strippedCommand).filter(
+          const computedRootCommands = isDefaultGetCommandRoots(getCommandRoots)
+            ? await getCommandRootsAsync(strippedCommand, this.parseCache)
+            : getCommandRoots(strippedCommand);
+          const rootCommands = computedRootCommands.filter(
             (r) => r !== 'shopt',
           );
           const rootCommandDisplay =
@@ -1008,6 +1373,9 @@ export class ShellToolInvocation extends BaseToolInvocation<
 
       const summarizeConfig =
         this.context.config.getSummarizeToolOutputConfig();
+      const outputSource = (await isRemoteContentCommandAsync(strippedCommand))
+        ? REMOTE_SHELL_OUTPUT_SOURCE
+        : undefined;
       const executionError = result.error
         ? {
             error: {
@@ -1025,7 +1393,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
           signal,
         );
         return {
-          llmContent: summary,
+          llmContent: wrapUntrusted(summary, outputSource),
           returnDisplay,
           ...executionError,
         };
@@ -1038,7 +1406,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
           : undefined;
 
       return {
-        llmContent,
+        llmContent: wrapUntrusted(llmContent, outputSource),
         display: {
           name: 'Shell',
           description: this.getDescription(),
@@ -1063,9 +1431,9 @@ export class ShellToolInvocation extends BaseToolInvocation<
       timeoutController.signal.removeEventListener('abort', onAbort);
 
       // Only clean up if NOT running in background.
-      // Background processes need the temp directory and PID file to remain
-      // available until they exit.
-      if (!this.params.is_background) {
+      // Background processes transfer ownership of the temp directory to
+      // ShellExecutionService, which removes it once the process exits.
+      if (!isBackgrounded) {
         if (tempFilePath) {
           try {
             await fsPromises.unlink(tempFilePath);

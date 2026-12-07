@@ -30,8 +30,11 @@ import {
   getCommandName,
   initializeShellParsers,
   getCommandRoots,
+  getCommandRootsAsync,
+  isDefaultGetCommandRoots,
   stripShellWrapper,
 } from '../../utils/shell-utils.js';
+import { runWithCommandParseCache } from '../../utils/shell-parse-cache.js';
 import {
   isKnownSafeCommand,
   isDangerousCommand,
@@ -71,17 +74,14 @@ export class WindowsSandboxManager implements SandboxManager {
     this.helperPath = path.resolve(__dirname, WindowsSandboxManager.HELPER_EXE);
   }
 
-  isKnownSafeCommand(args: string[]): boolean {
-    const toolName = args[0]?.toLowerCase();
-    const approvedTools = this.options.modeConfig?.approvedTools ?? [];
-    if (toolName && approvedTools.some((t) => t.toLowerCase() === toolName)) {
-      return true;
-    }
-    return isKnownSafeCommand(args);
+  isKnownSafeCommand(args: string[], cwd?: string): boolean {
+    const effectiveCwd = cwd ?? this.options.workspace;
+    return isKnownSafeCommand(args, effectiveCwd, this.options.workspace);
   }
 
-  isDangerousCommand(args: string[]): boolean {
-    return isDangerousCommand(args);
+  isDangerousCommand(args: string[], cwd?: string): boolean {
+    const effectiveCwd = cwd ?? this.options.workspace;
+    return isDangerousCommand(args, effectiveCwd, this.options.workspace);
   }
 
   parseDenials(result: ShellExecutionResult): ParsedSandboxDenial | undefined {
@@ -211,6 +211,12 @@ export class WindowsSandboxManager implements SandboxManager {
    * Prepares a command for sandboxed execution on Windows.
    */
   async prepareCommand(req: SandboxRequest): Promise<SandboxedCommand> {
+    return runWithCommandParseCache(() => this.prepareCommandInternal(req));
+  }
+
+  private async prepareCommandInternal(
+    req: SandboxRequest,
+  ): Promise<SandboxedCommand> {
     await this.ensureHelperCompiled();
 
     const sanitizationConfig = getSecureSanitizationConfig(
@@ -270,9 +276,10 @@ export class WindowsSandboxManager implements SandboxManager {
     await initializeShellParsers();
     const fullCmd = [command, ...args].join(' ');
     const stripped = stripShellWrapper(fullCmd);
-    const roots = getCommandRoots(stripped).filter(
-      (r) => r !== 'shopt' && r !== 'set',
-    );
+    const computedRoots = isDefaultGetCommandRoots(getCommandRoots)
+      ? await getCommandRootsAsync(stripped)
+      : getCommandRoots(stripped);
+    const roots = computedRoots.filter((r) => r !== 'shopt' && r !== 'set');
     const isGitCommand = roots.includes('git');
 
     const resolvedPaths = await resolveSandboxPaths(
@@ -355,6 +362,8 @@ export class WindowsSandboxManager implements SandboxManager {
           command,
           args,
           this.options.modeConfig?.approvedTools,
+          req.cwd,
+          this.options.workspace,
         )
       : false;
 

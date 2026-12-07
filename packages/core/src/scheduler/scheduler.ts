@@ -29,10 +29,11 @@ import { ToolErrorType } from '../tools/tool-error.js';
 import { UPDATE_TOPIC_TOOL_NAME } from '../tools/tool-names.js';
 import { PolicyDecision, type ApprovalMode } from '../policy/types.js';
 import {
+  Kind,
   ToolConfirmationOutcome,
   type AnyDeclarativeTool,
 } from '../tools/tools.js';
-import { getToolSuggestion } from '../utils/tool-utils.js';
+import { getToolSuggestion, isParallelizable } from '../utils/tool-utils.js';
 import { runInDevTraceSpan } from '../telemetry/trace.js';
 import { logToolCall } from '../telemetry/loggers.js';
 import { ToolCallEvent } from '../telemetry/types.js';
@@ -44,6 +45,7 @@ import {
   type ToolConfirmationRequest,
 } from '../confirmation-bus/types.js';
 import { runWithToolCallContext } from '../utils/toolCallContext.js';
+import { runWithCommandParseCache } from '../utils/shell-parse-cache.js';
 import {
   coreEvents,
   CoreEvent,
@@ -66,6 +68,48 @@ export interface SchedulerOptions {
   subagent?: string;
   parentCallId?: string;
   onWaitingForConfirmation?: (waiting: boolean) => void;
+  cancelAllQueuedOnCancel?: boolean;
+}
+
+interface CommandParseCacheAware {
+  runInCommandParseCache: <T>(fn: () => T) => T;
+  prepareCommandParseCache: (signal?: AbortSignal) => Promise<void>;
+}
+
+function isCommandParseCacheAware(
+  invocation: unknown,
+): invocation is CommandParseCacheAware {
+  return (
+    typeof invocation === 'object' &&
+    invocation !== null &&
+    'runInCommandParseCache' in invocation &&
+    typeof invocation.runInCommandParseCache === 'function' &&
+    'prepareCommandParseCache' in invocation &&
+    typeof invocation.prepareCommandParseCache === 'function'
+  );
+}
+
+function runWithInvocationParseCache<T>(invocation: unknown, fn: () => T): T {
+  if (isCommandParseCacheAware(invocation)) {
+    return invocation.runInCommandParseCache(fn);
+  }
+  return runWithCommandParseCache(fn);
+}
+
+interface TaintRiskDetectable {
+  hasTaintedOrBuildFileRisk: () => boolean;
+}
+
+function isTaintRiskDetectable(
+  invocation: unknown,
+): invocation is TaintRiskDetectable {
+  return (
+    typeof invocation === 'object' &&
+    invocation !== null &&
+    'hasTaintedOrBuildFileRisk' in invocation &&
+    typeof (invocation as { hasTaintedOrBuildFileRisk?: unknown })
+      .hasTaintedOrBuildFileRisk === 'function'
+  );
 }
 
 const createErrorResponse = (
@@ -90,6 +134,31 @@ const createErrorResponse = (
 });
 
 /**
+ * Assigns a group ID to every run of two or more adjacent requests for which
+ * `isGroupable` returns true. All requests in a run get the call ID of the
+ * first request in it. Requests that are not part of a run get `undefined`.
+ */
+function getToolCallGroupIds(
+  requests: readonly ToolCallRequestInfo[],
+  isGroupable: (request: ToolCallRequestInfo) => boolean,
+): Array<string | undefined> {
+  const groupable = requests.map(isGroupable);
+  const groupIds: Array<string | undefined> = requests.map(() => undefined);
+
+  let runStart = 0;
+  for (let i = 0; i <= requests.length; i++) {
+    if (i < requests.length && groupable[i]) continue;
+
+    // The run of groupable requests in [runStart, i) has ended.
+    if (i - runStart >= 2) {
+      groupIds.fill(requests[runStart].callId, runStart, i);
+    }
+    runStart = i + 1;
+  }
+  return groupIds;
+}
+
+/**
  * Event-Driven Orchestrator for Tool Execution.
  * Coordinates execution via state updates and event listening.
  */
@@ -107,6 +176,7 @@ export class Scheduler {
   private readonly subagent?: string;
   private readonly parentCallId?: string;
   private readonly onWaitingForConfirmation?: (waiting: boolean) => void;
+  private readonly cancelAllQueuedOnCancel: boolean;
 
   private isProcessing = false;
   private isCancelling = false;
@@ -121,6 +191,7 @@ export class Scheduler {
     this.subagent = options.subagent;
     this.parentCallId = options.parentCallId;
     this.onWaitingForConfirmation = options.onWaitingForConfirmation;
+    this.cancelAllQueuedOnCancel = options.cancelAllQueuedOnCancel ?? true;
     this.state = new SchedulerStateManager(
       this.messageBus,
       this.schedulerId,
@@ -275,6 +346,7 @@ export class Scheduler {
           CoreToolCallStatus.Cancelled,
           'Operation cancelled by user',
         );
+        this.state.finalizeCall(activeCall.request.callId);
       }
     }
 
@@ -314,11 +386,16 @@ export class Scheduler {
 
     try {
       const toolRegistry = this.context.toolRegistry;
-      const newCalls: ToolCall[] = sortedRequests.map((request) => {
+      const groupIds = getToolCallGroupIds(
+        sortedRequests,
+        (request) => toolRegistry.getTool(request.name)?.kind === Kind.Agent,
+      );
+      const newCalls: ToolCall[] = sortedRequests.map((request, index) => {
         const enrichedRequest: ToolCallRequestInfo = {
           ...request,
           schedulerId: this.schedulerId,
           parentCallId: this.parentCallId,
+          groupId: groupIds[index],
         };
         const tool = toolRegistry.getTool(request.name);
 
@@ -435,6 +512,14 @@ export class Scheduler {
    */
   private async _processNextItem(signal: AbortSignal): Promise<boolean> {
     if (signal.aborted || this.isCancelling) {
+      // Finalize active calls that are terminal
+      const activeCalls = this.state.allActiveCalls;
+      for (const call of activeCalls) {
+        if (this.isTerminal(call.status)) {
+          this.state.finalizeCall(call.request.callId);
+        }
+      }
+
       this.state.cancelAllQueued('Operation cancelled');
       return false;
     }
@@ -458,10 +543,10 @@ export class Scheduler {
       }
 
       // If the first tool is parallelizable, batch all contiguous parallelizable tools.
-      if (this._isParallelizable(next.request)) {
+      if (isParallelizable(next.request)) {
         while (this.state.queueLength > 0) {
           const peeked = this.state.peekQueue();
-          if (peeked && this._isParallelizable(peeked.request)) {
+          if (peeked && isParallelizable(peeked.request)) {
             this.state.dequeue();
           } else {
             break;
@@ -537,29 +622,13 @@ export class Scheduler {
 
     if (isWaitingForExternal && this.state.isActive) {
       // Yield to the event loop to allow external events (tool completion, user input) to progress.
-      await new Promise((resolve) => queueMicrotask(() => resolve(true)));
+      await new Promise((resolve) => setTimeout(resolve, 10));
       return true;
     }
 
     // If we are here, we have active calls (likely Validating or Scheduled) but none progressed.
     // This is a stuck state.
     return false;
-  }
-
-  private _isParallelizable(request: ToolCallRequestInfo): boolean {
-    // update_topic tool is forced as sequential call
-    if (request.name === UPDATE_TOPIC_TOOL_NAME) {
-      return false;
-    }
-    if (request.args) {
-      const wait = request.args['wait_for_previous'];
-      if (typeof wait === 'boolean') {
-        return !wait;
-      }
-    }
-
-    // Default to parallel if the flag is omitted.
-    return true;
   }
 
   private async _processValidatingCall(
@@ -631,80 +700,114 @@ export class Scheduler {
     }
 
     // 2. Policy & Security
-    const { decision: policyDecision, rule } = await checkPolicy(
-      toolCall,
-      this.config,
-      this.subagent,
-    );
-    let decision = policyDecision;
-    if (hookDecision === 'ask') {
-      decision = PolicyDecision.ASK_USER;
-    }
-
-    if (decision === PolicyDecision.DENY) {
-      const { errorMessage, errorType } = getPolicyDenialError(
+    await runWithInvocationParseCache(toolCall.invocation, async () => {
+      const { decision: policyDecision, rule } = await checkPolicy(
+        toolCall,
         this.config,
-        rule,
+        this.subagent,
       );
+      let decision = policyDecision;
+      if (hookDecision === 'ask') {
+        decision = PolicyDecision.ASK_USER;
+      }
 
-      this.state.updateStatus(
-        callId,
-        CoreToolCallStatus.Error,
-        createErrorResponse(
-          toolCall.request,
-          new Error(errorMessage),
-          errorType,
-        ),
-      );
-      return;
-    }
+      if (isCommandParseCacheAware(toolCall.invocation)) {
+        await toolCall.invocation.prepareCommandParseCache(signal);
+      }
+      const hasTaintRisk =
+        isTaintRiskDetectable(toolCall.invocation) &&
+        toolCall.invocation.hasTaintedOrBuildFileRisk();
 
-    // User Confirmation Loop
-    let outcome = ToolConfirmationOutcome.ProceedOnce;
-    let lastDetails: SerializableConfirmationDetails | undefined;
+      if (decision === PolicyDecision.ALLOW && hasTaintRisk) {
+        decision =
+          (this.config.isInteractive?.() ?? true)
+            ? PolicyDecision.ASK_USER
+            : PolicyDecision.DENY;
+      }
 
-    if (decision === PolicyDecision.ASK_USER) {
-      const result = await resolveConfirmation(toolCall, signal, {
-        config: this.config,
-        messageBus: this.messageBus,
-        state: this.state,
-        modifier: this.modifier,
-        getPreferredEditor: this.getPreferredEditor,
-        schedulerId: this.schedulerId,
-        onWaitingForConfirmation: this.onWaitingForConfirmation,
-        systemMessage: hookSystemMessage,
-        forcedDecision: hookDecision === 'ask' ? 'ask_user' : undefined,
-      });
-      outcome = result.outcome;
-      lastDetails = result.lastDetails;
-    }
+      if (decision === PolicyDecision.DENY) {
+        const { errorMessage, errorType } = getPolicyDenialError(
+          this.config,
+          rule,
+        );
 
-    this.state.setOutcome(callId, outcome);
+        this.state.updateStatus(
+          callId,
+          CoreToolCallStatus.Error,
+          createErrorResponse(
+            toolCall.request,
+            new Error(errorMessage),
+            errorType,
+          ),
+        );
+        return;
+      }
 
-    // Handle Policy Updates
-    if (decision === PolicyDecision.ASK_USER && outcome) {
-      await updatePolicy(
-        toolCall.tool,
-        outcome,
-        lastDetails,
-        this.context,
-        this.messageBus,
-        toolCall.invocation,
-      );
-    }
+      // User Confirmation Loop
+      let outcome = ToolConfirmationOutcome.ProceedOnce;
+      let lastDetails: SerializableConfirmationDetails | undefined;
 
-    // Handle cancellation (cascades to entire batch)
-    if (outcome === ToolConfirmationOutcome.Cancel) {
-      this.state.updateStatus(
-        callId,
-        CoreToolCallStatus.Cancelled,
-        'User denied execution.',
-      );
-      this.state.cancelAllQueued('User cancelled operation');
-      return; // Skip execution
-    }
+      if (decision === PolicyDecision.ASK_USER) {
+        const forcedDecision =
+          hookDecision === 'ask' ||
+          (policyDecision === PolicyDecision.ALLOW && hasTaintRisk)
+            ? 'ask_user'
+            : undefined;
 
-    this.state.updateStatus(callId, CoreToolCallStatus.Scheduled);
+        const result = await resolveConfirmation(toolCall, signal, {
+          config: this.config,
+          messageBus: this.messageBus,
+          state: this.state,
+          modifier: this.modifier,
+          getPreferredEditor: this.getPreferredEditor,
+          schedulerId: this.schedulerId,
+          onWaitingForConfirmation: this.onWaitingForConfirmation,
+          systemMessage: hookSystemMessage,
+          forcedDecision,
+        });
+        outcome = result.outcome;
+        lastDetails = result.lastDetails;
+        if (
+          (result.confirmedByUser ?? false) &&
+          outcome !== ToolConfirmationOutcome.Cancel
+        ) {
+          toolCall.request.isUserConfirmed = true;
+          const updatedCall = this.state.getToolCall(callId);
+          if (updatedCall) {
+            updatedCall.request.isUserConfirmed = true;
+          }
+        }
+      }
+
+      this.state.setOutcome(callId, outcome);
+
+      // Handle Policy Updates
+      if (decision === PolicyDecision.ASK_USER && outcome) {
+        await updatePolicy(
+          toolCall.tool,
+          outcome,
+          lastDetails,
+          this.context,
+          this.messageBus,
+          toolCall.invocation,
+        );
+      }
+
+      // Handle cancellation (cascades to entire batch by default unless disabled)
+      if (outcome === ToolConfirmationOutcome.Cancel) {
+        this.state.updateStatus(
+          callId,
+          CoreToolCallStatus.Cancelled,
+          'User denied execution.',
+        );
+        if (this.cancelAllQueuedOnCancel) {
+          this.state.cancelAllQueued('User cancelled operation');
+        }
+        return; // Skip execution
+      }
+
+      this.state.updateStatus(callId, CoreToolCallStatus.Scheduled);
+    });
   }
 
   // --- Sub-phase Handlers ---
@@ -795,6 +898,7 @@ export class Scheduler {
         isClientInitiated: result.request.isClientInitiated,
         prompt_id: result.request.prompt_id,
         schedulerId: this.schedulerId,
+        groupId: result.request.groupId,
       };
 
       if (!newTool) {

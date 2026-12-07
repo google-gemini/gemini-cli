@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import express, { type Request } from 'express';
+import express from 'express';
 
 import type { AgentCard, Message } from '@a2a-js/sdk';
 import {
@@ -13,15 +13,21 @@ import {
   InMemoryTaskStore,
   DefaultExecutionEventBus,
   type AgentExecutionEvent,
-  UnauthenticatedUser,
 } from '@a2a-js/sdk/server';
-import { A2AExpressApp, type UserBuilder } from '@a2a-js/sdk/server/express'; // Import server components
+import { A2AExpressApp } from '@a2a-js/sdk/server/express'; // Import server components
 import { v4 as uuidv4 } from 'uuid';
 import { logger } from '../utils/logger.js';
 import type { AgentSettings } from '../types.js';
 import { GCSTaskStore, NoOpTaskStore } from '../persistence/gcs.js';
 import { CoderAgentExecutor } from '../agent/executor.js';
 import { requestStorage } from './requestStorage.js';
+import {
+  createAuthMiddleware,
+  createRateLimiter,
+  createUserBuilder,
+  requireLoopbackRequest,
+  resolveAuthSecret,
+} from './auth.js';
 import { loadConfig, loadEnvironment, setTargetDir } from '../config/config.js';
 import { loadSettings } from '../config/settings.js';
 import { loadExtensions } from '../config/extension.js';
@@ -63,12 +69,8 @@ const coderAgentCard: AgentCard = {
       type: 'http',
       scheme: 'bearer',
     },
-    basicAuth: {
-      type: 'http',
-      scheme: 'basic',
-    },
   },
-  security: [{ bearerAuth: [] }, { basicAuth: [] }],
+  security: [{ bearerAuth: [] }],
   defaultInputModes: ['text'],
   defaultOutputModes: ['text'],
   skills: [
@@ -93,35 +95,6 @@ export function updateCoderAgentCardUrl(port: number) {
   coderAgentCard.url = `http://localhost:${port}/`;
 }
 
-const customUserBuilder: UserBuilder = async (req: Request) => {
-  const auth = req.headers['authorization'];
-  if (auth) {
-    const scheme = auth.split(' ')[0];
-    logger.info(
-      `[customUserBuilder] Received Authorization header with scheme: ${scheme}`,
-    );
-  }
-  if (!auth) return new UnauthenticatedUser();
-
-  // 1. Bearer Auth
-  if (auth.startsWith('Bearer ')) {
-    const token = auth.substring(7);
-    if (token === 'valid-token') {
-      return { userName: 'bearer-user', isAuthenticated: true };
-    }
-  }
-
-  // 2. Basic Auth
-  if (auth.startsWith('Basic ')) {
-    const credentials = Buffer.from(auth.substring(6), 'base64').toString();
-    if (credentials === 'admin:password') {
-      return { userName: 'basic-user', isAuthenticated: true };
-    }
-  }
-
-  return new UnauthenticatedUser();
-};
-
 async function handleExecuteCommand(
   req: express.Request,
   res: express.Response,
@@ -133,7 +106,7 @@ async function handleExecuteCommand(
 ) {
   logger.info('[CoreAgent] Received /executeCommand request: ', req.body);
   // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-  const { command, args } = req.body;
+  const { command, args } = req.body ?? {};
   try {
     if (typeof command !== 'string') {
       return res.status(400).json({ error: 'Invalid "command" field.' });
@@ -196,26 +169,58 @@ async function handleExecuteCommand(
 
 export async function createApp() {
   try {
+    // The auth token is read once from the process environment, before any
+    // workspace configuration or .env file is loaded.
+    const authSecret = resolveAuthSecret();
+    if (!authSecret) {
+      logger.error(
+        '[CoreAgent] No authentication secret is configured, so every request will be rejected. Set GEMINI_IPC_SECRET or CODER_AGENT_AUTH_TOKEN and restart the server.',
+      );
+    }
+
     // Load the server configuration once on startup.
-    const workspaceRoot = setTargetDir(undefined);
-    loadEnvironment();
+    const workspaceRoot = await setTargetDir(undefined);
 
     // Use a temporary settings load to check if folder trust is enabled.
     // This is similar to how the CLI handles the initial trust check.
     const initialSettings = loadSettings(workspaceRoot, false);
     const { isTrusted } = checkPathTrust({
       path: workspaceRoot,
-      isFolderTrustEnabled: initialSettings.folderTrust ?? true,
+      isFolderTrustEnabled:
+        initialSettings.security?.folderTrust?.enabled ?? true,
       isHeadless: isHeadlessMode(),
     });
 
+    // Change the global working directory to the workspace root during startup
+    process.chdir(workspaceRoot);
+
+    // Load environment globally for the server startup
+    const globalEnv = await loadEnvironment(isTrusted ?? false, workspaceRoot);
+    // Only assign safe server-config variables to process.env to prevent credential leakage
+    const allowedServerKeys = [
+      'CODER_AGENT_PORT',
+      'CODER_AGENT_WORKSPACE_PATH',
+      'GCS_BUCKET_NAME',
+      'LOG_LEVEL',
+      'GOOGLE_APPLICATION_CREDENTIALS',
+      'GOOGLE_CLOUD_PROJECT',
+      'GOOGLE_CLOUD_PROJECT_ID',
+      'GEMINI_CLI_USE_COMPUTE_ADC',
+    ];
+    for (const key of allowedServerKeys) {
+      if (globalEnv[key] !== undefined) {
+        process.env[key] = globalEnv[key];
+      }
+    }
+
     const settings = loadSettings(workspaceRoot, isTrusted ?? false);
-    const extensions = loadExtensions(workspaceRoot);
+    const extensions = loadExtensions(workspaceRoot, isTrusted ?? false);
     const config = await loadConfig(
       settings,
       new SimpleExtensionLoader(extensions),
       'a2a-server',
       isTrusted ?? false,
+      workspaceRoot,
     );
 
     let git: GitService | undefined;
@@ -252,23 +257,34 @@ export async function createApp() {
     );
 
     let expressApp = express();
+    // Header validation, rate limiting, and authentication run before the body
+    // is parsed and before every route, including the ones the A2A SDK
+    // registers below.
+    expressApp.use(requireLoopbackRequest);
+    expressApp.use(createRateLimiter(authSecret));
+    expressApp.use(createAuthMiddleware(authSecret));
     expressApp.use((req, res, next) => {
       requestStorage.run({ req }, next);
     });
-
-    const appBuilder = new A2AExpressApp(requestHandler, customUserBuilder);
-    expressApp = appBuilder.setupRoutes(expressApp, '');
     expressApp.use(express.json());
+
+    const appBuilder = new A2AExpressApp(
+      requestHandler,
+      createUserBuilder(authSecret),
+    );
+    expressApp = appBuilder.setupRoutes(expressApp, '');
 
     expressApp.post('/tasks', async (req, res) => {
       try {
         const taskId = uuidv4();
+        // createTask() validates workspacePath and ignores isTrusted: workspace
+        // trust is evaluated from server-side configuration.
         // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-        const agentSettings = req.body.agentSettings as
+        const agentSettings = req.body?.agentSettings as
           | AgentSettings
           | undefined;
         // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        const contextId = req.body.contextId || uuidv4();
+        const contextId = req.body?.contextId || uuidv4();
         const wrapper = await agentExecutor.createTask(
           taskId,
           contextId,
@@ -339,6 +355,7 @@ export async function createApp() {
           error:
             'Listing all task metadata is only supported when using InMemoryTaskStore.',
         });
+        return;
       }
       try {
         const wrappers = agentExecutor.getAllTasks();

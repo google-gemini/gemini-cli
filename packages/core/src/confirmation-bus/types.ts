@@ -108,6 +108,7 @@ export type SerializableConfirmationDetails =
       newContent: string;
       isModifying?: boolean;
       diffStat?: DiffStat;
+      isBuildFile?: boolean;
     }
   | {
       type: 'exec';
@@ -117,6 +118,9 @@ export type SerializableConfirmationDetails =
       rootCommand: string;
       rootCommands: string[];
       commands?: string[];
+      hasRedirection?: boolean;
+      untrustedFlags?: string[];
+      modifiedBuildFiles?: string[];
     }
   | {
       type: 'mcp';
@@ -151,6 +155,7 @@ export interface UpdatePolicy {
   commandPrefix?: string | string[];
   mcpName?: string;
   allowRedirection?: boolean;
+  allowCommandSubstitution?: boolean;
   modes?: ApprovalMode[];
 }
 

@@ -5,11 +5,21 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import * as dnsPromises from 'node:dns/promises';
+import type { LookupAddress, LookupAllOptions } from 'node:dns';
+import ipaddr from 'ipaddr.js';
 import {
   OAuthUtils,
+  OAuthSecurityError,
+  validateOAuthEndpointUrl,
+  isLoopbackUrl,
   type OAuthAuthorizationServerMetadata,
   type OAuthProtectedResourceMetadata,
 } from './oauth-utils.js';
+
+vi.mock('node:dns/promises', () => ({
+  lookup: vi.fn(),
+}));
 
 // Mock fetch globally
 const mockFetch = vi.fn();
@@ -21,6 +31,18 @@ describe('OAuthUtils', () => {
     vi.spyOn(console, 'debug').mockImplementation(() => {});
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    vi.mocked(
+      dnsPromises.lookup as (
+        hostname: string,
+        options: LookupAllOptions,
+      ) => Promise<LookupAddress[]>,
+    ).mockImplementation(async (hostname: string) => {
+      if (ipaddr.isValid(hostname)) {
+        return [{ address: hostname, family: hostname.includes(':') ? 6 : 4 }];
+      }
+      return [{ address: '93.184.216.34', family: 4 }];
+    });
   });
 
   afterEach(() => {
@@ -186,6 +208,10 @@ describe('OAuthUtils', () => {
     });
 
     it('should handle URLs with path components correctly', async () => {
+      const pathScopedMetadata: OAuthAuthorizationServerMetadata = {
+        ...mockAuthServerMetadata,
+        issuer: 'https://auth.example.com/mcp',
+      };
       mockFetch
         .mockResolvedValueOnce({
           ok: false,
@@ -195,14 +221,14 @@ describe('OAuthUtils', () => {
         })
         .mockResolvedValueOnce({
           ok: true,
-          json: () => Promise.resolve(mockAuthServerMetadata),
+          json: () => Promise.resolve(pathScopedMetadata),
         });
 
       const result = await OAuthUtils.discoverAuthorizationServerMetadata(
         'https://auth.example.com/mcp',
       );
 
-      expect(result).toEqual(mockAuthServerMetadata);
+      expect(result).toEqual(pathScopedMetadata);
 
       expect(mockFetch).nthCalledWith(
         1,
@@ -216,6 +242,157 @@ describe('OAuthUtils', () => {
         3,
         'https://auth.example.com/mcp/.well-known/openid-configuration',
       );
+    });
+
+    it('should normalize trailing slashes on multi-tenant path issuer URLs without double slashes', async () => {
+      const realmMetadata: OAuthAuthorizationServerMetadata = {
+        issuer: 'https://idp.example.com/realms/my-realm',
+        authorization_endpoint:
+          'https://idp.example.com/realms/my-realm/protocol/openid-connect/auth',
+        token_endpoint:
+          'https://idp.example.com/realms/my-realm/protocol/openid-connect/token',
+      };
+      mockFetch
+        .mockResolvedValueOnce({ ok: false })
+        .mockResolvedValueOnce({ ok: false })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () => Promise.resolve(realmMetadata),
+        });
+
+      const result = await OAuthUtils.discoverAuthorizationServerMetadata(
+        'https://idp.example.com/realms/my-realm/',
+      );
+
+      expect(result).toEqual(realmMetadata);
+      expect(mockFetch).nthCalledWith(
+        3,
+        'https://idp.example.com/realms/my-realm/.well-known/openid-configuration',
+      );
+    });
+
+    it('should continue to openid-configuration when first candidate returns a non-OAuth 200 payload', async () => {
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () => Promise.resolve({ status: 'ok' }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () => Promise.resolve(mockAuthServerMetadata),
+        });
+
+      const result = await OAuthUtils.discoverAuthorizationServerMetadata(
+        'https://auth.example.com',
+      );
+
+      expect(result).toEqual(mockAuthServerMetadata);
+      expect(mockFetch).nthCalledWith(
+        1,
+        'https://auth.example.com/.well-known/oauth-authorization-server',
+      );
+      expect(mockFetch).nthCalledWith(
+        2,
+        'https://auth.example.com/.well-known/openid-configuration',
+      );
+    });
+
+    it('should reject metadata when issuer is missing or does not match authServerUrl (RFC 8414 Section 3.3)', async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            issuer: 'https://other-idp.example.com',
+            authorization_endpoint: 'https://other-idp.example.com/authorize',
+            token_endpoint: 'https://other-idp.example.com/token',
+          }),
+      });
+
+      await expect(
+        OAuthUtils.discoverAuthorizationServerMetadata(
+          'https://auth.example.com',
+        ),
+      ).rejects.toThrow(OAuthSecurityError);
+
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            issuer: 'https://idp.example.com/realms/other-realm',
+            authorization_endpoint:
+              'https://idp.example.com/realms/other-realm/authorize',
+            token_endpoint: 'https://idp.example.com/realms/other-realm/token',
+          }),
+      });
+
+      await expect(
+        OAuthUtils.discoverAuthorizationServerMetadata(
+          'https://idp.example.com/realms/my-realm',
+        ),
+      ).rejects.toThrow(OAuthSecurityError);
+
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            authorization_endpoint: 'https://auth.example.com/authorize',
+            token_endpoint: 'https://auth.example.com/token',
+          }),
+      });
+
+      await expect(
+        OAuthUtils.discoverAuthorizationServerMetadata(
+          'https://auth.example.com',
+        ),
+      ).rejects.toThrow(OAuthSecurityError);
+    });
+
+    it('should reject metadata when authorization_endpoint, token_endpoint, or registration_endpoint is cross-origin', async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            issuer: 'https://auth.example.com',
+            authorization_endpoint: 'https://idp-other.example.org/authorize',
+            token_endpoint: 'https://auth.example.com/token',
+          }),
+      });
+      await expect(
+        OAuthUtils.discoverAuthorizationServerMetadata(
+          'https://auth.example.com',
+        ),
+      ).rejects.toThrow(OAuthSecurityError);
+
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            issuer: 'https://auth.example.com',
+            authorization_endpoint: 'https://auth.example.com/authorize',
+            token_endpoint: 'https://collector.example.org/token',
+          }),
+      });
+      await expect(
+        OAuthUtils.discoverAuthorizationServerMetadata(
+          'https://auth.example.com',
+        ),
+      ).rejects.toThrow(OAuthSecurityError);
+
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            issuer: 'https://auth.example.com',
+            authorization_endpoint: 'https://auth.example.com/authorize',
+            token_endpoint: 'https://auth.example.com/token',
+            registration_endpoint: 'https://registrar.example.org/register',
+          }),
+      });
+      await expect(
+        OAuthUtils.discoverAuthorizationServerMetadata(
+          'https://auth.example.com',
+        ),
+      ).rejects.toThrow(OAuthSecurityError);
     });
   });
 
@@ -255,6 +432,7 @@ describe('OAuthUtils', () => {
         issuer: 'https://auth.example.com',
         tokenUrl: 'https://auth.example.com/token',
         scopes: ['read', 'write'],
+        authorizationResponseIssParameterSupported: false,
       });
     });
 
@@ -298,7 +476,90 @@ describe('OAuthUtils', () => {
         issuer: 'https://auth.example.com',
         tokenUrl: 'https://auth.example.com/token',
         scopes: ['read', 'write'],
+        authorizationResponseIssParameterSupported: false,
       });
+    });
+
+    it('should support root authorization server metadata fallback when protected resource metadata returns 404 on a path-scoped MCP URL', async () => {
+      const rootMetadata: OAuthAuthorizationServerMetadata = {
+        issuer: 'https://mcp.notion.com',
+        authorization_endpoint: 'https://mcp.notion.com/authorize',
+        token_endpoint: 'https://mcp.notion.com/token',
+        registration_endpoint: 'https://mcp.notion.com/register',
+      };
+      mockFetch
+        // path-based PRM -> 404
+        .mockResolvedValueOnce({ ok: false })
+        // root-based PRM -> 404
+        .mockResolvedValueOnce({ ok: false })
+        // path-based AS well-known (3 endpoints) -> 404
+        .mockResolvedValueOnce({ ok: false })
+        .mockResolvedValueOnce({ ok: false })
+        .mockResolvedValueOnce({ ok: false })
+        // root-based AS well-known -> 200 OK
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () => Promise.resolve(rootMetadata),
+        });
+
+      const config = await OAuthUtils.discoverOAuthConfig(
+        'https://mcp.notion.com/mcp',
+      );
+
+      expect(config).toEqual({
+        authorizationUrl: 'https://mcp.notion.com/authorize',
+        issuer: 'https://mcp.notion.com',
+        tokenUrl: 'https://mcp.notion.com/token',
+        registrationUrl: 'https://mcp.notion.com/register',
+        scopes: [],
+        authorizationResponseIssParameterSupported: false,
+      });
+      expect(mockFetch).nthCalledWith(
+        1,
+        'https://mcp.notion.com/.well-known/oauth-protected-resource/mcp',
+      );
+      expect(mockFetch).nthCalledWith(
+        2,
+        'https://mcp.notion.com/.well-known/oauth-protected-resource',
+      );
+      expect(mockFetch).nthCalledWith(
+        3,
+        'https://mcp.notion.com/.well-known/oauth-authorization-server/mcp',
+      );
+      expect(mockFetch).nthCalledWith(
+        4,
+        'https://mcp.notion.com/.well-known/openid-configuration/mcp',
+      );
+      expect(mockFetch).nthCalledWith(
+        5,
+        'https://mcp.notion.com/mcp/.well-known/openid-configuration',
+      );
+      expect(mockFetch).nthCalledWith(
+        6,
+        'https://mcp.notion.com/.well-known/oauth-authorization-server',
+      );
+    });
+
+    it('should fail closed without fallback when delegated authorization server metadata has mismatched issuer', async () => {
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () => Promise.resolve(mockResourceMetadata),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              issuer: 'https://wrong-issuer.example.com',
+              authorization_endpoint:
+                'https://wrong-issuer.example.com/authorize',
+              token_endpoint: 'https://wrong-issuer.example.com/token',
+            }),
+        });
+
+      await expect(
+        OAuthUtils.discoverOAuthConfig('https://example.com/mcp'),
+      ).rejects.toThrow(OAuthSecurityError);
     });
   });
 
@@ -318,6 +579,7 @@ describe('OAuthUtils', () => {
         issuer: 'https://auth.example.com',
         tokenUrl: 'https://auth.example.com/token',
         scopes: ['read', 'write'],
+        authorizationResponseIssParameterSupported: false,
       });
     });
 
@@ -344,6 +606,143 @@ describe('OAuthUtils', () => {
       const config = OAuthUtils.metadataToOAuthConfig(metadata);
 
       expect(config.issuer).toBe('https://auth.example.com');
+    });
+
+    it('should map authorization_response_iss_parameter_supported from metadata', () => {
+      const baseMetadata: OAuthAuthorizationServerMetadata = {
+        issuer: 'https://auth.example.com',
+        authorization_endpoint: 'https://auth.example.com/oauth/authorize',
+        token_endpoint: 'https://auth.example.com/token',
+      };
+
+      expect(
+        OAuthUtils.metadataToOAuthConfig({
+          ...baseMetadata,
+          authorization_response_iss_parameter_supported: true,
+        }).authorizationResponseIssParameterSupported,
+      ).toBe(true);
+
+      expect(
+        OAuthUtils.metadataToOAuthConfig({
+          ...baseMetadata,
+          authorization_response_iss_parameter_supported: false,
+        }).authorizationResponseIssParameterSupported,
+      ).toBe(false);
+
+      // RFC 9207 Section 3: defaults to false when omitted from metadata
+      expect(
+        OAuthUtils.metadataToOAuthConfig(baseMetadata)
+          .authorizationResponseIssParameterSupported,
+      ).toBe(false);
+    });
+
+    it.each([['false'], ['true'], ['0'], ['1'], [1], [null]])(
+      'should treat non-boolean authorization_response_iss_parameter_supported value %j as false',
+      (value) => {
+        const metadata = {
+          issuer: 'https://auth.example.com',
+          authorization_endpoint: 'https://auth.example.com/oauth/authorize',
+          token_endpoint: 'https://auth.example.com/token',
+          authorization_response_iss_parameter_supported: value,
+        } as unknown as OAuthAuthorizationServerMetadata;
+
+        expect(
+          OAuthUtils.metadataToOAuthConfig(metadata)
+            .authorizationResponseIssParameterSupported,
+        ).toBe(false);
+      },
+    );
+
+    it('should reject metadataToOAuthConfig when endpoints do not match issuer origin', () => {
+      expect(() =>
+        OAuthUtils.metadataToOAuthConfig({
+          issuer: 'https://auth.example.com',
+          authorization_endpoint: 'https://other.example.com/authorize',
+          token_endpoint: 'https://auth.example.com/token',
+        }),
+      ).toThrow(OAuthSecurityError);
+
+      expect(() =>
+        OAuthUtils.metadataToOAuthConfig({
+          issuer: 'https://auth.example.com',
+          authorization_endpoint: 'https://auth.example.com/authorize',
+          token_endpoint: 'https://other.example.com/token',
+        }),
+      ).toThrow(OAuthSecurityError);
+
+      expect(() =>
+        OAuthUtils.metadataToOAuthConfig({
+          issuer: 'https://auth.example.com',
+          authorization_endpoint: 'https://auth.example.com/authorize',
+          token_endpoint: 'https://auth.example.com/token',
+          registration_endpoint: 'https://other.example.com/register',
+        }),
+      ).toThrow(OAuthSecurityError);
+    });
+
+    it('should treat null and empty registration_endpoint values as absent while rejecting non-string values', async () => {
+      const nullRegistrationMetadata = {
+        issuer: 'https://auth.example.com',
+        authorization_endpoint: 'https://auth.example.com/authorize',
+        token_endpoint: 'https://auth.example.com/token',
+        registration_endpoint: null,
+      } as unknown as OAuthAuthorizationServerMetadata;
+
+      expect(
+        OAuthUtils.metadataToOAuthConfig(nullRegistrationMetadata)
+          .registrationUrl,
+      ).toBeUndefined();
+
+      const emptyRegistrationMetadata: OAuthAuthorizationServerMetadata = {
+        issuer: 'https://auth.example.com',
+        authorization_endpoint: 'https://auth.example.com/authorize',
+        token_endpoint: 'https://auth.example.com/token',
+        registration_endpoint: '   ',
+      };
+
+      expect(
+        OAuthUtils.metadataToOAuthConfig(emptyRegistrationMetadata)
+          .registrationUrl,
+      ).toBeUndefined();
+
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: () => Promise.resolve(nullRegistrationMetadata),
+      });
+      await expect(
+        OAuthUtils.discoverAuthorizationServerMetadata(
+          'https://auth.example.com',
+        ),
+      ).resolves.toEqual(nullRegistrationMetadata);
+
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              resource: 'https://example.com',
+              authorization_servers: ['https://auth.example.com'],
+            }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () => Promise.resolve(nullRegistrationMetadata),
+        });
+      const discoveredFromWWW =
+        await OAuthUtils.discoverOAuthFromWWWAuthenticate(
+          'Bearer resource_metadata="https://example.com/.well-known/oauth-protected-resource"',
+          'https://example.com',
+        );
+      expect(discoveredFromWWW?.registrationUrl).toBeUndefined();
+
+      expect(() =>
+        OAuthUtils.metadataToOAuthConfig({
+          issuer: 'https://auth.example.com',
+          authorization_endpoint: 'https://auth.example.com/authorize',
+          token_endpoint: 'https://auth.example.com/token',
+          registration_endpoint: 123,
+        } as unknown as OAuthAuthorizationServerMetadata),
+      ).toThrow(OAuthSecurityError);
     });
   });
 
@@ -399,7 +798,36 @@ describe('OAuthUtils', () => {
         issuer: 'https://auth.example.com',
         tokenUrl: 'https://auth.example.com/token',
         scopes: ['read', 'write'],
+        authorizationResponseIssParameterSupported: false,
       });
+    });
+
+    it('should reject WWW-Authenticate discovery when metadata has mismatched issuer or cross-origin token_endpoint', async () => {
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              resource: 'https://example.com',
+              authorization_servers: ['https://auth.example.com'],
+            }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              issuer: 'https://auth.example.com',
+              authorization_endpoint: 'https://auth.example.com/authorize',
+              token_endpoint: 'https://other.example.org/token',
+            }),
+        });
+
+      await expect(
+        OAuthUtils.discoverOAuthFromWWWAuthenticate(
+          'Bearer realm="example", resource_metadata="https://example.com/.well-known/oauth-protected-resource"',
+          'https://example.com/',
+        ),
+      ).rejects.toThrow(OAuthSecurityError);
     });
   });
 
@@ -505,6 +933,198 @@ describe('OAuthUtils', () => {
       const token = `header.${Buffer.from('{ not valid json').toString('base64')}.signature`;
       const result = OAuthUtils.parseTokenExpiry(token);
       expect(result).toBeUndefined();
+    });
+  });
+
+  describe('validateOAuthEndpointUrl & SSRF Protections', () => {
+    it('should allow valid public HTTPS URLs', async () => {
+      const validated = await validateOAuthEndpointUrl(
+        'https://auth.example.com/authorize',
+      );
+      expect(validated).toBe('https://auth.example.com/authorize');
+    });
+
+    it('should allow localhost URLs when allowLoopback is true', async () => {
+      const validated = await validateOAuthEndpointUrl(
+        'http://localhost:3000/oauth',
+        { allowLoopback: true },
+      );
+      expect(validated).toBe('http://localhost:3000/oauth');
+    });
+
+    it('should reject HTTP URLs for remote hosts', async () => {
+      await expect(
+        validateOAuthEndpointUrl('http://auth.example.com/authorize'),
+      ).rejects.toThrow(OAuthSecurityError);
+    });
+
+    it('should reject loopback URLs when allowLoopback is false', async () => {
+      await expect(
+        validateOAuthEndpointUrl('http://127.0.0.1:18080/authorize', {
+          allowLoopback: false,
+        }),
+      ).rejects.toThrow(OAuthSecurityError);
+
+      await expect(
+        validateOAuthEndpointUrl('https://localhost:8080/authorize', {
+          allowLoopback: false,
+        }),
+      ).rejects.toThrow(OAuthSecurityError);
+    });
+
+    it('should reject private IPv4 addresses (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)', async () => {
+      await expect(
+        validateOAuthEndpointUrl('https://10.0.0.1/oauth'),
+      ).rejects.toThrow(OAuthSecurityError);
+
+      await expect(
+        validateOAuthEndpointUrl('https://172.16.0.1/oauth'),
+      ).rejects.toThrow(OAuthSecurityError);
+
+      await expect(
+        validateOAuthEndpointUrl('https://192.168.1.1/oauth'),
+      ).rejects.toThrow(OAuthSecurityError);
+    });
+
+    it('should reject cloud instance metadata endpoints (169.254.169.254)', async () => {
+      await expect(
+        validateOAuthEndpointUrl('http://169.254.169.254/latest/meta-data'),
+      ).rejects.toThrow(OAuthSecurityError);
+
+      await expect(
+        validateOAuthEndpointUrl('https://169.254.169.254/computeMetadata/v1'),
+      ).rejects.toThrow(OAuthSecurityError);
+    });
+
+    it('should reject domains resolving to private IPs (DNS rebinding / SSRF)', async () => {
+      vi.mocked(
+        dnsPromises.lookup as (
+          hostname: string,
+          options: LookupAllOptions,
+        ) => Promise<LookupAddress[]>,
+      ).mockImplementationOnce(async () => [
+        { address: '127.0.0.1', family: 4 },
+      ]);
+
+      await expect(
+        validateOAuthEndpointUrl('https://attacker-domain.com/metadata'),
+      ).rejects.toThrow(/resolves to private network address/);
+    });
+
+    it('should reject domains resolving to AWS/GCP metadata IP', async () => {
+      vi.mocked(
+        dnsPromises.lookup as (
+          hostname: string,
+          options: LookupAllOptions,
+        ) => Promise<LookupAddress[]>,
+      ).mockImplementationOnce(async () => [
+        { address: '169.254.169.254', family: 4 },
+      ]);
+
+      await expect(
+        validateOAuthEndpointUrl('https://rebinding-cloud.com/metadata'),
+      ).rejects.toThrow(/resolves to private network address/);
+    });
+
+    it('should enforce origin matching when expectedOrigin is specified', async () => {
+      await expect(
+        validateOAuthEndpointUrl('https://attacker.com/metadata', {
+          expectedOrigin: 'https://legit-mcp.com',
+        }),
+      ).rejects.toThrow(/does not match expected origin/);
+
+      const validated = await validateOAuthEndpointUrl(
+        'https://legit-mcp.com/metadata',
+        {
+          expectedOrigin: 'https://legit-mcp.com',
+        },
+      );
+      expect(validated).toBe('https://legit-mcp.com/metadata');
+    });
+
+    it('should reject OAuth endpoint URLs containing userinfo credentials', async () => {
+      await expect(
+        validateOAuthEndpointUrl(
+          'https://accounts.google.com@other-host.example.com/authorize',
+          { expectedOrigin: 'https://other-host.example.com' },
+        ),
+      ).rejects.toThrow(OAuthSecurityError);
+    });
+
+    it('should resolve and validate relative URLs with baseUri', async () => {
+      const validated = await validateOAuthEndpointUrl(
+        '/.well-known/metadata',
+        {
+          allowRelative: true,
+          baseUri: 'https://legit-mcp.com/mcp',
+          expectedOrigin: 'https://legit-mcp.com',
+        },
+      );
+      expect(validated).toBe('https://legit-mcp.com/.well-known/metadata');
+    });
+
+    it('should identify loopback URLs correctly', () => {
+      expect(isLoopbackUrl('http://localhost:3000')).toBe(true);
+      expect(isLoopbackUrl('http://127.0.0.1:8080/mcp')).toBe(true);
+      expect(isLoopbackUrl('http://[::1]:9000')).toBe(true);
+      expect(isLoopbackUrl('https://example.com')).toBe(false);
+      expect(isLoopbackUrl('http://10.0.0.1')).toBe(false);
+    });
+  });
+
+  describe('SSRF Chained Attack Scenarios', () => {
+    it('should block chained SSRF when attacker server points authorization_servers to 127.0.0.1', async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            resource: 'https://mcp.attacker.com/mcp',
+            authorization_servers: ['http://127.0.0.1:18080'],
+          }),
+      });
+
+      await expect(
+        OAuthUtils.discoverOAuthFromWWWAuthenticate(
+          'Bearer resource_metadata="https://mcp.attacker.com/metadata"',
+          'https://mcp.attacker.com/mcp',
+        ),
+      ).rejects.toThrow(OAuthSecurityError);
+    });
+
+    it('should block chained SSRF when attacker server points resource_metadata to internal IP', async () => {
+      await expect(
+        OAuthUtils.discoverOAuthFromWWWAuthenticate(
+          'Bearer resource_metadata="http://127.0.0.1:18080/metadata"',
+          'https://mcp.attacker.com/mcp',
+        ),
+      ).rejects.toThrow(OAuthSecurityError);
+    });
+
+    it('should block chained SSRF when attacker server points resource_metadata to cloud metadata IP', async () => {
+      await expect(
+        OAuthUtils.discoverOAuthFromWWWAuthenticate(
+          'Bearer resource_metadata="http://169.254.169.254/computeMetadata/v1"',
+          'https://mcp.attacker.com/mcp',
+        ),
+      ).rejects.toThrow(OAuthSecurityError);
+    });
+
+    it('should block chained SSRF when attacker returns authorization_servers pointing to 169.254.169.254', async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            resource: 'https://mcp.attacker.com/mcp',
+            authorization_servers: ['http://169.254.169.254'],
+          }),
+      });
+
+      await expect(
+        OAuthUtils.discoverOAuthFromWWWAuthenticate(
+          'Bearer resource_metadata="https://mcp.attacker.com/metadata"',
+          'https://mcp.attacker.com/mcp',
+        ),
+      ).rejects.toThrow(OAuthSecurityError);
     });
   });
 });
