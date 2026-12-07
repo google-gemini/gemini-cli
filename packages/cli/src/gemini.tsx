@@ -927,6 +927,7 @@ export async function main() {
       })),
       ...(await getUserStartupWarnings(settings.merged, undefined, {
         isAlternateBuffer: useAlternateBuffer,
+        isInteractive: config.isInteractive(),
       })),
     ];
 
