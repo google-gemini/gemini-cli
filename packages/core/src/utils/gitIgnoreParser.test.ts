@@ -92,6 +92,42 @@ describe('GitIgnoreParser', () => {
       expect(parser.isIgnored('file-in-subdir.txt', false)).toBe(false);
     });
 
+    it('should match nested directory patterns at any depth (#30679)', async () => {
+      await createTestFile('web/.gitignore', 'node_modules/\ndist/');
+      await createTestFile('web/node_modules/pkg/index.js', 'content');
+      await createTestFile('web/sub/node_modules/pkg/index.js', 'content');
+      await createTestFile('web/dist/bundle.js', 'content');
+      await createTestFile('web/sub/dist/bundle.js', 'content');
+      parser.clearCache();
+
+      expect(parser.isIgnored('web/node_modules', true)).toBe(true);
+      expect(parser.isIgnored('web/node_modules/pkg/index.js', false)).toBe(
+        true,
+      );
+      // The trailing separator restricts the pattern to directories, it does
+      // not anchor it, so it still applies below web/.
+      expect(parser.isIgnored('web/sub/node_modules', true)).toBe(true);
+      expect(parser.isIgnored('web/sub/node_modules/pkg/index.js', false)).toBe(
+        true,
+      );
+      expect(parser.isIgnored('web/sub/dist/bundle.js', false)).toBe(true);
+      // Unanchored patterns stay confined to the .gitignore's own directory.
+      expect(parser.isIgnored('node_modules/pkg/index.js', false)).toBe(false);
+    });
+
+    it('should negate nested directory patterns at any depth (#30679)', async () => {
+      await createTestFile('.gitignore', 'build/');
+      await createTestFile('web/.gitignore', '!build/');
+      await createTestFile('build/out.js', 'content');
+      await createTestFile('web/build/out.js', 'content');
+      await createTestFile('web/sub/build/out.js', 'content');
+      parser.clearCache();
+
+      expect(parser.isIgnored('build/out.js', false)).toBe(true);
+      expect(parser.isIgnored('web/build/out.js', false)).toBe(false);
+      expect(parser.isIgnored('web/sub/build/out.js', false)).toBe(false);
+    });
+
     it('should stop processing if an ancestor directory is ignored', async () => {
       await createTestFile(
         'ignored-at-root/.gitignore',

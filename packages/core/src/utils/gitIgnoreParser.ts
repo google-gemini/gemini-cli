@@ -153,7 +153,13 @@ export class GitIgnoreParser implements GitIgnoreFilter {
           // - If `a/b/.gitignore` defines `c` then it needs to be changed to `/a/b/**/c`
           // - If `a/b/.gitignore` defines `c/d` then it needs to be changed to `/a/b/c/d`
 
-          if (!isAnchoredInFile && !p.includes('/')) {
+          // Per gitignore(5) a separator at the beginning or in the middle of
+          // a pattern anchors it to the .gitignore's own directory, but a
+          // trailing one only restricts the match to directories. So
+          // `node_modules/` still matches at any depth below, and the trailing
+          // separator must not count when deciding.
+          const hasLeadingOrInteriorSlash = p.replace(/\/$/, '').includes('/');
+          if (!isAnchoredInFile && !hasLeadingOrInteriorSlash) {
             // If no slash and not anchored in file, it matches files in any
             // subdirectory.
             newPattern = path.posix.join('**', p);
