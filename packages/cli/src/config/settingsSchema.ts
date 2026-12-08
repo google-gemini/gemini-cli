@@ -3350,6 +3350,11 @@ export const SETTINGS_SCHEMA_DEFINITIONS: Record<
         type: 'boolean',
         description: 'Whether to enable the agent.',
       },
+      tools: {
+        type: 'array',
+        description: 'List of tool names available to the agent.',
+        items: { type: 'string' },
+      },
     },
   },
   CustomTheme: {

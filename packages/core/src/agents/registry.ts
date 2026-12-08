@@ -610,70 +610,75 @@ export class AgentRegistry {
       return definition;
     }
 
-    // Preserve lazy getters on the definition object by wrapping in a new object with getters
+    const { runConfig, modelConfig, tools, mcpServers } = overrides;
+    if (
+      runConfig === undefined &&
+      modelConfig === undefined &&
+      tools === undefined &&
+      mcpServers === undefined
+    ) {
+      return definition;
+    }
+
+    // Copy own property descriptors to preserve all fields (including
+    // mcpServers and any future fields) as well as lazy getters without
+    // invoking them or mutating getter-only properties.
+    const descriptors: PropertyDescriptorMap =
+      Object.getOwnPropertyDescriptors(definition);
+
+    if (runConfig !== undefined) {
+      descriptors['runConfig'] = {
+        enumerable: true,
+        configurable: true,
+        get() {
+          return { ...definition.runConfig, ...runConfig };
+        },
+      };
+    }
+
+    if (modelConfig !== undefined) {
+      descriptors['modelConfig'] = {
+        enumerable: true,
+        configurable: true,
+        get() {
+          return ModelConfigService.merge(definition.modelConfig, modelConfig);
+        },
+      };
+    }
+
+    if (tools !== undefined) {
+      descriptors['toolConfig'] = {
+        enumerable: true,
+        configurable: true,
+        writable: true,
+        value: { tools },
+      };
+    }
+
+    if (mcpServers !== undefined) {
+      descriptors['mcpServers'] = {
+        enumerable: true,
+        configurable: true,
+        get() {
+          return {
+            ...definition.mcpServers,
+            ...mcpServers,
+          };
+        },
+      };
+    }
+
     const merged: LocalAgentDefinition<TOutput> = {
-      get kind() {
-        return definition.kind;
-      },
-      get name() {
-        return definition.name;
-      },
-      get displayName() {
-        return definition.displayName;
-      },
-      get description() {
-        return definition.description;
-      },
-      get experimental() {
-        return definition.experimental;
-      },
-      get metadata() {
-        return definition.metadata;
-      },
-      get inputConfig() {
-        return definition.inputConfig;
-      },
-      get outputConfig() {
-        return definition.outputConfig;
-      },
-      get promptConfig() {
-        return definition.promptConfig;
-      },
-      get toolConfig() {
-        return definition.toolConfig;
-      },
-      get processOutput() {
-        return definition.processOutput;
-      },
-      get runConfig() {
-        return overrides.runConfig
-          ? { ...definition.runConfig, ...overrides.runConfig }
-          : definition.runConfig;
-      },
-      get modelConfig() {
-        return overrides.modelConfig
-          ? ModelConfigService.merge(
-              definition.modelConfig,
-              overrides.modelConfig,
-            )
-          : definition.modelConfig;
-      },
+      kind: 'local',
+      name: '',
+      description: '',
+      inputConfig: { inputSchema: {} },
+      promptConfig: {},
+      modelConfig: {},
+      runConfig: {},
     };
 
-    if (overrides.tools) {
-      merged.toolConfig = {
-        tools: overrides.tools,
-      };
-    }
-
-    if (overrides.mcpServers) {
-      merged.mcpServers = {
-        ...definition.mcpServers,
-        ...overrides.mcpServers,
-      };
-    }
-
-    return merged;
+    return Object.defineProperties(merged, descriptors);
   }
 
   private registerModelConfigs<TOutput extends z.ZodTypeAny>(

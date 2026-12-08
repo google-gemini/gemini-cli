@@ -214,6 +214,36 @@ describe('settings-validation', () => {
       expect(result.success).toBe(true);
     });
 
+    it('should accept tools override in agents.overrides', () => {
+      const validSettings = {
+        agents: {
+          overrides: {
+            codebase_investigator: {
+              tools: ['read_file'],
+            },
+          },
+        },
+      };
+
+      const result = validateSettings(validSettings);
+      expect(result.success).toBe(true);
+    });
+
+    it('should reject invalid tools override in agents.overrides', () => {
+      const invalidSettings = {
+        agents: {
+          overrides: {
+            codebase_investigator: {
+              tools: [123],
+            },
+          },
+        },
+      };
+
+      const result = validateSettings(invalidSettings);
+      expect(result.success).toBe(false);
+    });
+
     it('should validate complex nested mcpServers configuration', () => {
       const invalidSettings = {
         mcpServers: {
