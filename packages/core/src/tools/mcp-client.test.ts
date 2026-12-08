@@ -33,6 +33,7 @@ import { WorkspaceContext } from '../utils/workspaceContext.js';
 import {
   connectToMcpServer,
   createTransport,
+  enhanceMissingSandboxNpmError,
   hasNetworkTransport,
   isEnabled,
   McpClient,
@@ -3020,6 +3021,84 @@ describe('mcp-client', () => {
     it('should return false for an empty config object', () => {
       const config = {};
       expect(hasNetworkTransport(config)).toBe(false);
+    });
+  });
+
+  describe('enhanceMissingSandboxNpmError', () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it('adds sandbox guidance when npx fails with ENOENT inside a container sandbox', () => {
+      vi.stubEnv('SANDBOX', 'gemini-cli-sandbox');
+      const original = Object.assign(new Error('spawn npx ENOENT'), {
+        code: 'ENOENT',
+      });
+
+      const result = enhanceMissingSandboxNpmError(
+        { command: 'npx', args: ['-y', '@example/mcp-server'] },
+        original,
+      );
+
+      expect(result).toBeInstanceOf(Error);
+      expect((result as NodeJS.ErrnoException).code).toBe('ENOENT');
+      expect((result as Error).cause).toBe(original);
+      expect((result as Error).message).toContain(
+        'The default container sandbox image does not preinstall npx',
+      );
+      expect((result as Error).message).toContain(
+        'https://geminicli.com/docs/cli/sandbox/#using-npm-or-npx-inside-the-container-sandbox',
+      );
+    });
+
+    it('adds sandbox guidance when npm path fails with ENOENT inside a container sandbox', () => {
+      vi.stubEnv('SANDBOX', 'gemini-cli-sandbox');
+      const original = Object.assign(
+        new Error('spawn /usr/local/bin/npm ENOENT'),
+        {
+          code: 'ENOENT',
+        },
+      );
+
+      const result = enhanceMissingSandboxNpmError(
+        { command: '/usr/local/bin/npm', args: ['exec', 'mcp-server'] },
+        original,
+      );
+
+      expect((result as Error).message).toContain(
+        'The default container sandbox image does not preinstall npm',
+      );
+    });
+
+    it('leaves error unchanged outside a container sandbox or under sandbox-exec', () => {
+      const original = Object.assign(new Error('spawn npx ENOENT'), {
+        code: 'ENOENT',
+      });
+
+      vi.stubEnv('SANDBOX', '');
+      expect(enhanceMissingSandboxNpmError({ command: 'npx' }, original)).toBe(
+        original,
+      );
+
+      vi.stubEnv('SANDBOX', 'sandbox-exec');
+      expect(enhanceMissingSandboxNpmError({ command: 'npx' }, original)).toBe(
+        original,
+      );
+    });
+
+    it('leaves error unchanged for non-npm commands or non-ENOENT errors', () => {
+      vi.stubEnv('SANDBOX', 'gemini-cli-sandbox');
+      const enoent = Object.assign(new Error('spawn python3 ENOENT'), {
+        code: 'ENOENT',
+      });
+      expect(
+        enhanceMissingSandboxNpmError({ command: 'python3' }, enoent),
+      ).toBe(enoent);
+
+      const otherError = new Error('Connection closed');
+      expect(
+        enhanceMissingSandboxNpmError({ command: 'npx' }, otherError),
+      ).toBe(otherError);
     });
   });
 });
