@@ -69,37 +69,49 @@ function createTempFilesForModify(
   );
 
   try {
-    fs.chmodSync(diffDir, 0o700);
-  } catch (e) {
-    debugLogger.error(
-      `Error setting permissions on temp diff directory: ${diffDir}`,
-      e,
+    try {
+      fs.chmodSync(diffDir, 0o700);
+    } catch (e) {
+      debugLogger.error(
+        `Error setting permissions on temp diff directory: ${diffDir}`,
+        e,
+      );
+      throw e;
+    }
+
+    const ext = path.extname(file_path);
+    const fileName = path.basename(file_path, ext);
+    const timestamp = Date.now();
+    const tempOldPath = path.join(
+      diffDir,
+      `gemini-cli-modify-${fileName}-old-${timestamp}${ext}`,
     );
-    throw e;
+    const tempNewPath = path.join(
+      diffDir,
+      `gemini-cli-modify-${fileName}-new-${timestamp}${ext}`,
+    );
+
+    fs.writeFileSync(tempOldPath, currentContent, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    fs.writeFileSync(tempNewPath, proposedContent, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+
+    return { oldPath: tempOldPath, newPath: tempNewPath, dirPath: diffDir };
+  } catch (err) {
+    try {
+      fs.rmSync(diffDir, { recursive: true, force: true });
+    } catch (cleanupErr) {
+      debugLogger.error(
+        `Error deleting temp diff directory: ${diffDir}`,
+        cleanupErr,
+      );
+    }
+    throw err;
   }
-
-  const ext = path.extname(file_path);
-  const fileName = path.basename(file_path, ext);
-  const timestamp = Date.now();
-  const tempOldPath = path.join(
-    diffDir,
-    `gemini-cli-modify-${fileName}-old-${timestamp}${ext}`,
-  );
-  const tempNewPath = path.join(
-    diffDir,
-    `gemini-cli-modify-${fileName}-new-${timestamp}${ext}`,
-  );
-
-  fs.writeFileSync(tempOldPath, currentContent, {
-    encoding: 'utf8',
-    mode: 0o600,
-  });
-  fs.writeFileSync(tempNewPath, proposedContent, {
-    encoding: 'utf8',
-    mode: 0o600,
-  });
-
-  return { oldPath: tempOldPath, newPath: tempNewPath, dirPath: diffDir };
 }
 
 function getUpdatedParams<ToolParams>(
