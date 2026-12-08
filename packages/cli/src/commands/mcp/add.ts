@@ -30,6 +30,16 @@ async function addMcpServer(
     excludeTools?: string[];
   },
 ) {
+  if (!name?.trim()) {
+    debugLogger.error('Error: Server name must be a non-empty string.');
+    process.exit(1);
+  }
+
+  if (!commandOrUrl?.trim()) {
+    debugLogger.error('Error: Command or URL must be a non-empty string.');
+    process.exit(1);
+  }
+
   const {
     scope,
     transport,
@@ -232,6 +242,19 @@ export const addCommand: CommandModule = {
           // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
           argv['args'] = [...existingArgs, ...(argv['--'] as string[])];
         }
+      })
+      .check((argv) => {
+        if (!argv.name?.trim()) {
+          throw new Error(
+            'Invalid or missing server name. Unknown options are not allowed before <name>.',
+          );
+        }
+        if (!argv.commandOrUrl?.trim()) {
+          throw new Error(
+            'Invalid or missing command or URL. Unknown options are not allowed before <commandOrUrl>.',
+          );
+        }
+        return true;
       }),
   handler: async (argv) => {
     await addMcpServer(
