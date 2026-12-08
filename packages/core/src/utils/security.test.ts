@@ -37,27 +37,22 @@ async function withPsModulePathEnv<T>(
   keyValue: string,
   fn: () => Promise<T> | T,
 ): Promise<T> {
-  const savedEntries = Object.entries(process.env).filter(
-    ([k]) => k.toLowerCase() === 'psmodulepath' || k === 'GEMINI_ACL_KEEP_ENV',
-  );
-  for (const [k] of savedEntries) {
-    delete process.env[k];
+  // Stub keyName to undefined first so that on Windows' case-insensitive
+  // process.env, any existing PSModulePath entry is captured once and deleted
+  // before setting the requested casing (avoiding key-casing leakage and
+  // insertion-order collisions during vi.unstubAllEnvs()).
+  vi.stubEnv(keyName, undefined);
+  for (const k of Object.keys(process.env)) {
+    if (k.toLowerCase() === 'psmodulepath') {
+      vi.stubEnv(k, undefined);
+    }
   }
-  process.env[keyName] = keyValue;
-  process.env['GEMINI_ACL_KEEP_ENV'] = 'keep';
+  vi.stubEnv(keyName, keyValue);
+  vi.stubEnv('GEMINI_ACL_KEEP_ENV', 'keep');
   try {
     return await fn();
   } finally {
-    for (const k of Object.keys(process.env)) {
-      if (k.toLowerCase() === 'psmodulepath' || k === 'GEMINI_ACL_KEEP_ENV') {
-        delete process.env[k];
-      }
-    }
-    for (const [k, v] of savedEntries) {
-      if (v !== undefined) {
-        process.env[k] = v;
-      }
-    }
+    vi.unstubAllEnvs();
   }
 }
 
@@ -135,10 +130,12 @@ describe('isDirectorySecure', () => {
       stderr: '',
     });
 
+    const originalPsModulePath = process.env['PSModulePath'];
     await withPsModulePathEnv(
       'psmodulepath',
       'C:\\Program Files\\PowerShell\\7\\Modules',
       async () => {
+        expect(Object.keys(process.env)).toContain('psmodulepath');
         const result = await isDirectorySecure('C:\\Some\\Path');
         expect(result.secure).toBe(true);
         const spawnOptions = vi.mocked(spawnAsync).mock.calls[0]?.[2];
@@ -149,6 +146,7 @@ describe('isDirectorySecure', () => {
         expect(hasPsModulePath).toBe(false);
       },
     );
+    expect(process.env['PSModulePath']).toBe(originalPsModulePath);
   });
 
   it('returns secure=false on Windows if ACL check fails', async () => {
@@ -699,6 +697,7 @@ describe('isPathSecureSync', () => {
       'PsModulePath',
       'C:\\Program Files\\PowerShell\\7\\Modules',
       () => {
+        expect(Object.keys(process.env)).toContain('PsModulePath');
         const result = isPathSecureSync(testPath, 'file');
         expect(result.secure).toBe(true);
         const spawnOptions = vi.mocked(spawnSync).mock.calls[0]?.[2];
