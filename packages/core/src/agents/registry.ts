@@ -668,17 +668,11 @@ export class AgentRegistry {
       };
     }
 
-    const merged: LocalAgentDefinition<TOutput> = {
-      kind: 'local',
-      name: '',
-      description: '',
-      inputConfig: { inputSchema: {} },
-      promptConfig: {},
-      modelConfig: {},
-      runConfig: {},
-    };
-
-    return Object.defineProperties(merged, descriptors);
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion, no-restricted-syntax
+    return Object.create(
+      Object.getPrototypeOf(definition),
+      descriptors,
+    ) as LocalAgentDefinition<TOutput>;
   }
 
   private registerModelConfigs<TOutput extends z.ZodTypeAny>(

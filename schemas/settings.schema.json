@@ -4367,6 +4367,14 @@
           "items": {
             "type": "string"
           }
+        },
+        "mcpServers": {
+          "type": "object",
+          "description": "MCP servers configuration overrides for the agent.",
+          "additionalProperties": {
+            "type": "object",
+            "ref": "MCPServerConfig"
+          }
         }
       }
     },
