@@ -1,0 +1,17 @@
+{
+  "data": [
+    {
+      "id": "gemini-2.5-pro",
+      "object": "model",
+      "owned_by": "google",
+      "describedby": [
+        {
+          "mediaType": "application/json",
+          "digest": "sha256:7bf022d64a8a3753df4bdf701484c1caf8a1837eb52a3bf978c829a2725888ae",
+          "size": 479,
+          "data": "ewogICIkc2NoZW1hIjogImh0dHBzOi8vMHhjb3B5LmdpdGh1Yi5pby9tb2RlbHMtbWV0YWRhdGEvc2NoZW1hcy9mYWN0cy52MC5qc29uIiwKICAibGF5ZXIiOiAibW9kZWwiLAogICJhc19vZiI6ICIyMDI2LTEyLTAyIiwKICAic2NvcGUiOiB7CiAgICAicHJvdmlkZXIiOiAiZ29vZ2xlIiwKICAgICJtb2RlbCI6ICJnZW1pbmktMi41LXBybyIKICB9LAogICJsaW1pdCI6IHsKICAgICJjb250ZXh0IjogMTA0ODU3NiwKICAgICJvdXRwdXQiOiA2NTUzNiwKICAgICJzb3VyY2UiOiAiZXhhbXBsZSBmaXh0dXJlLCBtb2RlbGxlZCBvbiBnb29nbGUtZ2VtaW5pL2dlbWluaS1jbGkgZDJkMTBiOTAgZGVmYXVsdE1vZGVsQ29uZmlncy90b2tlbkxpbWl0cyIsCiAgICAiYmFzaXMiOiAicHVibGlzaGVkIgogIH0sCiAgIm1vZGFsaXRpZXMiOiB7CiAgICAiaW5wdXQiOiBbInRleHQiLCAiaW1hZ2UiXSwKICAgICJvdXRwdXQiOiBbInRleHQiXQogIH0KfQo="
+        }
+      ]
+    }
+  ]
+}
