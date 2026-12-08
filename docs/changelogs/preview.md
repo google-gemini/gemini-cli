@@ -1,6 +1,6 @@
-# Preview release: v0.70.0-preview.0
+# Preview release: v0.73.0-preview.2
 
-Released: November 19, 2026
+Released: December 02, 2026
 
 Our preview release includes the latest, new, and experimental features. This
 release may not be as stable as our [latest weekly release](latest.md).
@@ -36,6 +36,31 @@ npm install -g @google/gemini-cli@preview
 
 ## What's Changed
 
+- Changelog for v0.71.0 by @gemini-cli-robot in
+  [#30426](https://github.com/google-gemini/gemini-cli/pull/30426)
+- chore(release): bump version to 0.73.0-nightly.20261123.gaafdfdfb5 by
+  @gemini-cli-robot in
+  [#30428](https://github.com/google-gemini/gemini-cli/pull/30428)
+- fix(core): quote IDE CLI command path on Windows for cmd.exe by
+  @urielefrenvirtusa in
+  [#30390](https://github.com/google-gemini/gemini-cli/pull/30390)
+- fix(core): normalize hook command names with leading environment variable
+  assignments by @jesussamuel-byte in
+  [#30448](https://github.com/google-gemini/gemini-cli/pull/30448)
+- fix(core): inspect shell wrapper variants for command substitution and policy
+  checks by @duvanka-prasad in
+  [#30451](https://github.com/google-gemini/gemini-cli/pull/30451)
+- fix(cli): cover all extension content in install and update consent by
+  @luisfelipe-alt in
+  [#30441](https://github.com/google-gemini/gemini-cli/pull/30441)
+- fix(core): enforce origin consistency and display endpoint origin in MCP OAuth
+  flow by @jvargassanchez-dot in
+  [#30454](https://github.com/google-gemini/gemini-cli/pull/30454)
+- fix(core,cli): consistently support GOOGLE_CLOUD_PROJECT_ID fallback by
+  @azarmajd in [#30493](https://github.com/google-gemini/gemini-cli/pull/30493)
+- fix(acp): implement session/close and advertise capability by
+  @urielefrenvirtusa in
+  [#30568](https://github.com/google-gemini/gemini-cli/pull/30568)
 - Changelog for v0.69.0-preview.0 by @gemini-cli-robot in
   [#30222](https://github.com/google-gemini/gemini-cli/pull/30222)
 - Changelog for v0.68.0 by @gemini-cli-robot in
@@ -103,4 +128,4 @@ npm install -g @google/gemini-cli@preview
   [#30356](https://github.com/google-gemini/gemini-cli/pull/30356)
 
 **Full Changelog**:
-https://github.com/google-gemini/gemini-cli/compare/v0.69.0-preview.0...v0.70.0-preview.0
+https://github.com/google-gemini/gemini-cli/compare/v0.69.0-preview.0...v0.73.0-preview.2
