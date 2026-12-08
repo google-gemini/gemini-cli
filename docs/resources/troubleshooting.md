@@ -49,6 +49,30 @@ topics on:
     [Google AI Studio](http://aistudio.google.com/app/apikey), which also
     includes a separate free tier.
 
+- **Error: `TypeError: Invalid URL` in proxy setup, or
+  `407 Proxy Authentication Required` during sign-in.**
+
+  - If proxy setup reports `Invalid URL`, check the proxy settings in the same
+    terminal that you use to launch Gemini CLI. Ask your network administrator
+    for the approved proxy URL. Use the full URL they supply, including its
+    scheme. For example, an HTTP proxy URL might look like
+    `http://proxy.example.com:8080`. Don't assume the proxy URL starts with
+    `https://` just because Gemini CLI connects to an HTTPS service.
+  - To check which proxy variables are set without printing credentials or
+    internal host names, run this command in your terminal:
+
+    ```sh
+    node -e "for (const key of ['HTTP_PROXY','HTTPS_PROXY','NO_PROXY','http_proxy','https_proxy','no_proxy']) console.log(key + ': ' + (process.env[key] ? 'set' : 'not set'))"
+    ```
+
+    If the CLI works in one shell but not another, run the check in both shells
+    and compare the results. Review any shell profile or launcher that sets
+    proxy variables. Don't post the raw proxy values in a bug report.
+
+  - A `407` response means the proxy is asking for authentication. Ask your
+    administrator for the supported authentication setup. If the error instead
+    mentions a local issuer certificate, see the certificate guidance below.
+
 - **Error: `UNABLE_TO_GET_ISSUER_CERT_LOCALLY` or
   `unable to get local issuer certificate`**
   - **Cause:** You may be on a corporate network with a firewall that intercepts
