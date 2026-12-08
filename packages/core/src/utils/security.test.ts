@@ -32,6 +32,35 @@ vi.mock('./shell-utils.js', () => ({
   spawnAsync: vi.fn(),
 }));
 
+async function withPsModulePathEnv<T>(
+  keyName: string,
+  keyValue: string,
+  fn: () => Promise<T> | T,
+): Promise<T> {
+  const savedEntries = Object.entries(process.env).filter(
+    ([k]) => k.toLowerCase() === 'psmodulepath' || k === 'GEMINI_ACL_KEEP_ENV',
+  );
+  for (const [k] of savedEntries) {
+    delete process.env[k];
+  }
+  process.env[keyName] = keyValue;
+  process.env['GEMINI_ACL_KEEP_ENV'] = 'keep';
+  try {
+    return await fn();
+  } finally {
+    for (const k of Object.keys(process.env)) {
+      if (k.toLowerCase() === 'psmodulepath' || k === 'GEMINI_ACL_KEEP_ENV') {
+        delete process.env[k];
+      }
+    }
+    for (const [k, v] of savedEntries) {
+      if (v !== undefined) {
+        process.env[k] = v;
+      }
+    }
+  }
+}
+
 describe('isDirectorySecure', () => {
   const originalS_IWGRP = constants.S_IWGRP;
   const originalS_IWOTH = constants.S_IWOTH;
@@ -63,6 +92,63 @@ describe('isDirectorySecure', () => {
     );
     expect(spawnCall[1]).toContain('-EncodedCommand');
     expect(scriptArg).toContain('Get-Acl');
+  });
+
+  it('strips PSModulePath from spawned PowerShell env on Windows without mutating process.env', async () => {
+    vi.spyOn(os, 'platform').mockReturnValue('win32');
+    vi.mocked(fs.stat).mockResolvedValue({
+      isDirectory: () => true,
+    } as unknown as Stats);
+    vi.mocked(spawnAsync).mockResolvedValue({
+      stdout: 'PATH:C:\\Some\\Path\n',
+      stderr: '',
+    });
+
+    await withPsModulePathEnv(
+      'PSModulePath',
+      'C:\\Program Files\\PowerShell\\7\\Modules',
+      async () => {
+        const result = await isDirectorySecure('C:\\Some\\Path');
+        expect(result.secure).toBe(true);
+        const spawnOptions = vi.mocked(spawnAsync).mock.calls[0]?.[2];
+        expect(spawnOptions?.timeout).toBe(5000);
+        expect(spawnOptions?.env).toBeDefined();
+        const hasPsModulePath = Object.keys(spawnOptions?.env ?? {}).some(
+          (k) => k.toLowerCase() === 'psmodulepath',
+        );
+        expect(hasPsModulePath).toBe(false);
+        expect(spawnOptions?.env?.['GEMINI_ACL_KEEP_ENV']).toBe('keep');
+        expect(process.env['PSModulePath']).toBe(
+          'C:\\Program Files\\PowerShell\\7\\Modules',
+        );
+      },
+    );
+  });
+
+  it('strips lowercase psmodulepath from spawned PowerShell env in isDirectorySecure', async () => {
+    vi.spyOn(os, 'platform').mockReturnValue('win32');
+    vi.mocked(fs.stat).mockResolvedValue({
+      isDirectory: () => true,
+    } as unknown as Stats);
+    vi.mocked(spawnAsync).mockResolvedValue({
+      stdout: 'PATH:C:\\Some\\Path\n',
+      stderr: '',
+    });
+
+    await withPsModulePathEnv(
+      'psmodulepath',
+      'C:\\Program Files\\PowerShell\\7\\Modules',
+      async () => {
+        const result = await isDirectorySecure('C:\\Some\\Path');
+        expect(result.secure).toBe(true);
+        const spawnOptions = vi.mocked(spawnAsync).mock.calls[0]?.[2];
+        expect(spawnOptions?.env).toBeDefined();
+        const hasPsModulePath = Object.keys(spawnOptions?.env ?? {}).some(
+          (k) => k.toLowerCase() === 'psmodulepath',
+        );
+        expect(hasPsModulePath).toBe(false);
+      },
+    );
   });
 
   it('returns secure=false on Windows if ACL check fails', async () => {
@@ -551,6 +637,78 @@ describe('isPathSecureSync', () => {
     const result = isPathSecureSync(testPath, 'file');
     expect(result.secure).toBe(true);
     expect(spawnSync).toHaveBeenCalled();
+  });
+
+  it('strips PSModulePath from spawned PowerShell env while preserving encoding and timeout', async () => {
+    vi.spyOn(os, 'platform').mockReturnValue('win32');
+    vi.mocked(fsSync.statSync).mockReturnValue({
+      isDirectory: () => false,
+      isFile: () => true,
+    } as unknown as Stats);
+    const testPath = 'C:\\ProgramData\\gemini-cli\\settings.json';
+    const normalized = path.win32.resolve(testPath);
+    vi.mocked(spawnSync).mockReturnValue({
+      stdout: `PATH:${normalized}\n`,
+      stderr: '',
+      status: 0,
+      pid: 1234,
+      output: [],
+      signal: null,
+    });
+
+    await withPsModulePathEnv(
+      'PSModulePath',
+      'C:\\Program Files\\PowerShell\\7\\Modules',
+      () => {
+        const result = isPathSecureSync(testPath, 'file');
+        expect(result.secure).toBe(true);
+        const spawnOptions = vi.mocked(spawnSync).mock.calls[0]?.[2];
+        expect(spawnOptions?.encoding).toBe('utf-8');
+        expect(spawnOptions?.timeout).toBe(5000);
+        expect(spawnOptions?.env).toBeDefined();
+        const hasPsModulePath = Object.keys(spawnOptions?.env ?? {}).some(
+          (k) => k.toLowerCase() === 'psmodulepath',
+        );
+        expect(hasPsModulePath).toBe(false);
+        expect(spawnOptions?.env?.['GEMINI_ACL_KEEP_ENV']).toBe('keep');
+        expect(process.env['PSModulePath']).toBe(
+          'C:\\Program Files\\PowerShell\\7\\Modules',
+        );
+      },
+    );
+  });
+
+  it('strips mixed-case PsModulePath from spawned PowerShell env in isPathSecureSync', async () => {
+    vi.spyOn(os, 'platform').mockReturnValue('win32');
+    vi.mocked(fsSync.statSync).mockReturnValue({
+      isDirectory: () => false,
+      isFile: () => true,
+    } as unknown as Stats);
+    const testPath = 'C:\\ProgramData\\gemini-cli\\settings.json';
+    const normalized = path.win32.resolve(testPath);
+    vi.mocked(spawnSync).mockReturnValue({
+      stdout: `PATH:${normalized}\n`,
+      stderr: '',
+      status: 0,
+      pid: 1234,
+      output: [],
+      signal: null,
+    });
+
+    await withPsModulePathEnv(
+      'PsModulePath',
+      'C:\\Program Files\\PowerShell\\7\\Modules',
+      () => {
+        const result = isPathSecureSync(testPath, 'file');
+        expect(result.secure).toBe(true);
+        const spawnOptions = vi.mocked(spawnSync).mock.calls[0]?.[2];
+        expect(spawnOptions?.env).toBeDefined();
+        const hasPsModulePath = Object.keys(spawnOptions?.env ?? {}).some(
+          (k) => k.toLowerCase() === 'psmodulepath',
+        );
+        expect(hasPsModulePath).toBe(false);
+      },
+    );
   });
 
   it('returns secure=false on Windows when stdout is empty (fail-secure)', () => {
