@@ -18,6 +18,27 @@ on GitHub.
 | [Preview](preview.md) | Experimental features ready for early feedback. |
 | [Stable](latest.md)   | Stable, recommended for general use.            |
 
+## Announcements: v0.73.0 - 2026-12-08
+
+- **Extension Consent & Safety:** Covered all extension content, signatures, and
+  hooks in install and update consent prompts to ensure complete user review
+  ([#30441](https://github.com/google-gemini/gemini-cli/pull/30441) by
+  @luisfelipe-alt).
+- **MCP OAuth & Shell Policy Hardening:** Enforced origin consistency and
+  endpoint display in MCP OAuth flows while inspecting shell wrapper variants
+  for nested command substitutions in policy checks
+  ([#30454](https://github.com/google-gemini/gemini-cli/pull/30454) by
+  @jvargassanchez-dot,
+  [#30451](https://github.com/google-gemini/gemini-cli/pull/30451) by
+  @duvanka-prasad).
+- **ACP Session Management & Cloud Project Fallback:** Implemented ACP
+  `session/close` capability and standardized fallback support for
+  `GOOGLE_CLOUD_PROJECT_ID` across CLI configuration and runtime services
+  ([#30568](https://github.com/google-gemini/gemini-cli/pull/30568) by
+  @urielefrenvirtusa,
+  [#30493](https://github.com/google-gemini/gemini-cli/pull/30493) by
+  @azarmajd).
+
 ## Announcements: v0.71.0 - 2026-11-24
 
 - **Asynchronous PowerShell Parsing & UI Responsiveness:** Parsed PowerShell
