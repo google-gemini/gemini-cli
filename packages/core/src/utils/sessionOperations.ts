@@ -322,9 +322,7 @@ export async function deleteSessionFileAndArtifacts(
       try {
         await deleteSessionArtifactsAsync(fullSessionId, tempDir);
       } catch (error) {
-        if (!isNodeError(error) || error.code !== 'ENOENT') {
-          failures.push({ target: `artifacts for ${fullSessionId}`, error });
-        }
+        failures.push({ target: `artifacts for ${fullSessionId}`, error });
       }
       try {
         await deleteSubagentSessionDirAndArtifactsAsync(
@@ -333,9 +331,7 @@ export async function deleteSessionFileAndArtifacts(
           tempDir,
         );
       } catch (error) {
-        if (!isNodeError(error) || error.code !== 'ENOENT') {
-          failures.push({ target: `subagents for ${fullSessionId}`, error });
-        }
+        failures.push({ target: `subagents for ${fullSessionId}`, error });
       }
     }
   } catch (error) {
