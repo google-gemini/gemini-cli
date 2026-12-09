@@ -295,13 +295,15 @@ export class Logger {
   }
 
   /**
-   * Path used before tags were encoded. Returns null when the raw tag would
-   * resolve outside the checkpoint directory (e.g. a tag containing `../`).
+   * Path used before tags were encoded. Returns null for tags containing a
+   * path separator: `path.join` would normalize segments such as `../`, so the
+   * raw path could point at any other file, inside or outside the directory.
    */
   private _legacyCheckpointPath(tag: string): string | null {
-    const dir = path.resolve(this.geminiDir!);
-    const oldPath = path.join(dir, `checkpoint-${tag}.json`);
-    return path.dirname(oldPath) === dir ? oldPath : null;
+    if (/[/\\]/.test(tag)) {
+      return null;
+    }
+    return path.join(this.geminiDir!, `checkpoint-${tag}.json`);
   }
 
   private async _getCheckpointPath(tag: string): Promise<string> {
