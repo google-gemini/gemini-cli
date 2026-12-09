@@ -5,6 +5,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { OpenFilesManager, MAX_FILES } from './open-files-manager.js';
 
@@ -285,6 +286,7 @@ describe('OpenFilesManager', () => {
     const manager = new OpenFilesManager(context);
     addFile(getUri('/ws/src/a.ts'));
     addFile(getUri('/ws/src/nested/b.ts'));
+    addFile(getUri('/ws/src/..cache/d.ts'));
     addFile(getUri('/ws/src2/c.ts'));
     await vi.advanceTimersByTimeAsync(100);
 
@@ -311,7 +313,11 @@ describe('OpenFilesManager', () => {
     await vi.advanceTimersByTimeAsync(100);
 
     expect(manager.state.workspaceState!.openFiles!.map((f) => f.path)).toEqual(
-      ['/ws/lib/a.ts', '/ws/lib/nested/b.ts', '/ws/src2/c.ts'],
+      [
+        path.join('/ws/lib', 'a.ts'),
+        path.join('/ws/lib', 'nested', 'b.ts'),
+        '/ws/src2/c.ts',
+      ],
     );
   });
 

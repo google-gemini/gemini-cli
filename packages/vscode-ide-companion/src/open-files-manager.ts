@@ -163,7 +163,10 @@ export class OpenFilesManager implements vscode.Disposable {
     // A renamed folder arrives as a single event for the folder itself.
     for (const file of this.openFiles) {
       if (isSameOrInside(file.path, oldUri.fsPath)) {
-        file.path = newUri.fsPath + file.path.slice(oldUri.fsPath.length);
+        const relative = path.relative(oldUri.fsPath, file.path);
+        file.path = relative
+          ? path.join(newUri.fsPath, relative)
+          : newUri.fsPath;
       }
     }
   }
@@ -221,9 +224,10 @@ export class OpenFilesManager implements vscode.Disposable {
 
 /** True if `filePath` is `folderPath` itself or a file under it. */
 function isSameOrInside(filePath: string, folderPath: string): boolean {
-  if (!filePath.startsWith(folderPath)) {
-    return false;
-  }
-  const next = filePath.charAt(folderPath.length);
-  return next === '' || next === path.sep || next === '/';
+  const relative = path.relative(folderPath, filePath);
+  return (
+    relative !== '..' &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative)
+  );
 }
