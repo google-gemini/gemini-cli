@@ -360,6 +360,76 @@ const MATH_TIGHT_MINUS_REGEX = new RegExp(
   `${MATH_LHS_SRC}-${MATH_RHS_NO_UNARY_SRC}`,
 );
 
+function isKnownLatexCommand(name: string): boolean {
+  return (
+    Object.prototype.hasOwnProperty.call(GREEK_LETTERS, name) ||
+    Object.prototype.hasOwnProperty.call(LATEX_COMMANDS, name)
+  );
+}
+
+/**
+ * Returns true if `inner` contains a standalone LaTeX command outside a
+ * Windows drive-letter prefix or path segment — either a braced command
+ * (`\mathbb{R}`, `\frac{a}{b}`) or a known symbol/operator command (`\to`,
+ * `\alpha`, `\in`).
+ */
+function hasStandaloneLatexCommand(inner: string): boolean {
+  const regex =
+    /(?<![A-Za-z0-9_:.\\)\]])\\([A-Za-z]+)(?![A-Za-z])(?:(?:\[[^\]]*\])?(\{)|(?!\\|\.[A-Za-z0-9]))/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(inner)) !== null) {
+    if (match[2] || isKnownLatexCommand(match[1])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true if `inner` contains a Windows UNC or drive-letter path,
+ * without misclassifying LaTeX function signatures like
+ * `f:\Omega \to \mathbb{R}`, `f:\mathbb{R} \to \mathbb{R}`, or
+ * `\phi:\mathcal{X}`.
+ */
+function hasWindowsPath(inner: string): boolean {
+  // UNC path, e.g. `\\server\share\log`.
+  if (/\\\\[A-Za-z0-9_.-]+\\/.test(inner)) {
+    return true;
+  }
+
+  // Drive-letter prefix `X:\` where `X` is a standalone letter (excludes
+  // multi-letter commands before `:`, such as `\phi:\mathcal{X}`).
+  const driveRegex = /(?<![A-Za-z0-9_\\])[A-Za-z]:\\/g;
+  let hasOtherLatexCommand: boolean | undefined;
+  let match: RegExpExecArray | null;
+
+  while ((match = driveRegex.exec(inner)) !== null) {
+    const after = inner.slice(match.index + match[0].length);
+
+    // Braced LaTeX command after colon, e.g. `f:\mathbb{R}`, `f:\mathcal{X}`,
+    // `f:\frac{a}{b}`, `f:\sqrt[3]{x}`.
+    if (/^[A-Za-z]+(?:\[[^\]]*\])?\{/.test(after)) {
+      continue;
+    }
+
+    // Known unbraced LaTeX command after colon (e.g. `f:\Omega` in
+    // `f:\Omega \to \mathbb{R}`), exempted only when `inner` also contains
+    // another standalone LaTeX command — keeping bare drive roots like
+    // `C:\Pi` or `C:\log` inside prose protected.
+    const cmdMatch = /^([A-Za-z]+)(?![A-Za-z\\]|\.[A-Za-z0-9])/.exec(after);
+    if (cmdMatch && isKnownLatexCommand(cmdMatch[1])) {
+      hasOtherLatexCommand ??= hasStandaloneLatexCommand(inner);
+      if (hasOtherLatexCommand) {
+        continue;
+      }
+    }
+
+    return true;
+  }
+
+  return false;
+}
+
 /**
  * Returns true if `inner` (text between `$...$` or `$$...$$`) looks like
  * LaTeX math rather than prose, currency, Windows paths, or shell/env vars.
@@ -371,15 +441,15 @@ function hasMathContent(inner: string): boolean {
   }
 
   // Exclude Windows drive-letter or UNC paths from matching as LaTeX commands.
-  const hasWindowsPath = /[A-Za-z]:\\|\\\\[A-Za-z0-9_.-]+\\/.test(inner);
+  const windowsPath = hasWindowsPath(inner);
 
   // Explicit LaTeX command (`\alpha`, `\to`, `\frac`) or escaped math special
   // (`\{`, `\\`, `\,`, ...).
   const hasLatexCommand =
-    !hasWindowsPath && /(?<![A-Za-z]:)\\[A-Za-z]+(?!\\)/.test(inner);
+    !windowsPath && /\\[A-Za-z]+(?![A-Za-z\\]|\.[A-Za-z0-9])/.test(inner);
   const hasLatexEscape =
     /(?<!\\)\\[{}[\]_%&#$|,;:!]/.test(inner) ||
-    (!hasWindowsPath && /(?<!\\)\\\\(?!\\)/.test(inner));
+    (!windowsPath && /(?<!\\)\\\\(?!\\)/.test(inner));
 
   // Subscript or superscript:
   // - Braced form: `_{...}` or `^{...}`
@@ -398,7 +468,7 @@ function hasMathContent(inner: string): boolean {
   // words, keeping hyphenated prose (`current-pid`), numeric ranges (`5-10`),
   // and dates (`2026-12-09`) inside bash `$$` prose intact.
   const hasMathOperator =
-    !hasWindowsPath &&
+    !windowsPath &&
     (MATH_OPERATOR_REGEX.test(inner) ||
       (!/[A-Za-z]{2,}/.test(inner) && MATH_TIGHT_MINUS_REGEX.test(inner)));
 

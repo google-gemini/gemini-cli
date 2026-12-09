@@ -328,6 +328,27 @@ describe('convertLatexToUnicode', () => {
 
       const pathInput = String.raw`In bash, $$ writes to C:\app\log\server.log, so kill $$ stops it.`;
       expect(convertLatexToUnicode(pathInput)).toBe(pathInput);
+
+      const programFilesExe = String.raw`In bash, $$ runs C:\Program Files\Pi\app.exe, so kill $$ stops it.`;
+      expect(convertLatexToUnicode(programFilesExe)).toBe(programFilesExe);
+
+      const programFilesDir = String.raw`In bash, $$ opens C:\Program Files with a = 1, so kill $$ stops it.`;
+      expect(convertLatexToUnicode(programFilesDir)).toBe(programFilesDir);
+
+      const rootPiMid = String.raw`In bash, $$ checks C:\Pi, so kill $$ stops it.`;
+      expect(convertLatexToUnicode(rootPiMid)).toBe(rootPiMid);
+
+      const rootPiEnd = String.raw`In bash, $$ writes to C:\Pi$$`;
+      expect(convertLatexToUnicode(rootPiEnd)).toBe(rootPiEnd);
+
+      const rootPiStandalone = String.raw`$$C:\Pi$$`;
+      expect(convertLatexToUnicode(rootPiStandalone)).toBe(rootPiStandalone);
+
+      const rootPiOperator = String.raw`In bash, $$ sets a = 1 in C:\Pi$$`;
+      expect(convertLatexToUnicode(rootPiOperator)).toBe(rootPiOperator);
+
+      const uncInBash = String.raw`In bash, $$ writes to \\server\share\log, so kill $$ stops it.`;
+      expect(convertLatexToUnicode(uncInBash)).toBe(uncInBash);
     });
 
     it('leaves PowerShell $env: assignments intact', () => {
@@ -392,6 +413,27 @@ describe('convertLatexToUnicode', () => {
       expect(
         convertLatexToUnicode('Set $GEMINI_API_KEY, then solve $x + y = z$.'),
       ).toBe('Set $GEMINI_API_KEY, then solve x + y = z.');
+    });
+
+    it('converts function signatures with colon-backslash as math', () => {
+      expect(convertLatexToUnicode(String.raw`$f:\Omega \to \mathbb{R}$`)).toBe(
+        'f:Ω → R',
+      );
+      expect(
+        convertLatexToUnicode(String.raw`$f:\mathbb{R} \to \mathbb{R}$`),
+      ).toBe('f:R → R');
+      expect(convertLatexToUnicode(String.raw`$\phi:\mathcal{X}$`)).toBe('φ:X');
+      expect(
+        convertLatexToUnicode(String.raw`$\phi:\mathcal{X} \to \mathcal{Y}$`),
+      ).toBe('φ:X → Y');
+      expect(convertLatexToUnicode(String.raw`$f:\mathbb{R}$`)).toBe('f:R');
+      expect(convertLatexToUnicode(String.raw`$f:\mathcal{X}$`)).toBe('f:X');
+      expect(
+        convertLatexToUnicode(String.raw`$f:\mathbb{R}^n \to \mathbb{R}$`),
+      ).toBe('f:Rⁿ → R');
+      expect(
+        convertLatexToUnicode(String.raw`$$F:\Omega \to \mathbb{R}$$`),
+      ).toBe('F:Ω → R');
     });
   });
 
