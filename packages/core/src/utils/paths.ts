@@ -395,7 +395,7 @@ export function toAbsolutePath(p: string): string {
   const isWindows = process.platform === 'win32';
   const pathModule = isWindows ? path.win32 : path;
   const resolved = pathModule.resolve(p);
-  return isWindows ? resolved.replace(/\\/g, '/') : resolved;
+  return pathModule.sep === '\\' ? resolved.replace(/\\/g, '/') : resolved;
 }
 
 /**
@@ -610,13 +610,9 @@ export function deduplicateAbsolutePaths(paths?: string[] | null): string[] {
 export function toPathKey(p: string): string {
   // Normalize path segments
   let norm = path.normalize(p);
-  const isWindows = process.platform === 'win32';
 
   // Strip trailing path separators (except for root paths)
-  if (
-    norm.length > 1 &&
-    (norm.endsWith('/') || (isWindows && norm.endsWith('\\')))
-  ) {
+  if (norm.length > 1 && (norm.endsWith('/') || norm.endsWith(path.sep))) {
     // On Windows, don't strip the slash from a drive root (e.g., "C:\\")
     if (!/^[a-zA-Z]:[\\/]$/.test(norm)) {
       norm = norm.slice(0, -1);
