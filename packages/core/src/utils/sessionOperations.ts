@@ -113,6 +113,7 @@ export async function deleteSessionArtifactsAsync(
       `Error deleting session artifacts for ${sessionId}:`,
       error,
     );
+    throw error;
   }
 }
 
@@ -165,6 +166,7 @@ export async function deleteSubagentSessionDirAndArtifactsAsync(
     // If directory listing fails, we still try to remove the directory if it exists,
     // or let the error propagate if it's a critical failure.
     await fs.rm(subagentDir, { recursive: true, force: true }).catch(() => {});
+    throw error;
   }
 }
 

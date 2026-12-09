@@ -171,15 +171,18 @@ describe('sessionOperations', () => {
         filePath,
         JSON.stringify({ sessionId: 'test-session-456' }),
       );
-      // Place a non-empty directory at the subagent session path so recursive rm or artifact cleanup
-      // succeeds or fails; test direct ENOENT vs non-ENOENT by creating a read-only/dir conflict in logs
-      const subDir = path.join(chatsDir, 'test-session-456');
-      await fs.mkdir(subDir, { recursive: true });
-      // Make filePath a valid file, and create a regular file at logs path where a dir is not expected,
-      // or verify unlink still runs when artifact step errors:
+
+      // Create a directory at the log file path so fs.unlink fails with EISDIR/EPERM
+      const logsDir = path.join(tempDir, 'logs');
+      await fs.mkdir(logsDir, { recursive: true });
+      const logPath = path.join(logsDir, 'session-test-session-456.jsonl');
+      await fs.mkdir(logPath, { recursive: true });
+
       await expect(
         deleteSessionFileAndArtifacts(chatsDir, fileName, tempDir),
-      ).resolves.toBeUndefined();
+      ).rejects.toThrow('Failed to delete session files');
+
+      // Primary file unlink in finally should still have run
       await expect(fs.stat(filePath)).rejects.toThrow();
     });
 
