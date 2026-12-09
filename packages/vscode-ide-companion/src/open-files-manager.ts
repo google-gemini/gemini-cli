@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { isExcludedIdeContextFile } from '@google/gemini-cli-core/src/ide/ideContext.js';
 import type {
@@ -151,17 +152,19 @@ export class OpenFilesManager implements vscode.Disposable {
 
   private remove(uri: vscode.Uri) {
     this.flushPendingSelection();
-    const index = this.openFiles.findIndex((f) => f.path === uri.fsPath);
-    if (index !== -1) {
-      this.openFiles.splice(index, 1);
-    }
+    // A deleted folder arrives as a single event for the folder itself.
+    this.openFiles = this.openFiles.filter(
+      (f) => !isSameOrInside(f.path, uri.fsPath),
+    );
   }
 
   private rename(oldUri: vscode.Uri, newUri: vscode.Uri) {
     this.flushPendingSelection();
-    const index = this.openFiles.findIndex((f) => f.path === oldUri.fsPath);
-    if (index !== -1) {
-      this.openFiles[index].path = newUri.fsPath;
+    // A renamed folder arrives as a single event for the folder itself.
+    for (const file of this.openFiles) {
+      if (isSameOrInside(file.path, oldUri.fsPath)) {
+        file.path = newUri.fsPath + file.path.slice(oldUri.fsPath.length);
+      }
     }
   }
 
@@ -214,4 +217,13 @@ export class OpenFilesManager implements vscode.Disposable {
       },
     };
   }
+}
+
+/** True if `filePath` is `folderPath` itself or a file under it. */
+function isSameOrInside(filePath: string, folderPath: string): boolean {
+  if (!filePath.startsWith(folderPath)) {
+    return false;
+  }
+  const next = filePath.charAt(folderPath.length);
+  return next === '' || next === path.sep || next === '/';
 }

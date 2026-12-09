@@ -281,6 +281,40 @@ describe('OpenFilesManager', () => {
     );
   });
 
+  it('removes files inside a deleted folder', async () => {
+    const manager = new OpenFilesManager(context);
+    addFile(getUri('/ws/src/a.ts'));
+    addFile(getUri('/ws/src/nested/b.ts'));
+    addFile(getUri('/ws/src2/c.ts'));
+    await vi.advanceTimersByTimeAsync(100);
+
+    // VS Code fires one event for the folder when a folder with children is deleted.
+    onDidDeleteFilesListener({ files: [getUri('/ws/src')] });
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(manager.state.workspaceState!.openFiles!.map((f) => f.path)).toEqual(
+      ['/ws/src2/c.ts'],
+    );
+  });
+
+  it('updates files inside a renamed folder', async () => {
+    const manager = new OpenFilesManager(context);
+    addFile(getUri('/ws/src2/c.ts'));
+    addFile(getUri('/ws/src/nested/b.ts'));
+    addFile(getUri('/ws/src/a.ts'));
+    await vi.advanceTimersByTimeAsync(100);
+
+    // VS Code fires one event for the folder when a folder with children is renamed.
+    onDidRenameFilesListener({
+      files: [{ oldUri: getUri('/ws/src'), newUri: getUri('/ws/lib') }],
+    });
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(manager.state.workspaceState!.openFiles!.map((f) => f.path)).toEqual(
+      ['/ws/lib/a.ts', '/ws/lib/nested/b.ts', '/ws/src2/c.ts'],
+    );
+  });
+
   it('adds a file when the active editor changes', async () => {
     const manager = new OpenFilesManager(context);
     const uri = getUri('/test/file1.txt');
