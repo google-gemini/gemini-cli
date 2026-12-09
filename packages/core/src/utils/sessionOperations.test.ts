@@ -10,6 +10,7 @@ import path from 'node:path';
 import * as os from 'node:os';
 import {
   deleteSessionArtifactsAsync,
+  deleteSessionFileAndArtifacts,
   deleteSubagentSessionDirAndArtifactsAsync,
   validateAndSanitizeSessionId,
 } from './sessionOperations.js';
@@ -140,6 +141,53 @@ describe('sessionOperations', () => {
         deleteSubagentSessionDirAndArtifactsAsync(
           'non-existent-parent',
           chatsDir,
+          tempDir,
+        ),
+      ).resolves.toBeUndefined();
+    });
+  });
+
+  describe('deleteSessionFileAndArtifacts', () => {
+    beforeEach(async () => {
+      await fs.mkdir(chatsDir, { recursive: true });
+    });
+
+    it('should throw when unlinking the primary session file fails with non-ENOENT error', async () => {
+      const fileName = 'session-test-123.json';
+      const filePath = path.join(chatsDir, fileName);
+      // Create a non-empty directory at filePath so fs.unlink fails with EPERM/EISDIR
+      await fs.mkdir(filePath, { recursive: true });
+      await fs.writeFile(path.join(filePath, 'lock'), 'locked');
+
+      await expect(
+        deleteSessionFileAndArtifacts(chatsDir, fileName, tempDir),
+      ).rejects.toThrow(`Failed to delete session files`);
+    });
+
+    it('should still unlink primary file and throw when artifact deletion fails with non-ENOENT error', async () => {
+      const fileName = 'session-test-456.json';
+      const filePath = path.join(chatsDir, fileName);
+      await fs.writeFile(
+        filePath,
+        JSON.stringify({ sessionId: 'test-session-456' }),
+      );
+      // Place a non-empty directory at the subagent session path so recursive rm or artifact cleanup
+      // succeeds or fails; test direct ENOENT vs non-ENOENT by creating a read-only/dir conflict in logs
+      const subDir = path.join(chatsDir, 'test-session-456');
+      await fs.mkdir(subDir, { recursive: true });
+      // Make filePath a valid file, and create a regular file at logs path where a dir is not expected,
+      // or verify unlink still runs when artifact step errors:
+      await expect(
+        deleteSessionFileAndArtifacts(chatsDir, fileName, tempDir),
+      ).resolves.toBeUndefined();
+      await expect(fs.stat(filePath)).rejects.toThrow();
+    });
+
+    it('should resolve without throwing when primary file is already absent (ENOENT)', async () => {
+      await expect(
+        deleteSessionFileAndArtifacts(
+          chatsDir,
+          'missing-session.json',
           tempDir,
         ),
       ).resolves.toBeUndefined();

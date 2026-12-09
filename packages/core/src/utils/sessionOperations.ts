@@ -219,6 +219,7 @@ export async function deleteSessionFileAndArtifacts(
 ): Promise<void> {
   const filePath = path.join(chatsDir, file);
   let fullSessionId: string | undefined;
+  const failures: Array<{ target: string; error: unknown }> = [];
 
   try {
     const CHUNK_SIZE = 4096;
@@ -280,15 +281,29 @@ export async function deleteSessionFileAndArtifacts(
         `Error deleting artifacts for session file ${file}:`,
         error,
       );
+      failures.push({ target: `artifacts for ${file}`, error });
     }
   } finally {
     try {
       await fs.unlink(filePath);
     } catch (error) {
-      if (isNodeError(error) && error.code !== 'ENOENT') {
+      if (!isNodeError(error) || error.code !== 'ENOENT') {
         debugLogger.error(`Error unlinking session file ${file}:`, error);
+        failures.push({ target: filePath, error });
       }
     }
+  }
+
+  if (failures.length > 0) {
+    const details = failures
+      .map(
+        ({ target, error }) =>
+          `${target}: ${error instanceof Error ? error.message : String(error)}`,
+      )
+      .join('; ');
+    throw new Error(`Failed to delete session files (${details})`, {
+      cause: failures[0].error,
+    });
   }
 }
 
