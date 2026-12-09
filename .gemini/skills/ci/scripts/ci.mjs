@@ -6,7 +6,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 
 const BRANCH =
   process.argv[2] ||
@@ -40,24 +41,47 @@ function runGh(args) {
 
 const FAILURE_LINE_PATTERN =
   / FAIL |❌|ERROR|Lint failed|Build failed|Exception|failed with exit code/i;
+const MAX_FAILURE_TEXT_BYTES = 10 * 1024 * 1024;
 
+// Stream the job log and keep only matching lines, so a log larger than the
+// cap still reports failures instead of buffering the whole thing.
 function fetchFailuresViaApi(jobId) {
-  try {
-    const output = execFileSync(
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+
+    const child = spawn(
       'gh',
       ['api', `repos/${REPO}/actions/jobs/${String(jobId)}/logs`],
-      {
-        stdio: ['ignore', 'pipe', 'ignore'],
-        maxBuffer: 10 * 1024 * 1024,
-      },
-    ).toString();
-    return output
-      .split('\n')
-      .filter((line) => FAILURE_LINE_PATTERN.test(line))
-      .join('\n');
-  } catch (e) {
-    return '';
-  }
+      { stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+
+    const matched = [];
+    let matchedBytes = 0;
+    let capped = false;
+
+    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    lines.on('line', (line) => {
+      if (capped || !FAILURE_LINE_PATTERN.test(line)) return;
+      const size = Buffer.byteLength(line) + 1;
+      if (matchedBytes + size > MAX_FAILURE_TEXT_BYTES) {
+        capped = true;
+        return;
+      }
+      matchedBytes += size;
+      matched.push(line);
+    });
+
+    child.on('error', () => {
+      lines.close();
+      finish('');
+    });
+    child.on('close', (code) => finish(code === 0 ? matched.join('\n') : ''));
+  });
 }
 
 function isNoise(line) {
@@ -230,7 +254,7 @@ async function monitor() {
         if (failedJobs.length > 0) {
           failuresFoundInLoop = true;
           for (const job of failedJobs) {
-            const failures = fetchFailuresViaApi(job.databaseId);
+            const failures = await fetchFailuresViaApi(job.databaseId);
             if (failures.trim()) {
               failures.split('\n').forEach((line) => {
                 if (!line.trim() || isNoise(line)) return;
