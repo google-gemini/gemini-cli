@@ -95,6 +95,7 @@ import { useKeyMatchers } from '../hooks/useKeyMatchers.js';
 import type { VimMode } from '../contexts/VimModeContext.js';
 
 const SCROLLBAR_GUTTER_WIDTH = 1;
+const UNSAFE_PASTE_WINDOW_MS = 40;
 
 /**
  * Returns if the terminal can be trusted to handle paste events atomically
@@ -284,10 +285,14 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       },
       onReset: () => setShowEscapePrompt(false),
     });
-  const [recentUnsafePasteTime, setRecentUnsafePasteTime] = useState<
-    number | null
-  >(null);
+  const recentUnsafePasteTimeRef = useRef<number | null>(null);
   const pasteTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const isWithinUnsafePasteWindow = useCallback(
+    () =>
+      recentUnsafePasteTimeRef.current !== null &&
+      Date.now() - recentUnsafePasteTimeRef.current < UNSAFE_PASTE_WINDOW_MS,
+    [],
+  );
   const innerBoxRef = useRef<DOMElement>(null);
   const hasUserNavigatedSuggestions = useRef(false);
   const listRef = useRef<ScrollableListRef<ScrollableItem>>(null);
@@ -816,7 +821,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         }
         // Record paste time to prevent accidental auto-submission
         if (!isTerminalPasteTrusted(kittyProtocol.enabled)) {
-          setRecentUnsafePasteTime(Date.now());
+          recentUnsafePasteTimeRef.current = Date.now();
 
           // Clear any existing paste timeout
           if (pasteTimeoutRef.current) {
@@ -833,9 +838,9 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
           // can type at 200 words per minute which roughly translates to 50ms
           // per letter.
           pasteTimeoutRef.current = setTimeout(() => {
-            setRecentUnsafePasteTime(null);
+            recentUnsafePasteTimeRef.current = null;
             pasteTimeoutRef.current = null;
-          }, 40);
+          }, UNSAFE_PASTE_WINDOW_MS);
         }
         if (settings.ui?.escapePastedAtSymbols) {
           buffer.handleInput({
@@ -1057,7 +1062,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       if (
         completion.isPerfectMatch &&
         keyMatchers[Command.SUBMIT](key) &&
-        recentUnsafePasteTime === null &&
+        !isWithinUnsafePasteWindow() &&
         (!(completion.showSuggestions && isShellSuggestionsVisible) ||
           (completion.activeSuggestionIndex <= 0 &&
             !hasUserNavigatedSuggestions.current))
@@ -1254,7 +1259,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       if (keyMatchers[Command.SUBMIT](key)) {
         if (buffer.text.trim()) {
           // Check if a paste operation occurred recently to prevent accidental auto-submission
-          if (recentUnsafePasteTime !== null) {
+          if (isWithinUnsafePasteWindow()) {
             // Paste occurred recently in a terminal where we don't trust pastes
             // to be reported correctly so assume this paste was really a
             // newline that was part of the paste.
@@ -1391,7 +1396,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       reverseSearchActive,
       textBeforeReverseSearch,
       cursorPosition,
-      recentUnsafePasteTime,
+      isWithinUnsafePasteWindow,
       commandSearchActive,
       commandSearchCompletion,
       kittyProtocol.enabled,
