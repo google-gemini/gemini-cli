@@ -186,6 +186,67 @@ and Gemini CLI will build the image automatically.
 BUILD_SANDBOX=1 GEMINI_SANDBOX=docker gemini -p "run my custom build"
 ```
 
+#### Using npm or npx inside the container sandbox
+
+To keep the default container sandbox image minimal, it ships **Node.js 22** and
+the bundled `gemini` CLI without preinstalled global `npm` or `npx`.
+
+If your workflow runs `npm` commands (`npm install`, `npm test`, `npm run`) or
+uses `npx`-based MCP servers inside a Docker/Podman sandbox, choose one of the
+following options:
+
+1. **Extend the default sandbox image (recommended for npm-installed CLI):**
+
+   Create `.gemini/sandbox.Dockerfile` in your project root to copy `npm` and
+   `npx` from the matching official Node.js 22 image:
+
+   ```dockerfile
+   # Replace <version> with your installed Gemini CLI version (check `gemini --version`)
+   FROM us-docker.pkg.dev/gemini-code-dev/gemini-cli/sandbox:<version>
+
+   USER root
+   COPY --from=docker.io/library/node:22-bookworm-slim /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+   RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+     && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+   USER node
+   ```
+
+   Build the image and configure Gemini CLI to use it:
+
+   ```bash
+   docker build -t gemini-cli-sandbox-with-npm -f .gemini/sandbox.Dockerfile .
+   export GEMINI_SANDBOX_IMAGE="gemini-cli-sandbox-with-npm"
+   GEMINI_SANDBOX=docker gemini
+   ```
+
+   You can also set this image permanently in your `settings.json`:
+
+   ```json
+   {
+     "tools": {
+       "sandbox": {
+         "command": "docker",
+         "image": "gemini-cli-sandbox-with-npm"
+       }
+     }
+   }
+   ```
+
+2. **Build from a Gemini CLI source checkout:**
+
+   Pass `--build-arg INCLUDE_NPM=true` when building the sandbox image locally:
+
+   ```bash
+   BUILD_SANDBOX_FLAGS="--build-arg INCLUDE_NPM=true" npm run build:sandbox
+   ```
+
+3. **Run without global `npm`/`npx` inside the container:**
+
+   Node.js 22 is included in the default sandbox image, so scripts and MCP
+   servers can invoke local Node entrypoints directly with `node`. If you prefer
+   using your host's installed toolchain, consider macOS Seatbelt
+   (`sandbox-exec`) or [tool sandboxing](#tool-sandboxing) where appropriate.
+
 ### 3. Windows Native Sandbox (Windows only)
 
 ... **Troubleshooting and Side Effects:**
@@ -447,11 +508,15 @@ $env:SANDBOX_SET_UID_GID="false"  # Disable UID/GID mapping
 - Operation requires access outside sandbox.
 - Try more permissive profile or add mount points.
 
-**Missing commands**
+**Missing commands (`npm`, `npx`, or other tools)**
 
-- Add to a custom Dockerfile. Automatic `BUILD_SANDBOX` builds are only
-  available when running Gemini CLI from source; npm installs need a prebuilt
-  image instead.
+- **`npm` or `npx` not found in container sandbox:** The default container
+  sandbox image includes Node.js 22 without global `npm`/`npx`. See
+  [Using npm or npx inside the container sandbox](#using-npm-or-npx-inside-the-container-sandbox)
+  for a custom Dockerfile and build-arg opt-in.
+- Add other required tools to a custom Dockerfile. Automatic `BUILD_SANDBOX`
+  builds are only available when running Gemini CLI from source; npm installs
+  need a prebuilt image instead.
 - Install via `sandbox.bashrc`.
 
 **Network issues**
