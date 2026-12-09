@@ -381,8 +381,10 @@ export function getProjectHash(projectRoot: string): string {
 }
 
 /**
- * Resolves a path to an absolute path with forward slashes, preserving the
- * original case of every segment.
+ * Resolves a path to an absolute path, preserving the original case of every
+ * segment. On Windows, converts backslash separators to forward slashes; on
+ * POSIX platforms, literal backslashes are valid filename characters and are
+ * preserved.
  *
  * Use this for paths that will be surfaced to the user (e.g. `/memory list`,
  * `--- Context from: ... ---` headers) or used as the storage form passed
@@ -392,13 +394,14 @@ export function getProjectHash(projectRoot: string): string {
 export function toAbsolutePath(p: string): string {
   const isWindows = process.platform === 'win32';
   const pathModule = isWindows ? path.win32 : path;
-  return pathModule.resolve(p).replace(/\\/g, '/');
+  const resolved = pathModule.resolve(p);
+  return isWindows ? resolved.replace(/\\/g, '/') : resolved;
 }
 
 /**
  * Normalizes a path for reliable comparison across platforms.
  * - Resolves to an absolute path.
- * - Converts all path separators to forward slashes.
+ * - On Windows, converts backslash path separators to forward slashes.
  * - On case-insensitive platforms (Windows, macOS), converts to lowercase.
  *
  * Use this for comparison keys (Set/Map lookups, equality checks). For paths
@@ -607,9 +610,13 @@ export function deduplicateAbsolutePaths(paths?: string[] | null): string[] {
 export function toPathKey(p: string): string {
   // Normalize path segments
   let norm = path.normalize(p);
+  const isWindows = process.platform === 'win32';
 
-  // Strip trailing slashes (except for root paths)
-  if (norm.length > 1 && (norm.endsWith('/') || norm.endsWith('\\'))) {
+  // Strip trailing path separators (except for root paths)
+  if (
+    norm.length > 1 &&
+    (norm.endsWith('/') || (isWindows && norm.endsWith('\\')))
+  ) {
     // On Windows, don't strip the slash from a drive root (e.g., "C:\\")
     if (!/^[a-zA-Z]:[\\/]$/.test(norm)) {
       norm = norm.slice(0, -1);
