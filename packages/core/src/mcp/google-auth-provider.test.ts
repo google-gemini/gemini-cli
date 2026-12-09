@@ -79,6 +79,72 @@ describe('GoogleCredentialProvider', () => {
     );
   });
 
+  it('should throw an error for non-HTTPS url on allowlisted hosts', () => {
+    const googleapisConfig = {
+      url: 'http://test.googleapis.com',
+      oauth: {
+        scopes: ['scope1', 'scope2'],
+      },
+    } as MCPServerConfig;
+    expect(() => new GoogleCredentialProvider(googleapisConfig)).toThrow(
+      'Protocol "http:" is not supported. Google Credential provider requires HTTPS.',
+    );
+
+    const luciConfig = {
+      url: 'http://sub.luci.app',
+      oauth: {
+        scopes: ['scope1', 'scope2'],
+      },
+    } as MCPServerConfig;
+    expect(() => new GoogleCredentialProvider(luciConfig)).toThrow(
+      'Protocol "http:" is not supported. Google Credential provider requires HTTPS.',
+    );
+  });
+
+  it('should validate httpUrl protocol and host even when url is also configured', () => {
+    const httpUrlOnlyConfig = {
+      httpUrl: 'http://test.googleapis.com',
+      oauth: {
+        scopes: ['scope1', 'scope2'],
+      },
+    } as MCPServerConfig;
+    expect(() => new GoogleCredentialProvider(httpUrlOnlyConfig)).toThrow(
+      'Protocol "http:" is not supported. Google Credential provider requires HTTPS.',
+    );
+
+    const mixedProtocolConfig = {
+      url: 'https://test.googleapis.com',
+      httpUrl: 'http://test.googleapis.com',
+      oauth: {
+        scopes: ['scope1', 'scope2'],
+      },
+    } as MCPServerConfig;
+    expect(() => new GoogleCredentialProvider(mixedProtocolConfig)).toThrow(
+      'Protocol "http:" is not supported. Google Credential provider requires HTTPS.',
+    );
+
+    const mixedHostConfig = {
+      url: 'https://test.googleapis.com',
+      httpUrl: 'https://example.com',
+      oauth: {
+        scopes: ['scope1', 'scope2'],
+      },
+    } as MCPServerConfig;
+    expect(() => new GoogleCredentialProvider(mixedHostConfig)).toThrow(
+      'Host "example.com" is not an allowed host for Google Credential provider.',
+    );
+
+    const validHttpUrlConfig = {
+      httpUrl: 'https://test.googleapis.com',
+      oauth: {
+        scopes: ['scope1', 'scope2'],
+      },
+    } as MCPServerConfig;
+    expect(
+      () => new GoogleCredentialProvider(validHttpUrlConfig),
+    ).not.toThrow();
+  });
+
   describe('with provider instance', () => {
     let provider: GoogleCredentialProvider;
     let mockGetAccessToken: Mock;
