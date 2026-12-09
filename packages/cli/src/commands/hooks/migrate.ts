@@ -7,7 +7,11 @@
 import type { CommandModule } from 'yargs';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { debugLogger, getErrorMessage } from '@google/gemini-cli-core';
+import {
+  debugLogger,
+  getErrorMessage,
+  SessionStartSource,
+} from '@google/gemini-cli-core';
 import { loadSettings, SettingScope } from '../../config/settings.js';
 import { exitCli } from '../utils.js';
 import stripJsonComments from 'strip-json-comments';
@@ -65,7 +69,78 @@ function transformMatcher(matcher: string | undefined): string | undefined {
 
 const MS_PER_SECOND = 1000;
 const MAX_TIMEOUT_MS = 2147483647; // Max 32-bit signed integer for Node.js setTimeout
+const SUPPORTED_SESSION_START_SOURCES: ReadonlySet<string> = new Set(
+  Object.values(SessionStartSource),
+);
+const SESSION_START_COMPACT_SOURCE = 'compact';
 const SESSION_START_COMPACT_MATCHER_PATTERN = /\bcompact\b/;
+
+interface NormalizedSessionStartMatcher {
+  matchers: string[];
+  warnings: string[];
+}
+
+/**
+ * Normalize a SessionStart matcher from Claude Code to Gemini CLI's exact-match
+ * lifecycle semantics, warning when the unsupported "compact" source is used.
+ */
+function normalizeSessionStartMatcher(
+  matcher: string,
+): NormalizedSessionStartMatcher {
+  const warnings: string[] = [];
+
+  if (matcher.includes('|')) {
+    const parts = matcher.split('|').map((part) => part.trim());
+    const allKnownLifecycleSources =
+      parts.every((part) => part.length > 0) &&
+      parts.every(
+        (part) =>
+          SUPPORTED_SESSION_START_SOURCES.has(part) ||
+          part === SESSION_START_COMPACT_SOURCE,
+      );
+
+    if (allKnownLifecycleSources) {
+      const hasCompact = parts.includes(SESSION_START_COMPACT_SOURCE);
+      const supported = Array.from(
+        new Set(
+          parts.filter((part) => SUPPORTED_SESSION_START_SOURCES.has(part)),
+        ),
+      );
+
+      if (supported.length > 0) {
+        const normalizedMatchers =
+          supported.length === SUPPORTED_SESSION_START_SOURCES.size
+            ? ['*']
+            : supported;
+
+        if (hasCompact) {
+          const normalizationSummary =
+            normalizedMatchers[0] === '*'
+              ? 'Removed "compact" and normalized the matcher to "*" for the remaining sources'
+              : `Removed "compact" and migrated the remaining source(s) (${supported.map((s) => `"${s}"`).join(', ')}) as exact matcher(s)`;
+          warnings.push(
+            `Warning: SessionStart matcher "${matcher}" uses "compact", which Gemini CLI doesn't support (valid sources: "startup", "resume", "clear"). ${normalizationSummary}; use a "PreCompress" hook for pre-compression actions (note: PreCompress doesn't support additionalContext).`,
+          );
+        }
+
+        return { matchers: normalizedMatchers, warnings };
+      }
+    } else if (SESSION_START_COMPACT_MATCHER_PATTERN.test(matcher)) {
+      warnings.push(
+        `Warning: SessionStart matcher "${matcher}" uses "compact", which Gemini CLI doesn't support (valid sources: "startup", "resume", "clear"), and contains "|" alternation syntax. Gemini CLI lifecycle matchers use exact string matching (or "*"), so this hook won't fire until updated in .gemini/settings.json; use a "PreCompress" hook for pre-compression actions (note: PreCompress doesn't support additionalContext).`,
+      );
+      return { matchers: [matcher], warnings };
+    }
+  }
+
+  if (SESSION_START_COMPACT_MATCHER_PATTERN.test(matcher)) {
+    warnings.push(
+      `Warning: SessionStart matcher "${matcher}" uses "compact", which Gemini CLI doesn't support (valid sources: "startup", "resume", "clear"). Entry preserved in .gemini/settings.json; update the matcher or use a "PreCompress" hook for pre-compression actions (note: PreCompress doesn't support additionalContext).`,
+    );
+  }
+
+  return { matchers: [matcher], warnings };
+}
 
 /**
  * Migrate a Claude Code hook configuration to Gemini format
@@ -110,15 +185,18 @@ function migrateClaudeHook(claudeHook: unknown): unknown {
   return migrated;
 }
 
+interface MigrationResult {
+  hooks: Record<string, unknown>;
+  warnings: string[];
+}
+
 /**
  * Migrate Claude Code hooks configuration to Gemini format
  */
-function migrateClaudeHooks(
-  claudeConfig: unknown,
-  warnings: string[] = [],
-): Record<string, unknown> {
+function migrateClaudeHooks(claudeConfig: unknown): MigrationResult {
+  const warnings: string[] = [];
   if (!claudeConfig || typeof claudeConfig !== 'object') {
-    return {};
+    return { hooks: {}, warnings };
   }
 
   // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
@@ -129,7 +207,7 @@ function migrateClaudeHooks(
   // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
   const hooksSection = config['hooks'] as Record<string, unknown> | undefined;
   if (!hooksSection || typeof hooksSection !== 'object') {
-    return {};
+    return { hooks: {}, warnings };
   }
 
   for (const [eventName, eventConfig] of Object.entries(hooksSection)) {
@@ -141,45 +219,56 @@ function migrateClaudeHooks(
     }
 
     // Migrate each hook definition
-    const migratedDefinitions = eventConfig.map((def: unknown) => {
-      if (!def || typeof def !== 'object') {
-        return def;
-      }
-
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-      const definition = def as Record<string, unknown>;
-      const migratedDef: Record<string, unknown> = {};
-
-      // Transform matcher
-      if (
-        'matcher' in definition &&
-        // eslint-disable-next-line no-restricted-syntax
-        typeof definition['matcher'] === 'string'
-      ) {
-        const matcher = definition['matcher'];
-        if (
-          geminiEventName === 'SessionStart' &&
-          SESSION_START_COMPACT_MATCHER_PATTERN.test(matcher)
-        ) {
-          warnings.push(
-            `Warning: SessionStart matcher "${matcher}" references "compact", which is not supported in Gemini CLI. Gemini CLI does not fire SessionStart on compression (supported sources: "startup", "resume", "clear"). Keeping this entry as-is; consider using a "PreCompress" hook for compression events.`,
-          );
+    const migratedDefinitions = eventConfig.flatMap(
+      (def: unknown): unknown[] => {
+        if (!def || typeof def !== 'object') {
+          return [def];
         }
-        migratedDef['matcher'] = transformMatcher(matcher);
-      }
 
-      // Copy sequential flag
-      if ('sequential' in definition) {
-        migratedDef['sequential'] = definition['sequential'];
-      }
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
+        const definition = def as Record<string, unknown>;
+        const createMigratedDef = (
+          matcher?: string,
+        ): Record<string, unknown> => {
+          const migratedDef: Record<string, unknown> = {};
 
-      // Migrate hooks array
-      if ('hooks' in definition && Array.isArray(definition['hooks'])) {
-        migratedDef['hooks'] = definition['hooks'].map(migrateClaudeHook);
-      }
+          if (matcher !== undefined) {
+            migratedDef['matcher'] = matcher;
+          }
 
-      return migratedDef;
-    });
+          // Copy sequential flag
+          if ('sequential' in definition) {
+            migratedDef['sequential'] = definition['sequential'];
+          }
+
+          // Migrate hooks array
+          if ('hooks' in definition && Array.isArray(definition['hooks'])) {
+            migratedDef['hooks'] = definition['hooks'].map(migrateClaudeHook);
+          }
+
+          return migratedDef;
+        };
+
+        // Transform matcher
+        if (
+          'matcher' in definition &&
+          // eslint-disable-next-line no-restricted-syntax
+          typeof definition['matcher'] === 'string'
+        ) {
+          const matcher = definition['matcher'];
+          if (geminiEventName === 'SessionStart') {
+            const normalized = normalizeSessionStartMatcher(matcher);
+            warnings.push(...normalized.warnings);
+            return normalized.matchers.map((normalizedMatcher) =>
+              createMigratedDef(normalizedMatcher),
+            );
+          }
+          return [createMigratedDef(transformMatcher(matcher))];
+        }
+
+        return [createMigratedDef()];
+      },
+    );
 
     geminiHooks[geminiEventName] = [
       ...(geminiHooks[geminiEventName] || []),
@@ -187,7 +276,7 @@ function migrateClaudeHooks(
     ];
   }
 
-  return geminiHooks;
+  return { hooks: geminiHooks, warnings };
 }
 
 /**
@@ -247,8 +336,7 @@ export async function handleMigrateFromClaude() {
   debugLogger.log(`Found Claude Code settings in: ${sourceFile}`);
 
   // Migrate hooks
-  const warnings: string[] = [];
-  const migratedHooks = migrateClaudeHooks(claudeSettings, warnings);
+  const { hooks: migratedHooks, warnings } = migrateClaudeHooks(claudeSettings);
 
   if (Object.keys(migratedHooks).length === 0) {
     debugLogger.log('No hooks found in Claude Code settings to migrate.');

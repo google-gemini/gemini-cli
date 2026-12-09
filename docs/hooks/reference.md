@@ -259,10 +259,10 @@ Used for loading initial context.
 
 <!-- prettier-ignore -->
 > [!NOTE]
-> Unlike Claude Code, Gemini CLI doesn't fire `SessionStart` on context
-> compression (`source: "compact"` isn't supported). To run hooks on
-> compression, use [`PreCompress`](#precompress), which fires before
-> compression begins.
+> Gemini CLI doesn't fire `SessionStart` on context compression
+> (`source: "compact"` isn't supported). Use [`PreCompress`](#precompress) for
+> pre-compression actions such as logging or saving state; it fires before
+> compression begins and doesn't support `additionalContext` injection.
 
 ### `SessionEnd`
 
