@@ -537,6 +537,25 @@ describe('Logger', () => {
       expect(loaded).toEqual({ history: conversation });
     });
 
+    it('should not load a file outside the checkpoint directory', async () => {
+      const outsidePath = path.join(
+        path.dirname(TEST_GEMINI_DIR),
+        'logger-test-outside.json',
+      );
+      await fs.writeFile(outsidePath, JSON.stringify(conversation));
+      try {
+        const loaded = await logger.loadCheckpoint(
+          'x/../../logger-test-outside',
+        );
+        expect(loaded).toEqual({ history: [] });
+        expect(
+          await logger.checkpointExists('x/../../logger-test-outside'),
+        ).toBe(false);
+      } finally {
+        await fs.rm(outsidePath, { force: true });
+      }
+    });
+
     it('should return an empty history if a tagged checkpoint file does not exist', async () => {
       const loaded = await logger.loadCheckpoint('nonexistent-tag');
       expect(loaded).toEqual({ history: [] });
@@ -636,6 +655,24 @@ describe('Logger', () => {
     it('should return false if the checkpoint file does not exist', async () => {
       const result = await logger.deleteCheckpoint('non-existent-tag');
       expect(result).toBe(false);
+    });
+
+    it('should not delete a file outside the checkpoint directory', async () => {
+      // 'checkpoint-x/../../outside.json' resolves to the parent directory.
+      const outsidePath = path.join(
+        path.dirname(TEST_GEMINI_DIR),
+        'logger-test-outside.json',
+      );
+      await fs.writeFile(outsidePath, '{}');
+      try {
+        const result = await logger.deleteCheckpoint(
+          'x/../../logger-test-outside',
+        );
+        expect(result).toBe(false);
+        expect(existsSync(outsidePath)).toBe(true);
+      } finally {
+        await fs.rm(outsidePath, { force: true });
+      }
     });
 
     it('should re-throw an error if file deletion fails for reasons other than not existing', async () => {

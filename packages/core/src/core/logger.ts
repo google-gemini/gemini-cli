@@ -294,6 +294,16 @@ export class Logger {
     return path.join(this.geminiDir, `checkpoint-${encodedTag}.json`);
   }
 
+  /**
+   * Path used before tags were encoded. Returns null when the raw tag would
+   * resolve outside the checkpoint directory (e.g. a tag containing `../`).
+   */
+  private _legacyCheckpointPath(tag: string): string | null {
+    const dir = path.resolve(this.geminiDir!);
+    const oldPath = path.join(dir, `checkpoint-${tag}.json`);
+    return path.dirname(oldPath) === dir ? oldPath : null;
+  }
+
   private async _getCheckpointPath(tag: string): Promise<string> {
     // 1. Check for the new encoded path first.
     const newPath = this._checkpointPath(tag);
@@ -310,7 +320,10 @@ export class Logger {
     }
 
     // 2. Fallback for backward compatibility: check for the old raw path.
-    const oldPath = path.join(this.geminiDir!, `checkpoint-${tag}.json`);
+    const oldPath = this._legacyCheckpointPath(tag);
+    if (!oldPath) {
+      return newPath;
+    }
     try {
       await fs.access(oldPath);
       return oldPath; // Found it, use the old path.
@@ -419,8 +432,8 @@ export class Logger {
     }
 
     // 2. Attempt to delete the old raw path for backward compatibility.
-    const oldPath = path.join(this.geminiDir, `checkpoint-${tag}.json`);
-    if (newPath !== oldPath) {
+    const oldPath = this._legacyCheckpointPath(tag);
+    if (oldPath && newPath !== oldPath) {
       try {
         await fs.unlink(oldPath);
         deletedSomething = true;
