@@ -232,8 +232,8 @@ class ReadBackgroundOutputInvocation extends BaseToolInvocation<
         returnDisplay: responseContent,
       };
     } catch (error) {
-      if (isAbortError(error)) {
-        throw error;
+      if (isAbortError(error) || abortSignal.aborted) {
+        throw isAbortError(error) ? error : createAbortError();
       }
       if (isNodeError(error) && error.code === 'ELOOP') {
         return {
