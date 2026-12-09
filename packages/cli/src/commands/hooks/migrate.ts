@@ -65,6 +65,7 @@ function transformMatcher(matcher: string | undefined): string | undefined {
 
 const MS_PER_SECOND = 1000;
 const MAX_TIMEOUT_MS = 2147483647; // Max 32-bit signed integer for Node.js setTimeout
+const SESSION_START_COMPACT_MATCHER_PATTERN = /\bcompact\b/;
 
 /**
  * Migrate a Claude Code hook configuration to Gemini format
@@ -112,7 +113,10 @@ function migrateClaudeHook(claudeHook: unknown): unknown {
 /**
  * Migrate Claude Code hooks configuration to Gemini format
  */
-function migrateClaudeHooks(claudeConfig: unknown): Record<string, unknown> {
+function migrateClaudeHooks(
+  claudeConfig: unknown,
+  warnings: string[] = [],
+): Record<string, unknown> {
   if (!claudeConfig || typeof claudeConfig !== 'object') {
     return {};
   }
@@ -152,7 +156,16 @@ function migrateClaudeHooks(claudeConfig: unknown): Record<string, unknown> {
         // eslint-disable-next-line no-restricted-syntax
         typeof definition['matcher'] === 'string'
       ) {
-        migratedDef['matcher'] = transformMatcher(definition['matcher']);
+        const matcher = definition['matcher'];
+        if (
+          geminiEventName === 'SessionStart' &&
+          SESSION_START_COMPACT_MATCHER_PATTERN.test(matcher)
+        ) {
+          warnings.push(
+            `Warning: SessionStart matcher "${matcher}" references "compact", which is not supported in Gemini CLI. Gemini CLI does not fire SessionStart on compression (supported sources: "startup", "resume", "clear"). Keeping this entry as-is; consider using a "PreCompress" hook for compression events.`,
+          );
+        }
+        migratedDef['matcher'] = transformMatcher(matcher);
       }
 
       // Copy sequential flag
@@ -234,7 +247,8 @@ export async function handleMigrateFromClaude() {
   debugLogger.log(`Found Claude Code settings in: ${sourceFile}`);
 
   // Migrate hooks
-  const migratedHooks = migrateClaudeHooks(claudeSettings);
+  const warnings: string[] = [];
+  const migratedHooks = migrateClaudeHooks(claudeSettings, warnings);
 
   if (Object.keys(migratedHooks).length === 0) {
     debugLogger.log('No hooks found in Claude Code settings to migrate.');
@@ -260,6 +274,9 @@ export async function handleMigrateFromClaude() {
     settings.setValue(SettingScope.Workspace, 'hooks', mergedHooks);
 
     debugLogger.log('✓ Hooks successfully migrated to .gemini/settings.json');
+    for (const warning of warnings) {
+      debugLogger.warn(warning);
+    }
     debugLogger.log(
       '\nMigration complete! Please review the migrated hooks in .gemini/settings.json',
     );
