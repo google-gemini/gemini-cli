@@ -591,6 +591,26 @@ describe('mcp add command', () => {
         { name: '', commandOrUrl: '/bin/echo' },
         'Error: Server name must be a non-empty string.',
       ],
+      [
+        'non-string name (number)',
+        { name: 123, commandOrUrl: '/bin/echo' },
+        'Error: Server name must be a non-empty string.',
+      ],
+      [
+        'non-string name (array)',
+        { name: ['srvA'], commandOrUrl: '/bin/echo' },
+        'Error: Server name must be a non-empty string.',
+      ],
+      [
+        'non-string commandOrUrl (number)',
+        { name: 'srvA', commandOrUrl: 123 },
+        'Error: Command or URL must be a non-empty string.',
+      ],
+      [
+        'non-string commandOrUrl (array)',
+        { name: 'srvA', commandOrUrl: ['/bin/echo'] },
+        'Error: Command or URL must be a non-empty string.',
+      ],
     ])(
       'should error and exit(1) in handler for %s',
       async (_label, overrides, expectedError) => {

@@ -30,12 +30,12 @@ async function addMcpServer(
     excludeTools?: string[];
   },
 ) {
-  if (!name?.trim()) {
+  if (typeof name !== 'string' || !name.trim()) {
     debugLogger.error('Error: Server name must be a non-empty string.');
     process.exit(1);
   }
 
-  if (!commandOrUrl?.trim()) {
+  if (typeof commandOrUrl !== 'string' || !commandOrUrl.trim()) {
     debugLogger.error('Error: Command or URL must be a non-empty string.');
     process.exit(1);
   }
@@ -244,12 +244,15 @@ export const addCommand: CommandModule = {
         }
       })
       .check((argv) => {
-        if (!argv.name?.trim()) {
+        if (typeof argv.name !== 'string' || !argv.name.trim()) {
           throw new Error(
             'Invalid or missing server name. Unknown options are not allowed before <name>.',
           );
         }
-        if (!argv.commandOrUrl?.trim()) {
+        if (
+          typeof argv.commandOrUrl !== 'string' ||
+          !argv.commandOrUrl.trim()
+        ) {
           throw new Error(
             'Invalid or missing command or URL. Unknown options are not allowed before <commandOrUrl>.',
           );
