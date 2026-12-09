@@ -84,6 +84,7 @@ describe('Telemetry SDK', () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     await shutdownTelemetry(mockConfig);
   });
 
@@ -299,8 +300,10 @@ describe('Telemetry SDK', () => {
 
     const originalOtlpEnv = process.env['OTLP_GOOGLE_CLOUD_PROJECT'];
     const originalGoogleEnv = process.env['GOOGLE_CLOUD_PROJECT'];
+    const originalGoogleProjectIdEnv = process.env['GOOGLE_CLOUD_PROJECT_ID'];
     delete process.env['OTLP_GOOGLE_CLOUD_PROJECT'];
     delete process.env['GOOGLE_CLOUD_PROJECT'];
+    delete process.env['GOOGLE_CLOUD_PROJECT_ID'];
 
     try {
       await initializeTelemetry(mockConfig);
@@ -315,6 +318,9 @@ describe('Telemetry SDK', () => {
       }
       if (originalGoogleEnv) {
         process.env['GOOGLE_CLOUD_PROJECT'] = originalGoogleEnv;
+      }
+      if (originalGoogleProjectIdEnv) {
+        process.env['GOOGLE_CLOUD_PROJECT_ID'] = originalGoogleProjectIdEnv;
       }
     }
   });
@@ -358,6 +364,35 @@ describe('Telemetry SDK', () => {
         delete process.env['GOOGLE_CLOUD_PROJECT'];
       }
     }
+  });
+
+  it('should use GOOGLE_CLOUD_PROJECT_ID as fallback when OTLP_GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_PROJECT are not set', async () => {
+    mockGetApplicationDefault.mockResolvedValue(undefined); // Simulate ADC available
+    vi.spyOn(mockConfig, 'getTelemetryTarget').mockReturnValue(
+      TelemetryTarget.GCP,
+    );
+    vi.spyOn(mockConfig, 'getTelemetryUseCollector').mockReturnValue(false);
+    vi.spyOn(mockConfig, 'getTelemetryOtlpEndpoint').mockReturnValue('');
+
+    vi.stubEnv('OTLP_GOOGLE_CLOUD_PROJECT', '');
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', '');
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT_ID', 'fallback-project-id');
+
+    await initializeTelemetry(mockConfig);
+
+    expect(GcpTraceExporter).toHaveBeenCalledWith(
+      'fallback-project-id',
+      undefined,
+    );
+    expect(GcpLogExporter).toHaveBeenCalledWith(
+      'fallback-project-id',
+      undefined,
+    );
+    expect(GcpMetricExporter).toHaveBeenCalledWith(
+      'fallback-project-id',
+      undefined,
+    );
+    expect(NodeSDK.prototype.start).toHaveBeenCalled();
   });
 
   it('should not use OTLP exporters when telemetryOutfile is set', async () => {
@@ -453,6 +488,43 @@ describe('Telemetry SDK', () => {
       await initializeTelemetry(mockConfig);
       await new Promise((resolve) => setTimeout(resolve, 10));
       expect(callback).toHaveBeenCalled();
+    });
+
+    it('should drop events and not buffer if telemetry is disabled in config', async () => {
+      vi.spyOn(mockConfig, 'getTelemetryEnabled').mockReturnValue(false);
+      const callback = vi.fn();
+      bufferTelemetryEvent(callback, mockConfig);
+      expect(callback).not.toHaveBeenCalled();
+
+      // Re-enable and initialize to verify nothing was queued in telemetryBuffer
+      vi.spyOn(mockConfig, 'getTelemetryEnabled').mockReturnValue(true);
+      await initializeTelemetry(mockConfig);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(callback).not.toHaveBeenCalled();
+
+      // If telemetry is subsequently disabled at runtime, events must not execute even when initialized
+      vi.spyOn(mockConfig, 'getTelemetryEnabled').mockReturnValue(false);
+      bufferTelemetryEvent(callback, mockConfig);
+      expect(callback).not.toHaveBeenCalled();
+    });
+
+    it('should cap buffered events at MAX_TELEMETRY_BUFFER_SIZE before SDK initialization', async () => {
+      const callbacks = Array.from({ length: 120 }, () => vi.fn());
+      for (const cb of callbacks) {
+        bufferTelemetryEvent(cb, mockConfig);
+      }
+
+      await initializeTelemetry(mockConfig);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      const calledCount = callbacks.filter(
+        (cb) => cb.mock.calls.length > 0,
+      ).length;
+      expect(calledCount).toBe(100);
+      expect(callbacks[0]).not.toHaveBeenCalled();
+      expect(callbacks[19]).not.toHaveBeenCalled();
+      expect(callbacks[20]).toHaveBeenCalled();
+      expect(callbacks[119]).toHaveBeenCalled();
     });
   });
 

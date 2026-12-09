@@ -11,6 +11,7 @@ import {
   coreEvents,
   CoreEvent,
   type ApprovalModeChangedPayload,
+  type RetryAttemptPayload,
   logToolCall,
   convertToFunctionResponse,
   ToolConfirmationOutcome,
@@ -84,6 +85,7 @@ export class Session {
       CoreEvent.ApprovalModeChanged,
       this.handleApprovalModeChanged,
     );
+    coreEvents.on(CoreEvent.RetryAttempt, this.handleRetryAttempt);
 
     // Subscribe to tool confirmation requests to handle policy checks (e.g. auto-allowing safe shell commands)
     this.context.config
@@ -188,11 +190,29 @@ export class Session {
     }
   };
 
+  private handleRetryAttempt = (payload: RetryAttemptPayload) => {
+    if (payload.sessionId === this.id) {
+      const delaySec = Math.max(1, Math.round(payload.delayMs / 1000));
+      this.sendUpdate({
+        sessionUpdate: 'agent_thought_chunk',
+        content: {
+          type: 'text',
+          text: `[Retry ${payload.attempt}/${payload.maxAttempts}] ${payload.error || 'Request failed'}. Retrying in ${delaySec}s...`,
+        },
+      }).catch((err) => {
+        debugLogger.error(`Failed to send retry session update: ${err}`);
+      });
+    }
+  };
+
   async dispose(): Promise<void> {
+    this.pendingPrompt?.abort();
+    this.pendingPrompt = null;
     coreEvents.off(
       CoreEvent.ApprovalModeChanged,
       this.handleApprovalModeChanged,
     );
+    coreEvents.off(CoreEvent.RetryAttempt, this.handleRetryAttempt);
     this.disposeController.abort();
     if (this.context.config?.dispose) {
       try {
@@ -322,10 +342,27 @@ export class Session {
     this.pendingPrompt = pendingSend;
 
     await this.context.config.waitForMcpInit();
+    if (pendingSend.signal.aborted) {
+      return { stopReason: 'cancelled' };
+    }
 
     const promptId = Math.random().toString(16).slice(2);
 
-    const parts = await this.#resolvePrompt(params.prompt, pendingSend.signal);
+    let parts: Part[];
+    try {
+      parts = await this.#resolvePrompt(params.prompt, pendingSend.signal);
+    } catch (error) {
+      if (
+        pendingSend.signal.aborted ||
+        (error instanceof Error && error.name === 'AbortError')
+      ) {
+        return { stopReason: 'cancelled' };
+      }
+      throw error;
+    }
+    if (pendingSend.signal.aborted) {
+      return { stopReason: 'cancelled' };
+    }
 
     // Command interception
     let commandText = '';
@@ -411,6 +448,7 @@ export class Session {
     let currentParts: Part[] = parts;
     let turnCount = 0;
     const maxTurns = this.context.config.getMaxSessionTurns();
+    let isFirstChunkAfterRetry = false;
 
     while (true) {
       turnCount++;
@@ -449,10 +487,16 @@ export class Session {
                 text: event.value,
               };
 
-              await this.sendUpdate({
+              const update: acp.SessionUpdate = {
                 sessionUpdate: 'agent_message_chunk',
                 content,
-              });
+                ...(isFirstChunkAfterRetry
+                  ? { _meta: { retry: true, reset: true } }
+                  : {}),
+              };
+              isFirstChunkAfterRetry = false;
+
+              await this.sendUpdate(update);
               break;
             }
 
@@ -462,6 +506,23 @@ export class Session {
                 sessionUpdate: 'agent_thought_chunk',
                 content: { type: 'text', text: thoughtText },
               });
+              break;
+            }
+
+            case GeminiEventType.Retry: {
+              toolCallRequests.length = 0;
+              debugLogger.warn(
+                'Model stream interrupted mid-response; retrying prompt...',
+              );
+              await this.sendUpdate({
+                sessionUpdate: 'agent_thought_chunk',
+                content: {
+                  type: 'text',
+                  text: '_[Stream interrupted. Retrying response...]_',
+                },
+                _meta: { retry: true },
+              });
+              isFirstChunkAfterRetry = true;
               break;
             }
 
@@ -966,6 +1027,10 @@ export class Session {
     message: acp.ContentBlock[],
     abortSignal: AbortSignal,
   ): Promise<Part[]> {
+    if (abortSignal.aborted) {
+      throw new DOMException('The operation was aborted', 'AbortError');
+    }
+
     const FILE_URI_SCHEME = 'file://';
 
     const embeddedContext: acp.EmbeddedResourceResource[] = [];
@@ -1012,6 +1077,10 @@ export class Session {
       return parts;
     }
 
+    if (abortSignal.aborted) {
+      throw new DOMException('The operation was aborted', 'AbortError');
+    }
+
     const atPathToResolvedSpecMap = new Map<string, string>();
 
     // Get centralized file discovery service
@@ -1040,6 +1109,9 @@ export class Session {
     }
 
     for (const atPathPart of atPathCommandParts) {
+      if (abortSignal.aborted) {
+        throw new DOMException('The operation was aborted', 'AbortError');
+      }
       const pathName = atPathPart.fileData!.fileUri;
       // Check if path should be ignored
       if (fileDiscovery.shouldIgnoreFile(pathName, fileFilteringOptions)) {
@@ -1444,11 +1516,13 @@ export class Session {
               const match = fileContentRegex.exec(part);
               if (match) {
                 const filePathSpecInContent = match[1]; // This is a resolved pathSpec
-                const fileActualContent = match[2].trim();
+                const fileActualContent = match[2];
                 processedQueryParts.push({
                   text: `\nContent from @${filePathSpecInContent}:\n`,
                 });
-                processedQueryParts.push({ text: fileActualContent });
+                if (fileActualContent !== '') {
+                  processedQueryParts.push({ text: fileActualContent });
+                }
               } else {
                 processedQueryParts.push({ text: part });
               }

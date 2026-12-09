@@ -1,6 +1,6 @@
 {
   "name": "@google/gemini-cli-devtools",
-  "version": "0.67.0-nightly.20261020.gb041de017",
+  "version": "0.75.0-nightly.20261208.g47337ee16",
   "license": "Apache-2.0",
   "type": "module",
   "main": "dist/src/index.js",
@@ -27,6 +27,6 @@
     "react-dom": "19.2.4"
   },
   "dependencies": {
-    "ws": "8.16.0"
+    "ws": "8.23.0"
   }
 }

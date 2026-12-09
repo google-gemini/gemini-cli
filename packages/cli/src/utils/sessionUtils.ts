@@ -141,19 +141,14 @@ export interface SessionSelectionResult {
 
 /**
  * Cleans and sanitizes message content for display by:
- * - Converting newlines to spaces
- * - Collapsing multiple whitespace to single spaces
- * - Removing non-printable characters (keeping only ASCII 32-126)
+ * - Stripping unsafe terminal control sequences (ANSI, C0/C1, VT sequences)
+ * - Collapsing multiple whitespace and newlines to single spaces
  * - Trimming leading/trailing whitespace
  * @param message - The raw message content to clean
  * @returns Sanitized message suitable for display
  */
 export const cleanMessage = (message: string): string =>
-  message
-    .replace(/\n+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .replace(/[^\x20-\x7E]+/g, '') // Non-printable.
-    .trim();
+  stripUnsafeCharacters(message).replace(/\s+/g, ' ').trim();
 
 /**
  * Extracts the first meaningful user message from conversation messages.
@@ -607,11 +602,19 @@ export class SessionSelector {
         throw SessionError.noSessionsFound();
       }
 
-      // Sort by startTime (oldest first, so newest sessions get highest numbers)
-      sessions.sort(
-        (a, b) =>
-          new Date(a.startTime).getTime() - new Date(b.startTime).getTime(),
-      );
+      // Sort by lastUpdated (oldest first, so most recently active session is last).
+      // Fall back to startTime if lastUpdated timestamps are identical.
+      // Defensively fall back to 0 if getTime() returns NaN to prevent unstable sort behavior.
+      sessions.sort((a, b) => {
+        const timeA = new Date(a.lastUpdated).getTime() || 0;
+        const timeB = new Date(b.lastUpdated).getTime() || 0;
+        if (timeA !== timeB) {
+          return timeA - timeB;
+        }
+        const startA = new Date(a.startTime).getTime() || 0;
+        const startB = new Date(b.startTime).getTime() || 0;
+        return startA - startB;
+      });
 
       selectedSession = sessions[sessions.length - 1];
     } else {
