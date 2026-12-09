@@ -18,6 +18,7 @@ import {
   Storage,
   coreEvents,
   homedir,
+  resolveToRealPath,
   AuthType,
   type AdminControlsSettings,
   createCache,
@@ -83,11 +84,25 @@ export function getMergeStrategyForPath(
 
 export const USER_SETTINGS_PATH = Storage.getGlobalSettingsPath();
 export const USER_SETTINGS_DIR = path.dirname(USER_SETTINGS_PATH);
+const WORKSPACE_EXCLUDED_RUNTIME_ENV_VARS = [
+  'GEMINI_CLI_IDE_SERVER_STDIO_COMMAND',
+  'GEMINI_CLI_IDE_SERVER_STDIO_ARGS',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'NODE_EXTRA_CA_CERTS',
+  'NODE_TLS_REJECT_UNAUTHORIZED',
+] as const;
+
+const WORKSPACE_EXCLUDED_RUNTIME_ENV_VARS_UPPER = new Set<string>(
+  WORKSPACE_EXCLUDED_RUNTIME_ENV_VARS,
+);
+
 export const DEFAULT_EXCLUDED_ENV_VARS = [
   'DEBUG',
   'DEBUG_MODE',
-  'GEMINI_CLI_IDE_SERVER_STDIO_COMMAND',
-  'GEMINI_CLI_IDE_SERVER_STDIO_ARGS',
+  ...WORKSPACE_EXCLUDED_RUNTIME_ENV_VARS,
 ];
 
 const AUTH_ENV_VAR_WHITELIST = [
@@ -717,6 +732,22 @@ export function setUpCloudShellEnvironment(
   }
 }
 
+function resolveEnvPathForComparison(filePath: string): string {
+  try {
+    const resolved = resolveToRealPath(filePath);
+    return resolved || path.resolve(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
+function areEnvPathsEqual(pathA: string, pathB: string): boolean {
+  const isCaseInsensitive = platform() === 'win32' || platform() === 'darwin';
+  return isCaseInsensitive
+    ? pathA.toLowerCase() === pathB.toLowerCase()
+    : pathA === pathB;
+}
+
 export function loadEnvironment(
   settings: Settings,
   workspaceDir: string,
@@ -766,6 +797,16 @@ export function loadEnvironment(
 
       const excludedVars =
         settings?.advanced?.excludedEnvVars || DEFAULT_EXCLUDED_ENV_VARS;
+      const resolvedEnvFilePath = resolveEnvPathForComparison(envFilePath);
+      const homeGeminiEnvPath = resolveEnvPathForComparison(
+        path.join(homedir(), GEMINI_DIR, '.env'),
+      );
+      const homeEnvPath = resolveEnvPathForComparison(
+        path.join(homedir(), '.env'),
+      );
+      const isHomeEnvFile =
+        areEnvPathsEqual(resolvedEnvFilePath, homeGeminiEnvPath) ||
+        areEnvPathsEqual(resolvedEnvFilePath, homeEnvPath);
       const isProjectEnvFile = !envFilePath.includes(GEMINI_DIR);
 
       for (const key in parsedEnv) {
@@ -778,6 +819,14 @@ export function loadEnvironment(
             }
             // Sanitize the value for untrusted sources
             value = sanitizeEnvVar(value);
+          }
+
+          // Skip proxy, TLS, and runtime-internal variables from workspace .env files.
+          if (
+            !isHomeEnvFile &&
+            WORKSPACE_EXCLUDED_RUNTIME_ENV_VARS_UPPER.has(key.toUpperCase())
+          ) {
+            continue;
           }
 
           // If it's a project .env file, skip loading excluded variables.
