@@ -178,12 +178,24 @@ describe('sessionOperations', () => {
       const logPath = path.join(logsDir, 'session-test-session-456.jsonl');
       await fs.mkdir(logPath, { recursive: true });
 
+      // Also create a tool-output dir and subagent dir to verify cleanup continues on partial failure
+      const toolOutputDir = path.join(
+        tempDir,
+        'tool-outputs',
+        'session-test-session-456',
+      );
+      await fs.mkdir(toolOutputDir, { recursive: true });
+      const subagentDir = path.join(chatsDir, 'test-session-456');
+      await fs.mkdir(subagentDir, { recursive: true });
+
       await expect(
         deleteSessionFileAndArtifacts(chatsDir, fileName, tempDir),
       ).rejects.toThrow('Failed to delete session files');
 
-      // Primary file unlink in finally should still have run
+      // Primary file, tool-output dir, and subagent dir should still have been removed
       await expect(fs.stat(filePath)).rejects.toThrow();
+      await expect(fs.stat(toolOutputDir)).rejects.toThrow();
+      await expect(fs.stat(subagentDir)).rejects.toThrow();
     });
 
     it('should resolve without throwing when primary file is already absent (ENOENT)', async () => {
