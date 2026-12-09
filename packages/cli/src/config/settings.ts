@@ -18,6 +18,7 @@ import {
   Storage,
   coreEvents,
   homedir,
+  resolveToRealPath,
   AuthType,
   type AdminControlsSettings,
   createCache,
@@ -731,6 +732,22 @@ export function setUpCloudShellEnvironment(
   }
 }
 
+function resolveEnvPathForComparison(filePath: string): string {
+  try {
+    const resolved = resolveToRealPath(filePath);
+    return resolved || path.resolve(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
+function areEnvPathsEqual(pathA: string, pathB: string): boolean {
+  const isCaseInsensitive = platform() === 'win32' || platform() === 'darwin';
+  return isCaseInsensitive
+    ? pathA.toLowerCase() === pathB.toLowerCase()
+    : pathA === pathB;
+}
+
 export function loadEnvironment(
   settings: Settings,
   workspaceDir: string,
@@ -780,10 +797,16 @@ export function loadEnvironment(
 
       const excludedVars =
         settings?.advanced?.excludedEnvVars || DEFAULT_EXCLUDED_ENV_VARS;
-      const resolvedEnvFilePath = path.resolve(envFilePath);
+      const resolvedEnvFilePath = resolveEnvPathForComparison(envFilePath);
+      const homeGeminiEnvPath = resolveEnvPathForComparison(
+        path.join(homedir(), GEMINI_DIR, '.env'),
+      );
+      const homeEnvPath = resolveEnvPathForComparison(
+        path.join(homedir(), '.env'),
+      );
       const isHomeEnvFile =
-        resolvedEnvFilePath === path.resolve(homedir(), GEMINI_DIR, '.env') ||
-        resolvedEnvFilePath === path.resolve(homedir(), '.env');
+        areEnvPathsEqual(resolvedEnvFilePath, homeGeminiEnvPath) ||
+        areEnvPathsEqual(resolvedEnvFilePath, homeEnvPath);
       const isProjectEnvFile = !envFilePath.includes(GEMINI_DIR);
 
       for (const key in parsedEnv) {

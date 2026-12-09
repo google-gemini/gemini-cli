@@ -35,9 +35,9 @@ export class GoogleCredentialProvider implements McpAuthProvider {
   private _clientInformation?: OAuthClientInformationFull;
 
   constructor(private readonly config?: MCPServerConfig) {
-    const urls = [this.config?.url, this.config?.httpUrl].filter(
-      (u): u is string => Boolean(u),
-    );
+    const urls = [this.config?.url, this.config?.httpUrl]
+      .map((u) => u?.trim())
+      .filter((u): u is string => Boolean(u));
     if (urls.length === 0) {
       throw new Error(
         'URL must be provided in the config for Google Credentials provider',
@@ -45,7 +45,15 @@ export class GoogleCredentialProvider implements McpAuthProvider {
     }
 
     for (const url of urls) {
-      const parsedUrl = new URL(url);
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(url);
+      } catch {
+        throw new Error(
+          `Invalid URL "${url}" provided for Google Credential provider.`,
+        );
+      }
+
       if (parsedUrl.protocol !== 'https:') {
         throw new Error(
           `Protocol "${parsedUrl.protocol}" is not supported. Google Credential provider requires HTTPS.`,

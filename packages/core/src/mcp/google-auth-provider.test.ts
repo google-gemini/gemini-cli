@@ -145,6 +145,28 @@ describe('GoogleCredentialProvider', () => {
     ).not.toThrow();
   });
 
+  it('should throw clear errors for whitespace-only or malformed URLs', () => {
+    const whitespaceConfig = {
+      url: '   ',
+      oauth: {
+        scopes: ['scope1'],
+      },
+    } as MCPServerConfig;
+    expect(() => new GoogleCredentialProvider(whitespaceConfig)).toThrow(
+      'URL must be provided in the config for Google Credentials provider',
+    );
+
+    const malformedConfig = {
+      url: 'not-a-valid-url',
+      oauth: {
+        scopes: ['scope1'],
+      },
+    } as MCPServerConfig;
+    expect(() => new GoogleCredentialProvider(malformedConfig)).toThrow(
+      'Invalid URL "not-a-valid-url" provided for Google Credential provider.',
+    );
+  });
+
   describe('with provider instance', () => {
     let provider: GoogleCredentialProvider;
     let mockGetAccessToken: Mock;
