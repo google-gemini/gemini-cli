@@ -6,15 +6,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 
 const BRANCH =
-  process.argv[2] || execSync('git branch --show-current').toString().trim();
+  process.argv[2] ||
+  execFileSync('git', ['branch', '--show-current']).toString().trim();
 const RUN_ID_OVERRIDE = process.argv[3];
 
 let REPO;
 try {
-  const remoteUrl = execSync('git remote get-url origin').toString().trim();
+  const remoteUrl = execFileSync('git', ['remote', 'get-url', 'origin'])
+    .toString()
+    .trim();
   REPO = remoteUrl
     .replace(/.*github\.com[\/:]/, '')
     .replace(/\.git$/, '')
@@ -27,7 +30,7 @@ const FAILED_FILES = new Set();
 
 function runGh(args) {
   try {
-    return execSync(`gh ${args}`, {
+    return execFileSync('gh', args, {
       stdio: ['ignore', 'pipe', 'ignore'],
     }).toString();
   } catch (e) {
@@ -35,13 +38,23 @@ function runGh(args) {
   }
 }
 
+const FAILURE_LINE_PATTERN =
+  / FAIL |❌|ERROR|Lint failed|Build failed|Exception|failed with exit code/i;
+
 function fetchFailuresViaApi(jobId) {
   try {
-    const cmd = `gh api repos/${REPO}/actions/jobs/${jobId}/logs | grep -iE " FAIL |❌|ERROR|Lint failed|Build failed|Exception|failed with exit code"`;
-    return execSync(cmd, {
-      stdio: ['ignore', 'pipe', 'ignore'],
-      maxBuffer: 10 * 1024 * 1024,
-    }).toString();
+    const output = execFileSync(
+      'gh',
+      ['api', `repos/${REPO}/actions/jobs/${String(jobId)}/logs`],
+      {
+        stdio: ['ignore', 'pipe', 'ignore'],
+        maxBuffer: 10 * 1024 * 1024,
+      },
+    ).toString();
+    return output
+      .split('\n')
+      .filter((line) => FAILURE_LINE_PATTERN.test(line))
+      .join('\n');
   } catch (e) {
     return '';
   }
@@ -104,9 +117,16 @@ async function monitor() {
     targetRunIds = [RUN_ID_OVERRIDE];
   } else {
     // 1. Get runs directly associated with the branch
-    const runListOutput = runGh(
-      `run list --branch "${BRANCH}" --limit 10 --json databaseId,status,workflowName,createdAt`,
-    );
+    const runListOutput = runGh([
+      'run',
+      'list',
+      '--branch',
+      BRANCH,
+      '--limit',
+      '10',
+      '--json',
+      'databaseId,status,workflowName,createdAt',
+    ]);
     if (runListOutput) {
       const runs = JSON.parse(runListOutput);
       const activeRuns = runs.filter((r) => r.status !== 'completed');
@@ -122,10 +142,15 @@ async function monitor() {
 
     // 2. Get runs associated with commit statuses (handles chained/indirect runs)
     try {
-      const headSha = execSync(`git rev-parse "${BRANCH}"`).toString().trim();
-      const statusOutput = runGh(
-        `api repos/${REPO}/commits/${headSha}/status -q '.statuses[] | select(.target_url | contains("actions/runs/")) | .target_url'`,
-      );
+      const headSha = execFileSync('git', ['rev-parse', BRANCH])
+        .toString()
+        .trim();
+      const statusOutput = runGh([
+        'api',
+        `repos/${REPO}/commits/${headSha}/status`,
+        '-q',
+        '.statuses[] | select(.target_url | contains("actions/runs/")) | .target_url',
+      ]);
       if (statusOutput) {
         const statusRunIds = statusOutput
           .split('\n')
@@ -149,7 +174,13 @@ async function monitor() {
     if (targetRunIds.length > 0) {
       const runNames = [];
       for (const runId of targetRunIds) {
-        const runInfo = runGh(`run view "${runId}" --json workflowName`);
+        const runInfo = runGh([
+          'run',
+          'view',
+          String(runId),
+          '--json',
+          'workflowName',
+        ]);
         if (runInfo) {
           runNames.push(JSON.parse(runInfo).workflowName);
         }
@@ -174,14 +205,24 @@ async function monitor() {
     let failuresFoundInLoop = false;
 
     for (const runId of targetRunIds) {
-      const runOutput = runGh(
-        `run view "${runId}" --json databaseId,status,conclusion,workflowName`,
-      );
+      const runOutput = runGh([
+        'run',
+        'view',
+        String(runId),
+        '--json',
+        'databaseId,status,conclusion,workflowName',
+      ]);
       if (!runOutput) continue;
       const run = JSON.parse(runOutput);
       if (run.status !== 'completed') anyRunInProgress = true;
 
-      const jobsOutput = runGh(`run view "${runId}" --json jobs`);
+      const jobsOutput = runGh([
+        'run',
+        'view',
+        String(runId),
+        '--json',
+        'jobs',
+      ]);
       if (jobsOutput) {
         const { jobs } = JSON.parse(jobsOutput);
         totalJobs += jobs.length;
