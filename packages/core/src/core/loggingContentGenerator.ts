@@ -375,7 +375,7 @@ export class LoggingContentGenerator implements ContentGenerator {
         attributes: {
           [GEN_AI_REQUEST_MODEL]: req.model,
           [GEN_AI_PROMPT_NAME]: userPromptId,
-          ...(this.config.getTelemetryLogPromptsEnabled()
+          ...(this.config.getTelemetryLogPromptsEnabled?.()
             ? {
                 [GEN_AI_SYSTEM_INSTRUCTIONS]: safeJsonStringify(
                   req.config?.systemInstruction ?? [],
@@ -473,7 +473,7 @@ export class LoggingContentGenerator implements ContentGenerator {
         attributes: {
           [GEN_AI_REQUEST_MODEL]: req.model,
           [GEN_AI_PROMPT_NAME]: userPromptId,
-          ...(this.config.getTelemetryLogPromptsEnabled()
+          ...(this.config.getTelemetryLogPromptsEnabled?.()
             ? {
                 [GEN_AI_SYSTEM_INSTRUCTIONS]: safeJsonStringify(
                   req.config?.systemInstruction ?? [],
