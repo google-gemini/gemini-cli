@@ -92,8 +92,25 @@ async function cleanupSessionAndSubagentsAsync(
   const tempDir = config.storage.getProjectTempDir();
   const chatsDir = path.join(tempDir, 'chats');
 
-  await deleteSessionArtifactsAsync(sessionId, tempDir);
-  await deleteSubagentSessionDirAndArtifactsAsync(sessionId, chatsDir, tempDir);
+  const results = await Promise.allSettled([
+    deleteSessionArtifactsAsync(sessionId, tempDir),
+    deleteSubagentSessionDirAndArtifactsAsync(sessionId, chatsDir, tempDir),
+  ]);
+
+  const failures = results.filter(
+    (r): r is PromiseRejectedResult => r.status === 'rejected',
+  );
+  if (failures.length > 0) {
+    const details = failures
+      .map((f) =>
+        f.reason instanceof Error ? f.reason.message : String(f.reason),
+      )
+      .join('; ');
+    throw new Error(
+      `Failed to clean up session ${sessionId} artifacts (${details})`,
+      { cause: failures[0].reason },
+    );
+  }
 }
 
 /**
