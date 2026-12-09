@@ -341,38 +341,88 @@ const SUPERSCRIPT_MAP: Readonly<Record<string, string>> = Object.freeze({
 });
 
 /**
- * Strips `$...$` and `$$...$$` math delimiters when the inner content looks
- * like math, applying the full set of math-mode conversions (including
- * sub/superscripts) to the inner text. The goal is to handle model output
- * without eating dollar signs that appear in ordinary prose (prices,
- * shell examples, etc.).
+ * Returns true if `inner` (text between `$...$` or `$$...$$`) looks like
+ * LaTeX math rather than prose, currency, Windows paths, or shell/env vars.
+ */
+function hasMathContent(inner: string): boolean {
+  // Single variable, e.g. `$x$` or `$$ x $$`.
+  if (/^\s*[A-Za-z]\s*$/.test(inner)) {
+    return true;
+  }
+
+  // Exclude Windows drive-letter or UNC paths from matching as LaTeX commands.
+  const hasWindowsPath = /[A-Za-z]:\\|\\\\[A-Za-z0-9_.-]+\\/.test(inner);
+
+  // Explicit LaTeX command (`\alpha`, `\to`, `\frac`) or escaped math special
+  // (`\{`, `\\`, `\,`, ...).
+  const hasLatexCommand =
+    !hasWindowsPath && /(?<![A-Za-z]:)\\[A-Za-z]+(?!\\)/.test(inner);
+  const hasLatexEscape =
+    /(?<!\\)\\[{}[\]_%&#$|,;:!]/.test(inner) ||
+    (!hasWindowsPath && /(?<!\\)\\\\(?!\\)/.test(inner));
+
+  // Subscript or superscript:
+  // - Braced form: `_{...}` or `^{...}`
+  // - Superscript single char: `^2`, `^n`, `^Q`, `^+`, etc.
+  // - Subscript single char: `_0`..`_9` or a single letter `_i` that is NOT
+  //   part of a snake_case / env-var identifier (not preceded by 2+ letters
+  //   like `MY_x` or `GEMINI_API_KEY`, and not followed by another word char).
+  const hasSubOrSuper =
+    /[_^]\{[^{}]+\}/.test(inner) ||
+    /\^[A-Za-z0-9+\-=()]/.test(inner) ||
+    /(?<![A-Za-z]{2})_(?:[0-9]|[A-Za-z](?![A-Za-z0-9_]))/.test(inner);
+
+  return hasLatexCommand || hasLatexEscape || hasSubOrSuper;
+}
+
+/**
+ * Strips `$...$` and `$$...$$` math delimiters when the delimiters and inner
+ * content look like math, applying the full set of math-mode conversions
+ * (including sub/superscripts) to the inner text. The goal is to handle model
+ * output without eating dollar signs that appear in ordinary prose (prices,
+ * shell/PowerShell variables, bash `$$`, etc.).
  *
- * A pair of `$...$` is treated as math when the inner text either:
- *   - contains a LaTeX marker (`\command`, `_`, `^`), or
- *   - is a single letter, possibly with whitespace padding (e.g. `$x$`,
- *     `$ n $`). Shell-style variables like `$USER` are LEFT intact because
- *     multi-letter all-caps sequences look much more like shell vars than
- *     math in practice.
+ * Display math (`$$...$$`) is only converted when the inner text looks like
+ * math (`hasMathContent`), so prose containing two bash `$$` PID references
+ * is left untouched.
  *
- * A currency expression like `$5.99` (single `$`) never matches the pair
- * regex. `From $5 to $10` matches `$5 to $` as a pair but the inner text is
- * neither mathy nor a single variable, so it is left intact.
+ * Inline math (`$...$`) follows Pandoc-like delimiter rules in addition to
+ * `hasMathContent`:
+ *   - opening `$` must not be escaped (`\$`), adjacent to another `$`, or
+ *     immediately followed by whitespace;
+ *   - closing `$` must not be escaped, immediately preceded by whitespace, or
+ *     immediately followed by a letter, digit, `_`, `{`, or `$`.
+ *
+ * Together these keep shell variables (`$GEMINI_API_KEY`, `$MY_x`,
+ * `$env:FOO`), bash `$$`, and currency (`$5.99`, `$5 to $10`) intact while
+ * still converting real math (`$x_1$`, `$\alpha + \beta$`, `$x$`).
  */
 function stripMathDelimiters(text: string): string {
-  // Display math first, greedy-safe with non-dollar inner class.
-  let out = text.replace(/\$\$([^$]+)\$\$/g, (_, inner: string) =>
-    applyMathModeConversions(inner),
+  // Display math first: match exact `$$...$$` pairs (not `$$$` or `\$$`),
+  // converting only when the inner text actually looks like math.
+  let out = text.replace(
+    /(?<![\\$])\$\$(?!\$)([^$]+)(?<!\\)\$\$(?!\$)/g,
+    (match, inner: string) => {
+      if (hasMathContent(inner)) {
+        return applyMathModeConversions(inner);
+      }
+      return match;
+    },
   );
 
-  // Inline math: lazy, single-line to avoid eating across paragraphs.
-  out = out.replace(/\$([^$\n]+?)\$/g, (match, inner: string) => {
-    const hasLatexMarkers = /\\[A-Za-z]|[\\_^]/.test(inner);
-    const isSingleVariable = /^\s*[A-Za-z]\s*$/.test(inner);
-    if (hasLatexMarkers || isSingleVariable) {
-      return applyMathModeConversions(inner);
-    }
-    return match;
-  });
+  // Inline math: single unescaped `$...$` on a single line, with Pandoc-like
+  // boundary checks so shell/env vars (`$FOO_BAR ... $BAZ_QUX`,
+  // `$MY_x ... $MY_y`, `$env:FOO ... $env:BAR`) and leftover bash `$$` are
+  // never paired.
+  out = out.replace(
+    /(?<![\\$])\$(?!\$)(?!\s)([^$\n]+)(?<![\s\\])\$(?![A-Za-z0-9_{$])/g,
+    (match, inner: string) => {
+      if (hasMathContent(inner)) {
+        return applyMathModeConversions(inner);
+      }
+      return match;
+    },
+  );
 
   return out;
 }
@@ -428,11 +478,16 @@ function convertFractionsAndRoots(text: string): string {
  * Converts escaped single-character specials (`\{` → `{`, `\_` → `_`, etc.).
  * Runs before command lookup so `\{` is not misread as a command named `{`.
  */
-function convertEscapedSpecials(text: string): string {
+function convertEscapedSpecials(text: string, inMathMode: boolean): string {
   // The set is intentionally narrow: only characters that have meaning in
   // LaTeX and also appear unescaped in plain text. We do not unescape `\\`
-  // (line break) here — it is handled separately.
-  let out = text.replace(/\\([{}[\]_%&#$|])/g, (_, ch: string) => ch);
+  // (line break) here — it is handled separately. Outside math mode, avoid
+  // unescaping right after a Windows drive prefix (`C:\$Recycle.Bin`) or
+  // double backslash (`\\$`).
+  const specialPattern = inMathMode
+    ? /\\([{}[\]_%&#$|])/g
+    : /(?<![A-Za-z]:)(?<!\\)\\([{}[\]_%&#$|])/g;
+  let out = text.replace(specialPattern, (_, ch: string) => ch);
   // `\ ` (backslash + space) is LaTeX for a non-breaking space; just keep it
   // as a regular space so words do not collide.
   out = out.replace(/\\ /g, ' ');
@@ -443,10 +498,17 @@ function convertEscapedSpecials(text: string): string {
  * Converts named commands (alphabetic control sequences) to Unicode. Anything
  * not in the tables is left as-is so unrelated backslash content
  * (e.g. Windows paths) is not disturbed.
+ *
+ * Outside math mode, also skips path-like contexts where a backslash sequence
+ * is adjacent to a drive prefix, another path segment, or a file extension
+ * (e.g. `C:\app\log\server.log`, `C:\Program Files\Pi\app.exe`, `.\log\file`).
  */
-function convertNamedCommands(text: string): string {
+function convertNamedCommands(text: string, inMathMode: boolean): string {
+  const pattern = inMathMode
+    ? /\\([A-Za-z]+)(?![A-Za-z])/g
+    : /(?<![A-Za-z0-9_:.\\)\]])\\([A-Za-z]+)(?![A-Za-z\\]|\.[A-Za-z0-9])/g;
   return text.replace(
-    /\\([A-Za-z]+)(?![A-Za-z])/g,
+    pattern,
     (match, name: string) =>
       GREEK_LETTERS[name] ?? LATEX_COMMANDS[name] ?? match,
   );
@@ -457,10 +519,13 @@ function convertNamedCommands(text: string): string {
  * for spacing in LaTeX. These are handled separately from alphabetic commands
  * because the regex for the latter only matches letters.
  */
-function convertPunctuationCommands(text: string): string {
+function convertPunctuationCommands(text: string, inMathMode: boolean): string {
   // `\,`, `\;`, `\:` all render as a single space; `\!` is a negative space
-  // and is stripped.
-  return text.replace(/\\([,;:!])/g, (_, ch: string) => {
+  // and is stripped. Outside math mode, skip drive-root / UNC prefixes.
+  const pattern = inMathMode
+    ? /\\([,;:!])/g
+    : /(?<![A-Za-z]:)(?<!\\)\\([,;:!])/g;
+  return text.replace(pattern, (_, ch: string) => {
     switch (ch) {
       case ',':
       case ';':
@@ -540,10 +605,10 @@ function applyMathModeConversions(text: string): string {
   let out = text;
   out = convertTextFormatting(out);
   out = convertFractionsAndRoots(out);
-  out = convertEscapedSpecials(out);
+  out = convertEscapedSpecials(out, true);
   out = convertLineBreaks(out);
-  out = convertNamedCommands(out);
-  out = convertPunctuationCommands(out);
+  out = convertNamedCommands(out, true);
+  out = convertPunctuationCommands(out, true);
   out = convertSubSuperScripts(out);
   return out;
 }
@@ -558,14 +623,14 @@ function applyProseConversions(text: string): string {
   let out = text;
   out = convertTextFormatting(out);
   out = convertFractionsAndRoots(out);
-  out = convertEscapedSpecials(out);
+  out = convertEscapedSpecials(out, false);
   // Deliberately NOT running convertLineBreaks here: outside math delimiters
   // `\\` is far more likely to be a Windows UNC path (`\\server\share`) or an
   // escaped backslash in code-like prose than a LaTeX line break. Legitimate
   // LaTeX line breaks belong inside `$...$` or `$$...$$` and are handled by
   // applyMathModeConversions. See PR #25802 review.
-  out = convertNamedCommands(out);
-  out = convertPunctuationCommands(out);
+  out = convertNamedCommands(out, false);
+  out = convertPunctuationCommands(out, false);
   return out;
 }
 
