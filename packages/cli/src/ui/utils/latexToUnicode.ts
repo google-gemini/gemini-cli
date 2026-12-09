@@ -340,6 +340,26 @@ const SUPERSCRIPT_MAP: Readonly<Record<string, string>> = Object.freeze({
   z: 'ᶻ',
 });
 
+// Math-like operand and operator patterns for recognizing basic algebra
+// without LaTeX commands or sub/superscripts (e.g. `$a = b$`, `$x + y$`,
+// `$$x + y = z$$`, `$x - y$`, `$3 > 2$`).
+//
+// An atom is a single-letter variable (optionally with a numeric coefficient
+// like `2x`) or an integer/decimal number. Lookaround boundaries exclude
+// multi-letter words, snake_case/env vars (`MY_x`, `GEMINI_API_KEY`),
+// PowerShell scopes (`env:A`), dotted segments (`1.2.3`, `a.b`), and
+// angle-bracket placeholders (`<x>`, `<placeholder>`).
+const MATH_ATOM_SRC = String.raw`(?:\d+(?:\.\d+)?[A-Za-z]?|[A-Za-z])`;
+const MATH_LHS_SRC = String.raw`(?:(?<![A-Za-z0-9_:.<])${MATH_ATOM_SRC}|[(,]\s*${MATH_ATOM_SRC}\s*\))`;
+const MATH_RHS_SRC = String.raw`(?:\(\s*)?-?${MATH_ATOM_SRC}(?![A-Za-z0-9_:.>])`;
+const MATH_RHS_NO_UNARY_SRC = String.raw`(?:\(\s*-?)?${MATH_ATOM_SRC}(?![A-Za-z0-9_:.>])`;
+const MATH_OPERATOR_REGEX = new RegExp(
+  `${MATH_LHS_SRC}(?:\\s*(?:[<>!]=|[+*=<>])\\s*|\\s+-\\s+)${MATH_RHS_SRC}`,
+);
+const MATH_TIGHT_MINUS_REGEX = new RegExp(
+  `${MATH_LHS_SRC}-${MATH_RHS_NO_UNARY_SRC}`,
+);
+
 /**
  * Returns true if `inner` (text between `$...$` or `$$...$$`) looks like
  * LaTeX math rather than prose, currency, Windows paths, or shell/env vars.
@@ -372,7 +392,17 @@ function hasMathContent(inner: string): boolean {
     /\^[A-Za-z0-9+\-=()]/.test(inner) ||
     /(?<![A-Za-z]{2})_(?:[0-9]|[A-Za-z](?![A-Za-z0-9_]))/.test(inner);
 
-  return hasLatexCommand || hasLatexEscape || hasSubOrSuper;
+  // Basic algebra with an operator/relation between math-like operands
+  // (e.g. `a = b`, `x + y`, `x - y`, `3 > 2`). Tight subtraction without spaces
+  // (e.g. `x-y`, `n-1`) is only matched when `inner` contains no multi-letter
+  // words, keeping hyphenated prose (`current-pid`), numeric ranges (`5-10`),
+  // and dates (`2026-12-09`) inside bash `$$` prose intact.
+  const hasMathOperator =
+    !hasWindowsPath &&
+    (MATH_OPERATOR_REGEX.test(inner) ||
+      (!/[A-Za-z]{2,}/.test(inner) && MATH_TIGHT_MINUS_REGEX.test(inner)));
+
+  return hasLatexCommand || hasLatexEscape || hasSubOrSuper || hasMathOperator;
 }
 
 /**

@@ -55,6 +55,29 @@ describe('convertLatexToUnicode', () => {
       expect(convertLatexToUnicode('$$\\alpha + \\beta$$')).toBe('α + β');
     });
 
+    it('strips $...$ around basic algebra without LaTeX commands', () => {
+      expect(convertLatexToUnicode('given $a = b$ here')).toBe(
+        'given a = b here',
+      );
+      expect(convertLatexToUnicode('compute $x + y$ and $x - y$')).toBe(
+        'compute x + y and x - y',
+      );
+      expect(convertLatexToUnicode('since $3 > 2$ and $x <= 10$')).toBe(
+        'since 3 > 2 and x <= 10',
+      );
+      expect(convertLatexToUnicode('solve $2x + 3y = 5$ with $x = -1$')).toBe(
+        'solve 2x + 3y = 5 with x = -1',
+      );
+      expect(
+        convertLatexToUnicode('check $(a + b) = c$, $f(x) = 0$, and $n-1$'),
+      ).toBe('check (a + b) = c, f(x) = 0, and n-1');
+    });
+
+    it('strips $$...$$ around basic display algebra', () => {
+      expect(convertLatexToUnicode('$$x + y = z$$')).toBe('x + y = z');
+      expect(convertLatexToUnicode('$$a - b > 0$$')).toBe('a - b > 0');
+    });
+
     it('leaves currency $5.99 alone', () => {
       expect(convertLatexToUnicode('It costs $5.99 total')).toBe(
         'It costs $5.99 total',
@@ -311,6 +334,28 @@ describe('convertLatexToUnicode', () => {
       const input =
         '$env:GEMINI_API_KEY = "x"; $env:GOOGLE_CLOUD_PROJECT = "y"';
       expect(convertLatexToUnicode(input)).toBe(input);
+
+      const placeholderInput =
+        '$env:GEMINI_API_KEY=<placeholder>; $env:GOOGLE_CLOUD_PROJECT=<placeholder>';
+      expect(convertLatexToUnicode(placeholderInput)).toBe(placeholderInput);
+
+      const pairedPlaceholder =
+        'Export $GEMINI_API_KEY: <placeholder> and $GOOGLE_CLOUD_PROJECT';
+      expect(convertLatexToUnicode(pairedPlaceholder)).toBe(pairedPlaceholder);
+
+      const pairedDirect =
+        'Use $GEMINI_API_KEY=<placeholder>$ or $env:A = 1$ literally';
+      expect(convertLatexToUnicode(pairedDirect)).toBe(pairedDirect);
+    });
+
+    it('leaves bash $$ prose with hyphens, dates, ranges, and placeholders intact', () => {
+      const hyphenInput =
+        'In bash, $$ is the current-pid of the shell, so kill $$ stops it.';
+      expect(convertLatexToUnicode(hyphenInput)).toBe(hyphenInput);
+
+      const rangeDateInput =
+        'In bash, $$ takes 5-10 seconds on 2026-12-09 with <placeholder> or a <x> b, so kill $$ stops it.';
+      expect(convertLatexToUnicode(rangeDateInput)).toBe(rangeDateInput);
     });
 
     it('leaves Windows paths containing LaTeX command names intact', () => {
@@ -344,6 +389,9 @@ describe('convertLatexToUnicode', () => {
       expect(
         convertLatexToUnicode('In bash, $$ is the PID, and $x_1$ is math.'),
       ).toBe('In bash, $$ is the PID, and x₁ is math.');
+      expect(
+        convertLatexToUnicode('Set $GEMINI_API_KEY, then solve $x + y = z$.'),
+      ).toBe('Set $GEMINI_API_KEY, then solve x + y = z.');
     });
   });
 
