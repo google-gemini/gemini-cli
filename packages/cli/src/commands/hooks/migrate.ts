@@ -125,10 +125,16 @@ function normalizeSessionStartMatcher(
 
         return { matchers: normalizedMatchers, warnings };
       }
-    } else if (SESSION_START_COMPACT_MATCHER_PATTERN.test(matcher)) {
-      warnings.push(
-        `Warning: SessionStart matcher "${matcher}" uses "compact", which Gemini CLI doesn't support (valid sources: "startup", "resume", "clear"), and contains "|" alternation syntax. Gemini CLI lifecycle matchers use exact string matching (or "*"), so this hook won't fire until updated in .gemini/settings.json; use a "PreCompress" hook for pre-compression actions (note: PreCompress doesn't support additionalContext).`,
-      );
+    } else {
+      if (SESSION_START_COMPACT_MATCHER_PATTERN.test(matcher)) {
+        warnings.push(
+          `Warning: SessionStart matcher "${matcher}" uses "compact", which Gemini CLI doesn't support (valid sources: "startup", "resume", "clear"), and contains "|" alternation syntax. Gemini CLI lifecycle matchers use exact string matching (or "*"), so this hook won't fire until updated in .gemini/settings.json; use a "PreCompress" hook for pre-compression actions (note: PreCompress doesn't support additionalContext).`,
+        );
+      } else {
+        warnings.push(
+          `Warning: SessionStart matcher "${matcher}" contains "|" alternation syntax. Gemini CLI lifecycle matchers use exact string matching (or "*"), so this hook won't fire until updated in .gemini/settings.json.`,
+        );
+      }
       return { matchers: [matcher], warnings };
     }
   }

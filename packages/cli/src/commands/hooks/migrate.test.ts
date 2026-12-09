@@ -869,6 +869,46 @@ describe('migrate command', () => {
     );
   });
 
+  it('should preserve entry and warn about exact matching when SessionStart alternation has unknown tokens without compact', async () => {
+    const claudeSettings = {
+      hooks: {
+        SessionStart: [
+          {
+            matcher: 'startup|fork',
+            hooks: [
+              {
+                type: 'command',
+                command: 'echo "session hook"',
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    mockedFs.existsSync.mockReturnValue(true);
+    mockedFs.readFileSync.mockReturnValue(JSON.stringify(claudeSettings));
+
+    await handleMigrateFromClaude();
+
+    expect(mockSetValue).toHaveBeenCalledWith(SettingScope.Workspace, 'hooks', {
+      SessionStart: [
+        {
+          matcher: 'startup|fork',
+          hooks: [
+            {
+              type: 'command',
+              command: 'echo "session hook"',
+            },
+          ],
+        },
+      ],
+    });
+    expect(debugLoggerWarnSpy).toHaveBeenCalledWith(
+      expect.stringMatching(/startup\|fork.*exact string matching/i),
+    );
+  });
+
   it('should not warn for supported SessionStart matchers or non-SessionStart compact matchers', async () => {
     const claudeSettings = {
       hooks: {
