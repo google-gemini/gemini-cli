@@ -1344,20 +1344,28 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
 
     // Execute standard tool calls using the new scheduler
     if (toolRequests.length > 0) {
-      const completedCalls = await scheduleAgentTools(
-        this.context.config,
-        toolRequests,
-        {
-          schedulerId: promptId,
-          subagent: this.definition.name,
-          parentCallId: this.parentCallId,
-          toolRegistry: this.toolRegistry,
-          promptRegistry: this.promptRegistry,
-          resourceRegistry: this.resourceRegistry,
-          signal,
-          onWaitingForConfirmation,
-        },
-      );
+      let completedCalls: CompletedToolCall[];
+      try {
+        completedCalls = await scheduleAgentTools(
+          this.context.config,
+          toolRequests,
+          {
+            schedulerId: promptId,
+            subagent: this.definition.name,
+            parentCallId: this.parentCallId,
+            toolRegistry: this.toolRegistry,
+            promptRegistry: this.promptRegistry,
+            resourceRegistry: this.resourceRegistry,
+            signal,
+            onWaitingForConfirmation,
+          },
+        );
+      } catch (error) {
+        if (syncErrorCalls.length > 0) {
+          chat.recordCompletedToolCalls(model, syncErrorCalls);
+        }
+        throw error;
+      }
 
       // Truncate response parts and display results before recording to prevent unbounded memory growth
       for (const call of completedCalls) {
@@ -1670,6 +1678,13 @@ Important Rules:
     args: Record<string, unknown>;
     error?: string;
   } {
+    if (!functionCall.name || functionCall.name.trim().length === 0) {
+      return {
+        args: {},
+        error: 'Function call is missing a tool name.',
+      };
+    }
+
     const args: Record<string, unknown> = {};
     if (typeof functionCall.args === 'string') {
       try {

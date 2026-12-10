@@ -17,17 +17,30 @@ import {
   type ToolCallRecord,
 } from './chatRecordingService.js';
 import {
+  AgentTerminateMode,
   isSubagentProgress,
+  SubagentState,
   type SubagentActivityItem,
   type SubagentProgress,
 } from '../agents/types.js';
-import { AGENT_TOOL_NAME } from '../tools/tool-names.js';
+import {
+  AGENT_TOOL_NAME,
+  GET_INTERNAL_DOCS_TOOL_NAME,
+  GREP_TOOL_NAME,
+  READ_FILE_TOOL_NAME,
+  READ_MANY_FILES_TOOL_NAME,
+  READ_MCP_RESOURCE_TOOL_NAME,
+  SHELL_TOOL_NAME,
+  WEB_FETCH_TOOL_NAME,
+} from '../tools/tool-names.js';
 import { CoreToolCallStatus } from '../scheduler/types.js';
 import {
+  isSensitiveKey,
   sanitizeErrorMessage,
   sanitizeThoughtContent,
-  sanitizeToolArgs,
 } from '../utils/agent-sanitization-utils.js';
+import { isRecord } from '../utils/markdownUtils.js';
+import { homedir, tildeifyPath } from '../utils/paths.js';
 import { validateAndSanitizeSessionId } from '../utils/sessionOperations.js';
 import { isNodeError } from '../utils/errors.js';
 import { debugLogger } from '../utils/debugLogger.js';
@@ -35,98 +48,187 @@ import { debugLogger } from '../utils/debugLogger.js';
 export const BUG_REPORT_SUBAGENT_SCHEMA_VERSION = 1;
 export const MAX_BUG_REPORT_SUBAGENTS = 20;
 export const MAX_BUG_REPORT_TRANSCRIPT_MESSAGES = 20;
-export const MAX_BUG_REPORT_FAILED_TOOL_CALLS = 20;
-export const MAX_BUG_REPORT_TOUCHED_PATHS = 30;
 export const MAX_BUG_REPORT_TEXT_LENGTH = 2000;
-export const MAX_BUG_REPORT_ARG_STRING_LENGTH = 500;
-export const MAX_BUG_REPORT_ARG_ARRAY_LENGTH = 20;
-export const MAX_BUG_REPORT_ARG_DEPTH = 5;
-export const MAX_BUG_REPORT_OBJECTIVE_LENGTH = 1000;
-export const MAX_BUG_REPORT_SUMMARY_INFO_ENTRIES = 5;
 
-const PATH_KEY_REGEX = /(path|file|dir|directory|cwd|root)/i;
+const MAX_BUG_REPORT_FAILED_TOOL_CALLS = 20;
+const MAX_BUG_REPORT_TOUCHED_PATHS = 30;
+const MAX_BUG_REPORT_ARG_STRING_LENGTH = 500;
+const MAX_BUG_REPORT_ARG_ARRAY_LENGTH = 20;
+const MAX_BUG_REPORT_ARG_KEYS = 30;
+const MAX_BUG_REPORT_ARG_KEY_LENGTH = 100;
+const MAX_BUG_REPORT_ARG_DEPTH = 5;
+const MAX_BUG_REPORT_OBJECTIVE_LENGTH = 1000;
+const MAX_BUG_REPORT_SUMMARY_INFO_ENTRIES = 5;
+const MAX_BUG_REPORT_THOUGHTS_PER_MESSAGE = 10;
+const MAX_BUG_REPORT_TOOL_CALLS_PER_MESSAGE = 20;
+const MAX_BUG_REPORT_RESULT_PREVIEW_LENGTH = 500;
+const MAX_BUG_REPORT_AGENT_NAME_LENGTH = 64;
+const MAX_BUG_REPORT_MODEL_NAME_LENGTH = 80;
+const MAX_BUG_REPORT_ARTIFACT_BYTES = 512 * 1024;
+
+const PATH_KEY_TOKENS = new Set([
+  'path',
+  'paths',
+  'file',
+  'files',
+  'filepath',
+  'filepaths',
+  'dir',
+  'dirs',
+  'directory',
+  'directories',
+  'cwd',
+  'root',
+  'folder',
+]);
+
+const SENSITIVE_FILE_EXTENSIONS = new Set([
+  '.pem',
+  '.key',
+  '.p12',
+  '.pfx',
+  '.jks',
+  '.keystore',
+  '.kdbx',
+]);
+
+const SAFE_ENV_TEMPLATES = new Set([
+  '.env.example',
+  '.env.sample',
+  '.env.template',
+  '.env.dist',
+]);
+
+const SENSITIVE_DIR_SEGMENTS = new Set(['.ssh', '.gnupg']);
+
+const SENSITIVE_BASENAMES = new Set([
+  'id_rsa',
+  'id_dsa',
+  'id_ecdsa',
+  'id_ed25519',
+  'credentials.json',
+  'service-account.json',
+  'service_account.json',
+  'google_accounts.json',
+  'oauth_creds.json',
+  'secrets.json',
+  'secrets.yaml',
+  'secrets.yml',
+  '.netrc',
+  '.npmrc',
+  '.pypirc',
+  '.htpasswd',
+]);
+
+const CONTENT_READING_TOOL_NAMES = new Set<string>([
+  READ_FILE_TOOL_NAME,
+  READ_MANY_FILES_TOOL_NAME,
+  SHELL_TOOL_NAME,
+  GREP_TOOL_NAME,
+  'search_file_content',
+  WEB_FETCH_TOOL_NAME,
+  GET_INTERNAL_DOCS_TOOL_NAME,
+  READ_MCP_RESOURCE_TOOL_NAME,
+]);
+
 const OBJECTIVE_ARG_KEYS = ['prompt', 'objective', 'request', 'task', 'query'];
 const FAILED_TOOL_STATUSES = new Set<string>([
   CoreToolCallStatus.Error,
   CoreToolCallStatus.Cancelled,
-  'error',
-  'cancelled',
+  SubagentState.ERROR,
+  SubagentState.CANCELLED,
 ]);
 
+const TERMINATE_MODE_BY_VALUE = new Map<string, AgentTerminateMode>(
+  Object.values(AgentTerminateMode).map((mode) => [mode, mode]),
+);
+const CORE_TOOL_STATUS_BY_VALUE = new Map<string, CoreToolCallStatus>(
+  Object.values(CoreToolCallStatus).map((status) => [status, status]),
+);
+const SUBAGENT_STATE_BY_VALUE = new Map<string, SubagentState>(
+  Object.values(SubagentState).map((state) => [state, state]),
+);
+
+export type BugReportToolStatus = CoreToolCallStatus | SubagentState;
+
 export interface BugReportFailedToolCall {
-  id: string;
-  name: string;
-  status: string;
-  timestamp?: string;
-  args?: unknown;
-  error?: string;
+  readonly id: string;
+  readonly name: string;
+  readonly status: BugReportToolStatus;
+  readonly timestamp?: string;
+  readonly args?: unknown;
+  readonly error?: string;
 }
 
 export interface BugReportTranscriptToolCall {
-  id: string;
-  name: string;
-  status: string;
-  args?: unknown;
-  resultPreview?: string;
+  readonly id: string;
+  readonly name: string;
+  readonly status: BugReportToolStatus;
+  readonly args?: unknown;
+  readonly resultPreview?: string;
 }
 
 export interface BugReportTranscriptEntry {
-  id?: string;
-  type: string;
-  timestamp?: string;
-  model?: string;
-  content?: string;
-  thoughts?: Array<{ subject: string; description: string }>;
-  toolCalls?: BugReportTranscriptToolCall[];
-  tokens?: TokensSummary | null;
+  readonly id?: string;
+  readonly type: MessageRecord['type'] | SubagentActivityItem['type'];
+  readonly timestamp?: string;
+  readonly model?: string;
+  readonly content?: string;
+  readonly thoughts?: ReadonlyArray<{
+    readonly subject: string;
+    readonly description: string;
+  }>;
+  readonly toolCalls?: readonly BugReportTranscriptToolCall[];
+  readonly tokens?: TokensSummary | null;
 }
 
 export interface BugReportSubagentRedaction {
-  sanitized: boolean;
-  fullTranscriptOmitted: boolean;
-  totalMessages: number;
-  includedMessages: number;
-  omittedMessages: number;
-  truncatedFields: number;
-  sourceRecordingAvailable: boolean;
-  omissionNotice?: string;
+  readonly sanitized: boolean;
+  readonly fullTranscriptOmitted: boolean;
+  readonly totalMessages: number;
+  readonly includedMessages: number;
+  readonly omittedMessages: number;
+  readonly truncatedFields: number;
+  readonly sourceRecordingAvailable: boolean;
+  readonly omissionNotice?: string;
 }
 
 export interface BugReportSubagentContext {
-  parentSessionId: string;
-  parentCallId?: string;
-  parentToolStatus?: string;
-  agentId?: string;
-  agentName: string;
-  kind: 'local' | 'remote' | 'unknown';
-  objective?: string;
-  model?: string;
-  startTime?: string;
-  lastUpdated?: string;
-  terminateReason?: string;
-  error?: string;
-  turnCount?: number;
-  durationMs?: number;
-  summary?: string;
-  toolCalls: {
-    total: number;
-    byStatus: Record<string, number>;
-    byName: Record<string, number>;
-    failed: BugReportFailedToolCall[];
+  readonly parentSessionId: string;
+  readonly parentCallId?: string;
+  readonly parentToolStatus?: CoreToolCallStatus;
+  readonly agentId?: string;
+  readonly agentName: string;
+  readonly kind: 'local' | 'remote' | 'unknown';
+  readonly objective?: string;
+  readonly model?: string;
+  readonly startTime?: string;
+  readonly lastUpdated?: string;
+  readonly terminateReason?: AgentTerminateMode;
+  readonly error?: string;
+  readonly turnCount?: number;
+  readonly durationMs?: number;
+  readonly summary?: string;
+  readonly toolCalls: {
+    readonly total: number;
+    readonly failedTotal: number;
+    readonly byStatus: Readonly<Record<string, number>>;
+    readonly byName: Readonly<Record<string, number>>;
+    readonly failed: readonly BugReportFailedToolCall[];
   };
-  touchedPaths: string[];
-  transcriptTail: BugReportTranscriptEntry[];
-  redaction: BugReportSubagentRedaction;
+  readonly touchedPaths: readonly string[];
+  readonly transcriptTail: readonly BugReportTranscriptEntry[];
+  readonly redaction: BugReportSubagentRedaction;
 }
 
 export interface BugReportSubagentArtifact {
-  schemaVersion: typeof BUG_REPORT_SUBAGENT_SCHEMA_VERSION;
-  exportedAt: string;
-  parentSessionId: string;
-  parentSessionIds: string[];
-  totalSubagentsFound: number;
-  omittedSubagents: number;
-  subagents: BugReportSubagentContext[];
+  readonly schemaVersion: typeof BUG_REPORT_SUBAGENT_SCHEMA_VERSION;
+  readonly exportedAt: string;
+  readonly parentSessionId: string;
+  readonly parentSessionIds: readonly string[];
+  readonly totalSubagentsFound: number;
+  readonly omittedSubagents: number;
+  readonly subagents: readonly BugReportSubagentContext[];
 }
 
 export interface CollectSubagentBugReportOptions {
@@ -143,7 +245,7 @@ interface TruncationTracker {
 
 interface ParentSubagentLink {
   parentCallId: string;
-  parentToolStatus: string;
+  parentToolStatus: CoreToolCallStatus;
   agentId?: string;
   agentName?: string;
   objective?: string;
@@ -153,13 +255,19 @@ interface ParentSubagentLink {
   description?: string;
 }
 
-interface LoadedChildRecording {
+interface ChildRecordingMetadataEntry {
   parentSessionId: string;
-  record: ConversationRecord;
+  filePath: string;
+  metadata: ConversationRecord;
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
+interface SubagentCandidate {
+  kind: 'child' | 'parentOnly';
+  parentSessionId: string;
+  startTime: string;
+  isPrioritized: boolean;
+  childEntry?: ChildRecordingMetadataEntry;
+  parentLink?: ParentSubagentLink;
 }
 
 function getStringField(
@@ -170,15 +278,77 @@ function getStringField(
   return typeof value === 'string' ? value : undefined;
 }
 
-function redactHomeDir(text: string): string {
-  const home = os.homedir();
-  if (!home || home === '/' || home === '\\') {
-    return text;
+function toAgentTerminateMode(value: unknown): AgentTerminateMode | undefined {
+  return typeof value === 'string'
+    ? TERMINATE_MODE_BY_VALUE.get(value)
+    : undefined;
+}
+
+function toCoreToolCallStatus(value: unknown): CoreToolCallStatus | undefined {
+  return typeof value === 'string'
+    ? CORE_TOOL_STATUS_BY_VALUE.get(value)
+    : undefined;
+}
+
+function toBugReportToolStatus(value: unknown): BugReportToolStatus {
+  if (typeof value === 'string') {
+    const core = CORE_TOOL_STATUS_BY_VALUE.get(value);
+    if (core) return core;
+    const sub = SUBAGENT_STATE_BY_VALUE.get(value);
+    if (sub) return sub;
   }
-  const normalizedHome = home.replace(/\\/g, '/');
-  let result = text.split(home).join('~');
-  if (normalizedHome !== home) {
-    result = result.split(normalizedHome).join('~');
+  return CoreToolCallStatus.Error;
+}
+
+function incrementCount(map: Map<string, number>, key: string): void {
+  map.set(key, (map.get(key) ?? 0) + 1);
+}
+
+function countMapToRecord(map: Map<string, number>): Record<string, number> {
+  const result: Record<string, number> = {};
+  for (const [key, count] of map.entries()) {
+    Object.defineProperty(result, key, {
+      value: count,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return result;
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function redactHomeDir(text: string): string {
+  if (!text) return text;
+
+  const candidateHomes = new Set<string>();
+  const configuredHome = homedir();
+  const osHome = os.homedir();
+  if (configuredHome) candidateHomes.add(configuredHome);
+  if (osHome) candidateHomes.add(osHome);
+
+  const sortedHomes = Array.from(candidateHomes)
+    .map((h) => h.replace(/[\\/]+$/, ''))
+    .filter(
+      (h) => h.length > 0 && h !== '/' && h !== '\\' && !/^[a-zA-Z]:$/.test(h),
+    )
+    .sort((a, b) => b.length - a.length);
+
+  let result = text;
+  for (const home of sortedHomes) {
+    const variants = new Set<string>([home, home.replace(/\\/g, '/')]);
+    for (const variant of variants) {
+      // Boundary-aware, case-insensitive replacement avoids prefix collisions
+      // like /home/al matching inside /home/alice/repo and handles Windows/macOS casing.
+      const pattern = new RegExp(
+        `(?<![A-Za-z0-9_])${escapeRegExp(variant)}(?=$|[/\\\\\\s"'\`<>|:,;)\\]])`,
+        'gi',
+      );
+      result = result.replace(pattern, '~');
+    }
   }
   return result;
 }
@@ -188,19 +358,41 @@ function sanitizeAndBoundText(
   maxLength: number,
   tracker: TruncationTracker,
 ): string {
-  const sanitized = sanitizeErrorMessage(redactHomeDir(rawText));
-  if (sanitized.length <= maxLength) {
+  const preLimit = Math.max(maxLength * 2, 4096);
+  let working = rawText;
+  let preOmitted = 0;
+  if (working.length > preLimit) {
+    preOmitted = working.length - preLimit;
+    working = working.slice(0, preLimit);
+  }
+
+  const sanitized = sanitizeErrorMessage(redactHomeDir(working));
+  if (sanitized.length <= maxLength && preOmitted === 0) {
     return sanitized;
   }
-  const omitted = sanitized.length - maxLength;
+
+  const sliceLen = Math.min(sanitized.length, maxLength);
+  const omitted = Math.max(0, sanitized.length - sliceLen) + preOmitted;
   tracker.truncatedFields += 1;
-  return `${sanitized.slice(0, maxLength)} ... [TRUNCATED: ${omitted} chars omitted]`;
+  return `${sanitized.slice(0, sliceLen)} ... [TRUNCATED: ${omitted} chars omitted]`;
 }
 
-function boundSanitizedValue(
+function sanitizeInlineLabel(rawValue: string, maxLength: number): string {
+  const cleaned = sanitizeErrorMessage(redactHomeDir(rawValue))
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length <= maxLength) {
+    return cleaned;
+  }
+  return `${cleaned.slice(0, Math.max(1, maxLength - 3))}...`;
+}
+
+function sanitizeAndBoundValue(
   value: unknown,
   tracker: TruncationTracker,
   depth = 0,
+  seen: WeakSet<object> = new WeakSet<object>(),
 ): unknown {
   if (value === null || value === undefined) {
     return value;
@@ -215,30 +407,69 @@ function boundSanitizedValue(
   if (typeof value === 'number' || typeof value === 'boolean') {
     return value;
   }
+  if (typeof value !== 'object') {
+    return String(value);
+  }
+  if (seen.has(value)) {
+    tracker.truncatedFields += 1;
+    return '[TRUNCATED: circular reference]';
+  }
   if (depth >= MAX_BUG_REPORT_ARG_DEPTH) {
     tracker.truncatedFields += 1;
     return '[TRUNCATED: max depth reached]';
   }
-  if (Array.isArray(value)) {
-    const limited = value
-      .slice(0, MAX_BUG_REPORT_ARG_ARRAY_LENGTH)
-      .map((item) => boundSanitizedValue(item, tracker, depth + 1));
-    if (value.length > MAX_BUG_REPORT_ARG_ARRAY_LENGTH) {
-      tracker.truncatedFields += 1;
-      limited.push(
-        `[TRUNCATED: ${value.length - MAX_BUG_REPORT_ARG_ARRAY_LENGTH} items omitted]`,
-      );
+
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const limited = value
+        .slice(0, MAX_BUG_REPORT_ARG_ARRAY_LENGTH)
+        .map((item) => sanitizeAndBoundValue(item, tracker, depth + 1, seen));
+      if (value.length > MAX_BUG_REPORT_ARG_ARRAY_LENGTH) {
+        tracker.truncatedFields += 1;
+        limited.push(
+          `[TRUNCATED: ${value.length - MAX_BUG_REPORT_ARG_ARRAY_LENGTH} items omitted]`,
+        );
+      }
+      return limited;
     }
-    return limited;
-  }
-  if (isPlainRecord(value)) {
-    const result: Record<string, unknown> = {};
-    for (const [key, nested] of Object.entries(value)) {
-      result[key] = boundSanitizedValue(nested, tracker, depth + 1);
+
+    if (isRecord(value)) {
+      const result: Record<string, unknown> = {};
+      const entries = Object.entries(value);
+      const limitedEntries = entries.slice(0, MAX_BUG_REPORT_ARG_KEYS);
+      for (const [rawKey, nested] of limitedEntries) {
+        const safeKey = sanitizeAndBoundText(
+          rawKey,
+          MAX_BUG_REPORT_ARG_KEY_LENGTH,
+          tracker,
+        );
+        const safeVal = isSensitiveKey(rawKey)
+          ? '[REDACTED]'
+          : sanitizeAndBoundValue(nested, tracker, depth + 1, seen);
+        Object.defineProperty(result, safeKey, {
+          value: safeVal,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      if (entries.length > MAX_BUG_REPORT_ARG_KEYS) {
+        tracker.truncatedFields += 1;
+        Object.defineProperty(result, '__truncatedKeys', {
+          value: `[TRUNCATED: ${entries.length - MAX_BUG_REPORT_ARG_KEYS} keys omitted]`,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return result;
     }
-    return result;
+
+    return String(value);
+  } finally {
+    seen.delete(value);
   }
-  return String(value);
 }
 
 function sanitizeAndBoundArgs(
@@ -248,12 +479,12 @@ function sanitizeAndBoundArgs(
   if (args === undefined || args === null) {
     return undefined;
   }
-  const sanitized = sanitizeToolArgs(args);
-  return boundSanitizedValue(sanitized, tracker, 0);
+  return sanitizeAndBoundValue(args, tracker, 0);
 }
 
 function partListToReadableString(
   content: PartListUnion | null | undefined,
+  tracker?: TruncationTracker,
 ): string {
   if (content === null || content === undefined) {
     return '';
@@ -269,18 +500,18 @@ function partListToReadableString(
       if (part) segments.push(part);
       continue;
     }
-    if (!isPlainRecord(part)) {
+    if (!isRecord(part)) {
       continue;
     }
     const textValue = getStringField(part, 'text');
     if (textValue) {
       segments.push(textValue);
-    } else if (isPlainRecord(part['functionCall'])) {
+    } else if (isRecord(part['functionCall'])) {
       const name = getStringField(part['functionCall'], 'name') ?? 'unknown';
       segments.push(`[functionCall: ${name}]`);
-    } else if (isPlainRecord(part['functionResponse'])) {
+    } else if (isRecord(part['functionResponse'])) {
       const resp = part['functionResponse']['response'];
-      if (isPlainRecord(resp)) {
+      if (isRecord(resp)) {
         const errStr = getStringField(resp, 'error');
         const outStr = getStringField(resp, 'output');
         if (errStr !== undefined) {
@@ -289,18 +520,20 @@ function partListToReadableString(
           segments.push(outStr);
         } else {
           try {
-            segments.push(JSON.stringify(resp));
+            const localTracker = tracker ?? { truncatedFields: 0 };
+            const sanitizedResp = sanitizeAndBoundValue(resp, localTracker, 0);
+            segments.push(JSON.stringify(sanitizedResp));
           } catch {
             segments.push('[unserializable functionResponse]');
           }
         }
       }
-    } else if (isPlainRecord(part['inlineData'])) {
+    } else if (isRecord(part['inlineData'])) {
       const mimeType =
         getStringField(part['inlineData'], 'mimeType') ??
         'application/octet-stream';
       segments.push(`[binary:${mimeType}]`);
-    } else if (isPlainRecord(part['fileData'])) {
+    } else if (isRecord(part['fileData'])) {
       const mimeType =
         getStringField(part['fileData'], 'mimeType') ??
         'application/octet-stream';
@@ -311,8 +544,11 @@ function partListToReadableString(
   return segments.join('\n');
 }
 
-function extractToolCallError(toolCall: ToolCallRecord): string | undefined {
-  const fromResult = partListToReadableString(toolCall.result);
+function extractToolCallError(
+  toolCall: ToolCallRecord,
+  tracker: TruncationTracker,
+): string | undefined {
+  const fromResult = partListToReadableString(toolCall.result, tracker);
   if (fromResult.trim().length > 0) {
     return fromResult.trim();
   }
@@ -325,6 +561,60 @@ function extractToolCallError(toolCall: ToolCallRecord): string | undefined {
   return undefined;
 }
 
+function isPathLikeKey(key: string): boolean {
+  if (isSensitiveKey(key)) {
+    return false;
+  }
+  const tokens = key
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  return tokens.some((token) => PATH_KEY_TOKENS.has(token));
+}
+
+function isSensitiveFilePath(filePath: string): boolean {
+  const normalized = filePath.replace(/\\/g, '/');
+  const segments = normalized.split('/').filter(Boolean);
+  if (segments.length === 0) {
+    return false;
+  }
+
+  const lowerSegments = segments.map((s) => s.toLowerCase());
+  const basename = lowerSegments[lowerSegments.length - 1];
+  const ext = path.posix.extname(basename);
+
+  if (SENSITIVE_FILE_EXTENSIONS.has(ext)) {
+    return true;
+  }
+  if (SENSITIVE_BASENAMES.has(basename)) {
+    return true;
+  }
+  if (
+    basename === '.env' ||
+    (basename.startsWith('.env.') && !SAFE_ENV_TEMPLATES.has(basename))
+  ) {
+    return true;
+  }
+  for (const segment of lowerSegments) {
+    if (SENSITIVE_DIR_SEGMENTS.has(segment)) {
+      return true;
+    }
+  }
+  for (let i = 0; i < lowerSegments.length - 1; i++) {
+    const dir = lowerSegments[i];
+    const next = lowerSegments[i + 1];
+    if (
+      (dir === '.aws' && (next === 'credentials' || next === 'config')) ||
+      (dir === '.docker' && next === 'config.json') ||
+      (dir === '.kube' && next === 'config')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function normalizeTouchedPath(
   candidate: string,
   projectRoot?: string,
@@ -334,6 +624,7 @@ function normalizeTouchedPath(
     trimmed.length === 0 ||
     trimmed.length > 300 ||
     trimmed.includes('\n') ||
+    trimmed.includes('\r') ||
     (!trimmed.includes('/') &&
       !trimmed.includes('\\') &&
       !trimmed.startsWith('.') &&
@@ -344,15 +635,34 @@ function normalizeTouchedPath(
 
   let normalized = trimmed;
   if (projectRoot && path.isAbsolute(trimmed)) {
-    const relative = path.relative(projectRoot, trimmed);
-    if (relative && !relative.startsWith('..') && !path.isAbsolute(relative)) {
+    const resolvedRoot = path.resolve(projectRoot);
+    const resolvedTarget = path.resolve(trimmed);
+    const relative = path.relative(resolvedRoot, resolvedTarget);
+    if (relative === '') {
+      normalized = '.';
+    } else if (
+      relative !== '..' &&
+      !relative.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relative)
+    ) {
       normalized = relative;
     }
   }
 
-  normalized = redactHomeDir(normalized).replace(/\\/g, '/');
-  normalized = sanitizeErrorMessage(normalized);
-  return normalized.length > 0 ? normalized : null;
+  if (isSensitiveFilePath(normalized)) {
+    return null;
+  }
+
+  normalized = redactHomeDir(tildeifyPath(normalized)).replace(/\\/g, '/');
+  if (isSensitiveFilePath(normalized)) {
+    return null;
+  }
+
+  const sanitized = sanitizeErrorMessage(normalized);
+  if (sanitized !== normalized || sanitized.length === 0) {
+    return null;
+  }
+  return sanitized;
 }
 
 function collectTouchedPathsFromValue(
@@ -361,6 +671,7 @@ function collectTouchedPathsFromValue(
   projectRoot?: string,
   keyHint?: string,
   depth = 0,
+  seen: WeakSet<object> = new WeakSet<object>(),
 ): void {
   if (
     paths.size >= MAX_BUG_REPORT_TOUCHED_PATHS ||
@@ -370,7 +681,7 @@ function collectTouchedPathsFromValue(
   }
 
   if (typeof value === 'string') {
-    if (!keyHint || !PATH_KEY_REGEX.test(keyHint)) {
+    if (!keyHint || !isPathLikeKey(keyHint)) {
       return;
     }
     const normalized = normalizeTouchedPath(value, projectRoot);
@@ -380,31 +691,54 @@ function collectTouchedPathsFromValue(
     return;
   }
 
-  if (Array.isArray(value)) {
-    for (const item of value) {
+  if (typeof value !== 'object' || value === null) {
+    return;
+  }
+  if (seen.has(value)) {
+    return;
+  }
+
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        collectTouchedPathsFromValue(
+          item,
+          paths,
+          projectRoot,
+          keyHint,
+          depth + 1,
+          seen,
+        );
+        if (paths.size >= MAX_BUG_REPORT_TOUCHED_PATHS) {
+          return;
+        }
+      }
+      return;
+    }
+
+    if (!isRecord(value)) {
+      return;
+    }
+
+    for (const [key, nested] of Object.entries(value)) {
+      if (isSensitiveKey(key)) {
+        continue;
+      }
       collectTouchedPathsFromValue(
-        item,
+        nested,
         paths,
         projectRoot,
-        keyHint,
+        key,
         depth + 1,
+        seen,
       );
       if (paths.size >= MAX_BUG_REPORT_TOUCHED_PATHS) {
         return;
       }
     }
-    return;
-  }
-
-  if (!isPlainRecord(value)) {
-    return;
-  }
-
-  for (const [key, nested] of Object.entries(value)) {
-    collectTouchedPathsFromValue(nested, paths, projectRoot, key, depth + 1);
-    if (paths.size >= MAX_BUG_REPORT_TOUCHED_PATHS) {
-      return;
-    }
+  } finally {
+    seen.delete(value);
   }
 }
 
@@ -432,13 +766,13 @@ function extractFirstUserQuery(
   }
   if (Array.isArray(content)) {
     // LocalAgentExecutor appends the agent query as the final text part after
-    // optional environment memory and steering hints.
+    // optional environment memory (GEMINI.md) and steering hints.
     for (let i = content.length - 1; i >= 0; i--) {
       const part = content[i];
       if (typeof part === 'string' && part.trim()) {
         return part.trim();
       }
-      if (isPlainRecord(part)) {
+      if (isRecord(part)) {
         const textVal = getStringField(part, 'text')?.trim();
         if (textVal) return textVal;
       }
@@ -482,9 +816,13 @@ function extractParentSubagentLinks(
             (tc.name !== AGENT_TOOL_NAME ? tc.name : undefined));
 
       const previous = byCallId.get(tc.id);
+      const status =
+        toCoreToolCallStatus(tc.status) ??
+        previous?.parentToolStatus ??
+        CoreToolCallStatus.Error;
       byCallId.set(tc.id, {
         parentCallId: tc.id,
-        parentToolStatus: tc.status,
+        parentToolStatus: status,
         agentId: tc.agentId ?? previous?.agentId,
         agentName: rawAgentName ?? previous?.agentName,
         objective: extractObjectiveFromArgs(tc.args) ?? previous?.objective,
@@ -499,12 +837,12 @@ function extractParentSubagentLinks(
   return Array.from(byCallId.values());
 }
 
-async function loadChildRecordingsForSessions(
+async function loadChildMetadataForSessions(
   tempDir: string,
   sessionIds: readonly string[],
-): Promise<LoadedChildRecording[]> {
+): Promise<ChildRecordingMetadataEntry[]> {
   const chatsDir = path.join(tempDir, 'chats');
-  const results: LoadedChildRecording[] = [];
+  const results: ChildRecordingMetadataEntry[] = [];
   const seenAgentIds = new Set<string>();
 
   for (const parentSessionId of sessionIds) {
@@ -543,15 +881,17 @@ async function loadChildRecordingsForSessions(
       }
       const filePath = path.join(subagentDir, entry.name);
       try {
-        const record = await loadConversationRecord(filePath);
-        if (!record) continue;
-        if (record.kind && record.kind !== 'subagent') continue;
-        if (seenAgentIds.has(record.sessionId)) continue;
-        seenAgentIds.add(record.sessionId);
-        results.push({ parentSessionId, record });
+        const metadata = await loadConversationRecord(filePath, {
+          metadataOnly: true,
+        });
+        if (!metadata) continue;
+        if (metadata.kind && metadata.kind !== 'subagent') continue;
+        if (seenAgentIds.has(metadata.sessionId)) continue;
+        seenAgentIds.add(metadata.sessionId);
+        results.push({ parentSessionId, filePath, metadata });
       } catch (error) {
         debugLogger.warn(
-          `Failed to load subagent recording ${filePath}:`,
+          `Failed to load subagent recording metadata ${filePath}:`,
           error,
         );
       }
@@ -564,28 +904,41 @@ async function loadChildRecordingsForSessions(
 function buildTranscriptEntry(
   msg: MessageRecord,
   tracker: TruncationTracker,
+  isFirstUserMessage: boolean,
 ): BugReportTranscriptEntry {
-  const rawContent = partListToReadableString(msg.content);
-  const entry: BugReportTranscriptEntry = {
-    id: msg.id,
-    type: msg.type,
-    timestamp: msg.timestamp,
-  };
+  // On turn 0, LocalAgentExecutor prepends environmentMemory (GEMINI.md) and
+  // steering hints before the actual agent query part. Export only the query
+  // so user instructions/memory are not leaked into the bug report.
+  const rawContent =
+    isFirstUserMessage && Array.isArray(msg.content) && msg.content.length > 1
+      ? (extractFirstUserQuery([msg]) ?? '')
+      : partListToReadableString(msg.content, tracker);
 
-  if (rawContent.trim().length > 0) {
-    entry.content = sanitizeAndBoundText(
-      rawContent,
-      MAX_BUG_REPORT_TEXT_LENGTH,
-      tracker,
-    );
-  }
+  const content =
+    rawContent.trim().length > 0
+      ? sanitizeAndBoundText(rawContent, MAX_BUG_REPORT_TEXT_LENGTH, tracker)
+      : undefined;
+
+  let model: string | undefined;
+  let thoughts:
+    | Array<{ readonly subject: string; readonly description: string }>
+    | undefined;
+  let toolCalls: BugReportTranscriptToolCall[] | undefined;
+  let tokens: TokensSummary | null | undefined;
 
   if (msg.type === 'gemini') {
     if (msg.model) {
-      entry.model = msg.model;
+      model = msg.model;
     }
     if (msg.thoughts && msg.thoughts.length > 0) {
-      entry.thoughts = msg.thoughts.map((t) => ({
+      const cappedThoughts =
+        msg.thoughts.length > MAX_BUG_REPORT_THOUGHTS_PER_MESSAGE
+          ? msg.thoughts.slice(-MAX_BUG_REPORT_THOUGHTS_PER_MESSAGE)
+          : msg.thoughts;
+      if (msg.thoughts.length > MAX_BUG_REPORT_THOUGHTS_PER_MESSAGE) {
+        tracker.truncatedFields += 1;
+      }
+      thoughts = cappedThoughts.map((t) => ({
         subject: sanitizeAndBoundText(
           sanitizeThoughtContent(t.subject),
           MAX_BUG_REPORT_ARG_STRING_LENGTH,
@@ -599,12 +952,25 @@ function buildTranscriptEntry(
       }));
     }
     if (msg.toolCalls && msg.toolCalls.length > 0) {
-      entry.toolCalls = msg.toolCalls.map((tc) => {
-        const resultStr = partListToReadableString(tc.result).trim();
+      const cappedToolCalls =
+        msg.toolCalls.length > MAX_BUG_REPORT_TOOL_CALLS_PER_MESSAGE
+          ? msg.toolCalls.slice(-MAX_BUG_REPORT_TOOL_CALLS_PER_MESSAGE)
+          : msg.toolCalls;
+      if (msg.toolCalls.length > MAX_BUG_REPORT_TOOL_CALLS_PER_MESSAGE) {
+        tracker.truncatedFields += 1;
+      }
+      toolCalls = cappedToolCalls.map((tc) => {
+        const status = toBugReportToolStatus(tc.status);
+        const omitRawOutput =
+          !FAILED_TOOL_STATUSES.has(status) &&
+          CONTENT_READING_TOOL_NAMES.has(tc.name);
+        const resultStr = omitRawOutput
+          ? ''
+          : partListToReadableString(tc.result, tracker).trim();
         return {
           id: tc.id,
           name: tc.name,
-          status: tc.status,
+          status,
           ...(tc.args !== undefined
             ? { args: sanitizeAndBoundArgs(tc.args, tracker) }
             : {}),
@@ -612,7 +978,7 @@ function buildTranscriptEntry(
             ? {
                 resultPreview: sanitizeAndBoundText(
                   resultStr,
-                  MAX_BUG_REPORT_TEXT_LENGTH,
+                  MAX_BUG_REPORT_RESULT_PREVIEW_LENGTH,
                   tracker,
                 ),
               }
@@ -621,21 +987,95 @@ function buildTranscriptEntry(
       });
     }
     if (msg.tokens) {
-      entry.tokens = msg.tokens;
+      tokens = msg.tokens;
     }
   }
 
-  return entry;
+  return {
+    id: msg.id,
+    type: msg.type,
+    timestamp: msg.timestamp,
+    ...(model !== undefined ? { model } : {}),
+    ...(content !== undefined ? { content } : {}),
+    ...(thoughts !== undefined ? { thoughts } : {}),
+    ...(toolCalls !== undefined ? { toolCalls } : {}),
+    ...(tokens !== undefined ? { tokens } : {}),
+  };
+}
+
+function extractLatestNonToolActivityError(
+  activity: readonly SubagentActivityItem[] | undefined,
+): string | undefined {
+  if (!activity) return undefined;
+  for (let i = activity.length - 1; i >= 0; i--) {
+    const item = activity[i];
+    if (
+      item.type !== 'tool_call' &&
+      item.status === SubagentState.ERROR &&
+      item.content.trim().length > 0
+    ) {
+      return item.content.trim();
+    }
+  }
+  return undefined;
+}
+
+function isFailedSubagentOutcome(
+  terminateReason: AgentTerminateMode | undefined,
+  metaError: string | undefined,
+  progressState: SubagentState | undefined,
+  parentToolStatus: CoreToolCallStatus | undefined,
+): boolean {
+  if (metaError) return true;
+  if (
+    terminateReason !== undefined &&
+    terminateReason !== AgentTerminateMode.GOAL &&
+    terminateReason !== AgentTerminateMode.ABORTED
+  ) {
+    return true;
+  }
+  if (terminateReason === AgentTerminateMode.GOAL) {
+    return false;
+  }
+  if (progressState === SubagentState.ERROR) {
+    return true;
+  }
+  if (parentToolStatus === CoreToolCallStatus.Error) {
+    return true;
+  }
+  return false;
+}
+
+function buildOmissionNotice(
+  omittedMessages: number,
+  includedMessages: number,
+  totalMessages: number,
+  truncatedFields: number,
+  extraNotice?: string,
+): string | undefined {
+  const parts: string[] = [];
+  if (extraNotice) {
+    parts.push(extraNotice);
+  }
+  if (omittedMessages > 0) {
+    parts.push(
+      `${omittedMessages} earlier message(s) omitted (keeping last ${includedMessages} of ${totalMessages})`,
+    );
+  }
+  if (truncatedFields > 0) {
+    parts.push(`${truncatedFields} oversized field(s) truncated`);
+  }
+  return parts.length > 0 ? parts.join('; ') : undefined;
 }
 
 function buildContextFromChildRecording(
-  child: LoadedChildRecording,
+  parentSessionId: string,
+  record: ConversationRecord,
   parentLink: ParentSubagentLink | undefined,
   projectRoot?: string,
   getAgentKind?: (agentName: string) => 'local' | 'remote' | undefined,
 ): BugReportSubagentContext {
   const tracker: TruncationTracker = { truncatedFields: 0 };
-  const record = child.record;
   const meta: SubagentRecordingMetadata | undefined = record.subagentMetadata;
   const messages = record.messages ?? [];
 
@@ -658,48 +1098,64 @@ function buildContextFromChildRecording(
     }
   }
 
-  const byStatus: Record<string, number> = {};
-  const byName: Record<string, number> = {};
-  const failed: BugReportFailedToolCall[] = [];
+  const byStatusMap = new Map<string, number>();
+  const byNameMap = new Map<string, number>();
+  const allFailedToolCalls: ToolCallRecord[] = [];
   const touchedPathsSet = new Set<string>();
 
   for (const tc of latestToolCalls.values()) {
-    byStatus[tc.status] = (byStatus[tc.status] ?? 0) + 1;
-    byName[tc.name] = (byName[tc.name] ?? 0) + 1;
+    incrementCount(byStatusMap, tc.status);
+    incrementCount(byNameMap, tc.name);
     collectTouchedPathsFromValue(tc.args, touchedPathsSet, projectRoot);
 
-    if (
-      FAILED_TOOL_STATUSES.has(tc.status) &&
-      failed.length < MAX_BUG_REPORT_FAILED_TOOL_CALLS
-    ) {
-      const errorStr = extractToolCallError(tc);
-      failed.push({
-        id: tc.id,
-        name: tc.name,
-        status: tc.status,
-        timestamp: tc.timestamp,
-        args: sanitizeAndBoundArgs(tc.args, tracker),
-        ...(errorStr
-          ? {
-              error: sanitizeAndBoundText(
-                errorStr,
-                MAX_BUG_REPORT_TEXT_LENGTH,
-                tracker,
-              ),
-            }
-          : {}),
-      });
+    if (FAILED_TOOL_STATUSES.has(tc.status)) {
+      allFailedToolCalls.push(tc);
     }
   }
 
+  const failedTotal = allFailedToolCalls.length;
+  const keptFailedCalls =
+    failedTotal > MAX_BUG_REPORT_FAILED_TOOL_CALLS
+      ? allFailedToolCalls.slice(-MAX_BUG_REPORT_FAILED_TOOL_CALLS)
+      : allFailedToolCalls;
+  if (failedTotal > MAX_BUG_REPORT_FAILED_TOOL_CALLS) {
+    tracker.truncatedFields += 1;
+  }
+
+  const failed: BugReportFailedToolCall[] = keptFailedCalls.map((tc) => {
+    const errorStr = extractToolCallError(tc, tracker);
+    return {
+      id: tc.id,
+      name: tc.name,
+      status: toBugReportToolStatus(tc.status),
+      timestamp: tc.timestamp,
+      args: sanitizeAndBoundArgs(tc.args, tracker),
+      ...(errorStr
+        ? {
+            error: sanitizeAndBoundText(
+              errorStr,
+              MAX_BUG_REPORT_TEXT_LENGTH,
+              tracker,
+            ),
+          }
+        : {}),
+    };
+  });
+
+  const firstUserMessageIndex = messages.findIndex((m) => m.type === 'user');
   const totalMessages = messages.length;
-  const tailSlice =
+  const tailStartIndex =
     totalMessages > MAX_BUG_REPORT_TRANSCRIPT_MESSAGES
-      ? messages.slice(-MAX_BUG_REPORT_TRANSCRIPT_MESSAGES)
-      : messages;
+      ? totalMessages - MAX_BUG_REPORT_TRANSCRIPT_MESSAGES
+      : 0;
+  const tailSlice = messages.slice(tailStartIndex);
   const omittedMessages = totalMessages - tailSlice.length;
-  const transcriptTail = tailSlice.map((msg) =>
-    buildTranscriptEntry(msg, tracker),
+  const transcriptTail = tailSlice.map((msg, idx) =>
+    buildTranscriptEntry(
+      msg,
+      tracker,
+      tailStartIndex + idx === firstUserMessageIndex,
+    ),
   );
 
   const agentName = meta?.agentName ?? parentLink?.agentName ?? 'unknown';
@@ -715,36 +1171,45 @@ function buildContextFromChildRecording(
   const summary = record.summary
     ? sanitizeAndBoundText(record.summary, MAX_BUG_REPORT_TEXT_LENGTH, tracker)
     : undefined;
-  const latestActivityError = parentLink?.progress?.recentActivity
-    ?.slice()
-    .reverse()
-    .find((item) => item.status === 'error')?.content;
-  const rawFatalError =
-    meta?.error ??
-    latestActivityError ??
-    (parentLink?.progress?.state === 'error'
-      ? partListToReadableString(parentLink.result).trim() || undefined
-      : undefined);
+
+  const terminateReason =
+    toAgentTerminateMode(meta?.terminateReason) ??
+    parentLink?.progress?.terminateReason;
+
+  let rawFatalError: string | undefined = meta?.error;
+  if (
+    !rawFatalError &&
+    isFailedSubagentOutcome(
+      terminateReason,
+      meta?.error,
+      parentLink?.progress?.state,
+      parentLink?.parentToolStatus,
+    )
+  ) {
+    rawFatalError =
+      extractLatestNonToolActivityError(parentLink?.progress?.recentActivity) ??
+      (parentLink?.progress?.state === SubagentState.ERROR ||
+      parentLink?.parentToolStatus === CoreToolCallStatus.Error
+        ? parentLink?.progress?.result?.trim() ||
+          partListToReadableString(parentLink?.result, tracker).trim() ||
+          undefined
+        : undefined);
+  }
   const error = rawFatalError
     ? sanitizeAndBoundText(rawFatalError, MAX_BUG_REPORT_TEXT_LENGTH, tracker)
     : undefined;
 
   const fullTranscriptOmitted =
     omittedMessages > 0 || tracker.truncatedFields > 0;
-  const omissionNoticeParts: string[] = [];
-  if (omittedMessages > 0) {
-    omissionNoticeParts.push(
-      `${omittedMessages} earlier message(s) omitted (keeping last ${tailSlice.length} of ${totalMessages})`,
-    );
-  }
-  if (tracker.truncatedFields > 0) {
-    omissionNoticeParts.push(
-      `${tracker.truncatedFields} oversized field(s) truncated`,
-    );
-  }
+  const omissionNotice = buildOmissionNotice(
+    omittedMessages,
+    transcriptTail.length,
+    totalMessages,
+    tracker.truncatedFields,
+  );
 
   return {
-    parentSessionId: meta?.parentSessionId ?? child.parentSessionId,
+    parentSessionId: meta?.parentSessionId ?? parentSessionId,
     parentCallId: meta?.parentCallId ?? parentLink?.parentCallId,
     parentToolStatus: parentLink?.parentToolStatus,
     agentId: record.sessionId,
@@ -754,8 +1219,7 @@ function buildContextFromChildRecording(
     model: meta?.model ?? lastModel,
     startTime: record.startTime,
     lastUpdated: record.lastUpdated,
-    terminateReason:
-      meta?.terminateReason ?? parentLink?.progress?.terminateReason,
+    terminateReason,
     ...(error ? { error } : {}),
     turnCount:
       meta?.turnCount ?? (geminiTurnCount > 0 ? geminiTurnCount : undefined),
@@ -763,8 +1227,9 @@ function buildContextFromChildRecording(
     summary,
     toolCalls: {
       total: latestToolCalls.size,
-      byStatus,
-      byName,
+      failedTotal,
+      byStatus: countMapToRecord(byStatusMap),
+      byName: countMapToRecord(byNameMap),
       failed,
     },
     touchedPaths: Array.from(touchedPathsSet),
@@ -777,9 +1242,7 @@ function buildContextFromChildRecording(
       omittedMessages,
       truncatedFields: tracker.truncatedFields,
       sourceRecordingAvailable: true,
-      ...(omissionNoticeParts.length > 0
-        ? { omissionNotice: omissionNoticeParts.join('; ') }
-        : {}),
+      ...(omissionNotice ? { omissionNotice } : {}),
     },
   };
 }
@@ -794,42 +1257,55 @@ function buildContextFromParentOnlyLink(
   const agentName = link.agentName ?? 'unknown';
   const activity: SubagentActivityItem[] = link.progress?.recentActivity ?? [];
 
-  const byStatus: Record<string, number> = {};
-  const byName: Record<string, number> = {};
-  const failed: BugReportFailedToolCall[] = [];
+  const byStatusMap = new Map<string, number>();
+  const byNameMap = new Map<string, number>();
+  const allFailedActivity: Array<{
+    item: SubagentActivityItem;
+    parsedArgs: unknown;
+  }> = [];
   const touchedPathsSet = new Set<string>();
   let totalToolCalls = 0;
 
   for (const item of activity) {
     if (item.type !== 'tool_call') continue;
     totalToolCalls += 1;
-    byStatus[item.status] = (byStatus[item.status] ?? 0) + 1;
-    byName[item.content] = (byName[item.content] ?? 0) + 1;
+    incrementCount(byStatusMap, item.status);
+    incrementCount(byNameMap, item.content);
 
     let parsedArgs: unknown;
     if (item.args) {
       try {
         parsedArgs = JSON.parse(item.args) as unknown;
-        collectTouchedPathsFromValue(parsedArgs, touchedPathsSet, projectRoot);
       } catch {
         parsedArgs = item.args;
       }
+      collectTouchedPathsFromValue(parsedArgs, touchedPathsSet, projectRoot);
     }
 
-    if (
-      FAILED_TOOL_STATUSES.has(item.status) &&
-      failed.length < MAX_BUG_REPORT_FAILED_TOOL_CALLS
-    ) {
-      failed.push({
-        id: item.id,
-        name: item.content,
-        status: item.status,
-        ...(parsedArgs !== undefined
-          ? { args: sanitizeAndBoundArgs(parsedArgs, tracker) }
-          : {}),
-      });
+    if (FAILED_TOOL_STATUSES.has(item.status)) {
+      allFailedActivity.push({ item, parsedArgs });
     }
   }
+
+  const failedTotal = allFailedActivity.length;
+  const keptFailedActivity =
+    failedTotal > MAX_BUG_REPORT_FAILED_TOOL_CALLS
+      ? allFailedActivity.slice(-MAX_BUG_REPORT_FAILED_TOOL_CALLS)
+      : allFailedActivity;
+  if (failedTotal > MAX_BUG_REPORT_FAILED_TOOL_CALLS) {
+    tracker.truncatedFields += 1;
+  }
+
+  const failed: BugReportFailedToolCall[] = keptFailedActivity.map(
+    ({ item, parsedArgs }) => ({
+      id: item.id,
+      name: item.content,
+      status: toBugReportToolStatus(item.status),
+      ...(parsedArgs !== undefined
+        ? { args: sanitizeAndBoundArgs(parsedArgs, tracker) }
+        : {}),
+    }),
+  );
 
   const tailActivity =
     activity.length > MAX_BUG_REPORT_TRANSCRIPT_MESSAGES
@@ -857,7 +1333,7 @@ function buildContextFromParentOnlyLink(
       : 'unknown');
 
   const rawResult =
-    link.progress?.result ?? partListToReadableString(link.result);
+    link.progress?.result ?? partListToReadableString(link.result, tracker);
   const summary = rawResult.trim()
     ? sanitizeAndBoundText(
         rawResult.trim(),
@@ -865,19 +1341,32 @@ function buildContextFromParentOnlyLink(
         tracker,
       )
     : undefined;
-  const latestActivityError = activity
-    .slice()
-    .reverse()
-    .find((item) => item.status === 'error')?.content;
-  const rawFatalError =
-    latestActivityError ??
-    (link.progress?.state === 'error' ||
-    FAILED_TOOL_STATUSES.has(link.parentToolStatus)
-      ? rawResult.trim() || undefined
-      : undefined);
+
+  const terminateReason = link.progress?.terminateReason;
+  let rawFatalError: string | undefined;
+  if (
+    isFailedSubagentOutcome(
+      terminateReason,
+      undefined,
+      link.progress?.state,
+      link.parentToolStatus,
+    )
+  ) {
+    rawFatalError =
+      extractLatestNonToolActivityError(activity) ??
+      (rawResult.trim() || undefined);
+  }
   const error = rawFatalError
     ? sanitizeAndBoundText(rawFatalError, MAX_BUG_REPORT_TEXT_LENGTH, tracker)
     : undefined;
+
+  const omissionNotice = buildOmissionNotice(
+    omittedMessages,
+    transcriptTail.length,
+    activity.length,
+    tracker.truncatedFields,
+    'Full child session recording was unavailable; populated from parent tool call activity metadata.',
+  );
 
   return {
     parentSessionId,
@@ -894,13 +1383,14 @@ function buildContextFromParentOnlyLink(
         )
       : undefined,
     startTime: link.timestamp,
-    terminateReason: link.progress?.terminateReason,
+    terminateReason,
     ...(error ? { error } : {}),
     summary,
     toolCalls: {
       total: totalToolCalls,
-      byStatus,
-      byName,
+      failedTotal,
+      byStatus: countMapToRecord(byStatusMap),
+      byName: countMapToRecord(byNameMap),
       failed,
     },
     touchedPaths: Array.from(touchedPathsSet),
@@ -913,48 +1403,83 @@ function buildContextFromParentOnlyLink(
       omittedMessages,
       truncatedFields: tracker.truncatedFields,
       sourceRecordingAvailable: false,
-      omissionNotice:
-        'Full child session recording was unavailable; populated from parent tool call activity metadata.',
+      ...(omissionNotice ? { omissionNotice } : {}),
     },
   };
 }
 
 function isNonGoalOrFailed(ctx: BugReportSubagentContext): boolean {
   if (ctx.error) return true;
-  if (ctx.toolCalls.failed.length > 0) return true;
+  if (ctx.toolCalls.failedTotal > 0) return true;
   if (ctx.parentToolStatus && FAILED_TOOL_STATUSES.has(ctx.parentToolStatus)) {
     return true;
   }
-  if (ctx.terminateReason && ctx.terminateReason !== 'GOAL') {
+  if (ctx.terminateReason && ctx.terminateReason !== AgentTerminateMode.GOAL) {
     return true;
   }
   return false;
 }
 
-function boundSubagentList(subagents: BugReportSubagentContext[]): {
-  included: BugReportSubagentContext[];
-  omitted: number;
-} {
-  const sorted = [...subagents].sort((a, b) =>
-    (a.startTime ?? '').localeCompare(b.startTime ?? ''),
+function isCandidatePrioritized(
+  metadata: ConversationRecord | undefined,
+  parentLink: ParentSubagentLink | undefined,
+): boolean {
+  const meta = metadata?.subagentMetadata;
+  if (meta?.error) return true;
+  const terminateReason =
+    toAgentTerminateMode(meta?.terminateReason) ??
+    parentLink?.progress?.terminateReason;
+  if (terminateReason && terminateReason !== AgentTerminateMode.GOAL) {
+    return true;
+  }
+  if (
+    parentLink?.parentToolStatus &&
+    FAILED_TOOL_STATUSES.has(parentLink.parentToolStatus)
+  ) {
+    return true;
+  }
+  if (
+    parentLink?.progress?.state === SubagentState.ERROR ||
+    parentLink?.progress?.state === SubagentState.CANCELLED
+  ) {
+    return true;
+  }
+  if (
+    parentLink?.progress?.recentActivity?.some((item) =>
+      FAILED_TOOL_STATUSES.has(item.status),
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Selects up to `maxCount` items prioritizing failing/abnormal entries first
+ * (from most recent backward), then filling remaining slots with the most
+ * recent entries, while preserving chronological order in the returned slice.
+ */
+function selectPrioritizedItems<T>(
+  items: readonly T[],
+  maxCount: number,
+  getStartTime: (item: T) => string,
+  isPrioritized: (item: T) => boolean,
+): { included: T[]; omitted: number } {
+  const sorted = [...items].sort((a, b) =>
+    getStartTime(a).localeCompare(getStartTime(b)),
   );
-  if (sorted.length <= MAX_BUG_REPORT_SUBAGENTS) {
+  if (sorted.length <= maxCount) {
     return { included: sorted, omitted: 0 };
   }
 
-  // Keep failing/abnormal subagent runs first, then fill remaining slots with
-  // the most recent runs, preserving chronological order in the final output.
   const selectedIndices = new Set<number>();
   for (let i = sorted.length - 1; i >= 0; i--) {
-    if (
-      isNonGoalOrFailed(sorted[i]) &&
-      selectedIndices.size < MAX_BUG_REPORT_SUBAGENTS
-    ) {
+    if (isPrioritized(sorted[i]) && selectedIndices.size < maxCount) {
       selectedIndices.add(i);
     }
   }
   for (let i = sorted.length - 1; i >= 0; i--) {
-    if (selectedIndices.size >= MAX_BUG_REPORT_SUBAGENTS) break;
+    if (selectedIndices.size >= maxCount) break;
     selectedIndices.add(i);
   }
 
@@ -965,9 +1490,91 @@ function boundSubagentList(subagents: BugReportSubagentContext[]): {
   };
 }
 
+function enforceArtifactSizeBudget(
+  artifact: BugReportSubagentArtifact,
+  maxBytes = MAX_BUG_REPORT_ARTIFACT_BYTES,
+): BugReportSubagentArtifact {
+  if (Buffer.byteLength(JSON.stringify(artifact), 'utf8') <= maxBytes) {
+    return artifact;
+  }
+
+  const subagents = [...artifact.subagents];
+  let omittedSubagents = artifact.omittedSubagents;
+
+  const makeArtifact = (): BugReportSubagentArtifact => ({
+    ...artifact,
+    omittedSubagents,
+    subagents,
+  });
+
+  // Phase 1: Progressively trim transcript tails (non-failed runs first, then longest).
+  while (Buffer.byteLength(JSON.stringify(makeArtifact()), 'utf8') > maxBytes) {
+    let targetIdx = -1;
+    let bestScore = -1;
+
+    for (let i = 0; i < subagents.length; i++) {
+      const len = subagents[i].transcriptTail.length;
+      if (len === 0) continue;
+      // Prefer trimming non-failed subagents first, then longer tails.
+      const score = (isNonGoalOrFailed(subagents[i]) ? 0 : 1_000_000) + len;
+      if (score > bestScore) {
+        bestScore = score;
+        targetIdx = i;
+      }
+    }
+
+    if (targetIdx === -1) {
+      break;
+    }
+
+    const current = subagents[targetIdx];
+    const nextKeep = Math.floor(current.transcriptTail.length / 2);
+    const nextTail =
+      nextKeep > 0 ? current.transcriptTail.slice(-nextKeep) : [];
+    const totalMessages = current.redaction.totalMessages;
+    const omittedMessages = Math.max(0, totalMessages - nextTail.length);
+    const extraNotice = current.redaction.sourceRecordingAvailable
+      ? 'Artifact size limit reached; trimmed transcript tail.'
+      : 'Full child session recording was unavailable; populated from parent tool call activity metadata; artifact size limit reached.';
+    const omissionNotice = buildOmissionNotice(
+      omittedMessages,
+      nextTail.length,
+      totalMessages,
+      current.redaction.truncatedFields,
+      extraNotice,
+    );
+
+    subagents[targetIdx] = {
+      ...current,
+      transcriptTail: nextTail,
+      redaction: {
+        ...current.redaction,
+        fullTranscriptOmitted: true,
+        includedMessages: nextTail.length,
+        omittedMessages,
+        ...(omissionNotice ? { omissionNotice } : {}),
+      },
+    };
+  }
+
+  // Phase 2: If still over budget, drop lowest-priority subagents (oldest non-failed first).
+  while (
+    subagents.length > 1 &&
+    Buffer.byteLength(JSON.stringify(makeArtifact()), 'utf8') > maxBytes
+  ) {
+    const nonFailedIdx = subagents.findIndex((s) => !isNonGoalOrFailed(s));
+    const dropIdx = nonFailedIdx !== -1 ? nonFailedIdx : 0;
+    subagents.splice(dropIdx, 1);
+    omittedSubagents += 1;
+  }
+
+  return makeArtifact();
+}
+
 /**
- * Collects linked, bounded, and sanitized subagent diagnostic context for `/bug`.
- * Returns `null` when no subagents were invoked in the session.
+ * Collects linked, bounded, and best-effort redacted subagent diagnostic
+ * context for `/bug`. Returns `null` when no subagents were invoked in the
+ * session.
  */
 export async function collectSubagentBugReportContext(
   options: CollectSubagentBugReportOptions,
@@ -982,72 +1589,147 @@ export async function collectSubagentBugReportContext(
   const primaryParentSessionId =
     options.parentConversation?.sessionId || uniqueSessionIds[0];
   const parentLinks = extractParentSubagentLinks(options.parentConversation);
-  const childRecordings = await loadChildRecordingsForSessions(
+  const childMetadataEntries = await loadChildMetadataForSessions(
     options.tempDir,
     uniqueSessionIds,
   );
 
-  if (parentLinks.length === 0 && childRecordings.length === 0) {
+  if (parentLinks.length === 0 && childMetadataEntries.length === 0) {
     return null;
   }
 
+  // Two-pass parent-child matching: prefer exact agentId matches first, then
+  // fall back to parentCallId among remaining unmatched links.
   const matchedParentCallIds = new Set<string>();
-  const contexts: BugReportSubagentContext[] = [];
+  const matchedLinkByChildIndex = new Map<number, ParentSubagentLink>();
 
-  for (const child of childRecordings) {
-    const metaParentCallId = child.record.subagentMetadata?.parentCallId;
-    const matchedLink = parentLinks.find(
+  for (let i = 0; i < childMetadataEntries.length; i++) {
+    const childSessionId = childMetadataEntries[i].metadata.sessionId;
+    const exactMatch = parentLinks.find(
       (link) =>
-        (link.agentId && link.agentId === child.record.sessionId) ||
-        (metaParentCallId && link.parentCallId === metaParentCallId),
+        !matchedParentCallIds.has(link.parentCallId) &&
+        link.agentId !== undefined &&
+        link.agentId === childSessionId,
     );
-    if (matchedLink) {
-      matchedParentCallIds.add(matchedLink.parentCallId);
+    if (exactMatch) {
+      matchedParentCallIds.add(exactMatch.parentCallId);
+      matchedLinkByChildIndex.set(i, exactMatch);
     }
-    contexts.push(
-      buildContextFromChildRecording(
-        child,
-        matchedLink,
-        options.projectRoot,
-        options.getAgentKind,
-      ),
+  }
+
+  for (let i = 0; i < childMetadataEntries.length; i++) {
+    if (matchedLinkByChildIndex.has(i)) continue;
+    const metaParentCallId =
+      childMetadataEntries[i].metadata.subagentMetadata?.parentCallId;
+    if (!metaParentCallId) continue;
+    const callIdMatch = parentLinks.find(
+      (link) =>
+        !matchedParentCallIds.has(link.parentCallId) &&
+        link.parentCallId === metaParentCallId,
     );
+    if (callIdMatch) {
+      matchedParentCallIds.add(callIdMatch.parentCallId);
+      matchedLinkByChildIndex.set(i, callIdMatch);
+    }
+  }
+
+  const candidates: SubagentCandidate[] = [];
+  for (let i = 0; i < childMetadataEntries.length; i++) {
+    const childEntry = childMetadataEntries[i];
+    const parentLink = matchedLinkByChildIndex.get(i);
+    candidates.push({
+      kind: 'child',
+      parentSessionId: childEntry.parentSessionId,
+      startTime: childEntry.metadata.startTime ?? parentLink?.timestamp ?? '',
+      isPrioritized: isCandidatePrioritized(childEntry.metadata, parentLink),
+      childEntry,
+      parentLink,
+    });
   }
 
   for (const link of parentLinks) {
     if (matchedParentCallIds.has(link.parentCallId)) {
       continue;
     }
-    contexts.push(
-      buildContextFromParentOnlyLink(
-        primaryParentSessionId,
-        link,
-        options.projectRoot,
-        options.getAgentKind,
-      ),
-    );
+    candidates.push({
+      kind: 'parentOnly',
+      parentSessionId: primaryParentSessionId,
+      startTime: link.timestamp ?? '',
+      isPrioritized: isCandidatePrioritized(undefined, link),
+      parentLink: link,
+    });
+  }
+
+  if (candidates.length === 0) {
+    return null;
+  }
+
+  const { included: selectedCandidates, omitted } = selectPrioritizedItems(
+    candidates,
+    MAX_BUG_REPORT_SUBAGENTS,
+    (c) => c.startTime,
+    (c) => c.isPrioritized,
+  );
+
+  // Load full messages only for the selected child recordings, one at a time,
+  // so unbounded child JSONL transcripts are not held in memory simultaneously.
+  const contexts: BugReportSubagentContext[] = [];
+  for (const candidate of selectedCandidates) {
+    if (candidate.kind === 'child' && candidate.childEntry) {
+      let fullRecord: ConversationRecord | null = null;
+      try {
+        fullRecord = await loadConversationRecord(
+          candidate.childEntry.filePath,
+        );
+      } catch (error) {
+        debugLogger.warn(
+          `Failed to load subagent recording ${candidate.childEntry.filePath}:`,
+          error,
+        );
+      }
+      const recordToUse = fullRecord ?? candidate.childEntry.metadata;
+      contexts.push(
+        buildContextFromChildRecording(
+          candidate.childEntry.parentSessionId,
+          recordToUse,
+          candidate.parentLink,
+          options.projectRoot,
+          options.getAgentKind,
+        ),
+      );
+    } else if (candidate.parentLink) {
+      contexts.push(
+        buildContextFromParentOnlyLink(
+          candidate.parentSessionId,
+          candidate.parentLink,
+          options.projectRoot,
+          options.getAgentKind,
+        ),
+      );
+    }
   }
 
   if (contexts.length === 0) {
     return null;
   }
 
-  const { included, omitted } = boundSubagentList(contexts);
-
-  return {
+  const artifact: BugReportSubagentArtifact = {
     schemaVersion: BUG_REPORT_SUBAGENT_SCHEMA_VERSION,
     exportedAt: new Date().toISOString(),
     parentSessionId: primaryParentSessionId,
     parentSessionIds: uniqueSessionIds,
-    totalSubagentsFound: contexts.length,
+    totalSubagentsFound: candidates.length,
     omittedSubagents: omitted,
-    subagents: included,
+    subagents: contexts,
   };
+
+  return enforceArtifactSizeBudget(artifact);
 }
 
 /**
  * Formats a compact, URL-safe markdown summary of subagent runs for `/bug`'s
- * prefilled GitHub issue `info` section.
+ * prefilled GitHub issue `info` section, prioritizing failing and most-recent
+ * runs.
  */
 export function formatSubagentSummaryForBugInfo(
   artifact: BugReportSubagentArtifact,
@@ -1059,16 +1741,24 @@ export function formatSubagentSummaryForBugInfo(
   const lines: string[] = [
     `* **Subagents Run:** ${artifact.totalSubagentsFound}`,
   ];
-  const shown = artifact.subagents.slice(
-    0,
+  const { included: shown } = selectPrioritizedItems(
+    artifact.subagents,
     MAX_BUG_REPORT_SUMMARY_INFO_ENTRIES,
+    (sub) => sub.startTime ?? '',
+    isNonGoalOrFailed,
   );
 
   for (const sub of shown) {
     const shortId = sub.agentId ? sub.agentId.slice(0, 8) : 'unlinked';
+    const safeAgentName = sanitizeInlineLabel(
+      sub.agentName,
+      MAX_BUG_REPORT_AGENT_NAME_LENGTH,
+    );
     const details: string[] = [`id: ${shortId}`];
     if (sub.model) {
-      details.push(`model: ${sub.model}`);
+      details.push(
+        `model: ${sanitizeInlineLabel(sub.model, MAX_BUG_REPORT_MODEL_NAME_LENGTH)}`,
+      );
     }
     if (sub.terminateReason) {
       details.push(`reason: ${sub.terminateReason}`);
@@ -1076,10 +1766,11 @@ export function formatSubagentSummaryForBugInfo(
       details.push(`status: ${sub.parentToolStatus}`);
     }
     details.push(`tools: ${sub.toolCalls.total}`);
-    if (sub.toolCalls.failed.length > 0) {
-      details.push(`failed: ${sub.toolCalls.failed.length}`);
+    const failedCount = sub.toolCalls.failedTotal;
+    if (failedCount > 0) {
+      details.push(`failed: ${failedCount}`);
     }
-    lines.push(`  * ${sub.agentName} (${details.join(', ')})`);
+    lines.push(`  * ${safeAgentName} (${details.join(', ')})`);
   }
 
   const remaining = artifact.totalSubagentsFound - shown.length;
@@ -1091,7 +1782,8 @@ export function formatSubagentSummaryForBugInfo(
 }
 
 /**
- * Writes the bounded subagent bug-report artifact to disk as formatted JSON.
+ * Writes the bounded subagent bug-report artifact to disk as formatted JSON
+ * with owner-only permissions (`0o600`).
  */
 export async function writeSubagentBugReportFile(
   artifact: BugReportSubagentArtifact,
@@ -1099,5 +1791,8 @@ export async function writeSubagentBugReportFile(
 ): Promise<void> {
   const dir = path.dirname(filePath);
   await fs.mkdir(dir, { recursive: true });
-  await fs.writeFile(filePath, JSON.stringify(artifact, null, 2), 'utf-8');
+  await fs.writeFile(filePath, JSON.stringify(artifact, null, 2), {
+    encoding: 'utf-8',
+    mode: 0o600,
+  });
 }

@@ -104,30 +104,40 @@ export const bugCommand: SlashCommand = {
     }
 
     if (tempDir) {
+      const recordingService = chat?.getChatRecordingService?.();
+      let parentConversation = null;
       try {
-        const recordingService = chat?.getChatRecordingService?.();
-        const parentConversation =
+        parentConversation =
           (await recordingService?.getConversationAsync?.()) ??
           recordingService?.getConversation?.() ??
           null;
-        const sessionIds = new Set<string>();
-        if (parentConversation?.sessionId) {
-          sessionIds.add(parentConversation.sessionId);
-        }
-        const allSessionIds = config?.getAllSessionIds?.();
-        if (allSessionIds && allSessionIds.length > 0) {
-          for (const id of allSessionIds) {
-            sessionIds.add(id);
-          }
-        } else {
-          const currentSessionId = config?.getSessionId?.();
-          if (currentSessionId) {
-            sessionIds.add(currentSessionId);
-          }
-        }
+      } catch (err) {
+        debugLogger.error(
+          'Failed to load parent conversation for subagent bug report:',
+          err,
+        );
+      }
 
-        if (sessionIds.size > 0) {
-          const subagentArtifact = await collectSubagentBugReportContext({
+      const sessionIds = new Set<string>();
+      if (parentConversation?.sessionId) {
+        sessionIds.add(parentConversation.sessionId);
+      }
+      const allSessionIds = config?.getAllSessionIds?.();
+      if (allSessionIds && allSessionIds.length > 0) {
+        for (const id of allSessionIds) {
+          sessionIds.add(id);
+        }
+      } else {
+        const currentSessionId = config?.getSessionId?.();
+        if (currentSessionId) {
+          sessionIds.add(currentSessionId);
+        }
+      }
+
+      if (sessionIds.size > 0) {
+        let subagentArtifact = null;
+        try {
+          subagentArtifact = await collectSubagentBugReportContext({
             tempDir,
             sessionIds: Array.from(sessionIds),
             parentConversation,
@@ -135,35 +145,43 @@ export const bugCommand: SlashCommand = {
             getAgentKind: (name) =>
               config?.getAgentRegistry?.()?.getDefinition?.(name)?.kind,
           });
-          if (subagentArtifact) {
-            info += formatSubagentSummaryForBugInfo(subagentArtifact);
-            const targetSubagentPath = path.join(
-              tempDir,
-              `bug-report-subagents-${exportTimestamp}.json`,
-            );
+        } catch (err) {
+          debugLogger.error(
+            'Failed to collect subagent context for bug report:',
+            err,
+          );
+        }
+
+        if (subagentArtifact) {
+          const targetSubagentPath = path.join(
+            tempDir,
+            `bug-report-subagents-${exportTimestamp}.json`,
+          );
+          try {
             await writeSubagentBugReportFile(
               subagentArtifact,
               targetSubagentPath,
             );
             subagentFilePath = targetSubagentPath;
+            info += formatSubagentSummaryForBugInfo(subagentArtifact);
+          } catch (err) {
+            debugLogger.error(
+              'Failed to write subagent context for bug report:',
+              err,
+            );
           }
         }
-      } catch (err) {
-        const errorMessage = err instanceof Error ? err.message : String(err);
-        debugLogger.error(
-          `Failed to export subagent context for bug report: ${errorMessage}`,
-        );
       }
     }
 
     if (historyFilePath && subagentFilePath) {
-      historyFileMessage = `\n\n--------------------------------------------------------------------------------\n\n📄 **Chat History Exported**\nTo help us debug, we've exported your current chat history to:\n\`${historyFilePath}\`\n\n🤖 **Subagent Context Exported**\nWe've also exported bounded, sanitized subagent context to:\n\`${subagentFilePath}\`\n\nPlease consider attaching these files to your GitHub issue if you feel comfortable doing so.\n\n**Privacy Disclaimer:** Please do not upload any logs containing sensitive or private information that you are not comfortable sharing publicly.`;
+      historyFileMessage = `\n\n--------------------------------------------------------------------------------\n\n📄 **Chat History Exported**\nTo help us debug, we've exported your current chat history to:\n\`${historyFilePath}\`\n\n🤖 **Subagent Context Exported**\nWe've also exported bounded, best-effort redacted subagent context to:\n\`${subagentFilePath}\`\n\nPlease consider attaching these files to your GitHub issue if you feel comfortable doing so.\n\n**Privacy Disclaimer:** Please do not upload any logs containing sensitive or private information that you are not comfortable sharing publicly.`;
       problemValue += `\n\n[ACTION REQUIRED] 📎 PLEASE ATTACH THE EXPORTED CHAT HISTORY AND SUBAGENT CONTEXT JSON FILES TO THIS ISSUE IF YOU FEEL COMFORTABLE SHARING THEM.`;
     } else if (historyFilePath) {
       historyFileMessage = `\n\n--------------------------------------------------------------------------------\n\n📄 **Chat History Exported**\nTo help us debug, we've exported your current chat history to:\n\`${historyFilePath}\`\n\nPlease consider attaching this file to your GitHub issue if you feel comfortable doing so.\n\n**Privacy Disclaimer:** Please do not upload any logs containing sensitive or private information that you are not comfortable sharing publicly.`;
       problemValue += `\n\n[ACTION REQUIRED] 📎 PLEASE ATTACH THE EXPORTED CHAT HISTORY JSON FILE TO THIS ISSUE IF YOU FEEL COMFORTABLE SHARING IT.`;
     } else if (subagentFilePath) {
-      historyFileMessage = `\n\n--------------------------------------------------------------------------------\n\n🤖 **Subagent Context Exported**\nTo help us debug, we've exported bounded, sanitized subagent context to:\n\`${subagentFilePath}\`\n\nPlease consider attaching this file to your GitHub issue if you feel comfortable doing so.\n\n**Privacy Disclaimer:** Please do not upload any logs containing sensitive or private information that you are not comfortable sharing publicly.`;
+      historyFileMessage = `\n\n--------------------------------------------------------------------------------\n\n🤖 **Subagent Context Exported**\nTo help us debug, we've exported bounded, best-effort redacted subagent context to:\n\`${subagentFilePath}\`\n\nPlease consider attaching this file to your GitHub issue if you feel comfortable doing so.\n\n**Privacy Disclaimer:** Please do not upload any logs containing sensitive or private information that you are not comfortable sharing publicly.`;
       problemValue += `\n\n[ACTION REQUIRED] 📎 PLEASE ATTACH THE EXPORTED SUBAGENT CONTEXT JSON FILE TO THIS ISSUE IF YOU FEEL COMFORTABLE SHARING IT.`;
     }
 

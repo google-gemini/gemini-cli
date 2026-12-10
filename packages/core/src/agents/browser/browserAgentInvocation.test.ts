@@ -856,12 +856,12 @@ describe('BrowserAgentInvocation', () => {
       expect(removeAutomationOverlay).toHaveBeenCalledTimes(3);
     });
 
-    it('should include executor.agentId in ToolResult.data on success and error', async () => {
+    it('should include executor.agentId in ToolResult.data on success', async () => {
       const mockBrowserManager = {
         callTool: vi.fn().mockResolvedValue({ isError: false, content: [] }),
         release: vi.fn(),
       };
-      vi.mocked(createBrowserAgentDefinition).mockResolvedValue({
+      vi.mocked(createBrowserAgentDefinition).mockResolvedValueOnce({
         definition: {
           name: 'browser_agent',
           description: 'mock definition',
@@ -887,31 +887,56 @@ describe('BrowserAgentInvocation', () => {
         }),
       } as never);
 
-      const invocation1 = new BrowserAgentInvocation(
+      const invocation = new BrowserAgentInvocation(
         mockConfig,
         { task: 'succeed' },
         mockMessageBus,
       );
-      const res1 = await invocation1.execute({
+      const result = await invocation.execute({
         abortSignal: new AbortController().signal,
       });
-      expect(res1.data).toEqual({ agentId: 'browser-agent-success-id' });
+      expect(result.error).toBeUndefined();
+      expect(result.data).toEqual({ agentId: 'browser-agent-success-id' });
+    });
+
+    it('should include executor.agentId in ToolResult.data on error', async () => {
+      const mockBrowserManager = {
+        callTool: vi.fn().mockResolvedValue({ isError: false, content: [] }),
+        release: vi.fn(),
+      };
+      vi.mocked(createBrowserAgentDefinition).mockResolvedValueOnce({
+        definition: {
+          name: 'browser_agent',
+          description: 'mock definition',
+          kind: 'local',
+          inputConfig: {} as never,
+          outputConfig: {} as never,
+          processOutput: () => '',
+          modelConfig: { model: 'test' },
+          runConfig: {},
+          promptConfig: { query: '', systemPrompt: '' },
+          toolConfig: { tools: [] },
+        },
+        browserManager: mockBrowserManager as never,
+        visionEnabled: false,
+        sessionMode: 'isolated',
+      });
 
       vi.mocked(LocalAgentExecutor.create).mockResolvedValueOnce({
         agentId: 'browser-agent-error-id',
         run: vi.fn().mockRejectedValue(new Error('navigation failed')),
       } as never);
 
-      const invocation2 = new BrowserAgentInvocation(
+      const invocation = new BrowserAgentInvocation(
         mockConfig,
         { task: 'fail' },
         mockMessageBus,
       );
-      const res2 = await invocation2.execute({
+      const result = await invocation.execute({
         abortSignal: new AbortController().signal,
       });
-      expect(res2.data).toEqual({ agentId: 'browser-agent-error-id' });
-      expect(res2.error).toBeDefined();
+      expect(result.error?.message).toContain('navigation failed');
+      expect(result.data).toEqual({ agentId: 'browser-agent-error-id' });
     });
   });
 });

@@ -1379,6 +1379,165 @@ describe('LocalAgentExecutor', () => {
       );
     });
 
+    it('should fall back to generic_tool when a function call has a missing name and valid args', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME], {}, 'none');
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      // Turn 1: valid args object, but missing tool name
+      mockModelResponse([
+        {
+          name: undefined,
+          args: { path: '.' },
+          id: 'missing-name-1',
+        },
+      ]);
+
+      // Turn 2: agent recovers and completes
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { result: 'Recovered from missing name' },
+          id: 'call2',
+        },
+      ]);
+      mockScheduleAgentTools.mockResolvedValueOnce([
+        {
+          status: 'success',
+          request: {
+            callId: 'call2',
+            name: COMPLETE_TASK_TOOL_NAME,
+            args: { result: 'Recovered from missing name' },
+            prompt_id: 'p1',
+          },
+          response: {
+            resultDisplay: 'Done',
+            responseParts: [
+              {
+                functionResponse: {
+                  name: COMPLETE_TASK_TOOL_NAME,
+                  id: 'call2',
+                  response: { result: 'Done' },
+                },
+              },
+            ],
+            data: {
+              taskCompleted: true,
+              submittedOutput: 'Recovered from missing name',
+            },
+          },
+        },
+      ]);
+
+      const output = await executor.run(
+        { goal: 'Recover from missing name' },
+        new AbortController().signal,
+      );
+      expect(output.terminate_reason).toBe(AgentTerminateMode.GOAL);
+
+      const turn2Parts = mockSendMessageStream.mock.calls[1][1] as Array<{
+        functionResponse?: { name?: string; id?: string };
+      }>;
+      expect(turn2Parts[0]?.functionResponse?.name).toBe('generic_tool');
+      expect(turn2Parts[0]?.functionResponse?.id).toBe('missing-name-1');
+
+      expect(mockRecordCompletedToolCalls).toHaveBeenNthCalledWith(
+        1,
+        expect.any(String),
+        expect.arrayContaining([
+          expect.objectContaining({
+            status: 'error',
+            request: expect.objectContaining({
+              callId: 'missing-name-1',
+              name: 'generic_tool',
+            }),
+          }),
+        ]),
+      );
+    });
+
+    it('should still record syncErrorCalls when scheduleAgentTools throws on a mixed turn', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME], {}, 'none');
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      // Mixed turn: one unauthorized tool (syncErrorCall) + one valid tool request
+      mockModelResponse([
+        {
+          name: 'unauthorized_tool',
+          args: {},
+          id: 'sync-err-1',
+        },
+        {
+          name: LS_TOOL_NAME,
+          args: { path: '.' },
+          id: 'valid-call-1',
+        },
+      ]);
+      mockScheduleAgentTools.mockRejectedValueOnce(
+        new Error('scheduler abort'),
+      );
+
+      await expect(
+        executor.run(
+          { goal: 'Mixed turn failure' },
+          new AbortController().signal,
+        ),
+      ).rejects.toThrow('scheduler abort');
+
+      expect(mockRecordCompletedToolCalls).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.arrayContaining([
+          expect.objectContaining({
+            status: 'error',
+            request: expect.objectContaining({
+              callId: 'sync-err-1',
+              name: 'unauthorized_tool',
+            }),
+          }),
+        ]),
+      );
+      expect(mockSaveSubagentMetadata).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          terminateReason: AgentTerminateMode.ERROR,
+          error: expect.stringContaining('scheduler abort'),
+        }),
+      );
+    });
+
+    it('should record ABORTED terminateReason in saveSubagentMetadata when externally aborted', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME], {}, 'none');
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+      const controller = new AbortController();
+      const abortErr = new Error('Aborted');
+      abortErr.name = 'AbortError';
+
+      mockSendMessageStream.mockImplementationOnce(async () => {
+        controller.abort();
+        throw abortErr;
+      });
+
+      await expect(
+        executor.run({ goal: 'Abort metadata test' }, controller.signal),
+      ).rejects.toThrow('Aborted');
+
+      expect(mockSaveSubagentMetadata).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          terminateReason: AgentTerminateMode.ABORTED,
+        }),
+      );
+    });
+
     it('should execute successfully when model calls complete_task without output (Happy Path No Output)', async () => {
       const definition = createTestDefinition([LS_TOOL_NAME], {}, 'none');
       const executor = await LocalAgentExecutor.create(
@@ -2456,6 +2615,12 @@ describe('LocalAgentExecutor', () => {
         expect.any(AbortSignal),
         LlmRole.SUBAGENT,
       );
+      expect(mockSaveSubagentMetadata).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          model: 'routed-model',
+          terminateReason: AgentTerminateMode.GOAL,
+        }),
+      );
     });
 
     it('should cache the routing decision across multiple turns', async () => {
@@ -2701,6 +2866,12 @@ describe('LocalAgentExecutor', () => {
         mockConfig,
         expect.objectContaining({
           terminate_reason: AgentTerminateMode.TIMEOUT,
+        }),
+      );
+      expect(mockSaveSubagentMetadata).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          terminateReason: AgentTerminateMode.TIMEOUT,
+          error: expect.stringContaining('Agent timed out after 0.5 minutes.'),
         }),
       );
     });

@@ -10,6 +10,9 @@ import path from 'node:path';
 import { bugCommand } from './bugCommand.js';
 import { createMockCommandContext } from '../../test-utils/mockCommandContext.js';
 import {
+  AgentTerminateMode,
+  CoreToolCallStatus,
+  debugLogger,
   getVersion,
   collectSubagentBugReportContext,
   writeSubagentBugReportFile,
@@ -429,23 +432,24 @@ describe('bugCommand', () => {
         {
           parentSessionId: 'original-session-id',
           parentCallId: 'invoke_agent__call_1',
-          parentToolStatus: 'success',
+          parentToolStatus: CoreToolCallStatus.Success,
           agentId: '5d84471f-6ab8-44e1-ba7b-0f720efbf2ad',
           agentName: 'codebase_investigator',
           kind: 'local',
           objective: 'Analyze /bug',
           model: 'gemini-3-flash-preview',
-          terminateReason: 'GOAL',
+          terminateReason: AgentTerminateMode.GOAL,
           turnCount: 3,
           toolCalls: {
             total: 4,
+            failedTotal: 1,
             byStatus: { success: 3, error: 1 },
             byName: { read_file: 4 },
             failed: [
               {
                 id: 'sub-call-4',
                 name: 'read_file',
-                status: 'error',
+                status: CoreToolCallStatus.Error,
                 error: 'ENOENT',
               },
             ],
@@ -523,6 +527,7 @@ describe('bugCommand', () => {
     const addItemCall = vi.mocked(mockContext.ui.addItem).mock.calls[0];
     const messageText = addItemCall[0].text;
     expect(messageText).toContain('🤖 **Subagent Context Exported**');
+    expect(messageText).toContain('best-effort redacted subagent context');
     expect(messageText).toContain(`\`${expectedSubagentPath}\``);
     expect(messageText).toContain(encodeURIComponent('* **Subagents Run:** 1'));
     expect(messageText).toContain(
@@ -537,13 +542,176 @@ describe('bugCommand', () => {
     );
   });
 
+  it('exports subagent context only when main chat history is too short to export', async () => {
+    const mockArtifact: BugReportSubagentArtifact = {
+      schemaVersion: 1,
+      exportedAt: '2024-01-01T00:00:00.000Z',
+      parentSessionId: 'session-only-subagent',
+      parentSessionIds: ['session-only-subagent'],
+      totalSubagentsFound: 1,
+      omittedSubagents: 0,
+      subagents: [
+        {
+          parentSessionId: 'session-only-subagent',
+          agentId: 'abcdef12-0000-0000-0000-000000000000',
+          agentName: 'generalist',
+          kind: 'local',
+          terminateReason: AgentTerminateMode.GOAL,
+          toolCalls: {
+            total: 1,
+            failedTotal: 0,
+            byStatus: { success: 1 },
+            byName: { ls: 1 },
+            failed: [],
+          },
+          touchedPaths: [],
+          transcriptTail: [],
+          redaction: {
+            sanitized: true,
+            fullTranscriptOmitted: false,
+            totalMessages: 1,
+            includedMessages: 1,
+            omittedMessages: 0,
+            truncatedFields: 0,
+            sourceRecordingAvailable: true,
+          },
+        },
+      ],
+    };
+    vi.mocked(collectSubagentBugReportContext).mockResolvedValueOnce(
+      mockArtifact,
+    );
+
+    const mockContext = createMockCommandContext({
+      services: {
+        agentContext: {
+          config: {
+            getModel: () => 'gemini-pro',
+            getBugCommand: () => undefined,
+            getIdeMode: () => false,
+            getContentGeneratorConfig: () => ({ authType: 'oauth-personal' }),
+            storage: { getProjectTempDir: () => '/tmp/gemini' },
+            getSessionId: vi.fn().mockReturnValue('session-only-subagent'),
+          } as unknown as Config,
+          geminiClient: {
+            getChat: () => ({
+              // Length <= INITIAL_HISTORY_LENGTH (1), so history is not exported
+              getHistory: () => [{ role: 'user', parts: [{ text: 'hi' }] }],
+            }),
+          },
+        },
+      },
+    });
+
+    if (!bugCommand.action) throw new Error('Action is not defined');
+    await bugCommand.action(mockContext, 'Subagent only bug');
+
+    expect(exportHistoryToFile).not.toHaveBeenCalled();
+    expect(writeSubagentBugReportFile).toHaveBeenCalledTimes(1);
+
+    const messageText = vi.mocked(mockContext.ui.addItem).mock.calls[0][0].text;
+    expect(messageText).not.toContain('📄 **Chat History Exported**');
+    expect(messageText).toContain('🤖 **Subagent Context Exported**');
+    expect(messageText).toContain('best-effort redacted subagent context');
+    expect(messageText).toContain(
+      encodeURIComponent(
+        'PLEASE ATTACH THE EXPORTED SUBAGENT CONTEXT JSON FILE TO THIS ISSUE',
+      ),
+    );
+  });
+
+  it('does not append subagent summary to GitHub URL when writeSubagentBugReportFile fails', async () => {
+    const history = [
+      { role: 'user', parts: [{ text: 'hello' }] },
+      { role: 'model', parts: [{ text: 'hi' }] },
+    ];
+    const mockArtifact: BugReportSubagentArtifact = {
+      schemaVersion: 1,
+      exportedAt: '2024-01-01T00:00:00.000Z',
+      parentSessionId: 'write-fail-session',
+      parentSessionIds: ['write-fail-session'],
+      totalSubagentsFound: 1,
+      omittedSubagents: 0,
+      subagents: [
+        {
+          parentSessionId: 'write-fail-session',
+          agentId: 'deadbeef-0000-0000-0000-000000000000',
+          agentName: 'generalist',
+          kind: 'local',
+          terminateReason: AgentTerminateMode.ERROR,
+          toolCalls: {
+            total: 1,
+            failedTotal: 1,
+            byStatus: { error: 1 },
+            byName: { read_file: 1 },
+            failed: [],
+          },
+          touchedPaths: [],
+          transcriptTail: [],
+          redaction: {
+            sanitized: true,
+            fullTranscriptOmitted: false,
+            totalMessages: 1,
+            includedMessages: 1,
+            omittedMessages: 0,
+            truncatedFields: 0,
+            sourceRecordingAvailable: true,
+          },
+        },
+      ],
+    };
+    const writeErr = new Error('EACCES: permission denied');
+    vi.mocked(collectSubagentBugReportContext).mockResolvedValueOnce(
+      mockArtifact,
+    );
+    vi.mocked(writeSubagentBugReportFile).mockRejectedValueOnce(writeErr);
+
+    const mockContext = createMockCommandContext({
+      services: {
+        agentContext: {
+          config: {
+            getModel: () => 'gemini-pro',
+            getBugCommand: () => undefined,
+            getIdeMode: () => false,
+            getContentGeneratorConfig: () => ({ authType: 'oauth-personal' }),
+            storage: { getProjectTempDir: () => '/tmp/gemini' },
+            getSessionId: vi.fn().mockReturnValue('write-fail-session'),
+          } as unknown as Config,
+          geminiClient: {
+            getChat: () => ({
+              getHistory: () => history,
+            }),
+          },
+        },
+      },
+    });
+
+    if (!bugCommand.action) throw new Error('Action is not defined');
+    await bugCommand.action(mockContext, 'Write fail bug');
+
+    expect(debugLogger.error).toHaveBeenCalledWith(
+      'Failed to write subagent context for bug report:',
+      writeErr,
+    );
+    const messageText = vi.mocked(mockContext.ui.addItem).mock.calls[0][0].text;
+    expect(messageText).not.toContain('🤖 **Subagent Context Exported**');
+    expect(messageText).not.toContain(
+      encodeURIComponent('* **Subagents Run:**'),
+    );
+    expect(messageText).not.toContain(
+      encodeURIComponent('see subagent report artifact'),
+    );
+    expect(open).toHaveBeenCalled();
+  });
+
   it('still opens the bug URL and exports main history if subagent context collection fails', async () => {
     const history = [
       { role: 'user', parts: [{ text: 'hello' }] },
       { role: 'model', parts: [{ text: 'hi' }] },
     ];
+    const collectErr = new Error('disk error');
     vi.mocked(collectSubagentBugReportContext).mockRejectedValueOnce(
-      new Error('disk error'),
+      collectErr,
     );
 
     const mockContext = createMockCommandContext({
@@ -573,6 +741,11 @@ describe('bugCommand', () => {
       bugCommand.action(mockContext, 'Resilient bug'),
     ).resolves.toBeUndefined();
 
+    expect(collectSubagentBugReportContext).toHaveBeenCalledTimes(1);
+    expect(debugLogger.error).toHaveBeenCalledWith(
+      'Failed to collect subagent context for bug report:',
+      collectErr,
+    );
     expect(exportHistoryToFile).toHaveBeenCalled();
     expect(writeSubagentBugReportFile).not.toHaveBeenCalled();
     expect(open).toHaveBeenCalled();

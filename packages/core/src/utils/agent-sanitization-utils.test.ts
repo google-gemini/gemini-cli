@@ -56,6 +56,65 @@ describe('agent-sanitization-utils', () => {
       expect(result).toContain('[REDACTED]');
       expect(result).not.toContain('mySuperSecretPassword123');
     });
+
+    it('should redact truncated PEM blocks missing an END header', () => {
+      const input =
+        'Key leaked: -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234567890truncated';
+      const result = sanitizeErrorMessage(input);
+      expect(result).toBe('Key leaked: [REDACTED_PEM]');
+      expect(result).not.toContain('MIIEowIBAAKCAQEA');
+    });
+
+    it('should redact Google API keys, GitHub PATs, AWS keys, JWTs, URL credentials, and suffixed secret keys', () => {
+      const fakeGoogleKey = 'AIza' + 'SyA1234567890abcdefghijkLMNOPQRSTU';
+      const fakeGhPat = 'ghp_' + '1234567890abcdefghijklmnopQRSTUV';
+      const fakeAwsKey = 'AKIA' + '1234567890ABCDEF';
+      const fakeJwt =
+        'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.' +
+        'eyJzdWIiOiIxMjM0NTY3ODkwIn0.' +
+        'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
+      const input = [
+        `google=${fakeGoogleKey}`,
+        `gh=${fakeGhPat}`,
+        `aws AWS_ACCESS_KEY_ID=${fakeAwsKey}`,
+        'db=postgres://admin:superSecretPass@db.internal:5432/prod',
+        `jwt ${fakeJwt}`,
+        'DB_PASSWORD_PROD=verySecretProdPassword',
+      ].join('\n');
+
+      const result = sanitizeErrorMessage(input);
+      expect(result).not.toContain(fakeGoogleKey);
+      expect(result).not.toContain(fakeGhPat);
+      expect(result).not.toContain(fakeAwsKey);
+      expect(result).not.toContain('superSecretPass');
+      expect(result).toContain('postgres://[REDACTED]:[REDACTED]@db.internal');
+      expect(result).not.toContain('SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV');
+      expect(result).not.toContain('verySecretProdPassword');
+    });
+
+    it('should not over-redact across newlines in multi-line prose', () => {
+      const input =
+        'Checked auth: login succeeded.\nFound crash in bugCommand.ts line 42.\nDone.';
+      const result = sanitizeErrorMessage(input);
+      expect(result).toContain('Found crash in bugCommand.ts line 42.');
+      expect(result).toContain('Done.');
+    });
+
+    it('should redact relative, multi-dot, and root PEM/key paths cleanly in linear time', () => {
+      expect(sanitizeErrorMessage('certs/prod.pem')).toBe(
+        '/path/to/[REDACTED].key',
+      );
+      expect(sanitizeErrorMessage('certs/api.prod.pem')).toBe(
+        '/path/to/[REDACTED].key',
+      );
+      expect(sanitizeErrorMessage('prod.pem')).toBe('/path/to/[REDACTED].key');
+
+      const start = Date.now();
+      const longPath = '/a'.repeat(15000);
+      const result = sanitizeErrorMessage(longPath);
+      expect(Date.now() - start).toBeLessThan(100);
+      expect(result).toBe(longPath);
+    });
   });
 
   describe('sanitizeToolArgs', () => {
@@ -88,6 +147,21 @@ describe('agent-sanitization-utils', () => {
       expect(result[0]).toBe('normal string');
       expect(result[1]).toContain('[REDACTED]');
       expect(result[1]).not.toContain('secret123');
+    });
+
+    it('should handle circular references and depth limits safely', () => {
+      const circular: Record<string, unknown> = { ok: 'value' };
+      circular['self'] = circular;
+
+      const sanitized = sanitizeToolArgs(circular) as Record<string, unknown>;
+      expect(sanitized['ok']).toBe('value');
+      expect(sanitized['self']).toBe('[TRUNCATED: circular reference]');
+
+      let deep: Record<string, unknown> = { leaf: 'val' };
+      for (let i = 0; i < 30; i++) {
+        deep = { child: deep };
+      }
+      expect(() => sanitizeToolArgs(deep, 5)).not.toThrow();
     });
   });
 

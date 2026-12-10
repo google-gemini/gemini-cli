@@ -51,6 +51,7 @@ import {
 } from './chatRecordingService.js';
 import type { WorkspaceContext } from '../utils/workspaceContext.js';
 import { CoreToolCallStatus } from '../scheduler/types.js';
+import { AgentTerminateMode } from '../agents/types.js';
 import type { Part } from '@google/genai';
 import type { Config } from '../config/config.js';
 import { getProjectHash } from '../utils/paths.js';
@@ -341,7 +342,7 @@ describe('ChatRecordingService', () => {
         objective: 'Inspect bugCommand.ts',
       });
       chatRecordingService.saveSubagentMetadata({
-        terminateReason: 'GOAL',
+        terminateReason: AgentTerminateMode.GOAL,
         turnCount: 4,
         durationMs: 2500,
       });
@@ -357,7 +358,7 @@ describe('ChatRecordingService', () => {
         parentCallId: 'call-parent-1',
         model: 'gemini-3-flash-preview',
         objective: 'Inspect bugCommand.ts',
-        terminateReason: 'GOAL',
+        terminateReason: AgentTerminateMode.GOAL,
         turnCount: 4,
         durationMs: 2500,
       });

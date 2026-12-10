@@ -8,6 +8,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   AgentTerminateMode,
   SubagentActivityErrorType,
+  SubagentState,
   SUBAGENT_REJECTED_ERROR_PREFIX,
   SUBAGENT_CANCELLED_ERROR_MESSAGE,
   type SubagentProgress,
@@ -814,7 +815,7 @@ describe('LocalSessionInvocation', () => {
       );
     });
 
-    it('should include session.agentId in ToolResult.data on success and error', async () => {
+    it('should include session.agentId in ToolResult.data on success', async () => {
       const successSession = setupMockSession({});
       (successSession as unknown as { agentId?: string }).agentId =
         'session-agent-1';
@@ -827,8 +828,14 @@ describe('LocalSessionInvocation', () => {
       const successResult = await successInvocation.execute({
         abortSignal: new AbortController().signal,
       });
+      expect(successResult.error).toBeUndefined();
+      expect((successResult.returnDisplay as SubagentProgress).state).toBe(
+        SubagentState.COMPLETED,
+      );
       expect(successResult.data).toEqual({ agentId: 'session-agent-1' });
+    });
 
+    it('should include session.agentId in ToolResult.data on error', async () => {
       const errorSession = setupMockSession({ error: new Error('boom') });
       (errorSession as unknown as { agentId?: string }).agentId =
         'session-agent-2';
@@ -841,6 +848,10 @@ describe('LocalSessionInvocation', () => {
       const errorResult = await errorInvocation.execute({
         abortSignal: new AbortController().signal,
       });
+      expect(errorResult.llmContent).toContain('boom');
+      expect((errorResult.returnDisplay as SubagentProgress).state).toBe(
+        SubagentState.ERROR,
+      );
       expect(errorResult.data).toEqual({ agentId: 'session-agent-2' });
     });
   });

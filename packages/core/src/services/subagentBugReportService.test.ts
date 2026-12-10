@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import path from 'node:path';
@@ -40,6 +40,7 @@ describe('subagentBugReportService', () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     await fs.rm(tempDir, { recursive: true, force: true });
   });
 
@@ -238,6 +239,7 @@ describe('subagentBugReportService', () => {
     expect(sub.objective).toContain('[REDACTED]');
 
     expect(sub.toolCalls.total).toBe(2);
+    expect(sub.toolCalls.failedTotal).toBe(1);
     expect(sub.toolCalls.byStatus).toEqual({ success: 1, error: 1 });
     expect(sub.toolCalls.byName).toEqual({ read_file: 2 });
     expect(sub.toolCalls.failed).toHaveLength(1);
@@ -245,17 +247,17 @@ describe('subagentBugReportService', () => {
     expect(sub.toolCalls.failed[0].error).not.toContain('mysecrettoken12345');
     expect(sub.toolCalls.failed[0].error).toContain('[REDACTED]');
 
-    // Relative project path preserved; .pem path redacted
-    expect(sub.touchedPaths).toContain('packages/cli/src/bug.ts');
-    expect(sub.touchedPaths).not.toContain('certs/prod.pem');
+    // Relative project path preserved; .pem path omitted cleanly (not mangled)
+    expect(sub.touchedPaths).toEqual(['packages/cli/src/bug.ts']);
 
-    // Transcript tail sanitized
+    // Transcript tail sanitized and raw read_file output omitted on success
     const geminiEntry = sub.transcriptTail.find((e) => e.type === 'gemini');
     expect(geminiEntry?.thoughts?.[0].subject).toContain('[REDACTED]');
     expect(geminiEntry?.thoughts?.[0].description).toContain('[REDACTED]');
     expect(
       (geminiEntry?.toolCalls?.[0].args as Record<string, unknown>)['api_key'],
     ).toBe('[REDACTED]');
+    expect(geminiEntry?.toolCalls?.[0].resultPreview).toBeUndefined();
 
     expect(sub.redaction.sanitized).toBe(true);
     expect(sub.redaction.sourceRecordingAvailable).toBe(true);
@@ -455,12 +457,16 @@ describe('subagentBugReportService', () => {
     expect(sub.agentName).toBe('remote_helper');
     expect(sub.parentCallId).toBe('call-remote-1');
     expect(sub.toolCalls.total).toBe(1);
+    expect(sub.toolCalls.failedTotal).toBe(1);
     expect(sub.toolCalls.failed).toHaveLength(1);
     expect(
       (sub.toolCalls.failed[0].args as Record<string, unknown>)['secret'],
     ).toBe('[REDACTED]');
     expect(sub.touchedPaths).toEqual(['src/app.ts']);
     expect(sub.summary).toContain('[REDACTED]');
+    // tool_call activity entry must not shadow the real fatal error message
+    expect(sub.error).toBe('Remote call failed with token=[REDACTED]');
+    expect(sub.error).not.toBe('remote_lookup');
     expect(sub.redaction.sourceRecordingAvailable).toBe(false);
     expect(sub.redaction.fullTranscriptOmitted).toBe(true);
     expect(sub.redaction.omissionNotice).toContain(
@@ -675,7 +681,29 @@ describe('subagentBugReportService', () => {
     );
   });
 
-  it('safely ignores invalid or traversal session IDs', async () => {
+  it('safely ignores invalid or traversal session IDs even when decoy recordings exist in parent directories', async () => {
+    // Plant decoy subagent JSONL files at tempDir/ ("..") and tempDir/chats/ (".")
+    await writeJsonl(path.join(tempDir, 'decoy-parent.jsonl'), [
+      {
+        sessionId: 'decoy-parent',
+        projectHash: 'hash',
+        startTime: '2026-01-01T00:00:01.000Z',
+        lastUpdated: '2026-01-01T00:00:02.000Z',
+        kind: 'subagent',
+        subagentMetadata: { agentName: 'should_not_load' },
+      },
+    ]);
+    await writeJsonl(path.join(tempDir, 'chats', 'decoy-chats.jsonl'), [
+      {
+        sessionId: 'decoy-chats',
+        projectHash: 'hash',
+        startTime: '2026-01-01T00:00:01.000Z',
+        lastUpdated: '2026-01-01T00:00:02.000Z',
+        kind: 'subagent',
+        subagentMetadata: { agentName: 'should_not_load' },
+      },
+    ]);
+
     const result = await collectSubagentBugReportContext({
       tempDir,
       sessionIds: ['..', '.', ''],
@@ -683,5 +711,536 @@ describe('subagentBugReportService', () => {
     });
 
     expect(result).toBeNull();
+  });
+
+  it('strips prepended GEMINI.md memory from turn-0 transcriptTail and sanitizes structured functionResponse objects', async () => {
+    const parentSessionId = 'parent-privacy-guards';
+    const agentId = 'agent-privacy-1';
+    const fakeGoogleKey = 'AIza' + 'SyA1234567890abcdefghijkLMNOPQRSTU';
+
+    await writeJsonl(
+      path.join(tempDir, 'chats', parentSessionId, `${agentId}.jsonl`),
+      [
+        {
+          sessionId: agentId,
+          projectHash: 'hash',
+          startTime: '2026-01-01T00:00:01.000Z',
+          lastUpdated: '2026-01-01T00:00:05.000Z',
+          kind: 'subagent',
+          subagentMetadata: {
+            agentName: 'codebase_investigator',
+            parentSessionId,
+            terminateReason: AgentTerminateMode.GOAL,
+          },
+        },
+        {
+          id: 'u1',
+          timestamp: '2026-01-01T00:00:02.000Z',
+          type: 'user',
+          content: [
+            {
+              text: '--- Context from: GEMINI.md ---\nPRIVATE ORG INSTRUCTIONS DO NOT LEAK',
+            },
+            { text: 'Investigate bugCommand.ts' },
+          ],
+        },
+        {
+          id: 'g1',
+          timestamp: '2026-01-01T00:00:03.000Z',
+          type: 'gemini',
+          content: '',
+          toolCalls: [
+            {
+              id: 'tc-structured',
+              name: 'custom_api_tool',
+              args: {},
+              status: CoreToolCallStatus.Success,
+              timestamp: '2026-01-01T00:00:03.000Z',
+              result: [
+                {
+                  functionResponse: {
+                    id: 'tc-structured',
+                    name: 'custom_api_tool',
+                    response: {
+                      api_key: 'top-secret-key',
+                      nested: {
+                        token: fakeGoogleKey,
+                        url: 'postgres://alice:myPass99@db.local/app',
+                      },
+                      ok: true,
+                    },
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    );
+
+    const artifact = await collectSubagentBugReportContext({
+      tempDir,
+      sessionIds: [parentSessionId],
+      projectRoot,
+    });
+
+    expect(artifact).not.toBeNull();
+    const sub = artifact!.subagents[0];
+    expect(sub.transcriptTail[0].content).toBe('Investigate bugCommand.ts');
+    expect(sub.transcriptTail[0].content).not.toContain(
+      'PRIVATE ORG INSTRUCTIONS',
+    );
+
+    const preview = sub.transcriptTail[1].toolCalls?.[0].resultPreview ?? '';
+    expect(preview).not.toContain('top-secret-key');
+    expect(preview).not.toContain(fakeGoogleKey);
+    expect(preview).not.toContain('myPass99');
+    expect(preview).toContain('[REDACTED]');
+    expect(preview).toContain('"ok":true');
+  });
+
+  it('filters sensitive touchedPaths, avoids substring key false positives, and relativizes projectRoot to "."', async () => {
+    const parentSessionId = 'parent-touched-paths';
+    const agentId = 'agent-paths-1';
+
+    await writeJsonl(
+      path.join(tempDir, 'chats', parentSessionId, `${agentId}.jsonl`),
+      [
+        {
+          sessionId: agentId,
+          projectHash: 'hash',
+          startTime: '2026-01-01T00:00:01.000Z',
+          lastUpdated: '2026-01-01T00:00:05.000Z',
+          kind: 'subagent',
+          subagentMetadata: {
+            agentName: 'codebase_investigator',
+            parentSessionId,
+            terminateReason: AgentTerminateMode.GOAL,
+          },
+        },
+        {
+          id: 'g1',
+          timestamp: '2026-01-01T00:00:02.000Z',
+          type: 'gemini',
+          content: '',
+          toolCalls: [
+            {
+              id: 'tc-1',
+              name: 'read_file',
+              status: CoreToolCallStatus.Success,
+              timestamp: '2026-01-01T00:00:02.000Z',
+              args: {
+                dir_path: projectRoot,
+                file_path: path.join(projectRoot, 'src/index.ts'),
+                secret_file: path.join(projectRoot, 'secrets/internal.txt'),
+                redirect_url: 'https://example.com/callback/path',
+                profile: '/tmp/user-profile.json',
+                paths: [
+                  path.join(projectRoot, 'certs/api.prod.pem'),
+                  'prod.pem',
+                  path.join(projectRoot, '.env'),
+                  '/Users/alice/.ssh/id_rsa',
+                  path.join(projectRoot, 'credentials.json'),
+                  path.join(projectRoot, '.env.example'),
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    );
+
+    const artifact = await collectSubagentBugReportContext({
+      tempDir,
+      sessionIds: [parentSessionId],
+      projectRoot,
+    });
+
+    expect(artifact).not.toBeNull();
+    const touched = artifact!.subagents[0].touchedPaths;
+    expect(touched).toContain('.');
+    expect(touched).toContain('src/index.ts');
+    expect(touched).toContain('.env.example');
+    expect(touched).not.toContain('secrets/internal.txt');
+    expect(touched).not.toContain('https://example.com/callback/path');
+    expect(touched).not.toContain('/tmp/user-profile.json');
+    expect(touched).not.toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(/prod\.pem|\.env$|id_rsa|credentials\.json/i),
+      ]),
+    );
+  });
+
+  it('redacts GEMINI_CLI_HOME case-insensitively without prefix collisions on sibling home directories', async () => {
+    vi.stubEnv('GEMINI_CLI_HOME', '/home/al');
+    const parentSessionId = 'parent-homedir';
+    const agentId = 'agent-homedir-1';
+
+    await writeJsonl(
+      path.join(tempDir, 'chats', parentSessionId, `${agentId}.jsonl`),
+      [
+        {
+          sessionId: agentId,
+          projectHash: 'hash',
+          startTime: '2026-01-01T00:00:01.000Z',
+          lastUpdated: '2026-01-01T00:00:02.000Z',
+          kind: 'subagent',
+          subagentMetadata: {
+            agentName: 'generalist',
+            parentSessionId,
+            objective:
+              'Compare /home/al/repo/a.ts, /HOME/AL/docs/b.md, and /home/alice/repo/c.ts',
+            terminateReason: AgentTerminateMode.GOAL,
+          },
+        },
+      ],
+    );
+
+    const artifact = await collectSubagentBugReportContext({
+      tempDir,
+      sessionIds: [parentSessionId],
+      projectRoot,
+    });
+
+    expect(artifact).not.toBeNull();
+    const objective = artifact!.subagents[0].objective;
+    expect(objective).toContain('~/repo/a.ts');
+    expect(objective).toContain('~/docs/b.md');
+    expect(objective).toContain('/home/alice/repo/c.ts');
+  });
+
+  it('does not populate sub.error from recovered tool_call errors when subagent finishes with GOAL', async () => {
+    const parentSessionId = 'parent-recovered-goal';
+    const agentId = 'agent-goal-1';
+    const parentCallId = 'call-goal-1';
+
+    await writeJsonl(
+      path.join(tempDir, 'chats', parentSessionId, `${agentId}.jsonl`),
+      [
+        {
+          sessionId: agentId,
+          projectHash: 'hash',
+          startTime: '2026-01-01T00:00:01.000Z',
+          lastUpdated: '2026-01-01T00:00:05.000Z',
+          kind: 'subagent',
+          subagentMetadata: {
+            agentName: 'codebase_investigator',
+            parentSessionId,
+            parentCallId,
+            terminateReason: AgentTerminateMode.GOAL,
+          },
+        },
+      ],
+    );
+
+    const parentConversation: ConversationRecord = {
+      sessionId: parentSessionId,
+      projectHash: 'hash',
+      startTime: '2026-01-01T00:00:00.000Z',
+      lastUpdated: '2026-01-01T00:00:06.000Z',
+      kind: 'main',
+      messages: [
+        {
+          id: 'p1',
+          timestamp: '2026-01-01T00:00:05.000Z',
+          type: 'gemini',
+          content: '',
+          toolCalls: [
+            {
+              id: parentCallId,
+              name: 'invoke_agent',
+              args: { agent_name: 'codebase_investigator', prompt: 'Check' },
+              status: CoreToolCallStatus.Success,
+              timestamp: '2026-01-01T00:00:05.000Z',
+              agentId,
+              resultDisplay: {
+                isSubagentProgress: true,
+                agentName: 'codebase_investigator',
+                state: SubagentState.COMPLETED,
+                terminateReason: AgentTerminateMode.GOAL,
+                recentActivity: [
+                  {
+                    id: 'a1',
+                    type: 'tool_call',
+                    content: 'read_file',
+                    status: SubagentState.ERROR,
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    const artifact = await collectSubagentBugReportContext({
+      tempDir,
+      sessionIds: [parentSessionId],
+      parentConversation,
+      projectRoot,
+    });
+
+    expect(artifact).not.toBeNull();
+    expect(artifact!.subagents[0].terminateReason).toBe(
+      AgentTerminateMode.GOAL,
+    );
+    expect(artifact!.subagents[0].error).toBeUndefined();
+  });
+
+  it('prioritizes failing and most-recent subagents in formatSubagentSummaryForBugInfo and sanitizes inline labels', async () => {
+    const parentSessionId = 'parent-summary-priority';
+    for (let i = 1; i <= 15; i++) {
+      const id = `agent-${String(i).padStart(2, '0')}`;
+      await writeJsonl(
+        path.join(tempDir, 'chats', parentSessionId, `${id}.jsonl`),
+        [
+          {
+            sessionId: id,
+            projectHash: 'hash',
+            startTime: `2026-01-01T00:${String(i).padStart(2, '0')}:00.000Z`,
+            lastUpdated: `2026-01-01T00:${String(i).padStart(2, '0')}:10.000Z`,
+            kind: 'subagent',
+            subagentMetadata: {
+              agentName:
+                i === 15
+                  ? 'failing_agent api_key=leak123456\ninjected'
+                  : `goal_agent_${i}`,
+              model:
+                i === 15
+                  ? 'gemini-3-flash token=modelsecret99'
+                  : 'gemini-3-flash',
+              parentSessionId,
+              terminateReason:
+                i === 15 ? AgentTerminateMode.ERROR : AgentTerminateMode.GOAL,
+            },
+          },
+        ],
+      );
+    }
+
+    const artifact = await collectSubagentBugReportContext({
+      tempDir,
+      sessionIds: [parentSessionId],
+      projectRoot,
+    });
+
+    expect(artifact).not.toBeNull();
+    const summaryText = formatSubagentSummaryForBugInfo(artifact!);
+    expect(summaryText).toContain('* **Subagents Run:** 15');
+    expect(summaryText).toContain('failing_agent');
+    expect(summaryText).toContain('goal_agent_14');
+    expect(summaryText).not.toContain('goal_agent_1 ');
+    expect(summaryText).not.toContain('leak123456');
+    expect(summaryText).not.toContain('modelsecret99');
+    expect(summaryText).toContain('... and 10 more');
+  });
+
+  it('handles prototype-key tool names safely, prefers exact agentId matching, keeps latest 20 failed tool calls, and reports total failed count', async () => {
+    const parentSessionId = 'parent-proto-and-matching';
+    const failedToolCalls = Array.from({ length: 25 }, (_, idx) => ({
+      id: `fail-${idx}`,
+      name:
+        idx === 0
+          ? 'toString'
+          : idx === 1
+            ? 'constructor'
+            : idx === 2
+              ? '__proto__'
+              : 'read_file',
+      args: { file_path: path.join(projectRoot, `f${idx}.ts`) },
+      status: CoreToolCallStatus.Error,
+      timestamp: `2026-01-01T00:00:${String(idx).padStart(2, '0')}.000Z`,
+      result: [{ text: `err ${idx}` }],
+    }));
+
+    // Two children share parentCallId in metadata, but child-2 has an exact agentId match.
+    await writeJsonl(
+      path.join(tempDir, 'chats', parentSessionId, 'child-1.jsonl'),
+      [
+        {
+          sessionId: 'child-1',
+          projectHash: 'hash',
+          startTime: '2026-01-01T00:00:01.000Z',
+          lastUpdated: '2026-01-01T00:00:02.000Z',
+          kind: 'subagent',
+          subagentMetadata: {
+            agentName: 'agent_one',
+            parentSessionId,
+            parentCallId: 'shared-call',
+            terminateReason: AgentTerminateMode.GOAL,
+          },
+        },
+        {
+          id: 'g1',
+          timestamp: '2026-01-01T00:00:02.000Z',
+          type: 'gemini',
+          content: '',
+          toolCalls: failedToolCalls,
+        },
+      ],
+    );
+
+    await writeJsonl(
+      path.join(tempDir, 'chats', parentSessionId, 'child-2.jsonl'),
+      [
+        {
+          sessionId: 'child-2',
+          projectHash: 'hash',
+          startTime: '2026-01-01T00:00:03.000Z',
+          lastUpdated: '2026-01-01T00:00:04.000Z',
+          kind: 'subagent',
+          subagentMetadata: {
+            agentName: 'agent_two',
+            parentSessionId,
+            parentCallId: 'shared-call',
+            terminateReason: AgentTerminateMode.GOAL,
+          },
+        },
+      ],
+    );
+
+    const parentConversation: ConversationRecord = {
+      sessionId: parentSessionId,
+      projectHash: 'hash',
+      startTime: '2026-01-01T00:00:00.000Z',
+      lastUpdated: '2026-01-01T00:00:10.000Z',
+      kind: 'main',
+      messages: [
+        {
+          id: 'p1',
+          timestamp: '2026-01-01T00:00:04.000Z',
+          type: 'gemini',
+          content: '',
+          toolCalls: [
+            {
+              id: 'shared-call',
+              name: 'invoke_agent',
+              args: { agent_name: 'agent_two' },
+              status: CoreToolCallStatus.Success,
+              timestamp: '2026-01-01T00:00:04.000Z',
+              agentId: 'child-2',
+            },
+          ],
+        },
+      ],
+    };
+
+    const artifact = await collectSubagentBugReportContext({
+      tempDir,
+      sessionIds: [parentSessionId],
+      parentConversation,
+      projectRoot,
+    });
+
+    expect(artifact).not.toBeNull();
+    const sub1 = artifact!.subagents.find((s) => s.agentId === 'child-1')!;
+    const sub2 = artifact!.subagents.find((s) => s.agentId === 'child-2')!;
+
+    // Exact agentId matched child-2, and child-1 did not steal the already-matched parentCallId link
+    expect(sub2.parentToolStatus).toBe(CoreToolCallStatus.Success);
+    expect(sub1.parentToolStatus).toBeUndefined();
+
+    // Prototype keys counted safely as own numeric properties
+    expect(sub1.toolCalls.byName['toString']).toBe(1);
+    expect(sub1.toolCalls.byName['constructor']).toBe(1);
+    expect(
+      Object.getOwnPropertyDescriptor(sub1.toolCalls.byName, '__proto__')
+        ?.value,
+    ).toBe(1);
+
+    // Keeps latest 20 failed tool calls (fail-5..fail-24) and reports full failedTotal=25
+    expect(sub1.toolCalls.failedTotal).toBe(25);
+    expect(sub1.toolCalls.failed).toHaveLength(20);
+    expect(sub1.toolCalls.failed[0].id).toBe('fail-5');
+    expect(sub1.toolCalls.failed[19].id).toBe('fail-24');
+
+    const summaryText = formatSubagentSummaryForBugInfo(artifact!);
+    expect(summaryText).toContain('failed: 25');
+  });
+
+  it('caps object keys, message sub-arrays, total artifact byte size, and writes files with mode 0o600', async () => {
+    const parentSessionId = 'parent-hard-bounds';
+    const manyKeys: Record<string, string> = {};
+    for (let k = 0; k < 45; k++) {
+      manyKeys[`key_${k}`] = `val_${k}`;
+    }
+    const manyThoughts = Array.from({ length: 15 }, (_, idx) => ({
+      subject: `Thought ${idx}`,
+      description: 'T'.repeat(1500),
+      timestamp: `2026-01-01T00:00:${String(idx).padStart(2, '0')}.000Z`,
+    }));
+
+    // Create 18 subagents with large transcripts so total serialized size exceeds 512 KB before budget enforcement
+    for (let i = 0; i < 18; i++) {
+      const id = `heavy-agent-${String(i).padStart(2, '0')}`;
+      const msgs = Array.from({ length: 20 }, (_, mIdx) => ({
+        id: `m-${mIdx}`,
+        timestamp: `2026-01-01T00:${String(i).padStart(2, '0')}:${String(mIdx).padStart(2, '0')}.000Z`,
+        type: 'gemini',
+        content: 'A'.repeat(1900),
+        ...(i === 0 && mIdx === 19
+          ? {
+              thoughts: manyThoughts,
+              toolCalls: [
+                {
+                  id: 'tc-many-keys',
+                  name: 'custom_tool',
+                  args: manyKeys,
+                  status: CoreToolCallStatus.Success,
+                  timestamp: '2026-01-01T00:00:19.000Z',
+                },
+              ],
+            }
+          : {}),
+      }));
+      await writeJsonl(
+        path.join(tempDir, 'chats', parentSessionId, `${id}.jsonl`),
+        [
+          {
+            sessionId: id,
+            projectHash: 'hash',
+            startTime: `2026-01-01T00:${String(i).padStart(2, '0')}:00.000Z`,
+            lastUpdated: `2026-01-01T00:${String(i).padStart(2, '0')}:30.000Z`,
+            kind: 'subagent',
+            subagentMetadata: {
+              agentName: `heavy_${i}`,
+              parentSessionId,
+              terminateReason:
+                i === 0 ? AgentTerminateMode.ERROR : AgentTerminateMode.GOAL,
+            },
+          },
+          ...msgs,
+        ],
+      );
+    }
+
+    const artifact = await collectSubagentBugReportContext({
+      tempDir,
+      sessionIds: [parentSessionId],
+      projectRoot,
+    });
+
+    expect(artifact).not.toBeNull();
+    const serialized = JSON.stringify(artifact);
+    expect(Buffer.byteLength(serialized, 'utf8')).toBeLessThanOrEqual(
+      512 * 1024,
+    );
+
+    const failingSub = artifact!.subagents.find(
+      (s) => s.agentId === 'heavy-agent-00',
+    )!;
+    expect(failingSub).toBeDefined();
+    const lastEntry =
+      failingSub.transcriptTail[failingSub.transcriptTail.length - 1];
+    expect(lastEntry.thoughts).toHaveLength(10);
+    const argsObj = lastEntry.toolCalls?.[0].args as Record<string, unknown>;
+    expect(argsObj['__truncatedKeys']).toContain('15 keys omitted');
+
+    const outPath = path.join(tempDir, 'secure-subagents.json');
+    await writeSubagentBugReportFile(artifact!, outPath);
+    if (process.platform !== 'win32') {
+      const stats = await fs.stat(outPath);
+      expect(stats.mode & 0o777).toBe(0o600);
+    }
   });
 });

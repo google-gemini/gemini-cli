@@ -5,6 +5,7 @@
  */
 
 import type { PartListUnion } from '@google/genai';
+import type { AgentTerminateMode } from '../agents/types.js';
 import type { Status } from '../scheduler/types.js';
 import type { ToolResultDisplay } from '../tools/tools.js';
 import { type ThoughtSummary } from '../utils/thoughtUtils.js';
@@ -95,7 +96,7 @@ export interface SubagentRecordingMetadata {
   parentCallId?: string;
   model?: string;
   objective?: string;
-  terminateReason?: string;
+  terminateReason?: AgentTerminateMode;
   error?: string;
   turnCount?: number;
   durationMs?: number;
