@@ -45,11 +45,15 @@ export type SandboxTomlSchemaType = z.infer<typeof SandboxTomlSchema>;
 
 export class SandboxPolicyManager {
   private static _DEFAULT_CONFIG: SandboxTomlSchemaType | null = null;
-  /** The last policy that parsed successfully, per configuration path. */
-  private static readonly _LAST_KNOWN_GOOD = new Map<
-    string,
-    SandboxTomlSchemaType
-  >();
+  /**
+   * The most recent policy that parsed successfully. Keeping one entry (rather
+   * than an unbounded per-path map) is enough for a reload of the active policy
+   * and avoids retaining every config path a short-lived process touches.
+   */
+  private static _LAST_KNOWN_GOOD: {
+    configPath: string;
+    config: SandboxTomlSchemaType;
+  } | null = null;
 
   private static get DEFAULT_CONFIG(): SandboxTomlSchemaType {
     if (!SandboxPolicyManager._DEFAULT_CONFIG) {
@@ -154,7 +158,7 @@ export class SandboxPolicyManager {
     try {
       const content = fs.readFileSync(this.configPath, 'utf8');
       const config = SandboxTomlSchema.parse(toml.parse(content));
-      SandboxPolicyManager._LAST_KNOWN_GOOD.set(configKey, config);
+      SandboxPolicyManager._LAST_KNOWN_GOOD = { configPath: configKey, config };
       return config;
     } catch (e) {
       debugLogger.error(`Failed to parse sandbox.toml: ${e}`);
@@ -164,7 +168,9 @@ export class SandboxPolicyManager {
       // restrictions. Keep the last valid policy, or apply the read-only fallback
       // if this process has not loaded a valid policy yet.
       const lastKnownGood =
-        SandboxPolicyManager._LAST_KNOWN_GOOD.get(configKey);
+        SandboxPolicyManager._LAST_KNOWN_GOOD?.configPath === configKey
+          ? SandboxPolicyManager._LAST_KNOWN_GOOD.config
+          : null;
       if (lastKnownGood) {
         debugLogger.error(
           `Using the last valid sandbox policy for ${this.configPath}. Fix the file to apply policy changes.`,

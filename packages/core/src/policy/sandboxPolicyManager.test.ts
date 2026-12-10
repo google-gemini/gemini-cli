@@ -129,6 +129,27 @@ allowOverrides = false
     }
   });
 
+  it('should not reuse a last valid policy for a different path', () => {
+    const firstPath = path.join(tempDir, 'first-policy.toml');
+    fs.writeFileSync(
+      firstPath,
+      hardenedPolicy.replace(/readonly = true/g, 'readonly = false'),
+    );
+    new SandboxPolicyManager(firstPath);
+
+    const secondPath = path.join(tempDir, 'second-policy.toml');
+    fs.writeFileSync(secondPath, hardenedPolicy.slice(0, 40));
+    const manager = new SandboxPolicyManager(secondPath);
+
+    // A different corrupt file must fail closed, not inherit the first path's
+    // permissive policy.
+    expect(manager.getModeConfig('default')).toMatchObject({
+      network: false,
+      readonly: true,
+      allowOverrides: false,
+    });
+  });
+
   it('should keep the last valid policy when the file stops parsing', () => {
     const policyPath = path.join(tempDir, 'last-known-good.toml');
     fs.writeFileSync(policyPath, hardenedPolicy);
