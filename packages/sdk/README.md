@@ -34,3 +34,12 @@ async function main() {
 
 main().catch(console.error);
 ```
+
+## Session lifecycle
+
+Sessions are cheap to create: the underlying core configuration and its
+process-wide event listeners are only created when the session is initialized,
+either explicitly with `session.initialize()` or implicitly by the first
+`sendStream()` call. Call `await session.close()` when you are finished with a
+session to release those listeners and any background services it owns.
+`close()` is idempotent and safe to call before initialization.
