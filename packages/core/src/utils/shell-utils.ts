@@ -3360,6 +3360,19 @@ function extractWrappersFromSegment(
   return inspectSegmentWrappersAndExecutable(segment, shell).wrappers;
 }
 
+function hasLaterQuoteChar(
+  text: string,
+  fromIndex: number,
+  predicate: (c: string | undefined) => boolean,
+): boolean {
+  for (let k = fromIndex; k < text.length; k++) {
+    if (predicate(text[k])) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function findMatchingDelimiter(
   text: string,
   openIdx: number,
@@ -3381,12 +3394,6 @@ function findMatchingDelimiter(
       }
       continue;
     }
-    if (inSmartDouble) {
-      if (isPowerShellDoubleQuote(ch)) {
-        inSmartDouble = false;
-      }
-      continue;
-    }
     if (inSingle) {
       if (ch === "'") {
         inSingle = false;
@@ -3395,6 +3402,12 @@ function findMatchingDelimiter(
     }
     if (shell === 'powershell' && ch === '`' && i + 1 < text.length) {
       i++;
+      continue;
+    }
+    if (inSmartDouble) {
+      if (isPowerShellDoubleQuote(ch)) {
+        inSmartDouble = false;
+      }
       continue;
     }
     if (shell === 'bash' && ch === '\\' && i + 1 < text.length) {
@@ -3409,11 +3422,21 @@ function findMatchingDelimiter(
       inDouble = !inDouble;
       continue;
     }
-    if (!inDouble && isPowerShellSingleQuote(ch)) {
+    if (
+      shell === 'powershell' &&
+      !inDouble &&
+      isPowerShellSingleQuote(ch) &&
+      hasLaterQuoteChar(text, i + 1, isPowerShellSingleQuote)
+    ) {
       inSmartSingle = true;
       continue;
     }
-    if (!inDouble && isPowerShellDoubleQuote(ch)) {
+    if (
+      shell === 'powershell' &&
+      !inDouble &&
+      isPowerShellDoubleQuote(ch) &&
+      hasLaterQuoteChar(text, i + 1, isPowerShellDoubleQuote)
+    ) {
       inSmartDouble = true;
       continue;
     }
@@ -3454,12 +3477,6 @@ function extractEmbeddedCommandBlocks(
       }
       continue;
     }
-    if (inSmartDouble) {
-      if (isPowerShellDoubleQuote(ch)) {
-        inSmartDouble = false;
-      }
-      continue;
-    }
     if (inSingle) {
       if (ch === "'") {
         inSingle = false;
@@ -3474,23 +3491,36 @@ function extractEmbeddedCommandBlocks(
       i++;
       continue;
     }
-    if (ch === "'" && !inDouble) {
+    if (ch === "'" && !inDouble && !inSmartDouble) {
       inSingle = true;
       continue;
     }
-    if (ch === '"' && !inSingle) {
+    if (ch === '"' && !inSingle && !inSmartDouble) {
       inDouble = !inDouble;
       continue;
     }
-    if (!inDouble && isPowerShellSingleQuote(ch)) {
+    if (
+      shell === 'powershell' &&
+      !inDouble &&
+      !inSmartDouble &&
+      isPowerShellSingleQuote(ch) &&
+      hasLaterQuoteChar(command, i + 1, isPowerShellSingleQuote)
+    ) {
       inSmartSingle = true;
       continue;
     }
-    if (!inDouble && isPowerShellDoubleQuote(ch)) {
-      inSmartDouble = true;
-      continue;
+    if (shell === 'powershell' && !inDouble && isPowerShellDoubleQuote(ch)) {
+      if (inSmartDouble) {
+        inSmartDouble = false;
+        continue;
+      }
+      if (hasLaterQuoteChar(command, i + 1, isPowerShellDoubleQuote)) {
+        inSmartDouble = true;
+        continue;
+      }
     }
-    if (!inDouble && ch === '<' && command[i + 1] === '#') {
+    const inAnyDouble = inDouble || inSmartDouble;
+    if (!inAnyDouble && ch === '<' && command[i + 1] === '#') {
       const closeIdx = command.indexOf('#>', i + 2);
       if (closeIdx === -1) {
         break;
@@ -3498,7 +3528,7 @@ function extractEmbeddedCommandBlocks(
       i = closeIdx + 1;
       continue;
     }
-    if (!inDouble && ch === '#' && (i === 0 || /\s/.test(command[i - 1]))) {
+    if (!inAnyDouble && ch === '#' && (i === 0 || /\s/.test(command[i - 1]))) {
       const nlIdx = command.indexOf('\n', i + 1);
       if (nlIdx === -1) {
         break;
@@ -3510,8 +3540,8 @@ function extractEmbeddedCommandBlocks(
     const next = command[i + 1];
     if (
       (ch === '$' && next === '(') ||
-      (shell === 'powershell' && ch === '@' && next === '(') ||
-      (!inDouble && (ch === '<' || ch === '>') && next === '(')
+      (shell === 'powershell' && !inAnyDouble && ch === '@' && next === '(') ||
+      (!inAnyDouble && (ch === '<' || ch === '>') && next === '(')
     ) {
       const closeIdx = findMatchingDelimiter(command, i + 1, '(', ')', shell);
       if (closeIdx !== -1) {
@@ -3546,7 +3576,7 @@ function extractEmbeddedCommandBlocks(
       }
     }
 
-    if (!inDouble && (ch === '{' || ch === '(')) {
+    if (!inAnyDouble && (ch === '{' || ch === '(')) {
       // Skip variable expansion `${...}`
       if (ch === '{' && i > 0 && command[i - 1] === '$') {
         continue;

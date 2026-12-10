@@ -102,6 +102,10 @@ export async function isStrictlyApproved(
  */
 function resolvePathFollowingSymlinks(arg: string, cwd: string): string | null {
   const isWindowsPath = path.sep === '\\';
+  if (isWindowsPath && /^[A-Za-z]:(?![/\\])/.test(arg)) {
+    return null;
+  }
+
   let base: string;
   let rest: string;
   if (

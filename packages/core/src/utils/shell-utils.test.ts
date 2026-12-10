@@ -1421,6 +1421,29 @@ describe('detectCommandSubstitution & extractWrappedShellCommands (wrapper bypas
           gitTargets,
         ),
       ).toBe(false);
+      // Smart quotes are ordinary characters in bash (even on AST parse fallback)
+      expect(
+        commandInvokesExecutable(
+          "bash -c 'echo don’t $(git diff) |'",
+          gitTargets,
+        ),
+      ).toBe(true);
+      expect(
+        commandInvokesExecutable("bash -c 'echo ‘$(git diff)’ |'", gitTargets),
+      ).toBe(true);
+      // PowerShell lone smart apostrophe does not swallow $(...), smart double quotes expand, paired smart single quotes are literal
+      expect(
+        commandInvokesExecutable(
+          "pwsh -c 'echo don’t $(git diff)'",
+          gitTargets,
+        ),
+      ).toBe(true);
+      expect(
+        commandInvokesExecutable("pwsh -c 'echo “$(git diff)”'", gitTargets),
+      ).toBe(true);
+      expect(
+        commandInvokesExecutable("pwsh -c 'echo ‘$(git diff)’'", gitTargets),
+      ).toBe(false);
     });
   });
 });

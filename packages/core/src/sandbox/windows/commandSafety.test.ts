@@ -310,6 +310,42 @@ describe('Windows commandSafety', () => {
           'C:\\workspace',
         ),
       ).toBe(false);
+      // Drive-relative Windows paths depend on per-drive cwd and must fail closed
+      expect(
+        isKnownSafeCommand(
+          ['git', '-C', 'C:..\\outside', 'diff'],
+          'C:\\workspace',
+          'C:\\workspace',
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', 'diff', 'NUL', 'D:secret.txt'],
+          'C:\\workspace',
+          'C:\\workspace',
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['type', 'C:..\\outside'],
+          'C:\\workspace',
+          'C:\\workspace',
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['type', 'D:secret.txt'],
+          'C:\\workspace',
+          'C:\\workspace',
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['dir', 'C:..\\outside'],
+          'C:\\workspace',
+          'C:\\workspace',
+        ),
+      ).toBe(false);
     });
 
     it('should allow read-only git commands within workspace on Windows', () => {

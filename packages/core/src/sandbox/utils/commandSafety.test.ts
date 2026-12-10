@@ -707,5 +707,25 @@ describe('commandSafety', () => {
         ).toBe(true);
       },
     );
+
+    it.runIf(process.platform === 'win32')(
+      'should reject Windows drive-relative paths in resolvePathFollowingSymlinks',
+      () => {
+        expect(
+          isKnownSafeCommand(
+            ['git', '-C', 'C:..\\outside', 'diff'],
+            workspaceDir,
+            workspaceDir,
+          ),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(
+            ['git', 'diff', 'NUL', 'D:secret.txt'],
+            workspaceDir,
+            workspaceDir,
+          ),
+        ).toBe(false);
+      },
+    );
   });
 });

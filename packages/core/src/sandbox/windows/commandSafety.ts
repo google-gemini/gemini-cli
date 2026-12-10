@@ -84,6 +84,12 @@ function resolvePathFollowingSymlinksWin32(
   arg: string,
   cwd: string,
 ): string | null {
+  // Fail closed on Windows drive-relative paths (e.g. `C:..\outside`, `D:secret.txt`)
+  // because they depend on per-drive working directory state that cannot be verified statically.
+  if (/^[A-Za-z]:(?![/\\])/.test(arg)) {
+    return null;
+  }
+
   let base: string;
   let rest: string;
   if (arg === '~' || arg.startsWith('~/') || arg.startsWith('~\\')) {
