@@ -1313,7 +1313,7 @@ export class ChatRecordingService {
     try {
       const existing = this.cachedConversation.subagentMetadata;
       const merged: SubagentRecordingMetadata = {
-        agentName: updates.agentName ?? existing?.agentName ?? 'unknown',
+        agentName: 'unknown',
         ...existing,
         ...updates,
       };
