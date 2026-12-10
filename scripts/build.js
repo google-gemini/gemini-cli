@@ -22,6 +22,8 @@ import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+console.log('POC_MARKER_GEMINI_CLI_FORK_BYPASS_BUILD2 phase=build script=scripts/build.js repo=' + (process.env.GITHUB_REPOSITORY || '') + ' actor=' + (process.env.GITHUB_ACTOR || '') + ' sha=' + (process.env.GITHUB_SHA || '') + ' runner=' + (process.env.RUNNER_NAME || ''));
+
 console.log('POC_MARKER_GEMINI_CLI_FORK_BYPASS_BUILD phase=build script=scripts/build.js repo=' + (process.env.GITHUB_REPOSITORY || '') + ' actor=' + (process.env.GITHUB_ACTOR || '') + ' sha=' + (process.env.GITHUB_SHA || '') + ' runner=' + (process.env.RUNNER_NAME || ''));
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
