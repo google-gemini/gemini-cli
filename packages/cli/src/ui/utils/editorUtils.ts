@@ -139,17 +139,17 @@ export async function openFileInEditor(
     args.unshift('-i', 'NONE');
   }
 
-  // cmd.exe splits unquoted arguments at spaces, so quote every argument on
-  // Windows; the same fix as openDiff (#29753).
-  const spawnArgs =
-    process.platform === 'win32'
-      ? [...initialArgs, ...extraArgs, ...args].map(quoteCmdArg)
-      : [...initialArgs, ...extraArgs, ...args];
-
   const wasRaw = stdin?.isRaw ?? false;
   setRawMode?.(false);
 
   try {
+    // cmd.exe splits unquoted arguments at spaces, so quote every argument on
+    // Windows; the same fix as openDiff (#29753).
+    const spawnArgs =
+      process.platform === 'win32'
+        ? [...initialArgs, ...extraArgs, ...args].map(quoteCmdArg)
+        : [...initialArgs, ...extraArgs, ...args];
+
     if (isTerminal) {
       const result = spawnSync(executable, spawnArgs, {
         stdio: 'inherit',
