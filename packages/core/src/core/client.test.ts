@@ -2427,6 +2427,74 @@ ${JSON.stringify(
       ]);
     });
 
+    it.each([
+      {
+        name: 'AgentExecutionStopped',
+        event: {
+          type: GeminiEventType.AgentExecutionStopped,
+          value: { reason: 'Stopped by BeforeModel hook' },
+        },
+      },
+      {
+        name: 'AgentExecutionBlocked',
+        event: {
+          type: GeminiEventType.AgentExecutionBlocked,
+          value: { reason: 'Blocked by BeforeModel hook' },
+        },
+      },
+    ])(
+      'should not call checkNextSpeaker or loop with "Please continue." when turn.run() yields $name',
+      async ({ event }) => {
+        const { checkNextSpeaker } = await import(
+          '../utils/nextSpeakerChecker.js'
+        );
+        const mockCheckNextSpeaker = vi.mocked(checkNextSpeaker);
+        mockCheckNextSpeaker.mockResolvedValue({
+          reasoning:
+            'The last message was a function response, so the model should speak next.',
+          next_speaker: 'model',
+        });
+
+        mockTurnRunFn.mockImplementation(() =>
+          (async function* () {
+            yield event;
+          })(),
+        );
+
+        const mockChat: Partial<GeminiChat> = {
+          addHistory: vi.fn(),
+          setTools: vi.fn(),
+          getHistory: vi.fn().mockReturnValue([]),
+          getLastPromptTokenCount: vi.fn(),
+        };
+        client['chat'] = mockChat as GeminiChat;
+
+        const events = await fromAsync(
+          client.sendMessageStream(
+            [
+              {
+                functionResponse: {
+                  id: 'call_1',
+                  name: 'list_directory',
+                  response: { output: 'file1.txt' },
+                },
+              },
+            ],
+            new AbortController().signal,
+            'prompt-id-agent-stopped-or-blocked',
+            5,
+          ),
+        );
+
+        expect(mockCheckNextSpeaker).not.toHaveBeenCalled();
+        expect(mockTurnRunFn).toHaveBeenCalledTimes(1);
+        expect(events).toEqual([
+          { type: GeminiEventType.ModelInfo, value: 'default-routed-model' },
+          event,
+        ]);
+      },
+    );
+
     describe('Editor context delta', () => {
       const mockStream = (async function* () {
         yield { type: 'content', value: 'Hello' };

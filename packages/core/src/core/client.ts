@@ -851,6 +851,7 @@ export class GeminiClient {
     });
     let isError = false;
     let isInvalidStream = false;
+    let isAgentStoppedOrBlocked = false;
 
     let loopDetectedAbort = false;
     let loopRecoverResult: { detail?: string } | undefined;
@@ -887,6 +888,12 @@ export class GeminiClient {
       if (event.type === GeminiEventType.InvalidStream) {
         isInvalidStream = true;
       }
+      if (
+        event.type === GeminiEventType.AgentExecutionStopped ||
+        event.type === GeminiEventType.AgentExecutionBlocked
+      ) {
+        isAgentStoppedOrBlocked = true;
+      }
     }
 
     if (loopDetectedAbort) {
@@ -902,7 +909,7 @@ export class GeminiClient {
         displayContent,
       );
     }
-    if (isError || isInvalidStream) {
+    if (isError || isInvalidStream || isAgentStoppedOrBlocked) {
       return turn;
     }
 
