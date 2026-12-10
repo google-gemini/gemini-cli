@@ -175,6 +175,7 @@ class ReadBackgroundOutputInvocation extends BaseToolInvocation<
 
       let content = '';
       let position = 0;
+      let startsAtLineBoundary = true;
       try {
         const stats = await fileHandle.stat();
         const readSize = Math.min(stats.size, MAX_BUFFER_LOAD_CAP_BYTES);
@@ -182,7 +183,23 @@ class ReadBackgroundOutputInvocation extends BaseToolInvocation<
 
         const buffer = Buffer.alloc(readSize);
         await fileHandle.read(buffer, 0, readSize, position);
-        content = buffer.toString('utf-8');
+
+        let utf8Start = 0;
+        if (position > 0) {
+          const prevByteBuf = Buffer.alloc(1);
+          await fileHandle.read(prevByteBuf, 0, 1, position - 1);
+          startsAtLineBoundary = prevByteBuf[0] === 0x0a;
+
+          // Skip leading UTF-8 continuation bytes if the byte cap split a multibyte character
+          while (
+            utf8Start < buffer.length &&
+            utf8Start < 3 &&
+            (buffer[utf8Start] & 0xc0) === 0x80
+          ) {
+            utf8Start++;
+          }
+        }
+        content = buffer.subarray(utf8Start).toString('utf-8');
       } finally {
         await fileHandle.close();
       }
@@ -199,8 +216,8 @@ class ReadBackgroundOutputInvocation extends BaseToolInvocation<
         logLines.pop();
       }
 
-      // Discard first line if we started reading from middle of file to avoid partial lines
-      if (position > 0 && logLines.length > 0) {
+      // Discard partial first line only when reading mid-line and other lines exist
+      if (position > 0 && !startsAtLineBoundary && logLines.length > 1) {
         logLines.shift();
       }
 
@@ -210,8 +227,12 @@ class ReadBackgroundOutputInvocation extends BaseToolInvocation<
 
       const header =
         requestedLinesCount < logLines.length
-          ? `Showing last ${requestedLinesCount} of ${logLines.length} lines:\n`
-          : 'Full Log Output:\n';
+          ? position > 0
+            ? `Showing last ${requestedLinesCount} of ${logLines.length} lines (from truncated tail):\n`
+            : `Showing last ${requestedLinesCount} of ${logLines.length} lines:\n`
+          : position > 0
+            ? 'Truncated Log Output (tail):\n'
+            : 'Full Log Output:\n';
 
       const responseContent = header + output;
 
