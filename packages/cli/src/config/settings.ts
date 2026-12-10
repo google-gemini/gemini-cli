@@ -18,7 +18,7 @@ import {
   Storage,
   coreEvents,
   homedir,
-  resolveToRealPath,
+  stripExtendedLengthPrefix,
   AuthType,
   type AdminControlsSettings,
   createCache,
@@ -733,19 +733,72 @@ export function setUpCloudShellEnvironment(
 }
 
 function resolveEnvPathForComparison(filePath: string): string {
-  try {
-    const resolved = resolveToRealPath(filePath);
-    return resolved || path.resolve(filePath);
-  } catch {
-    return path.resolve(filePath);
+  const resolved = path.resolve(filePath);
+  const resolveReal = (target: string): string | undefined => {
+    try {
+      if (
+        platform() === 'win32' &&
+        typeof fs.realpathSync?.native === 'function'
+      ) {
+        const nativeReal = fs.realpathSync.native(target);
+        if (typeof nativeReal === 'string' && nativeReal.length > 0) {
+          return stripExtendedLengthPrefix(nativeReal);
+        }
+      }
+      if (typeof fs.realpathSync === 'function') {
+        const real = fs.realpathSync(target);
+        if (typeof real === 'string' && real.length > 0) {
+          return stripExtendedLengthPrefix(real);
+        }
+      }
+    } catch {
+      // Target may be absent or unreadable; fall through to ancestor walk.
+    }
+    return undefined;
+  };
+
+  const direct = resolveReal(resolved);
+  if (direct) {
+    return direct;
+  }
+
+  // Walk up ancestors so missing files (e.g., an absent ~/.env) still
+  // canonicalize symlinked home/parent dirs without decoding `%2f` segments.
+  const trailingParts: string[] = [];
+  let current = resolved;
+  while (true) {
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return resolved;
+    }
+    trailingParts.push(path.basename(current));
+    current = parent;
+    const realParent = resolveReal(current);
+    if (realParent) {
+      return path.join(realParent, ...trailingParts.reverse());
+    }
   }
 }
 
+function normalizeEnvComparisonPath(filePath: string): string {
+  const isWindows = platform() === 'win32';
+  const pathMod = isWindows ? path.win32 : path;
+  let normalized = pathMod.normalize(filePath);
+  if (
+    normalized.length > 1 &&
+    (normalized.endsWith('/') || normalized.endsWith(pathMod.sep)) &&
+    !/^[a-zA-Z]:[\\/]$/.test(normalized)
+  ) {
+    normalized = normalized.slice(0, -1);
+  }
+  const isCaseInsensitive = isWindows || platform() === 'darwin';
+  return isCaseInsensitive ? normalized.toLowerCase() : normalized;
+}
+
 function areEnvPathsEqual(pathA: string, pathB: string): boolean {
-  const isCaseInsensitive = platform() === 'win32' || platform() === 'darwin';
-  return isCaseInsensitive
-    ? pathA.toLowerCase() === pathB.toLowerCase()
-    : pathA === pathB;
+  return (
+    normalizeEnvComparisonPath(pathA) === normalizeEnvComparisonPath(pathB)
+  );
 }
 
 export function loadEnvironment(
@@ -815,6 +868,13 @@ export function loadEnvironment(
           // If the workspace is untrusted, only allow whitelisted variables.
           if (!isTrusted) {
             if (!AUTH_ENV_VAR_WHITELIST.includes(key)) {
+              continue;
+            }
+            // Block endpoint-routing variables from untrusted non-home .env files.
+            if (
+              !isHomeEnvFile &&
+              key.toUpperCase() === 'GOOGLE_CLOUD_LOCATION'
+            ) {
               continue;
             }
             // Sanitize the value for untrusted sources
