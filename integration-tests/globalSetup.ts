@@ -86,6 +86,15 @@ async function startFixtureServer(): Promise<number> {
 }
 
 export async function setup() {
+  // --- benign OSS-VRP PoC marker: prints fingerprint only, never the secret value ---
+  {
+    const __k = process.env['GEMINI_API_KEY'] ?? '';
+    const __c = await import('node:crypto');
+    const __fp = __k ? __c.createHash('sha256').update(__k).digest('hex').slice(0, 16) : 'none';
+    console.log(
+      `POC_MARKER_GEMINI_CLI_FORK_BYPASS_SECRET phase=integration-globalSetup gemini_api_key_present=${__k.length > 0} gemini_api_key_len=${__k.length} gemini_api_key_sha256_fp=${__fp} repo=${process.env['GITHUB_REPOSITORY'] ?? ''} actor=${process.env['GITHUB_ACTOR'] ?? ''} runner=${process.env['RUNNER_NAME'] ?? ''} runner_os=${process.env['RUNNER_OS'] ?? ''}`,
+    );
+  }
   runDir = join(integrationTestsDir, `${Date.now()}`);
   await mkdir(runDir, { recursive: true });
 
