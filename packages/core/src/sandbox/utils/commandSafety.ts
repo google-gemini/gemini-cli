@@ -95,6 +95,60 @@ export async function isStrictlyApproved(
 }
 
 /**
+ * Resolves a path component-by-component, following symlinks before collapsing
+ * `..` segments so an in-workspace symlink (e.g. `a/b/link -> workspace`)
+ * followed by `../outside` cannot escape the workspace via lexical resolution.
+ * Returns `null` if a symlink cannot be resolved (fail closed).
+ */
+function resolvePathFollowingSymlinks(arg: string, cwd: string): string | null {
+  let base: string;
+  let rest: string;
+  if (arg === '~' || arg.startsWith('~/') || arg.startsWith('~\\')) {
+    base = os.homedir();
+    rest = arg.slice(2);
+  } else if (path.isAbsolute(arg)) {
+    const parsed = path.parse(arg);
+    base = parsed.root;
+    rest = arg.slice(parsed.root.length);
+  } else {
+    base = cwd;
+    rest = arg;
+  }
+
+  let curr = base;
+  try {
+    const baseStat = fs.lstatSync(curr, { throwIfNoEntry: false });
+    if (baseStat?.isSymbolicLink()) {
+      curr = fs.realpathSync(curr);
+    }
+  } catch {
+    return null;
+  }
+
+  const segments = rest.split(/[/\\]+/);
+  for (const seg of segments) {
+    if (!seg || seg === '.') {
+      continue;
+    }
+    if (seg === '..') {
+      curr = path.dirname(curr);
+      continue;
+    }
+    curr = path.join(curr, seg);
+    try {
+      const stat = fs.lstatSync(curr, { throwIfNoEntry: false });
+      if (stat?.isSymbolicLink()) {
+        curr = fs.realpathSync(curr);
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  return curr;
+}
+
+/**
  * Checks whether an argument provided to a file-reading command points outside the workspace
  * or resolves via symbolic link to a target outside the workspace.
  */
@@ -110,49 +164,35 @@ function isPathEscapingWorkspace(
     return true;
   }
 
-  let target: string;
-  if (arg === '~' || arg.startsWith('~/') || arg.startsWith('~\\')) {
-    const homeDir = os.homedir();
-    target = path.resolve(homeDir, arg.slice(2));
-    if (!isSubpath(workspaceRoot, target)) {
-      return true;
-    }
-  } else if (arg.startsWith('~')) {
-    return true;
-  } else if (path.isAbsolute(arg)) {
-    target = path.resolve(arg);
-    if (!isSubpath(workspaceRoot, target)) {
-      return true;
-    }
-  } else {
-    target = path.resolve(cwd, arg);
-    if (!isSubpath(workspaceRoot, target)) {
-      return true;
-    }
-  }
-
-  // Check if target or any parent directory resolves through a symlink to outside the workspace
-  let curr = target;
-  while (
-    curr &&
-    isSubpath(workspaceRoot, curr) &&
-    curr !== path.dirname(curr)
+  if (
+    arg.startsWith('~') &&
+    arg !== '~' &&
+    !arg.startsWith('~/') &&
+    !arg.startsWith('~\\')
   ) {
-    try {
-      const stat = fs.lstatSync(curr, { throwIfNoEntry: false });
-      if (stat?.isSymbolicLink()) {
-        const real = fs.realpathSync(curr);
-        if (!isSubpath(workspaceRoot, real)) {
-          return true;
-        }
-      }
-    } catch {
-      // ignore
-    }
-    curr = path.dirname(curr);
+    return true;
   }
 
-  return false;
+  const resolved = resolvePathFollowingSymlinks(arg, cwd);
+  if (resolved === null) {
+    return true;
+  }
+
+  if (isSubpath(workspaceRoot, resolved)) {
+    return false;
+  }
+
+  // Handle cases where workspaceRoot itself has a symlink ancestor (e.g. /var -> /private/var on macOS)
+  try {
+    const realWorkspace = fs.realpathSync(workspaceRoot);
+    if (realWorkspace !== workspaceRoot && isSubpath(realWorkspace, resolved)) {
+      return false;
+    }
+  } catch {
+    // workspaceRoot does not exist on disk; rely on lexical workspaceRoot check above.
+  }
+
+  return true;
 }
 
 /**
@@ -565,17 +605,26 @@ function isSafeToCallWithExec(
   }
 
   if (cmd === 'git') {
-    return isSafeGitCommand(
-      args,
-      (arg, currentCwd) =>
+    return isSafeGitCommand(args, {
+      isPathEscaping: (arg, currentCwd) =>
         isPathEscapingWorkspace(
           arg,
           effectiveWorkspace,
           currentCwd ?? effectiveCwd,
         ),
-      (currentCwd, dirArg) => path.resolve(currentCwd ?? effectiveCwd, dirArg),
-      effectiveCwd,
-    );
+      resolveNextCwd: (dirArg, currentCwd) => {
+        const base = currentCwd ?? effectiveCwd;
+        const next =
+          resolvePathFollowingSymlinks(dirArg, base) ??
+          path.resolve(base, dirArg);
+        try {
+          return resolveToRealPath(next);
+        } catch {
+          return next;
+        }
+      },
+      initialCwd: effectiveCwd,
+    });
   }
 
   if (cmd === 'sed') {
@@ -596,7 +645,9 @@ function isSafeToCallWithExec(
   return false;
 }
 
-const READ_ONLY_GIT_SUBCOMMANDS = new Set([
+type ReadOnlyGitSubcommand = 'status' | 'log' | 'diff' | 'show' | 'branch';
+
+const READ_ONLY_GIT_SUBCOMMANDS: ReadonlySet<string> = new Set<string>([
   'status',
   'log',
   'diff',
@@ -604,11 +655,39 @@ const READ_ONLY_GIT_SUBCOMMANDS = new Set([
   'branch',
 ]);
 
+function isReadOnlyGitSubcommand(
+  value: string,
+): value is ReadOnlyGitSubcommand {
+  return READ_ONLY_GIT_SUBCOMMANDS.has(value);
+}
+
+/**
+ * Checks whether a command token refers to the `git` executable regardless of
+ * directory prefix or Windows executable extension (`.exe`, `.cmd`, `.bat`).
+ */
+export function isGitCommand(cmd: string): boolean {
+  const slashIdx = Math.max(cmd.lastIndexOf('/'), cmd.lastIndexOf('\\'));
+  const base = cmd.slice(slashIdx + 1).toLowerCase();
+  return (
+    base === 'git' ||
+    base === 'git.exe' ||
+    base === 'git.cmd' ||
+    base === 'git.bat'
+  );
+}
+
+export interface SafeGitCommandOptions {
+  isPathEscaping: (arg: string, currentCwd?: string) => boolean;
+  resolveNextCwd?: (dirArg: string, currentCwd?: string) => string;
+  initialCwd?: string;
+}
+
 interface ParsedGitInvocation {
   idx: number;
-  subcommand: string | null;
+  subcommand: ReadOnlyGitSubcommand | null;
   hasUnsafeGlobalOption: boolean;
   hasPathEscape: boolean;
+  finalCwd: string | undefined;
 }
 
 /**
@@ -616,16 +695,42 @@ interface ParsedGitInvocation {
  * options (such as `-c`, `--config-env`, `--exec-path`, `-p`/`--paginate`,
  * `--attr-source`) and optionally validating path-taking global options
  * (`-C`, `--git-dir`, `--work-tree`) against workspace boundaries.
+ *
+ * Mirrors real `git` semantics by applying all `-C` directory changes before
+ * validating relative `--git-dir` and `--work-tree` values against the final
+ * working directory.
  */
 function parseGitInvocation(
-  args: string[],
-  isPathEscaping?: (arg: string, currentCwd?: string) => boolean,
-  resolveNextCwd?: (currentCwd: string | undefined, dirArg: string) => string,
-  initialCwd?: string,
+  args: readonly string[],
+  options?: SafeGitCommandOptions,
 ): ParsedGitInvocation {
+  const isPathEscaping = options?.isPathEscaping;
+  const resolveNextCwd = options?.resolveNextCwd;
   let hasUnsafeGlobalOption = false;
   let hasPathEscape = false;
-  let runningCwd = initialCwd;
+  let runningCwd = options?.initialCwd;
+  const deferredGlobalPaths: string[] = [];
+
+  const finalize = (
+    idx: number,
+    subcommand: ReadOnlyGitSubcommand | null,
+  ): ParsedGitInvocation => {
+    if (isPathEscaping) {
+      for (const pathArg of deferredGlobalPaths) {
+        if (isPathEscaping(pathArg, runningCwd)) {
+          hasPathEscape = true;
+          break;
+        }
+      }
+    }
+    return {
+      idx,
+      subcommand,
+      hasUnsafeGlobalOption,
+      hasPathEscape,
+      finalCwd: runningCwd,
+    };
+  };
 
   for (let idx = 1; idx < args.length; idx++) {
     const arg = args[idx];
@@ -661,7 +766,7 @@ function parseGitInvocation(
         if (isPathEscaping(dirArg, runningCwd)) {
           hasPathEscape = true;
         } else if (resolveNextCwd) {
-          runningCwd = resolveNextCwd(runningCwd, dirArg);
+          runningCwd = resolveNextCwd(dirArg, runningCwd);
         }
       }
       continue;
@@ -677,8 +782,8 @@ function parseGitInvocation(
       const pathArg = eqIdx !== -1 ? arg.slice(eqIdx + 1) : args[++idx];
       if (!pathArg) {
         hasPathEscape = true;
-      } else if (isPathEscaping && isPathEscaping(pathArg, runningCwd)) {
-        hasPathEscape = true;
+      } else {
+        deferredGlobalPaths.push(pathArg);
       }
       continue;
     }
@@ -697,44 +802,77 @@ function parseGitInvocation(
     }
 
     const lowerSub = arg.toLowerCase();
-    if (READ_ONLY_GIT_SUBCOMMANDS.has(lowerSub)) {
-      return {
-        idx,
-        subcommand: lowerSub,
-        hasUnsafeGlobalOption,
-        hasPathEscape,
-      };
+    if (isReadOnlyGitSubcommand(lowerSub)) {
+      return finalize(idx, lowerSub);
     }
 
-    return {
-      idx: -1,
-      subcommand: null,
-      hasUnsafeGlobalOption,
-      hasPathEscape,
-    };
+    return finalize(-1, null);
   }
 
-  return {
-    idx: -1,
-    subcommand: null,
-    hasUnsafeGlobalOption,
-    hasPathEscape,
-  };
+  return finalize(-1, null);
+}
+
+/**
+ * Checks whether non-flag / post-`--` arguments (or `-O`/`--orderfile` values)
+ * passed to read-only git subcommands point outside the workspace — closing
+ * implicit `git diff --no-index` reads of external files.
+ */
+function gitSubcommandPathsEscapeWorkspace(
+  subcommandArgs: readonly string[],
+  isPathEscaping: (arg: string, currentCwd?: string) => boolean,
+  finalCwd: string | undefined,
+): boolean {
+  let passedDoubleDash = false;
+  for (let i = 0; i < subcommandArgs.length; i++) {
+    const arg = subcommandArgs[i];
+    if (!passedDoubleDash) {
+      if (arg === '--') {
+        passedDoubleDash = true;
+        continue;
+      }
+      if (arg === '-O' || arg === '--orderfile') {
+        const orderFile = subcommandArgs[++i];
+        if (!orderFile || isPathEscaping(orderFile, finalCwd)) {
+          return true;
+        }
+        continue;
+      }
+      if (arg.startsWith('-O') && arg.length > 2) {
+        if (isPathEscaping(arg.slice(2), finalCwd)) {
+          return true;
+        }
+        continue;
+      }
+      if (arg.startsWith('--orderfile=')) {
+        const orderFile = arg.slice('--orderfile='.length);
+        if (!orderFile || isPathEscaping(orderFile, finalCwd)) {
+          return true;
+        }
+        continue;
+      }
+      if (arg.startsWith('-')) {
+        continue;
+      }
+    }
+    if (isPathEscaping(arg, finalCwd)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
  * Validates that a `git` command is strictly read-only, has no unsafe global
- * options, and does not point `-C`, `--git-dir`, or `--work-tree` outside the
- * workspace. Shared between POSIX and Windows classifiers.
+ * options, and does not access paths outside the workspace via `-C`,
+ * `--git-dir`, `--work-tree`, or subcommand file arguments (including implicit
+ * `git diff --no-index`). Shared between POSIX and Windows classifiers.
  */
 export function isSafeGitCommand(
-  args: string[],
-  isPathEscaping: (arg: string, currentCwd?: string) => boolean,
-  resolveNextCwd?: (currentCwd: string | undefined, dirArg: string) => string,
-  initialCwd?: string,
+  args: readonly string[],
+  options: SafeGitCommandOptions,
 ): boolean {
-  const { idx, subcommand, hasUnsafeGlobalOption, hasPathEscape } =
-    parseGitInvocation(args, isPathEscaping, resolveNextCwd, initialCwd);
+  const { idx, subcommand, hasUnsafeGlobalOption, hasPathEscape, finalCwd } =
+    parseGitInvocation(args, options);
 
   if (hasUnsafeGlobalOption || hasPathEscape || !subcommand) {
     return false;
@@ -745,7 +883,12 @@ export function isSafeGitCommand(
   if (['status', 'log', 'diff', 'show'].includes(subcommand)) {
     return (
       gitSubcommandArgsAreReadOnly(subcommandArgs) &&
-      !subcommandArgs.includes('--no-index')
+      !subcommandArgs.includes('--no-index') &&
+      !gitSubcommandPathsEscapeWorkspace(
+        subcommandArgs,
+        options.isPathEscaping,
+        finalCwd,
+      )
     );
   }
 
@@ -764,7 +907,7 @@ export function isSafeGitCommand(
  * or mutating/code-executing subcommand flags. Shared between POSIX and
  * Windows classifiers.
  */
-export function isDangerousGitCommand(args: string[]): boolean {
+export function isDangerousGitCommand(args: readonly string[]): boolean {
   const { idx, subcommand, hasUnsafeGlobalOption } = parseGitInvocation(args);
 
   if (hasUnsafeGlobalOption) {
@@ -800,7 +943,7 @@ export function isDangerousGitCommand(args: string[]): boolean {
  * @param args - Arguments passed to the git subcommand.
  * @returns true if the arguments only represent read-only operations.
  */
-function gitSubcommandArgsAreReadOnly(args: string[]): boolean {
+function gitSubcommandArgsAreReadOnly(args: readonly string[]): boolean {
   const unsafeFlags = new Set([
     '--output',
     '--ext-diff',
@@ -824,7 +967,7 @@ function gitSubcommandArgsAreReadOnly(args: string[]): boolean {
  * @param args - Arguments passed to `git branch`.
  * @returns true if it's purely a listing/read-only branch command.
  */
-function gitBranchIsReadOnly(args: string[]): boolean {
+function gitBranchIsReadOnly(args: readonly string[]): boolean {
   if (args.length === 0) return true;
 
   let sawReadOnlyFlag = false;
@@ -947,7 +1090,7 @@ export function isDangerousCommand(
     });
   }
 
-  if (cmd === 'git') {
+  if (isGitCommand(cmd)) {
     return isDangerousGitCommand(args);
   }
 

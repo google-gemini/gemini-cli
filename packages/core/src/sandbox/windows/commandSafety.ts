@@ -18,6 +18,7 @@ import {
 import { isSubpath, resolveToRealPath } from '../../utils/paths.js';
 import {
   isDangerousGitCommand,
+  isGitCommand,
   isSafeGitCommand,
 } from '../utils/commandSafety.js';
 
@@ -79,6 +80,57 @@ export async function isStrictlyApproved(
   });
 }
 
+function resolvePathFollowingSymlinksWin32(
+  arg: string,
+  cwd: string,
+): string | null {
+  let base: string;
+  let rest: string;
+  if (arg === '~' || arg.startsWith('~/') || arg.startsWith('~\\')) {
+    base = os.homedir();
+    rest = arg.slice(2);
+  } else if (path.win32.isAbsolute(arg) || path.isAbsolute(arg)) {
+    const parsed = path.win32.parse(arg);
+    base = parsed.root || path.win32.resolve(arg);
+    rest = parsed.root ? arg.slice(parsed.root.length) : '';
+  } else {
+    base = cwd;
+    rest = arg;
+  }
+
+  let curr = base;
+  try {
+    const baseStat = fs.lstatSync(curr, { throwIfNoEntry: false });
+    if (baseStat?.isSymbolicLink()) {
+      curr = fs.realpathSync(curr);
+    }
+  } catch {
+    return null;
+  }
+
+  const segments = rest.split(/[/\\]+/);
+  for (const seg of segments) {
+    if (!seg || seg === '.') {
+      continue;
+    }
+    if (seg === '..') {
+      curr = path.win32.dirname(curr);
+      continue;
+    }
+    curr = path.win32.join(curr, seg);
+    try {
+      const stat = fs.lstatSync(curr, { throwIfNoEntry: false });
+      if (stat?.isSymbolicLink()) {
+        curr = fs.realpathSync(curr);
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  return curr;
+}
+
 function isPathEscapingWorkspace(
   arg: string,
   workspaceRoot: string,
@@ -90,48 +142,34 @@ function isPathEscapingWorkspace(
     return true;
   }
 
-  let target: string;
-  if (arg === '~' || arg.startsWith('~/') || arg.startsWith('~\\')) {
-    const homeDir = os.homedir();
-    target = path.win32.resolve(homeDir, arg.slice(2));
-    if (!isSubpath(workspaceRoot, target)) {
-      return true;
-    }
-  } else if (arg.startsWith('~')) {
-    return true;
-  } else if (path.win32.isAbsolute(arg) || path.isAbsolute(arg)) {
-    target = path.win32.resolve(arg);
-    if (!isSubpath(workspaceRoot, target)) {
-      return true;
-    }
-  } else {
-    target = path.win32.resolve(cwd, arg);
-    if (!isSubpath(workspaceRoot, target)) {
-      return true;
-    }
-  }
-
-  let curr = target;
-  while (
-    curr &&
-    isSubpath(workspaceRoot, curr) &&
-    curr !== path.win32.dirname(curr)
+  if (
+    arg.startsWith('~') &&
+    arg !== '~' &&
+    !arg.startsWith('~/') &&
+    !arg.startsWith('~\\')
   ) {
-    try {
-      const stat = fs.lstatSync(curr, { throwIfNoEntry: false });
-      if (stat?.isSymbolicLink()) {
-        const real = fs.realpathSync(curr);
-        if (!isSubpath(workspaceRoot, real)) {
-          return true;
-        }
-      }
-    } catch {
-      // ignore
-    }
-    curr = path.win32.dirname(curr);
+    return true;
   }
 
-  return false;
+  const resolved = resolvePathFollowingSymlinksWin32(arg, cwd);
+  if (resolved === null) {
+    return true;
+  }
+
+  if (isSubpath(workspaceRoot, resolved)) {
+    return false;
+  }
+
+  try {
+    const realWorkspace = fs.realpathSync(workspaceRoot);
+    if (realWorkspace !== workspaceRoot && isSubpath(realWorkspace, resolved)) {
+      return false;
+    }
+  } catch {
+    // workspaceRoot does not exist on disk; rely on lexical workspaceRoot check above.
+  }
+
+  return true;
 }
 
 /**
@@ -303,18 +341,26 @@ export function isKnownSafeCommand(
 
   // We allow git on Windows if it's read-only, using the same logic as POSIX
   if (cmd === 'git') {
-    return isSafeGitCommand(
-      args,
-      (arg, currentCwd) =>
+    return isSafeGitCommand(args, {
+      isPathEscaping: (arg, currentCwd) =>
         isPathEscapingWorkspace(
           arg,
           effectiveWorkspace,
           currentCwd ?? effectiveCwd,
         ),
-      (currentCwd, dirArg) =>
-        path.win32.resolve(currentCwd ?? effectiveCwd, dirArg),
-      effectiveCwd,
-    );
+      resolveNextCwd: (dirArg, currentCwd) => {
+        const base = currentCwd ?? effectiveCwd;
+        const next =
+          resolvePathFollowingSymlinksWin32(dirArg, base) ??
+          path.win32.resolve(base, dirArg);
+        try {
+          return resolveToRealPath(next);
+        } catch {
+          return next;
+        }
+      },
+      initialCwd: effectiveCwd,
+    });
   }
 
   return false;
@@ -356,7 +402,7 @@ export function isDangerousCommand(
     'new-item',
   ]);
 
-  if (cmd === 'git') {
+  if (isGitCommand(args[0])) {
     return isDangerousGitCommand(args);
   }
 

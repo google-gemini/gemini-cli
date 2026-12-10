@@ -12,6 +12,8 @@ import { PolicyEngine } from './policy-engine.js';
 import { ApprovalMode, PolicyDecision, type PolicyRule } from './types.js';
 import { NoopSandboxManager } from '../services/sandboxManager.js';
 import { initializeShellParsers } from '../utils/shell-utils.js';
+import { buildArgsPatterns } from './utils.js';
+import { SafeRegExp } from './safe-regex.js';
 
 // Force POSIX shell semantics consistently across hosts (including Windows CI).
 vi.mock('node:os', async (importOriginal) => {
@@ -35,15 +37,23 @@ const ALLOW_ALL_SHELL_RULE: PolicyRule = {
 describe('PolicyEngine - Git safety and untrusted workspace enforcement', () => {
   let tempRoot: string;
   let workspace: string;
+  let subDir: string;
   let outsideDir: string;
 
   beforeAll(async () => {
     await initializeShellParsers();
     tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gcli-git-safety-'));
     workspace = path.join(tempRoot, 'workspace');
+    subDir = path.join(workspace, 'sub');
     outsideDir = path.join(tempRoot, 'outside');
-    fs.mkdirSync(workspace, { recursive: true });
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.mkdirSync(path.join(workspace, 'a', 'b'), { recursive: true });
     fs.mkdirSync(outsideDir, { recursive: true });
+    fs.symlinkSync(
+      workspace,
+      path.join(workspace, 'a', 'b', 'link'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
   });
 
   afterAll(() => {
@@ -84,6 +94,15 @@ describe('PolicyEngine - Git safety and untrusted workspace enforcement', () => 
       '! git diff',
       // UTF-16LE base64 of `git diff`
       'pwsh -enc ZwBpAHQAIABkAGkAZgBmAA==',
+      "pwsh -c 'if ($true) { git diff }'",
+      "pwsh -c 'echo $(git diff)'",
+      "pwsh -c 'echo @(git diff)'",
+      'cmd /c ".\\git.exe diff"',
+      'cmd /c "..\\Git\\bin\\git.exe diff"',
+      'cmd /c "\\Git\\bin\\git.exe diff"',
+      'cmd /c "bin\\git.exe diff"',
+      'cmd /c "git.cmd diff"',
+      'cmd /c "git.bat diff"',
     ];
 
     it.each(wrappedAndPrefixedGitCommands)(
@@ -177,23 +196,34 @@ describe('PolicyEngine - Git safety and untrusted workspace enforcement', () => 
       }
     });
 
-    it('requires confirmation for git --exec-path, global pagination, --no-index, and workspace-escaping repo paths', async () => {
+    it('requires confirmation for git --exec-path, global pagination, --no-index, implicit external diff, and workspace-escaping repo paths', async () => {
       const engine = new PolicyEngine({
         approvalMode: ApprovalMode.DEFAULT,
         sandboxManager: new NoopSandboxManager({ workspace }),
         isTrustedFolder: () => true,
       });
 
+      // Use POSIX-style separators (and relative paths) so mocked-bash shell
+      // tokenization does not strip Windows backslashes on Windows CI runners.
+      const posixOutsideDir = outsideDir.replace(/\\/g, '/');
+
       const unsafeGitCommands = [
-        `git --exec-path=${outsideDir} status`,
-        `git -C ${outsideDir} diff`,
-        `git --git-dir=${path.join(outsideDir, '.git')} diff`,
-        `git --work-tree=${outsideDir} diff`,
+        `git --exec-path=${posixOutsideDir} status`,
+        `git -C ${posixOutsideDir} diff`,
+        'git -C ../outside diff',
+        `git --git-dir=${posixOutsideDir}/.git diff`,
+        `git --work-tree=${posixOutsideDir} diff`,
         'git -p diff',
         'git --paginate diff',
-        `git diff --no-index ${path.join(outsideDir, 'a')} ${path.join(outsideDir, 'b')}`,
-        `bash -lc "git -C ${outsideDir} diff"`,
-        `bash -lc "git --exec-path=${outsideDir} status"`,
+        `git diff --no-index ${posixOutsideDir}/a ${posixOutsideDir}/b`,
+        `git diff /dev/null ${posixOutsideDir}/secret.txt`,
+        `git diff a.txt ${posixOutsideDir}/secret.txt`,
+        'git diff a.txt ../outside/secret.txt',
+        'git diff -- ../outside/secret.txt',
+        'git -C a/b/link -C ../outside diff',
+        'git -C a/b/link/../outside diff',
+        `bash -lc "git -C ${posixOutsideDir} diff"`,
+        `bash -lc "git --exec-path=${posixOutsideDir} status"`,
       ];
 
       for (const command of unsafeGitCommands) {
@@ -205,6 +235,65 @@ describe('PolicyEngine - Git safety and untrusted workspace enforcement', () => 
           PolicyDecision.ASK_USER,
         );
       }
+
+      // --git-dir / --work-tree evaluated against final cwd after later -C ..
+      const deferredEscape = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: {
+            command:
+              'git --git-dir=../outside/.git --work-tree=../outside -C .. diff',
+            dir_path: subDir,
+          },
+        },
+        undefined,
+      );
+      expect(deferredEscape.decision).toBe(PolicyDecision.ASK_USER);
+    });
+
+    it('blocks path-qualified dangerous git under catch-all ALLOW and does not strip uppercase POSIX -lC under commandPrefix rules', async () => {
+      const allowAllEngine = new PolicyEngine({
+        rules: [ALLOW_ALL_SHELL_RULE],
+        approvalMode: ApprovalMode.DEFAULT,
+        sandboxManager: new NoopSandboxManager({ workspace }),
+        isTrustedFolder: () => true,
+      });
+
+      const qualifiedGit = await allowAllEngine.check(
+        {
+          name: 'run_shell_command',
+          args: {
+            command: '/usr/bin/git -c diff.x.command=evil diff',
+            dir_path: workspace,
+          },
+        },
+        undefined,
+      );
+      expect(qualifiedGit.decision).toBe(PolicyDecision.ASK_USER);
+
+      const lsPatterns = buildArgsPatterns(undefined, 'ls', undefined).filter(
+        (p): p is string => p !== undefined,
+      );
+      const lsPrefixEngine = new PolicyEngine({
+        rules: lsPatterns.map((pattern) => ({
+          toolName: 'run_shell_command',
+          argsPattern: SafeRegExp.compile(pattern),
+          decision: PolicyDecision.ALLOW,
+          priority: 4.1,
+        })),
+        approvalMode: ApprovalMode.DEFAULT,
+        sandboxManager: new NoopSandboxManager({ workspace }),
+        isTrustedFolder: () => true,
+      });
+
+      const uppercaseFlag = await lsPrefixEngine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: 'bash -lC ls', dir_path: workspace },
+        },
+        undefined,
+      );
+      expect(uppercaseFlag.decision).toBe(PolicyDecision.ASK_USER);
     });
   });
 });

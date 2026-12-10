@@ -470,7 +470,7 @@ export class PolicyEngine {
         return PolicyDecision.ASK_USER;
       }
 
-      if (containsGitCommand(command, parsedArgs) && !this.isTrustedFolder()) {
+      if (!this.isTrustedFolder() && containsGitCommand(command, parsedArgs)) {
         debugLogger.debug(
           `[PolicyEngine.check] Git command evaluated in untrusted workspace. Forcing ASK_USER: ${command}`,
         );
@@ -499,16 +499,6 @@ export class PolicyEngine {
         if (effectiveCwd !== workspace && !isSubpath(workspace, effectiveCwd)) {
           debugLogger.debug(
             `[PolicyEngine.check] dir_path evaluated outside workspace. Preserving ASK_USER: ${command}`,
-          );
-          return PolicyDecision.ASK_USER;
-        }
-
-        if (
-          containsGitCommand(command, parsedArgs) &&
-          !this.isTrustedFolder()
-        ) {
-          debugLogger.debug(
-            `[PolicyEngine.check] Known safe Git command evaluated in untrusted workspace. Preserving ASK_USER: ${command}`,
           );
           return PolicyDecision.ASK_USER;
         }
@@ -844,7 +834,7 @@ export class PolicyEngine {
     const parsedObjArgs = shellParse(command);
     const parsedArgs = parsedObjArgs.map(extractStringFromParseEntry);
     const isUntrustedGit =
-      containsGitCommand(command, parsedArgs) && !this.isTrustedFolder();
+      !this.isTrustedFolder() && containsGitCommand(command, parsedArgs);
     const isDangerous =
       this.approvalMode !== ApprovalMode.YOLO &&
       this.sandboxManager.isDangerousCommand(parsedArgs, effectiveCwd);
