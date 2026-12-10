@@ -101,9 +101,14 @@ export async function isStrictlyApproved(
  * Returns `null` if a symlink cannot be resolved (fail closed).
  */
 function resolvePathFollowingSymlinks(arg: string, cwd: string): string | null {
+  const isWindowsPath = path.sep === '\\';
   let base: string;
   let rest: string;
-  if (arg === '~' || arg.startsWith('~/') || arg.startsWith('~\\')) {
+  if (
+    arg === '~' ||
+    arg.startsWith('~/') ||
+    (isWindowsPath && arg.startsWith('~\\'))
+  ) {
     base = os.homedir();
     rest = arg.slice(2);
   } else if (path.isAbsolute(arg)) {
@@ -125,7 +130,7 @@ function resolvePathFollowingSymlinks(arg: string, cwd: string): string | null {
     return null;
   }
 
-  const segments = rest.split(/[/\\]+/);
+  const segments = isWindowsPath ? rest.split(/[/\\]+/) : rest.split(/\/+/);
   for (const seg of segments) {
     if (!seg || seg === '.') {
       continue;
@@ -168,7 +173,7 @@ function isPathEscapingWorkspace(
     arg.startsWith('~') &&
     arg !== '~' &&
     !arg.startsWith('~/') &&
-    !arg.startsWith('~\\')
+    !(path.sep === '\\' && arg.startsWith('~\\'))
   ) {
     return true;
   }

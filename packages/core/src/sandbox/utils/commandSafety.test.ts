@@ -668,5 +668,44 @@ describe('commandSafety', () => {
         ),
       ).toBe(true);
     });
+
+    it.runIf(process.platform !== 'win32')(
+      'should preserve backslashes in POSIX filenames when resolving symlinks',
+      () => {
+        const escapeLink = path.join(workspaceDir, 'x\\y');
+        const wsLink = path.join(workspaceDir, 'ws\\link');
+        fs.symlinkSync(outsideDir, escapeLink, 'dir');
+        fs.symlinkSync(workspaceDir, wsLink, 'dir');
+
+        expect(
+          isKnownSafeCommand(
+            ['git', 'diff', 'x\\y/secret.txt'],
+            workspaceDir,
+            workspaceDir,
+          ),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(
+            ['git', '-C', 'x\\y', 'diff'],
+            workspaceDir,
+            workspaceDir,
+          ),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(
+            ['git', '-C', 'ws\\link/../outside', 'diff'],
+            workspaceDir,
+            workspaceDir,
+          ),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(
+            ['git', 'diff', 'a\\b.txt'],
+            workspaceDir,
+            workspaceDir,
+          ),
+        ).toBe(true);
+      },
+    );
   });
 });
