@@ -942,7 +942,11 @@ defaults:
 
 1. **Docker-based servers:** Use Docker containers that include all dependencies
 2. **Path accessibility:** Ensure server executables are available in the
-   sandbox
+   sandbox. Note that the default container sandbox image includes Node.js 22
+   without global `npm`/`npx`; if your MCP server uses `npx`, either build a
+   custom sandbox image with `npm`/`npx` (see
+   [Using npm or npx inside the container sandbox](../cli/sandbox.md#using-npm-or-npx-inside-the-container-sandbox))
+   or invoke the server entrypoint directly with `node`
 3. **Network access:** Configure sandbox to allow necessary network connections
 4. **Environment variables:** Verify required environment variables are passed
    through
