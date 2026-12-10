@@ -1745,9 +1745,7 @@ function stripSingleShellWrapper(command: string): string {
       if (
         flagToken &&
         !flagToken.quoted &&
-        (lowerFlag === '-c' ||
-          flagToken.value === '-lc' ||
-          flagToken.value === '-cl') &&
+        (lowerFlag === '-c' || lowerFlag === '-lc' || lowerFlag === '-cl') &&
         flagToken.nextIndex < command.length &&
         /\s/.test(command[flagToken.nextIndex])
       ) {
