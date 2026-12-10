@@ -497,8 +497,14 @@ describe('subagentBugReportService', () => {
             subagentMetadata: {
               agentName: `agent_${i}`,
               parentSessionId,
-              terminateReason:
-                i === 0 ? AgentTerminateMode.ERROR : AgentTerminateMode.GOAL,
+              ...(i === 1
+                ? { error: 'Fatal stream failure without terminateReason' }
+                : {
+                    terminateReason:
+                      i === 0
+                        ? AgentTerminateMode.ERROR
+                        : AgentTerminateMode.GOAL,
+                  }),
             },
           },
           ...(i === 0 ? manyMessages : []),
@@ -517,9 +523,16 @@ describe('subagentBugReportService', () => {
     expect(artifact!.omittedSubagents).toBe(3);
     expect(artifact!.subagents).toHaveLength(MAX_BUG_REPORT_SUBAGENTS);
 
-    // Oldest failing subagent was prioritized and retained.
+    // Oldest failing subagents (by terminateReason and by error-only) were prioritized and retained.
     const failedSub = artifact!.subagents.find((s) => s.agentId === 'agent-00');
     expect(failedSub).toBeDefined();
+    const errorOnlySub = artifact!.subagents.find(
+      (s) => s.agentId === 'agent-01',
+    );
+    expect(errorOnlySub).toBeDefined();
+    expect(errorOnlySub!.error).toBe(
+      'Fatal stream failure without terminateReason',
+    );
     expect(failedSub!.transcriptTail).toHaveLength(
       MAX_BUG_REPORT_TRANSCRIPT_MESSAGES,
     );

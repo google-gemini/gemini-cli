@@ -1223,11 +1223,12 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
 
       if (parseError) {
         debugLogger.warn(`[LocalAgentExecutor] ${parseError}`);
+        const fallbackName = functionCall.name?.trim() || 'generic_tool';
 
         const parseErrorParts: Part[] = [
           {
             functionResponse: {
-              name: functionCall.name,
+              name: fallbackName,
               id: callId,
               response: { error: parseError },
             },
@@ -1238,7 +1239,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
           status: CoreToolCallStatus.Error,
           request: {
             callId,
-            name: functionCall.name ?? 'unknown',
+            name: fallbackName,
             args: {},
             isClientInitiated: false,
             prompt_id: promptId,
@@ -1254,7 +1255,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
 
         this.emitActivity('ERROR', {
           context: 'tool_call',
-          name: functionCall.name,
+          name: fallbackName,
           callId,
           error: parseError,
           errorType: SubagentActivityErrorType.GENERIC,

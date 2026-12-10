@@ -1297,6 +1297,88 @@ describe('LocalAgentExecutor', () => {
       );
     });
 
+    it('should fall back to generic_tool when a parse-error function call has a missing name', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME], {}, 'none');
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      // Turn 1: malformed JSON args AND missing tool name
+      mockModelResponse([
+        {
+          name: undefined,
+          args: '{invalid-json' as unknown as Record<string, unknown>,
+          id: 'bad-call-1',
+        },
+      ]);
+
+      // Turn 2: agent recovers and completes
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { result: 'Recovered' },
+          id: 'call2',
+        },
+      ]);
+      mockScheduleAgentTools.mockResolvedValueOnce([
+        {
+          status: 'success',
+          request: {
+            callId: 'call2',
+            name: COMPLETE_TASK_TOOL_NAME,
+            args: { result: 'Recovered' },
+            prompt_id: 'p1',
+          },
+          response: {
+            resultDisplay: 'Done',
+            responseParts: [
+              {
+                functionResponse: {
+                  name: COMPLETE_TASK_TOOL_NAME,
+                  id: 'call2',
+                  response: { result: 'Done' },
+                },
+              },
+            ],
+            data: {
+              taskCompleted: true,
+              submittedOutput: 'Recovered',
+            },
+          },
+        },
+      ]);
+
+      const output = await executor.run(
+        { goal: 'Recover from malformed call' },
+        new AbortController().signal,
+      );
+      expect(output.terminate_reason).toBe(AgentTerminateMode.GOAL);
+
+      // Verify Turn 2 received a valid functionResponse name ('generic_tool')
+      const turn2Parts = mockSendMessageStream.mock.calls[1][1] as Array<{
+        functionResponse?: { name?: string; id?: string };
+      }>;
+      expect(turn2Parts[0]?.functionResponse?.name).toBe('generic_tool');
+      expect(turn2Parts[0]?.functionResponse?.id).toBe('bad-call-1');
+
+      // Verify the parse error was recorded with 'generic_tool'
+      expect(mockRecordCompletedToolCalls).toHaveBeenNthCalledWith(
+        1,
+        expect.any(String),
+        expect.arrayContaining([
+          expect.objectContaining({
+            status: 'error',
+            request: expect.objectContaining({
+              callId: 'bad-call-1',
+              name: 'generic_tool',
+            }),
+          }),
+        ]),
+      );
+    });
+
     it('should execute successfully when model calls complete_task without output (Happy Path No Output)', async () => {
       const definition = createTestDefinition([LS_TOOL_NAME], {}, 'none');
       const executor = await LocalAgentExecutor.create(

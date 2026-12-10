@@ -920,6 +920,7 @@ function buildContextFromParentOnlyLink(
 }
 
 function isNonGoalOrFailed(ctx: BugReportSubagentContext): boolean {
+  if (ctx.error) return true;
   if (ctx.toolCalls.failed.length > 0) return true;
   if (ctx.parentToolStatus && FAILED_TOOL_STATUSES.has(ctx.parentToolStatus)) {
     return true;
