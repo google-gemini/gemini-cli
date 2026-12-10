@@ -3,7 +3,7 @@
  * Copyright 2026 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -16,11 +16,11 @@ describe('cleanupOrphanedRegistryTemps', () => {
   beforeEach(async () => {
     tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-relay-registry-'));
     // Point the runtime dir at our sandbox via the documented env override.
-    process.env['GEMINI_CLI_HOME'] = tmpRoot;
+    vi.stubEnv('GEMINI_CLI_HOME', tmpRoot);
   });
 
   afterEach(async () => {
-    delete process.env['GEMINI_CLI_HOME'];
+    vi.unstubAllEnvs();
     await fs.rm(tmpRoot, { recursive: true, force: true });
   });
 
@@ -59,7 +59,7 @@ describe('cleanupOrphanedRegistryTemps', () => {
   });
 
   it('is a no-op when the runtime dir is missing', async () => {
-    process.env['GEMINI_CLI_HOME'] = path.join(tmpRoot, 'does-not-exist');
+    vi.stubEnv('GEMINI_CLI_HOME', path.join(tmpRoot, 'does-not-exist'));
     await expect(
       Storage.cleanupOrphanedRegistryTemps(),
     ).resolves.toBeUndefined();
