@@ -9,7 +9,13 @@ import open from 'open';
 import path from 'node:path';
 import { bugCommand } from './bugCommand.js';
 import { createMockCommandContext } from '../../test-utils/mockCommandContext.js';
-import { getVersion, type Config } from '@google/gemini-cli-core';
+import {
+  getVersion,
+  collectSubagentBugReportContext,
+  writeSubagentBugReportFile,
+  type BugReportSubagentArtifact,
+  type Config,
+} from '@google/gemini-cli-core';
 import { GIT_COMMIT_INFO } from '../../generated/git-commit.js';
 import { formatBytes } from '../utils/formatters.js';
 import { MessageType } from '../types.js';
@@ -62,6 +68,8 @@ vi.mock('@google/gemini-cli-core', async (importOriginal) => {
     sessionId: 'test-session-id',
     getVersion: vi.fn(),
     INITIAL_HISTORY_LENGTH: 1,
+    collectSubagentBugReportContext: vi.fn().mockResolvedValue(null),
+    writeSubagentBugReportFile: vi.fn().mockResolvedValue(undefined),
     debugLogger: {
       error: vi.fn(),
       log: vi.fn(),
@@ -91,6 +99,8 @@ vi.mock('../utils/terminalCapabilityManager.js', () => ({
 describe('bugCommand', () => {
   beforeEach(() => {
     vi.mocked(getVersion).mockResolvedValue('0.1.0');
+    vi.mocked(collectSubagentBugReportContext).mockResolvedValue(null);
+    vi.mocked(writeSubagentBugReportFile).mockResolvedValue(undefined);
     vi.mocked(formatBytes).mockReturnValue('100 MB');
     memoryUsageMock.mockReturnValue({
       rss: 0,
@@ -394,5 +404,177 @@ describe('bugCommand', () => {
     expect(addItemCalls[0][0].text).toContain(`\`${expectedHistoryPath}\``);
     expect(addItemCalls[1][0].text).toContain(`\`${expectedSnapshotPath}\``);
     expect(addItemCalls[2][0].text).toContain(`\`${expectedSnapshotPath}\``);
+  });
+
+  it('exports bounded subagent context artifact and includes summary in bug URL when subagents ran', async () => {
+    const history = [
+      { role: 'user', parts: [{ text: 'analyze repo' }] },
+      { role: 'model', parts: [{ text: 'done' }] },
+    ];
+    const mockParentConversation = {
+      sessionId: 'original-session-id',
+      projectHash: 'hash',
+      startTime: '2024-01-01T00:00:00.000Z',
+      lastUpdated: '2024-01-01T00:00:05.000Z',
+      messages: [],
+    };
+    const mockArtifact: BugReportSubagentArtifact = {
+      schemaVersion: 1,
+      exportedAt: '2024-01-01T00:00:00.000Z',
+      parentSessionId: 'original-session-id',
+      parentSessionIds: ['original-session-id', 'rotated-session-id'],
+      totalSubagentsFound: 1,
+      omittedSubagents: 0,
+      subagents: [
+        {
+          parentSessionId: 'original-session-id',
+          parentCallId: 'invoke_agent__call_1',
+          parentToolStatus: 'success',
+          agentId: '5d84471f-6ab8-44e1-ba7b-0f720efbf2ad',
+          agentName: 'codebase_investigator',
+          kind: 'local',
+          objective: 'Analyze /bug',
+          model: 'gemini-3-flash-preview',
+          terminateReason: 'GOAL',
+          turnCount: 3,
+          toolCalls: {
+            total: 4,
+            byStatus: { success: 3, error: 1 },
+            byName: { read_file: 4 },
+            failed: [
+              {
+                id: 'sub-call-4',
+                name: 'read_file',
+                status: 'error',
+                error: 'ENOENT',
+              },
+            ],
+          },
+          touchedPaths: ['packages/cli/src/ui/commands/bugCommand.ts'],
+          transcriptTail: [],
+          redaction: {
+            sanitized: true,
+            fullTranscriptOmitted: false,
+            totalMessages: 4,
+            includedMessages: 4,
+            omittedMessages: 0,
+            truncatedFields: 0,
+            sourceRecordingAvailable: true,
+          },
+        },
+      ],
+    };
+    vi.mocked(collectSubagentBugReportContext).mockResolvedValueOnce(
+      mockArtifact,
+    );
+
+    const mockContext = createMockCommandContext({
+      services: {
+        agentContext: {
+          config: {
+            getModel: () => 'gemini-pro',
+            getBugCommand: () => undefined,
+            getIdeMode: () => false,
+            getContentGeneratorConfig: () => ({ authType: 'oauth-personal' }),
+            storage: {
+              getProjectTempDir: () => '/tmp/gemini',
+            },
+            getSessionId: vi.fn().mockReturnValue('rotated-session-id'),
+            getAllSessionIds: vi
+              .fn()
+              .mockReturnValue(['original-session-id', 'rotated-session-id']),
+            getProjectRoot: vi.fn().mockReturnValue('/repo'),
+          } as unknown as Config,
+          geminiClient: {
+            getChat: () => ({
+              getHistory: () => history,
+              getChatRecordingService: () => ({
+                getConversationAsync: vi
+                  .fn()
+                  .mockResolvedValue(mockParentConversation),
+              }),
+            }),
+          },
+        },
+      },
+    });
+
+    if (!bugCommand.action) throw new Error('Action is not defined');
+    await bugCommand.action(mockContext, 'Subagent failure');
+
+    expect(collectSubagentBugReportContext).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tempDir: '/tmp/gemini',
+        sessionIds: ['original-session-id', 'rotated-session-id'],
+        parentConversation: mockParentConversation,
+        projectRoot: '/repo',
+      }),
+    );
+
+    const expectedSubagentPath = path.join(
+      '/tmp/gemini',
+      'bug-report-subagents-1704067200000.json',
+    );
+    expect(writeSubagentBugReportFile).toHaveBeenCalledWith(
+      mockArtifact,
+      expectedSubagentPath,
+    );
+
+    const addItemCall = vi.mocked(mockContext.ui.addItem).mock.calls[0];
+    const messageText = addItemCall[0].text;
+    expect(messageText).toContain('🤖 **Subagent Context Exported**');
+    expect(messageText).toContain(`\`${expectedSubagentPath}\``);
+    expect(messageText).toContain(encodeURIComponent('* **Subagents Run:** 1'));
+    expect(messageText).toContain(
+      encodeURIComponent(
+        'codebase_investigator (id: 5d84471f, model: gemini-3-flash-preview, reason: GOAL, tools: 4, failed: 1)',
+      ),
+    );
+    expect(messageText).toContain(
+      encodeURIComponent(
+        'PLEASE ATTACH THE EXPORTED CHAT HISTORY AND SUBAGENT CONTEXT JSON FILES',
+      ),
+    );
+  });
+
+  it('still opens the bug URL and exports main history if subagent context collection fails', async () => {
+    const history = [
+      { role: 'user', parts: [{ text: 'hello' }] },
+      { role: 'model', parts: [{ text: 'hi' }] },
+    ];
+    vi.mocked(collectSubagentBugReportContext).mockRejectedValueOnce(
+      new Error('disk error'),
+    );
+
+    const mockContext = createMockCommandContext({
+      services: {
+        agentContext: {
+          config: {
+            getModel: () => 'gemini-pro',
+            getBugCommand: () => undefined,
+            getIdeMode: () => false,
+            getContentGeneratorConfig: () => ({ authType: 'oauth-personal' }),
+            storage: {
+              getProjectTempDir: () => '/tmp/gemini',
+            },
+            getSessionId: vi.fn().mockReturnValue('test-session-id'),
+          } as unknown as Config,
+          geminiClient: {
+            getChat: () => ({
+              getHistory: () => history,
+            }),
+          },
+        },
+      },
+    });
+
+    if (!bugCommand.action) throw new Error('Action is not defined');
+    await expect(
+      bugCommand.action(mockContext, 'Resilient bug'),
+    ).resolves.toBeUndefined();
+
+    expect(exportHistoryToFile).toHaveBeenCalled();
+    expect(writeSubagentBugReportFile).not.toHaveBeenCalled();
+    expect(open).toHaveBeenCalled();
   });
 });

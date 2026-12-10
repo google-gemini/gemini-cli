@@ -172,6 +172,7 @@ export class ToolExecutor {
               displayText,
               toolResult.tailToolCallRequest,
               toolResult.display,
+              toolResult.data,
             );
           }
         } catch (executionError: unknown) {
@@ -523,6 +524,7 @@ export class ToolExecutor {
         errorType: undefined,
         outputFile,
         contentLength: JSON.stringify(responseParts).length,
+        ...(toolResult?.data ? { data: toolResult.data } : {}),
       },
       tool: call.tool,
       invocation: call.invocation,
@@ -599,6 +601,7 @@ export class ToolExecutor {
     returnDisplay?: string,
     tailToolCallRequest?: { name: string; args: Record<string, unknown> },
     display?: ToolDisplay,
+    data?: Record<string, unknown>,
   ): ErroredToolCall {
     const response = this.createErrorResponse(
       call.request,
@@ -606,6 +609,7 @@ export class ToolExecutor {
       errorType,
       returnDisplay,
       display,
+      data,
     );
     const startTime = 'startTime' in call ? call.startTime : undefined;
 
@@ -628,6 +632,7 @@ export class ToolExecutor {
     errorType: ToolErrorType | undefined,
     returnDisplay?: string,
     display?: ToolDisplay,
+    data?: Record<string, unknown>,
   ): ToolCallResponseInfo {
     const displayText = returnDisplay ?? error.message;
     return {
@@ -646,6 +651,7 @@ export class ToolExecutor {
       resultDisplay: displayText,
       errorType,
       contentLength: displayText.length,
+      ...(data ? { data } : {}),
     };
   }
 }

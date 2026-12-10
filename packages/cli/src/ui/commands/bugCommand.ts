@@ -19,6 +19,9 @@ import {
   getVersion,
   INITIAL_HISTORY_LENGTH,
   debugLogger,
+  collectSubagentBugReportContext,
+  formatSubagentSummaryForBugInfo,
+  writeSubagentBugReportFile,
 } from '@google/gemini-cli-core';
 import { terminalCapabilityManager } from '../utils/terminalCapabilityManager.js';
 import { exportHistoryToFile } from '../utils/historyExportUtils.js';
@@ -79,25 +82,89 @@ export const bugCommand: SlashCommand = {
 
     const chat = agentContext?.geminiClient?.getChat();
     const history = chat?.getHistory() || [];
+    const tempDir = config?.storage?.getProjectTempDir();
+    const exportTimestamp = Date.now();
+    let historyFilePath: string | undefined;
+    let subagentFilePath: string | undefined;
     let historyFileMessage = '';
     let problemValue = bugDescription;
 
-    if (history.length > INITIAL_HISTORY_LENGTH) {
-      const tempDir = config?.storage?.getProjectTempDir();
-      if (tempDir) {
-        const historyFileName = `bug-report-history-${Date.now()}.json`;
-        const historyFilePath = path.join(tempDir, historyFileName);
-        try {
-          await exportHistoryToFile({ history, filePath: historyFilePath });
-          historyFileMessage = `\n\n--------------------------------------------------------------------------------\n\n📄 **Chat History Exported**\nTo help us debug, we've exported your current chat history to:\n\`${historyFilePath}\`\n\nPlease consider attaching this file to your GitHub issue if you feel comfortable doing so.\n\n**Privacy Disclaimer:** Please do not upload any logs containing sensitive or private information that you are not comfortable sharing publicly.`;
-          problemValue += `\n\n[ACTION REQUIRED] 📎 PLEASE ATTACH THE EXPORTED CHAT HISTORY JSON FILE TO THIS ISSUE IF YOU FEEL COMFORTABLE SHARING IT.`;
-        } catch (err) {
-          const errorMessage = err instanceof Error ? err.message : String(err);
-          debugLogger.error(
-            `Failed to export chat history for bug report: ${errorMessage}`,
-          );
-        }
+    if (history.length > INITIAL_HISTORY_LENGTH && tempDir) {
+      const historyFileName = `bug-report-history-${exportTimestamp}.json`;
+      const targetHistoryPath = path.join(tempDir, historyFileName);
+      try {
+        await exportHistoryToFile({ history, filePath: targetHistoryPath });
+        historyFilePath = targetHistoryPath;
+      } catch (err) {
+        const errorMessage = err instanceof Error ? err.message : String(err);
+        debugLogger.error(
+          `Failed to export chat history for bug report: ${errorMessage}`,
+        );
       }
+    }
+
+    if (tempDir) {
+      try {
+        const recordingService = chat?.getChatRecordingService?.();
+        const parentConversation =
+          (await recordingService?.getConversationAsync?.()) ??
+          recordingService?.getConversation?.() ??
+          null;
+        const sessionIds = new Set<string>();
+        if (parentConversation?.sessionId) {
+          sessionIds.add(parentConversation.sessionId);
+        }
+        const allSessionIds = config?.getAllSessionIds?.();
+        if (allSessionIds && allSessionIds.length > 0) {
+          for (const id of allSessionIds) {
+            sessionIds.add(id);
+          }
+        } else {
+          const currentSessionId = config?.getSessionId?.();
+          if (currentSessionId) {
+            sessionIds.add(currentSessionId);
+          }
+        }
+
+        if (sessionIds.size > 0) {
+          const subagentArtifact = await collectSubagentBugReportContext({
+            tempDir,
+            sessionIds: Array.from(sessionIds),
+            parentConversation,
+            projectRoot: config?.getProjectRoot?.(),
+            getAgentKind: (name) =>
+              config?.getAgentRegistry?.()?.getDefinition?.(name)?.kind,
+          });
+          if (subagentArtifact) {
+            info += formatSubagentSummaryForBugInfo(subagentArtifact);
+            const targetSubagentPath = path.join(
+              tempDir,
+              `bug-report-subagents-${exportTimestamp}.json`,
+            );
+            await writeSubagentBugReportFile(
+              subagentArtifact,
+              targetSubagentPath,
+            );
+            subagentFilePath = targetSubagentPath;
+          }
+        }
+      } catch (err) {
+        const errorMessage = err instanceof Error ? err.message : String(err);
+        debugLogger.error(
+          `Failed to export subagent context for bug report: ${errorMessage}`,
+        );
+      }
+    }
+
+    if (historyFilePath && subagentFilePath) {
+      historyFileMessage = `\n\n--------------------------------------------------------------------------------\n\n📄 **Chat History Exported**\nTo help us debug, we've exported your current chat history to:\n\`${historyFilePath}\`\n\n🤖 **Subagent Context Exported**\nWe've also exported bounded, sanitized subagent context to:\n\`${subagentFilePath}\`\n\nPlease consider attaching these files to your GitHub issue if you feel comfortable doing so.\n\n**Privacy Disclaimer:** Please do not upload any logs containing sensitive or private information that you are not comfortable sharing publicly.`;
+      problemValue += `\n\n[ACTION REQUIRED] 📎 PLEASE ATTACH THE EXPORTED CHAT HISTORY AND SUBAGENT CONTEXT JSON FILES TO THIS ISSUE IF YOU FEEL COMFORTABLE SHARING THEM.`;
+    } else if (historyFilePath) {
+      historyFileMessage = `\n\n--------------------------------------------------------------------------------\n\n📄 **Chat History Exported**\nTo help us debug, we've exported your current chat history to:\n\`${historyFilePath}\`\n\nPlease consider attaching this file to your GitHub issue if you feel comfortable doing so.\n\n**Privacy Disclaimer:** Please do not upload any logs containing sensitive or private information that you are not comfortable sharing publicly.`;
+      problemValue += `\n\n[ACTION REQUIRED] 📎 PLEASE ATTACH THE EXPORTED CHAT HISTORY JSON FILE TO THIS ISSUE IF YOU FEEL COMFORTABLE SHARING IT.`;
+    } else if (subagentFilePath) {
+      historyFileMessage = `\n\n--------------------------------------------------------------------------------\n\n🤖 **Subagent Context Exported**\nTo help us debug, we've exported bounded, sanitized subagent context to:\n\`${subagentFilePath}\`\n\nPlease consider attaching this file to your GitHub issue if you feel comfortable doing so.\n\n**Privacy Disclaimer:** Please do not upload any logs containing sensitive or private information that you are not comfortable sharing publicly.`;
+      problemValue += `\n\n[ACTION REQUIRED] 📎 PLEASE ATTACH THE EXPORTED SUBAGENT CONTEXT JSON FILE TO THIS ISSUE IF YOU FEEL COMFORTABLE SHARING IT.`;
     }
 
     let bugReportUrl =
@@ -136,7 +203,6 @@ export const bugCommand: SlashCommand = {
     }
 
     const rss = process.memoryUsage().rss;
-    const tempDir = config?.storage?.getProjectTempDir();
     if (rss >= MEMORY_SNAPSHOT_AUTO_THRESHOLD_BYTES && tempDir) {
       const snapshotPath = path.join(
         tempDir,

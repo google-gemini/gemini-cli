@@ -357,6 +357,7 @@ ${output.result}`;
       return {
         llmContent: [{ text: resultContent }],
         returnDisplay: progress,
+        ...(session.agentId ? { data: { agentId: session.agentId } } : {}),
       };
     } catch (error) {
       const errorMessage =
@@ -407,6 +408,7 @@ ${output.result}`;
       return {
         llmContent: `Subagent '${this.definition.name}' failed. Error: ${errorMessage}`,
         returnDisplay: progress,
+        ...(session.agentId ? { data: { agentId: session.agentId } } : {}),
       };
     } finally {
       signal.removeEventListener('abort', abortListener);

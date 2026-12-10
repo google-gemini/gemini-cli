@@ -330,6 +330,39 @@ describe('ChatRecordingService', () => {
       expect(conversation.directories).toEqual(mockDirectories);
     });
 
+    it('should persist and merge subagentMetadata updates via saveSubagentMetadata', async () => {
+      await chatRecordingService.initialize(undefined, 'subagent');
+
+      chatRecordingService.saveSubagentMetadata({
+        agentName: 'codebase_investigator',
+        parentSessionId: 'parent-session-123',
+        parentCallId: 'call-parent-1',
+        model: 'gemini-3-flash-preview',
+        objective: 'Inspect bugCommand.ts',
+      });
+      chatRecordingService.saveSubagentMetadata({
+        terminateReason: 'GOAL',
+        turnCount: 4,
+        durationMs: 2500,
+      });
+
+      const sessionFile = chatRecordingService.getConversationFilePath()!;
+      const conversation = (await loadConversationRecord(
+        sessionFile,
+      )) as ConversationRecord;
+
+      expect(conversation.subagentMetadata).toEqual({
+        agentName: 'codebase_investigator',
+        parentSessionId: 'parent-session-123',
+        parentCallId: 'call-parent-1',
+        model: 'gemini-3-flash-preview',
+        objective: 'Inspect bugCommand.ts',
+        terminateReason: 'GOAL',
+        turnCount: 4,
+        durationMs: 2500,
+      });
+    });
+
     it('should resume from an existing session if provided', async () => {
       const chatsDir = path.join(testTempDir, 'chats');
       fs.mkdirSync(chatsDir, { recursive: true });

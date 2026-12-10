@@ -813,5 +813,35 @@ describe('LocalSessionInvocation', () => {
         }),
       );
     });
+
+    it('should include session.agentId in ToolResult.data on success and error', async () => {
+      const successSession = setupMockSession({});
+      (successSession as unknown as { agentId?: string }).agentId =
+        'session-agent-1';
+      const successInvocation = new LocalSessionInvocation(
+        testDefinition,
+        mockContext,
+        { query: 'succeed' },
+        mockMessageBus,
+      );
+      const successResult = await successInvocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+      expect(successResult.data).toEqual({ agentId: 'session-agent-1' });
+
+      const errorSession = setupMockSession({ error: new Error('boom') });
+      (errorSession as unknown as { agentId?: string }).agentId =
+        'session-agent-2';
+      const errorInvocation = new LocalSessionInvocation(
+        testDefinition,
+        mockContext,
+        { query: 'fail' },
+        mockMessageBus,
+      );
+      const errorResult = await errorInvocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+      expect(errorResult.data).toEqual({ agentId: 'session-agent-2' });
+    });
   });
 });

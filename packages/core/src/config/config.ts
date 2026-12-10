@@ -777,6 +777,7 @@ export class Config implements McpContext, AgentLoopContext {
   private readonly acknowledgedAgentsService: AcknowledgedAgentsService;
   private skillManager!: SkillManager;
   private _sessionId: string;
+  private readonly rotatedSessionIds: string[] = [];
   private readonly clientName: string | undefined;
   private _clientVersion: string;
 
@@ -1837,6 +1838,18 @@ export class Config implements McpContext, AgentLoopContext {
     return this.promptId;
   }
 
+  /**
+   * Returns all session IDs associated with this active session, including any
+   * prior IDs before model-fallback session rotation.
+   */
+  getAllSessionIds(): string[] {
+    const ids = new Set<string>(this.rotatedSessionIds);
+    if (this.promptId) {
+      ids.add(this.promptId);
+    }
+    return Array.from(ids);
+  }
+
   getWorktreeSettings(): WorktreeSettings | undefined {
     return this.worktreeSettings;
   }
@@ -1852,6 +1865,7 @@ export class Config implements McpContext, AgentLoopContext {
 
     this._sessionId = sessionId;
     this.promptId = sessionId;
+    this.rotatedSessionIds.length = 0;
     this.storage.setSessionId(sessionId);
     this.trackerService = undefined;
     this.fallbackOverrides.clear();
@@ -1882,6 +1896,9 @@ export class Config implements McpContext, AgentLoopContext {
   }
 
   rotateSessionId(sessionId: string): void {
+    if (this._sessionId && this._sessionId !== sessionId) {
+      this.rotatedSessionIds.push(this._sessionId);
+    }
     this._sessionId = sessionId;
     this.promptId = sessionId;
   }

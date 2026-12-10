@@ -20,6 +20,7 @@ const {
   mockSetSystemInstruction,
   mockRecordCompletedToolCalls,
   mockSaveSummary,
+  mockSaveSubagentMetadata,
   mockCompress,
   mockMaybeDiscoverMcpServer,
   mockStopMcp,
@@ -36,6 +37,7 @@ const {
   mockSetSystemInstruction: vi.fn(),
   mockRecordCompletedToolCalls: vi.fn(),
   mockSaveSummary: vi.fn(),
+  mockSaveSubagentMetadata: vi.fn(),
   mockCompress: vi.fn(),
   mockMaybeDiscoverMcpServer: vi.fn().mockResolvedValue(undefined),
   mockStopMcp: vi.fn().mockResolvedValue(undefined),
@@ -162,6 +164,7 @@ vi.mock('../core/geminiChat.js', () => ({
     recordCompletedToolCalls: mockRecordCompletedToolCalls,
     getChatRecordingService: vi.fn().mockReturnValue({
       saveSummary: mockSaveSummary,
+      saveSubagentMetadata: mockSaveSubagentMetadata,
     }),
   })),
 }));
@@ -473,6 +476,7 @@ describe('LocalAgentExecutor', () => {
           recordCompletedToolCalls: mockRecordCompletedToolCalls,
           getChatRecordingService: vi.fn().mockReturnValue({
             saveSummary: mockSaveSummary,
+            saveSubagentMetadata: mockSaveSubagentMetadata,
           }),
         }) as unknown as GeminiChat,
     );
@@ -1237,6 +1241,19 @@ describe('LocalAgentExecutor', () => {
       );
       expect(mockSaveSummary).toHaveBeenCalledTimes(1);
       expect(mockSaveSummary).toHaveBeenCalledWith('Found file1.txt');
+      expect(mockSaveSubagentMetadata).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agentName: definition.name,
+          objective: expect.any(String),
+        }),
+      );
+      expect(mockSaveSubagentMetadata).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          terminateReason: AgentTerminateMode.GOAL,
+          turnCount: 2,
+          durationMs: expect.any(Number),
+        }),
+      );
       const agentId = executor['agentId'];
       expect(mockedPromptIdContext.run).toHaveBeenNthCalledWith(
         1,

@@ -33,6 +33,7 @@ import {
   type ConversationRecordExtra,
   type MessageRecord,
   type ConversationRecord,
+  type SubagentRecordingMetadata,
   type ResumedSessionData,
   type LoadConversationOptions,
   type RewindRecord,
@@ -601,6 +602,7 @@ function createJsonlRecordAccumulator(options?: LoadConversationOptions) {
       memoryScratchpad: metadata.memoryScratchpad,
       directories: metadata.directories,
       kind: metadata.kind,
+      subagentMetadata: metadata.subagentMetadata,
       messages: options?.metadataOnly ? [] : loadedMessages,
       messageCount: options?.metadataOnly
         ? loadedMessages.length || messageIds.length
@@ -757,6 +759,7 @@ export class ChatRecordingService {
               kind: this.cachedConversation.kind,
               directories: this.cachedConversation.directories,
               summary: this.cachedConversation.summary,
+              subagentMetadata: this.cachedConversation.subagentMetadata,
             };
             this.appendRecord(initialMetadata);
             for (const msg of this.cachedConversation.messages) {
@@ -1302,6 +1305,24 @@ export class ChatRecordingService {
       this.updateMetadata({ directories: [...directories] });
     } catch (error) {
       debugLogger.error('Error saving directories to chat history.', error);
+    }
+  }
+
+  saveSubagentMetadata(updates: Partial<SubagentRecordingMetadata>): void {
+    if (!this.conversationFile || !this.cachedConversation) return;
+    try {
+      const existing = this.cachedConversation.subagentMetadata;
+      const merged: SubagentRecordingMetadata = {
+        agentName: updates.agentName ?? existing?.agentName ?? 'unknown',
+        ...existing,
+        ...updates,
+      };
+      this.updateMetadata({ subagentMetadata: merged });
+    } catch (error) {
+      debugLogger.error(
+        'Error saving subagent metadata to chat history.',
+        error,
+      );
     }
   }
 

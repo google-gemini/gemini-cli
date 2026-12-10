@@ -30,7 +30,11 @@ import {
   MCP_TOOL_PREFIX,
 } from '../tools/mcp-tool.js';
 import { CompressionStatus } from '../core/turn.js';
-import { type ToolCallRequestInfo } from '../scheduler/types.js';
+import {
+  CoreToolCallStatus,
+  type CompletedToolCall,
+  type ToolCallRequestInfo,
+} from '../scheduler/types.js';
 import {
   ChatCompressionService,
   calculateHistoryByteSize,
@@ -142,6 +146,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
   private readonly compressionService: ChatCompressionService;
   private readonly parentCallId?: string;
   private hasFailedCompressionAttempt = false;
+  private lastResolvedModel?: string;
   private cache: LRUCache<string, string>;
 
   private get executionContext(): AgentLoopContext {
@@ -589,6 +594,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     let turnCounter = 0;
     let terminateReason: AgentTerminateMode = AgentTerminateMode.ERROR;
     let finalResult: string | null = null;
+    let lastError: string | undefined;
 
     const maxTimeMinutes =
       this.definition.runConfig.maxTimeMinutes ?? DEFAULT_MAX_TIME_MINUTES;
@@ -636,6 +642,18 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       const query = this.definition.promptConfig.query
         ? templateString(this.definition.promptConfig.query, augmentedInputs)
         : DEFAULT_QUERY_STRING;
+
+      try {
+        chat.getChatRecordingService()?.saveSubagentMetadata?.({
+          agentName: this.definition.name,
+          parentSessionId: this.executionContext.parentSessionId,
+          parentCallId: this.parentCallId,
+          model: this.definition.modelConfig.model,
+          objective: query,
+        });
+      } catch (error) {
+        debugLogger.warn('Failed to save initial subagent metadata.', error);
+      }
 
       const pendingHintsQueue: string[] = [];
       const pendingBgCompletionsQueue: string[] = [];
@@ -895,19 +913,45 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
         };
       }
 
+      lastError = String(error);
       this.emitActivity('ERROR', {
-        error: String(error),
+        error: lastError,
         errorType: SubagentActivityErrorType.GENERIC,
       });
       throw error; // Re-throw other errors or external aborts.
     } finally {
       deadlineTimer.abort();
+      const durationMs = Date.now() - startTime;
+      const recordedTerminateReason =
+        terminateReason === AgentTerminateMode.ERROR && signal.aborted
+          ? AgentTerminateMode.ABORTED
+          : terminateReason;
+      const recordedError =
+        lastError ??
+        (recordedTerminateReason !== AgentTerminateMode.GOAL &&
+        recordedTerminateReason !== AgentTerminateMode.ABORTED &&
+        finalResult
+          ? finalResult
+          : undefined);
+      if (chat) {
+        try {
+          chat.getChatRecordingService()?.saveSubagentMetadata?.({
+            model: this.lastResolvedModel ?? this.definition.modelConfig.model,
+            terminateReason: recordedTerminateReason,
+            ...(recordedError ? { error: recordedError } : {}),
+            turnCount: turnCounter,
+            durationMs,
+          });
+        } catch (error) {
+          debugLogger.warn('Failed to save final subagent metadata.', error);
+        }
+      }
       logAgentFinish(
         this.context.config,
         new AgentFinishEvent(
           this.agentId,
           this.definition.name,
-          Date.now() - startTime,
+          durationMs,
           turnCounter,
           terminateReason,
         ),
@@ -1041,6 +1085,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     } else {
       modelToUse = requestedModel;
     }
+    this.lastResolvedModel = modelToUse;
 
     const role = LlmRole.SUBAGENT;
 
@@ -1169,6 +1214,8 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     const toolNameMap = new Map<string, string>();
     // Synchronous results (like unauthorized calls)
     const syncResults = new Map<string, Part[]>();
+    // Synchronous errored tool calls (parse errors / unauthorized calls) to persist in recording
+    const syncErrorCalls: CompletedToolCall[] = [];
 
     for (const [index, functionCall] of functionCalls.entries()) {
       const callId = functionCall.id ?? `${promptId}-${index}`;
@@ -1177,7 +1224,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       if (parseError) {
         debugLogger.warn(`[LocalAgentExecutor] ${parseError}`);
 
-        syncResults.set(callId, [
+        const parseErrorParts: Part[] = [
           {
             functionResponse: {
               name: functionCall.name,
@@ -1185,7 +1232,25 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
               response: { error: parseError },
             },
           },
-        ]);
+        ];
+        syncResults.set(callId, parseErrorParts);
+        syncErrorCalls.push({
+          status: CoreToolCallStatus.Error,
+          request: {
+            callId,
+            name: functionCall.name ?? 'unknown',
+            args: {},
+            isClientInitiated: false,
+            prompt_id: promptId,
+          },
+          response: {
+            callId,
+            responseParts: parseErrorParts,
+            resultDisplay: parseError,
+            error: new Error(parseError),
+            errorType: undefined,
+          },
+        });
 
         this.emitActivity('ERROR', {
           context: 'tool_call',
@@ -1227,7 +1292,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
         const error = createUnauthorizedToolError(toolName);
         debugLogger.warn(`[LocalAgentExecutor] Blocked call: ${error}`);
 
-        syncResults.set(callId, [
+        const unauthorizedParts: Part[] = [
           {
             functionResponse: {
               name: toolName,
@@ -1235,7 +1300,25 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
               response: { error },
             },
           },
-        ]);
+        ];
+        syncResults.set(callId, unauthorizedParts);
+        syncErrorCalls.push({
+          status: CoreToolCallStatus.Error,
+          request: {
+            callId,
+            name: toolName,
+            args,
+            isClientInitiated: false,
+            prompt_id: promptId,
+          },
+          response: {
+            callId,
+            responseParts: unauthorizedParts,
+            resultDisplay: error,
+            error: new Error(error),
+            errorType: undefined,
+          },
+        });
 
         this.emitActivity('ERROR', {
           context: 'tool_call_unauthorized',
@@ -1301,7 +1384,10 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       }
 
       // Record completed tool calls for persistent chat history
-      chat.recordCompletedToolCalls(model, completedCalls);
+      chat.recordCompletedToolCalls(model, [
+        ...syncErrorCalls,
+        ...completedCalls,
+      ]);
 
       for (const call of completedCalls) {
         const toolName =
@@ -1379,6 +1465,8 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
         // Add result to syncResults for other statuses (success, error, hard abort)
         syncResults.set(call.request.callId, call.response.responseParts);
       }
+    } else if (syncErrorCalls.length > 0) {
+      chat.recordCompletedToolCalls(model, syncErrorCalls);
     }
 
     // Ensure at least one response per function call to satisfy the Gemini API protocol.

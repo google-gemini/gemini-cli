@@ -855,5 +855,63 @@ describe('BrowserAgentInvocation', () => {
       expect(removeInputBlocker).toHaveBeenCalledTimes(3);
       expect(removeAutomationOverlay).toHaveBeenCalledTimes(3);
     });
+
+    it('should include executor.agentId in ToolResult.data on success and error', async () => {
+      const mockBrowserManager = {
+        callTool: vi.fn().mockResolvedValue({ isError: false, content: [] }),
+        release: vi.fn(),
+      };
+      vi.mocked(createBrowserAgentDefinition).mockResolvedValue({
+        definition: {
+          name: 'browser_agent',
+          description: 'mock definition',
+          kind: 'local',
+          inputConfig: {} as never,
+          outputConfig: {} as never,
+          processOutput: () => '',
+          modelConfig: { model: 'test' },
+          runConfig: {},
+          promptConfig: { query: '', systemPrompt: '' },
+          toolConfig: { tools: [] },
+        },
+        browserManager: mockBrowserManager as never,
+        visionEnabled: false,
+        sessionMode: 'isolated',
+      });
+
+      vi.mocked(LocalAgentExecutor.create).mockResolvedValueOnce({
+        agentId: 'browser-agent-success-id',
+        run: vi.fn().mockResolvedValue({
+          result: JSON.stringify({ success: true }),
+          terminate_reason: 'GOAL',
+        }),
+      } as never);
+
+      const invocation1 = new BrowserAgentInvocation(
+        mockConfig,
+        { task: 'succeed' },
+        mockMessageBus,
+      );
+      const res1 = await invocation1.execute({
+        abortSignal: new AbortController().signal,
+      });
+      expect(res1.data).toEqual({ agentId: 'browser-agent-success-id' });
+
+      vi.mocked(LocalAgentExecutor.create).mockResolvedValueOnce({
+        agentId: 'browser-agent-error-id',
+        run: vi.fn().mockRejectedValue(new Error('navigation failed')),
+      } as never);
+
+      const invocation2 = new BrowserAgentInvocation(
+        mockConfig,
+        { task: 'fail' },
+        mockMessageBus,
+      );
+      const res2 = await invocation2.execute({
+        abortSignal: new AbortController().signal,
+      });
+      expect(res2.data).toEqual({ agentId: 'browser-agent-error-id' });
+      expect(res2.error).toBeDefined();
+    });
   });
 });
