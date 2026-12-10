@@ -207,6 +207,9 @@ export class ToolExecutor {
             this.config,
             request.originalRequestName,
             true, // skipBeforeHook
+            // Stop the deadline once the tool itself settles, so time spent in
+            // AfterTool hooks cannot turn a completed call into a timeout.
+            () => timeout?.dispose(),
           );
 
           const toolResult: ToolResult = await promise;

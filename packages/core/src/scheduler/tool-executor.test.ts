@@ -24,6 +24,7 @@ import * as coreToolHookTriggers from '../core/coreToolHookTriggers.js';
 import { ShellToolInvocation } from '../tools/shell.js';
 import { createMockMessageBus } from '../test-utils/mock-message-bus.js';
 import { MAX_STORED_TOOL_OUTPUT_BYTES } from '../utils/constants.js';
+import type { HookSystem } from '../hooks/hookSystem.js';
 import {
   GeminiCliOperation,
   GEN_AI_TOOL_CALL_ID,
@@ -1251,6 +1252,65 @@ describe('ToolExecutor', () => {
       });
 
       expect(result.status).toBe(CoreToolCallStatus.Success);
+    });
+
+    it('does not count AfterTool hook time against tools.callTimeout', async () => {
+      vi.useFakeTimers();
+      try {
+        vi.spyOn(config, 'getToolCallTimeout').mockReturnValue(1000);
+        const fireAfterToolEvent = vi.fn(
+          () =>
+            new Promise<undefined>((resolve) =>
+              setTimeout(() => resolve(undefined), 1500),
+            ),
+        );
+        vi.spyOn(config, 'getHookSystem').mockReturnValue({
+          fireAfterToolEvent,
+        } as unknown as HookSystem);
+
+        // Run the real executeToolWithHooks so the AfterTool hook is awaited.
+        const actual = await vi.importActual<typeof coreToolHookTriggers>(
+          '../core/coreToolHookTriggers.js',
+        );
+        vi.mocked(coreToolHookTriggers.executeToolWithHooks).mockImplementation(
+          actual.executeToolWithHooks,
+        );
+
+        const mockTool = new MockTool({
+          name: 'fastTool',
+          execute: async () => ({
+            llmContent: 'done',
+            returnDisplay: 'done',
+          }),
+        });
+        const call: ScheduledToolCall = {
+          status: CoreToolCallStatus.Scheduled,
+          request: {
+            callId: 'call-timeout-hook',
+            name: 'fastTool',
+            args: {},
+            isClientInitiated: false,
+            prompt_id: 'prompt-timeout',
+          },
+          tool: mockTool,
+          invocation: mockTool.build({}) as unknown as AnyToolInvocation,
+          startTime: Date.now(),
+        };
+
+        const resultPromise = executor.execute({
+          call,
+          signal: new AbortController().signal,
+          onUpdateToolCall: vi.fn(),
+        });
+
+        await vi.advanceTimersByTimeAsync(1500);
+        const result = await resultPromise;
+
+        expect(fireAfterToolEvent).toHaveBeenCalled();
+        expect(result.status).toBe(CoreToolCallStatus.Success);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('does not apply the timeout to subagent invocations', async () => {
