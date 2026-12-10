@@ -898,6 +898,14 @@ describe('toAbsolutePath', () => {
       expect(result).toBe('/usr/Local/Bin');
     });
   });
+
+  describe.skipIf(process.platform === 'win32')('on POSIX', () => {
+    it('should preserve literal backslashes in filenames', () => {
+      expect(toAbsolutePath('/home/user/Projects\\sibling')).toBe(
+        '/home/user/Projects\\sibling',
+      );
+    });
+  });
 });
 
 describe('normalizePath', () => {
@@ -909,6 +917,19 @@ describe('normalizePath', () => {
   it('should convert all backslashes to forward slashes', () => {
     const result = normalizePath(path.resolve('some', 'path'));
     expect(result).not.toContain('\\');
+  });
+
+  describe.skipIf(process.platform === 'win32')('on POSIX', () => {
+    it('should preserve literal backslashes so sibling directories do not match as subpaths', () => {
+      const parent = normalizePath('/home/user/Projects');
+      const siblingWithBackslash = normalizePath('/home/user/Projects\\other');
+      expect(siblingWithBackslash).toContain('\\');
+      expect(isSubpath(parent, siblingWithBackslash)).toBe(false);
+    });
+
+    it('should preserve trailing backslashes in toPathKey', () => {
+      expect(toPathKey('/tmp/dir\\')).not.toBe(toPathKey('/tmp/dir'));
+    });
   });
 
   describe.skipIf(process.platform !== 'win32')('on Windows', () => {
