@@ -766,4 +766,75 @@ describe('AcpSessionManager', () => {
     expect(mockConfig.dispose).toHaveBeenCalled();
     expect(manager.getSession(sessionId)).toBeUndefined();
   });
+
+  describe('closeSession', () => {
+    it('should close an existing session and dispose it', async () => {
+      mockConfig.getContentGeneratorConfig = vi.fn().mockReturnValue({
+        apiKey: 'test-key',
+      });
+      const response = await manager.newSession(
+        {
+          cwd: '/tmp',
+          mcpServers: [],
+        },
+        {},
+      );
+
+      const session = manager.getSession(response.sessionId);
+      expect(session).toBeDefined();
+      const disposeSpy = vi.spyOn(session!, 'dispose');
+
+      const result = await manager.closeSession({
+        sessionId: response.sessionId,
+      });
+
+      expect(result).toEqual({});
+      expect(disposeSpy).toHaveBeenCalledTimes(1);
+      expect(manager.getSession(response.sessionId)).toBeUndefined();
+    });
+
+    it('should throw RequestError when closing a non-existent session', async () => {
+      await expect(
+        manager.closeSession({
+          sessionId: 'non-existent',
+        }),
+      ).rejects.toThrow('Session not found: non-existent');
+    });
+
+    it('should throw RequestError when sessionId is missing or undefined', async () => {
+      await expect(
+        manager.closeSession({} as acp.CloseSessionRequest),
+      ).rejects.toThrow('Session ID is required');
+
+      await expect(
+        manager.closeSession(undefined as unknown as acp.CloseSessionRequest),
+      ).rejects.toThrow('Session ID is required');
+    });
+
+    it('should catch disposal errors and still delete session on closeSession', async () => {
+      mockConfig.getContentGeneratorConfig = vi.fn().mockReturnValue({
+        apiKey: 'test-key',
+      });
+      const response = await manager.newSession(
+        {
+          cwd: '/tmp',
+          mcpServers: [],
+        },
+        {},
+      );
+
+      const session = manager.getSession(response.sessionId);
+      expect(session).toBeDefined();
+      vi.spyOn(session!, 'dispose').mockRejectedValue(
+        new Error('Disposal failed'),
+      );
+
+      const result = await manager.closeSession({
+        sessionId: response.sessionId,
+      });
+
+      expect(result).toEqual({});
+      expect(manager.getSession(response.sessionId)).toBeUndefined();
+    });
+  });
 });

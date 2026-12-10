@@ -206,6 +206,8 @@ export class Session {
   };
 
   async dispose(): Promise<void> {
+    this.pendingPrompt?.abort();
+    this.pendingPrompt = null;
     coreEvents.off(
       CoreEvent.ApprovalModeChanged,
       this.handleApprovalModeChanged,
@@ -340,10 +342,27 @@ export class Session {
     this.pendingPrompt = pendingSend;
 
     await this.context.config.waitForMcpInit();
+    if (pendingSend.signal.aborted) {
+      return { stopReason: 'cancelled' };
+    }
 
     const promptId = Math.random().toString(16).slice(2);
 
-    const parts = await this.#resolvePrompt(params.prompt, pendingSend.signal);
+    let parts: Part[];
+    try {
+      parts = await this.#resolvePrompt(params.prompt, pendingSend.signal);
+    } catch (error) {
+      if (
+        pendingSend.signal.aborted ||
+        (error instanceof Error && error.name === 'AbortError')
+      ) {
+        return { stopReason: 'cancelled' };
+      }
+      throw error;
+    }
+    if (pendingSend.signal.aborted) {
+      return { stopReason: 'cancelled' };
+    }
 
     // Command interception
     let commandText = '';
@@ -1008,6 +1027,10 @@ export class Session {
     message: acp.ContentBlock[],
     abortSignal: AbortSignal,
   ): Promise<Part[]> {
+    if (abortSignal.aborted) {
+      throw new DOMException('The operation was aborted', 'AbortError');
+    }
+
     const FILE_URI_SCHEME = 'file://';
 
     const embeddedContext: acp.EmbeddedResourceResource[] = [];
@@ -1054,6 +1077,10 @@ export class Session {
       return parts;
     }
 
+    if (abortSignal.aborted) {
+      throw new DOMException('The operation was aborted', 'AbortError');
+    }
+
     const atPathToResolvedSpecMap = new Map<string, string>();
 
     // Get centralized file discovery service
@@ -1082,6 +1109,9 @@ export class Session {
     }
 
     for (const atPathPart of atPathCommandParts) {
+      if (abortSignal.aborted) {
+        throw new DOMException('The operation was aborted', 'AbortError');
+      }
       const pathName = atPathPart.fileData!.fileUri;
       // Check if path should be ignored
       if (fileDiscovery.shouldIgnoreFile(pathName, fileFilteringOptions)) {
