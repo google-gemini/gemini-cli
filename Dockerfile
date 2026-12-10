@@ -50,7 +50,9 @@ RUN HUSKY=0 npm run generate \
 # single-layer copy with no overlaid base-image package-manager files.
 FROM docker.io/library/node:22-bookworm-slim AS runtime-prep
 
-ARG INCLUDE_NPM=true
+# Global npm/npx are omitted from the default sandbox image to keep the runtime
+# minimal; pass --build-arg INCLUDE_NPM=true to include them when building.
+ARG INCLUDE_NPM=false
 
 RUN rm -rf /usr/local/lib/node_modules/corepack /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg /usr/local/bin/pnpm /usr/local/bin/pnpx \
   && if [ "$INCLUDE_NPM" = "true" ]; then \
