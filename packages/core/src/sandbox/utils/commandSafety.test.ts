@@ -419,4 +419,100 @@ describe('commandSafety', () => {
       expect(isDangerousCommand(['ln', 'target', 'link'])).toBe(false);
     });
   });
+
+  describe('git command safety', () => {
+    const tempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'gemini-cli-test-git-safety-'),
+    );
+    const workspaceDir = path.join(tempDir, 'workspace');
+    const outsideDir = path.join(tempDir, 'outside');
+
+    beforeEach(() => {
+      fs.mkdirSync(workspaceDir, { recursive: true });
+      fs.mkdirSync(outsideDir, { recursive: true });
+    });
+
+    it('should reject git --exec-path, global paginate, --no-index, and paths escaping workspace', () => {
+      expect(
+        isKnownSafeCommand(
+          ['git', `--exec-path=${outsideDir}`, 'status'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', '-C', outsideDir, 'diff'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', '-C', 'subdir', '-C', '../../outside', 'diff'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', `--git-dir=${path.join(outsideDir, '.git')}`, 'diff'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', `--work-tree=${outsideDir}`, 'diff'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['git', '-p', 'diff'], workspaceDir, workspaceDir),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', '--paginate', 'diff'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', 'diff', '--no-index', 'a', 'b'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+    });
+
+    it('should flag git --exec-path and global paginate as dangerous', () => {
+      expect(
+        isDangerousCommand(['git', `--exec-path=${outsideDir}`, 'status']),
+      ).toBe(true);
+      expect(isDangerousCommand(['git', '--paginate', 'diff'])).toBe(true);
+      expect(isDangerousCommand(['git', '-p', 'diff'])).toBe(true);
+      // Subcommand flags like `git log -p`, `git add -p`, `git commit -c HEAD` are not global overrides
+      expect(isDangerousCommand(['git', 'log', '-p'])).toBe(false);
+      expect(isDangerousCommand(['git', 'add', '-p'])).toBe(false);
+      expect(isDangerousCommand(['git', 'commit', '-c', 'HEAD'])).toBe(false);
+    });
+
+    it('should allow read-only git commands staying within workspace', () => {
+      expect(
+        isKnownSafeCommand(['git', 'status'], workspaceDir, workspaceDir),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(['git', 'log', '-p'], workspaceDir, workspaceDir),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['git', '-C', '.', 'diff'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+    });
+  });
 });

@@ -565,35 +565,17 @@ function isSafeToCallWithExec(
   }
 
   if (cmd === 'git') {
-    if (gitHasConfigOverrideGlobalOption(args)) {
-      return false;
-    }
-
-    const { idx, subcommand } = findGitSubcommand(args, [
-      'status',
-      'log',
-      'diff',
-      'show',
-      'branch',
-    ]);
-    if (!subcommand) {
-      return false;
-    }
-
-    const subcommandArgs = args.slice(idx + 1);
-
-    if (['status', 'log', 'diff', 'show'].includes(subcommand)) {
-      return gitSubcommandArgsAreReadOnly(subcommandArgs);
-    }
-
-    if (subcommand === 'branch') {
-      return (
-        gitSubcommandArgsAreReadOnly(subcommandArgs) &&
-        gitBranchIsReadOnly(subcommandArgs)
-      );
-    }
-
-    return false;
+    return isSafeGitCommand(
+      args,
+      (arg, currentCwd) =>
+        isPathEscapingWorkspace(
+          arg,
+          effectiveWorkspace,
+          currentCwd ?? effectiveCwd,
+        ),
+      (currentCwd, dirArg) => path.resolve(currentCwd ?? effectiveCwd, dirArg),
+      effectiveCwd,
+    );
   }
 
   if (cmd === 'sed') {
@@ -614,84 +596,200 @@ function isSafeToCallWithExec(
   return false;
 }
 
-/**
- * Helper to identify which git subcommand is being executed, skipping over
- * global git options like `-c` or `--git-dir`.
- *
- * @param args - The full git command arguments.
- * @param subcommands - A list of subcommands to look for.
- * @returns An object containing the index of the subcommand and its name.
- */
-function findGitSubcommand(
-  args: string[],
-  subcommands: string[],
-): { idx: number; subcommand: string | null } {
-  let skipNext = false;
+const READ_ONLY_GIT_SUBCOMMANDS = new Set([
+  'status',
+  'log',
+  'diff',
+  'show',
+  'branch',
+]);
 
-  for (let idx = 1; idx < args.length; idx++) {
-    if (skipNext) {
-      skipNext = false;
-      continue;
-    }
-
-    const arg = args[idx];
-
-    if (
-      arg.startsWith('--config-env=') ||
-      arg.startsWith('--exec-path=') ||
-      arg.startsWith('--git-dir=') ||
-      arg.startsWith('--namespace=') ||
-      arg.startsWith('--super-prefix=') ||
-      arg.startsWith('--work-tree=') ||
-      ((arg.startsWith('-C') || arg.startsWith('-c')) && arg.length > 2)
-    ) {
-      continue;
-    }
-
-    if (
-      arg === '-C' ||
-      arg === '-c' ||
-      arg === '--config-env' ||
-      arg === '--exec-path' ||
-      arg === '--git-dir' ||
-      arg === '--namespace' ||
-      arg === '--super-prefix' ||
-      arg === '--work-tree'
-    ) {
-      skipNext = true;
-      continue;
-    }
-
-    if (arg === '--' || arg.startsWith('-')) {
-      continue;
-    }
-
-    if (subcommands.includes(arg)) {
-      return { idx, subcommand: arg };
-    }
-
-    return { idx: -1, subcommand: null };
-  }
-
-  return { idx: -1, subcommand: null };
+interface ParsedGitInvocation {
+  idx: number;
+  subcommand: string | null;
+  hasUnsafeGlobalOption: boolean;
+  hasPathEscape: boolean;
 }
 
 /**
- * Checks if a git command contains global configuration override flags
- * (e.g., `-c` or `--config-env`) which could be used maliciously to
- * execute arbitrary code via git config.
- *
- * @param args - The git command arguments.
- * @returns true if config overrides are present.
+ * Parses global git options preceding the subcommand, detecting unsafe global
+ * options (such as `-c`, `--config-env`, `--exec-path`, `-p`/`--paginate`,
+ * `--attr-source`) and optionally validating path-taking global options
+ * (`-C`, `--git-dir`, `--work-tree`) against workspace boundaries.
  */
-function gitHasConfigOverrideGlobalOption(args: string[]): boolean {
-  return args.some(
-    (arg) =>
+function parseGitInvocation(
+  args: string[],
+  isPathEscaping?: (arg: string, currentCwd?: string) => boolean,
+  resolveNextCwd?: (currentCwd: string | undefined, dirArg: string) => string,
+  initialCwd?: string,
+): ParsedGitInvocation {
+  let hasUnsafeGlobalOption = false;
+  let hasPathEscape = false;
+  let runningCwd = initialCwd;
+
+  for (let idx = 1; idx < args.length; idx++) {
+    const arg = args[idx];
+
+    if (
       arg === '-c' ||
       arg === '--config-env' ||
+      arg === '--exec-path' ||
+      arg === '--attr-source'
+    ) {
+      hasUnsafeGlobalOption = true;
+      idx++;
+      continue;
+    }
+
+    if (
       (arg.startsWith('-c') && arg.length > 2) ||
-      arg.startsWith('--config-env='),
-  );
+      arg.startsWith('--config-env=') ||
+      arg.startsWith('--exec-path=') ||
+      arg.startsWith('--attr-source=') ||
+      arg === '-p' ||
+      arg === '--paginate'
+    ) {
+      hasUnsafeGlobalOption = true;
+      continue;
+    }
+
+    if (arg === '-C' || (arg.startsWith('-C') && arg.length > 2)) {
+      const dirArg = arg.length > 2 ? arg.slice(2) : args[++idx];
+      if (!dirArg) {
+        hasPathEscape = true;
+      } else if (isPathEscaping) {
+        if (isPathEscaping(dirArg, runningCwd)) {
+          hasPathEscape = true;
+        } else if (resolveNextCwd) {
+          runningCwd = resolveNextCwd(runningCwd, dirArg);
+        }
+      }
+      continue;
+    }
+
+    if (
+      arg === '--git-dir' ||
+      arg.startsWith('--git-dir=') ||
+      arg === '--work-tree' ||
+      arg.startsWith('--work-tree=')
+    ) {
+      const eqIdx = arg.indexOf('=');
+      const pathArg = eqIdx !== -1 ? arg.slice(eqIdx + 1) : args[++idx];
+      if (!pathArg) {
+        hasPathEscape = true;
+      } else if (isPathEscaping && isPathEscaping(pathArg, runningCwd)) {
+        hasPathEscape = true;
+      }
+      continue;
+    }
+
+    if (arg === '--namespace' || arg === '--super-prefix') {
+      idx++;
+      continue;
+    }
+
+    if (
+      arg.startsWith('--namespace=') ||
+      arg.startsWith('--super-prefix=') ||
+      arg.startsWith('-')
+    ) {
+      continue;
+    }
+
+    const lowerSub = arg.toLowerCase();
+    if (READ_ONLY_GIT_SUBCOMMANDS.has(lowerSub)) {
+      return {
+        idx,
+        subcommand: lowerSub,
+        hasUnsafeGlobalOption,
+        hasPathEscape,
+      };
+    }
+
+    return {
+      idx: -1,
+      subcommand: null,
+      hasUnsafeGlobalOption,
+      hasPathEscape,
+    };
+  }
+
+  return {
+    idx: -1,
+    subcommand: null,
+    hasUnsafeGlobalOption,
+    hasPathEscape,
+  };
+}
+
+/**
+ * Validates that a `git` command is strictly read-only, has no unsafe global
+ * options, and does not point `-C`, `--git-dir`, or `--work-tree` outside the
+ * workspace. Shared between POSIX and Windows classifiers.
+ */
+export function isSafeGitCommand(
+  args: string[],
+  isPathEscaping: (arg: string, currentCwd?: string) => boolean,
+  resolveNextCwd?: (currentCwd: string | undefined, dirArg: string) => string,
+  initialCwd?: string,
+): boolean {
+  const { idx, subcommand, hasUnsafeGlobalOption, hasPathEscape } =
+    parseGitInvocation(args, isPathEscaping, resolveNextCwd, initialCwd);
+
+  if (hasUnsafeGlobalOption || hasPathEscape || !subcommand) {
+    return false;
+  }
+
+  const subcommandArgs = args.slice(idx + 1);
+
+  if (['status', 'log', 'diff', 'show'].includes(subcommand)) {
+    return (
+      gitSubcommandArgsAreReadOnly(subcommandArgs) &&
+      !subcommandArgs.includes('--no-index')
+    );
+  }
+
+  if (subcommand === 'branch') {
+    return (
+      gitSubcommandArgsAreReadOnly(subcommandArgs) &&
+      gitBranchIsReadOnly(subcommandArgs)
+    );
+  }
+
+  return false;
+}
+
+/**
+ * Checks whether a `git` command contains explicitly dangerous global options
+ * or mutating/code-executing subcommand flags. Shared between POSIX and
+ * Windows classifiers.
+ */
+export function isDangerousGitCommand(args: string[]): boolean {
+  const { idx, subcommand, hasUnsafeGlobalOption } = parseGitInvocation(args);
+
+  if (hasUnsafeGlobalOption) {
+    return true;
+  }
+
+  if (!subcommand) {
+    // It's a git command we don't recognize as explicitly safe.
+    return false;
+  }
+
+  const subcommandArgs = args.slice(idx + 1);
+
+  if (['status', 'log', 'diff', 'show'].includes(subcommand)) {
+    return !gitSubcommandArgsAreReadOnly(subcommandArgs);
+  }
+
+  if (subcommand === 'branch') {
+    return !(
+      gitSubcommandArgsAreReadOnly(subcommandArgs) &&
+      gitBranchIsReadOnly(subcommandArgs)
+    );
+  }
+
+  return false;
 }
 
 /**
@@ -850,36 +948,7 @@ export function isDangerousCommand(
   }
 
   if (cmd === 'git') {
-    if (gitHasConfigOverrideGlobalOption(args)) {
-      return true;
-    }
-
-    const { idx, subcommand } = findGitSubcommand(args, [
-      'status',
-      'log',
-      'diff',
-      'show',
-      'branch',
-    ]);
-    if (!subcommand) {
-      // It's a git command we don't recognize as explicitly safe.
-      return false;
-    }
-
-    const subcommandArgs = args.slice(idx + 1);
-
-    if (['status', 'log', 'diff', 'show'].includes(subcommand)) {
-      return !gitSubcommandArgsAreReadOnly(subcommandArgs);
-    }
-
-    if (subcommand === 'branch') {
-      return !(
-        gitSubcommandArgsAreReadOnly(subcommandArgs) &&
-        gitBranchIsReadOnly(subcommandArgs)
-      );
-    }
-
-    return false;
+    return isDangerousGitCommand(args);
   }
 
   if (cmd === 'base64') {

@@ -126,5 +126,115 @@ describe('Windows commandSafety', () => {
       expect(isDangerousCommand(['dir'])).toBe(false);
       expect(isDangerousCommand(['echo', 'hello'])).toBe(false);
     });
+
+    it('should flag unsafe git options and mutating branch flags as dangerous on Windows', () => {
+      expect(
+        isDangerousCommand(['git', '-c', 'diff.evil.command=calc', 'diff']),
+      ).toBe(true);
+      expect(
+        isDangerousCommand(['git', '--exec-path=C:\\evil', 'status']),
+      ).toBe(true);
+      expect(isDangerousCommand(['git', 'diff', '--ext-diff'])).toBe(true);
+      expect(isDangerousCommand(['git', 'diff', '--textconv'])).toBe(true);
+      expect(isDangerousCommand(['git', 'diff', '--output=C:\\evil.txt'])).toBe(
+        true,
+      );
+      expect(isDangerousCommand(['git', 'log', '--exec=calc.exe'])).toBe(true);
+      expect(isDangerousCommand(['git', 'branch', '-D', 'main'])).toBe(true);
+    });
+  });
+
+  describe('git command safety in isKnownSafeCommand', () => {
+    it('should reject unsafe git flags and mutating subcommands on Windows', () => {
+      expect(
+        isKnownSafeCommand(
+          ['git', 'diff', '--ext-diff'],
+          'C:\\workspace',
+          'C:\\workspace',
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', 'diff', '--textconv'],
+          'C:\\workspace',
+          'C:\\workspace',
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', 'diff', '--output=C:\\evil.txt'],
+          'C:\\workspace',
+          'C:\\workspace',
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', 'log', '--exec=calc.exe'],
+          'C:\\workspace',
+          'C:\\workspace',
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', 'show', '--paginate'],
+          'C:\\workspace',
+          'C:\\workspace',
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', 'branch', '-D', 'main'],
+          'C:\\workspace',
+          'C:\\workspace',
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git.exe', 'diff', '--ext-diff'],
+          'C:\\workspace',
+          'C:\\workspace',
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', '-C', 'C:\\outside', 'diff'],
+          'C:\\workspace',
+          'C:\\workspace',
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', '--exec-path=C:\\evil', 'status'],
+          'C:\\workspace',
+          'C:\\workspace',
+        ),
+      ).toBe(false);
+    });
+
+    it('should allow read-only git commands within workspace on Windows', () => {
+      expect(
+        isKnownSafeCommand(['git', 'status'], 'C:\\workspace', 'C:\\workspace'),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(['git', 'diff'], 'C:\\workspace', 'C:\\workspace'),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['git', 'log', '-p'],
+          'C:\\workspace',
+          'C:\\workspace',
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['git.exe', 'branch', '-a'],
+          'C:\\workspace',
+          'C:\\workspace',
+        ),
+      ).toBe(true);
+      expect(isDangerousCommand(['git', 'log', '-p'])).toBe(false);
+      expect(isDangerousCommand(['git', 'add', '-p'])).toBe(false);
+      expect(isDangerousCommand(['git', 'commit', '-c', 'HEAD'])).toBe(false);
+    });
   });
 });

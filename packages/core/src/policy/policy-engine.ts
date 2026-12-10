@@ -15,6 +15,7 @@ import {
   isDefaultParseCommandDetails,
   stripShellWrapper,
   extractWrappedShellCommands,
+  commandInvokesExecutable,
   hasRedirection,
   hasRedirectionAsync,
   isDefaultHasRedirection,
@@ -66,7 +67,15 @@ import {
 
 const MAX_POLICY_WRAPPER_DEPTH = 5;
 
-function containsGitCommand(args: string[]): boolean {
+const GIT_EXECUTABLES = new Set(['git']);
+
+function containsGitCommand(command: string, args?: string[]): boolean {
+  if (
+    typeof commandInvokesExecutable === 'function' &&
+    commandInvokesExecutable(command, GIT_EXECUTABLES)
+  ) {
+    return true;
+  }
   if (!args || args.length === 0) return false;
   const allowedPredecessors = new Set([
     'sudo',
@@ -78,12 +87,16 @@ function containsGitCommand(args: string[]): boolean {
     '|',
     '&',
     '(',
-    '\\n',
+    '\n',
   ]);
   return args.some((arg, index) => {
     const trimmed = arg.trim();
     if (!trimmed) return false;
-    const basename = path.basename(trimmed).toLowerCase();
+    const slashIdx = Math.max(
+      trimmed.lastIndexOf('/'),
+      trimmed.lastIndexOf('\\'),
+    );
+    const basename = trimmed.slice(slashIdx + 1).toLowerCase();
     if (basename !== 'git' && basename !== 'git.exe') {
       return false;
     }
@@ -428,6 +441,7 @@ export class PolicyEngine {
     command: string,
     decision: PolicyDecision,
     dir_path?: string,
+    allowSafeUpgrade = true,
   ): Promise<PolicyDecision> {
     if (decision === PolicyDecision.DENY) {
       return PolicyDecision.DENY;
@@ -456,7 +470,7 @@ export class PolicyEngine {
         return PolicyDecision.ASK_USER;
       }
 
-      if (containsGitCommand(parsedArgs) && !this.isTrustedFolder()) {
+      if (containsGitCommand(command, parsedArgs) && !this.isTrustedFolder()) {
         debugLogger.debug(
           `[PolicyEngine.check] Git command evaluated in untrusted workspace. Forcing ASK_USER: ${command}`,
         );
@@ -478,8 +492,9 @@ export class PolicyEngine {
       }
 
       if (
-        this.sandboxManager.isKnownSafeCommand(parsedArgs, effectiveCwd) &&
-        decision === PolicyDecision.ASK_USER
+        allowSafeUpgrade &&
+        decision === PolicyDecision.ASK_USER &&
+        this.sandboxManager.isKnownSafeCommand(parsedArgs, effectiveCwd)
       ) {
         if (effectiveCwd !== workspace && !isSubpath(workspace, effectiveCwd)) {
           debugLogger.debug(
@@ -488,7 +503,10 @@ export class PolicyEngine {
           return PolicyDecision.ASK_USER;
         }
 
-        if (containsGitCommand(parsedArgs) && !this.isTrustedFolder()) {
+        if (
+          containsGitCommand(command, parsedArgs) &&
+          !this.isTrustedFolder()
+        ) {
           debugLogger.debug(
             `[PolicyEngine.check] Known safe Git command evaluated in untrusted workspace. Preserving ASK_USER: ${command}`,
           );
@@ -714,7 +732,7 @@ export class PolicyEngine {
           serverName,
           toolAnnotations,
           subagent,
-          true,
+          Boolean(rule?.argsPattern),
           wrapperDepth + 1,
         );
 
@@ -826,7 +844,7 @@ export class PolicyEngine {
     const parsedObjArgs = shellParse(command);
     const parsedArgs = parsedObjArgs.map(extractStringFromParseEntry);
     const isUntrustedGit =
-      containsGitCommand(parsedArgs) && !this.isTrustedFolder();
+      containsGitCommand(command, parsedArgs) && !this.isTrustedFolder();
     const isDangerous =
       this.approvalMode !== ApprovalMode.YOLO &&
       this.sandboxManager.isDangerousCommand(parsedArgs, effectiveCwd);
@@ -980,7 +998,6 @@ export class PolicyEngine {
         let ruleDecision = rule.decision;
         let hasTopLevelHeuristicDowngrade = false;
         if (
-          !skipHeuristics &&
           isShellCommand &&
           command &&
           !('commandPrefix' in rule) &&
@@ -991,6 +1008,7 @@ export class PolicyEngine {
             command,
             ruleDecision,
             shellDirPath,
+            !skipHeuristics,
           );
           if (
             prevDecision === PolicyDecision.ALLOW &&
@@ -1039,12 +1057,13 @@ export class PolicyEngine {
         if (toolName && SHELL_TOOL_NAMES.includes(toolName)) {
           let heuristicDecision = this.defaultDecision;
           let hasTopLevelHeuristicDowngrade = false;
-          if (!skipHeuristics && command) {
+          if (command) {
             const prevDecision = heuristicDecision;
             heuristicDecision = await this.applyShellHeuristics(
               command,
               heuristicDecision,
               shellDirPath,
+              !skipHeuristics,
             );
             if (
               prevDecision === PolicyDecision.ALLOW &&

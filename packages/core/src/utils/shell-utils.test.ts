@@ -485,6 +485,14 @@ describe('stripShellWrapper', () => {
     expect(stripShellWrapper('zsh -c ls -l')).toEqual('ls -l');
   });
 
+  it('should strip login shell -lc and -l -c wrappers for sh, bash, and zsh', () => {
+    expect(stripShellWrapper('bash -lc "git diff"')).toEqual('git diff');
+    expect(stripShellWrapper("zsh -lc 'ls -la'")).toEqual('ls -la');
+    expect(stripShellWrapper('sh -lc "echo hi"')).toEqual('echo hi');
+    expect(stripShellWrapper('bash -cl "git status"')).toEqual('git status');
+    expect(stripShellWrapper('bash -l -c "git diff"')).toEqual('git diff');
+  });
+
   it('should strip cmd.exe /c', () => {
     expect(stripShellWrapper('cmd.exe /c "dir"')).toEqual('dir');
   });

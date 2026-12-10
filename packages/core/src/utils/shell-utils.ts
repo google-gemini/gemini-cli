@@ -1731,11 +1731,23 @@ function stripSingleShellWrapper(command: string): string {
       .slice(exeToken.value.lastIndexOf('/') + 1)
       .toLowerCase();
     if (posixBase === 'sh' || posixBase === 'bash' || posixBase === 'zsh') {
-      const flagToken = readWrapperToken(command, exeToken.nextIndex);
+      let cursor = exeToken.nextIndex;
+      let flagToken = readWrapperToken(command, cursor);
+      while (
+        flagToken &&
+        !flagToken.quoted &&
+        (flagToken.value === '-l' || flagToken.value === '--login')
+      ) {
+        cursor = flagToken.nextIndex;
+        flagToken = readWrapperToken(command, cursor);
+      }
+      const lowerFlag = flagToken?.value.toLowerCase();
       if (
         flagToken &&
         !flagToken.quoted &&
-        flagToken.value.toLowerCase() === '-c' &&
+        (lowerFlag === '-c' ||
+          flagToken.value === '-lc' ||
+          flagToken.value === '-cl') &&
         flagToken.nextIndex < command.length &&
         /\s/.test(command[flagToken.nextIndex])
       ) {
@@ -2811,12 +2823,13 @@ function tokenizeForWrapperInspection(segment: string): WrapperWordToken[] {
   return tokens;
 }
 
-function extractWrappersFromSegment(
-  segment: string,
-): ExtractedShellWrapperPayload[] {
+function inspectSegmentWrappersAndExecutable(segment: string): {
+  executable: string | null;
+  wrappers: ExtractedShellWrapperPayload[];
+} {
   const tokens = tokenizeForWrapperInspection(segment);
   if (tokens.length === 0) {
-    return [];
+    return { executable: null, wrappers: [] };
   }
 
   const results: ExtractedShellWrapperPayload[] = [];
@@ -2927,7 +2940,7 @@ function extractWrappersFromSegment(
         break;
       }
       if (splitStringHandled) {
-        return results;
+        return { executable: null, wrappers: results };
       }
       continue;
     }
@@ -2980,7 +2993,7 @@ function extractWrappersFromSegment(
           results.push({ command: joined, shell: 'bash' });
         }
       }
-      return results;
+      return { executable: null, wrappers: results };
     }
 
     const spec = Object.prototype.hasOwnProperty.call(
@@ -3008,7 +3021,7 @@ function extractWrappersFromSegment(
           break;
         }
         if (spec.abortFlags?.has(arg)) {
-          return results;
+          return { executable: null, wrappers: results };
         }
         if (
           spec.skipPositionalUnlessFlags &&
@@ -3033,7 +3046,7 @@ function extractWrappersFromSegment(
               spec.abortShortChars &&
               Array.from(matchedChars).some((c) => spec.abortShortChars!.has(c))
             ) {
-              return results;
+              return { executable: null, wrappers: results };
             }
             if (
               Array.from(matchedChars).some((c) => shortSkipUnlessChars.has(c))
@@ -3049,7 +3062,7 @@ function extractWrappersFromSegment(
             arg.length === 2 &&
             spec.abortShortChars.has(arg[1])
           ) {
-            return results;
+            return { executable: null, wrappers: results };
           }
           idx++;
           continue;
@@ -3066,7 +3079,7 @@ function extractWrappersFromSegment(
   }
 
   if (idx >= tokens.length) {
-    return results;
+    return { executable: null, wrappers: results };
   }
 
   const exeBase = normalizeWrapperExecutable(tokens[idx].value);
@@ -3138,7 +3151,7 @@ function extractWrappersFromSegment(
         results.push({ command: script, shell: 'bash' });
       }
     }
-    return results;
+    return { executable: exeBase, wrappers: results };
   }
 
   // 2. Shell eval builtin.
@@ -3157,7 +3170,7 @@ function extractWrappersFromSegment(
         results.push({ command: script, shell: 'bash' });
       }
     }
-    return results;
+    return { executable: exeBase, wrappers: results };
   }
 
   // 3. Windows cmd / cmd.exe wrappers (/c, /k, /r and pre-switches).
@@ -3184,7 +3197,7 @@ function extractWrappersFromSegment(
             results.push({ command: candidate, shell: 'cmd' });
           }
         }
-        return results;
+        return { executable: exeBase, wrappers: results };
       }
       if (
         (lower.startsWith('/c') ||
@@ -3207,7 +3220,7 @@ function extractWrappersFromSegment(
             results.push({ command: candidate, shell: 'cmd' });
           }
         }
-        return results;
+        return { executable: exeBase, wrappers: results };
       }
       if (/^\/[a-z](?::\S+)?$/i.test(arg.value)) {
         j++;
@@ -3215,7 +3228,7 @@ function extractWrappersFromSegment(
       }
       break;
     }
-    return results;
+    return { executable: exeBase, wrappers: results };
   }
 
   // 4. PowerShell / pwsh wrappers (-Command/-c/-com..., /c, default -Command,
@@ -3256,7 +3269,7 @@ function extractWrappersFromSegment(
         colonIdx !== -1 ? arg.value.slice(colonIdx + 1) : undefined;
 
       if (isPowerShellFileFlag(flagName)) {
-        return results;
+        return { executable: exeBase, wrappers: results };
       }
       if (isPowerShellCommandFlag(flagName)) {
         const rawRemainder =
@@ -3279,7 +3292,7 @@ function extractWrappersFromSegment(
               ]
             : tokens.slice(j + 1);
         extractPowerShellRemainder(rawRemainder, tailTokens);
-        return results;
+        return { executable: exeBase, wrappers: results };
       }
       if (isPowerShellEncodedCommandFlag(flagName)) {
         const encodedArg =
@@ -3301,7 +3314,7 @@ function extractWrappersFromSegment(
             results.push({ command: decoded, shell: 'powershell' });
           }
         }
-        return results;
+        return { executable: exeBase, wrappers: results };
       }
       if (isPowerShellValueFlag(flagName)) {
         j += attachedValue !== undefined ? 1 : 2;
@@ -3332,7 +3345,85 @@ function extractWrappersFromSegment(
     }
   }
 
-  return results;
+  return { executable: exeBase, wrappers: results };
+}
+
+function extractWrappersFromSegment(
+  segment: string,
+): ExtractedShellWrapperPayload[] {
+  return inspectSegmentWrappersAndExecutable(segment).wrappers;
+}
+
+function commandInvokesExecutableInternal(
+  command: string,
+  targetExecutables: ReadonlySet<string>,
+  depth: number,
+  visited: Set<string>,
+): boolean {
+  const trimmed = command.trim();
+  if (!trimmed) {
+    return false;
+  }
+  if (depth > MAX_SHELL_WRAPPER_DEPTH) {
+    return true;
+  }
+  if (visited.has(trimmed)) {
+    return false;
+  }
+  if (visited.size >= MAX_WRAPPER_DETECTION_STATES) {
+    return true;
+  }
+  visited.add(trimmed);
+
+  const configuration = getShellConfiguration();
+  const segments =
+    (configuration.shell === 'bash'
+      ? collectAstCommandSegments(trimmed)
+      : null) ?? splitShellSegmentsForWrapperInspection(trimmed);
+
+  for (const segment of segments) {
+    const { executable, wrappers } =
+      inspectSegmentWrappersAndExecutable(segment);
+    if (executable && targetExecutables.has(executable)) {
+      return true;
+    }
+    for (const payload of wrappers) {
+      if (payload.uninspectable) {
+        return true;
+      }
+      if (
+        commandInvokesExecutableInternal(
+          payload.command,
+          targetExecutables,
+          depth + 1,
+          visited,
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Checks whether a shell command invokes any of the specified executables
+ * (matched by normalized basename, e.g. `'git'`), inspecting compound segments,
+ * leading shell keywords, env assignments, prefix utilities, and recursively
+ * unwrapped shell payloads. Fails closed when nesting exceeds the depth limit
+ * or contains an uninspectable payload.
+ */
+export function commandInvokesExecutable(
+  command: string,
+  targetExecutables: ReadonlySet<string>,
+): boolean {
+  return commandInvokesExecutableInternal(
+    command,
+    targetExecutables,
+    0,
+    new Set<string>(),
+  );
 }
 
 /**
