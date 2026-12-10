@@ -850,6 +850,7 @@ export class GeminiClient {
       apiHistoryOverride,
     });
     let isError = false;
+    let isInvalidStream = false;
 
     let loopDetectedAbort = false;
     let loopRecoverResult: { detail?: string } | undefined;
@@ -883,6 +884,9 @@ export class GeminiClient {
       if (event.type === GeminiEventType.Error) {
         isError = true;
       }
+      if (event.type === GeminiEventType.InvalidStream) {
+        isInvalidStream = true;
+      }
     }
 
     if (loopDetectedAbort) {
@@ -898,7 +902,7 @@ export class GeminiClient {
         displayContent,
       );
     }
-    if (isError) {
+    if (isError || isInvalidStream) {
       return turn;
     }
 

@@ -14,7 +14,12 @@ import {
   type Mock,
 } from 'vitest';
 
-import type { Content, GenerateContentResponse, Part } from '@google/genai';
+import {
+  FinishReason,
+  type Content,
+  type GenerateContentResponse,
+  type Part,
+} from '@google/genai';
 import { GeminiClient } from './client.js';
 import {
   AuthType,
@@ -2227,6 +2232,199 @@ ${JSON.stringify(
         { type: GeminiEventType.InvalidStream },
       ]);
       expect(mockTurnRunFn).toHaveBeenCalledTimes(1);
+    });
+
+    it('should not call checkNextSpeaker or loop with "Please continue." when turn.run() yields InvalidStream', async () => {
+      // Arrange: skipNextSpeakerCheck is false (default in mockConfig) and
+      // checkNextSpeaker reports 'model' (as it does when history ends on a
+      // functionResponse or INTERRUPTED_RESPONSE_PLACEHOLDER).
+      const { checkNextSpeaker } = await import(
+        '../utils/nextSpeakerChecker.js'
+      );
+      const mockCheckNextSpeaker = vi.mocked(checkNextSpeaker);
+      mockCheckNextSpeaker.mockResolvedValue({
+        reasoning:
+          'The last message was a function response, so the model should speak next.',
+        next_speaker: 'model',
+      });
+
+      const invalidStreamEvent = {
+        type: GeminiEventType.InvalidStream,
+        value: {
+          type: 'THINKING_ONLY_RESPONSE' as const,
+          message:
+            'Model stream ended with empty response text but contained reasoning thoughts.',
+        },
+      };
+      mockTurnRunFn.mockImplementation(() =>
+        (async function* () {
+          yield invalidStreamEvent;
+        })(),
+      );
+
+      const mockChat: Partial<GeminiChat> = {
+        addHistory: vi.fn(),
+        setTools: vi.fn(),
+        getHistory: vi.fn().mockReturnValue([]),
+        getLastPromptTokenCount: vi.fn(),
+      };
+      client['chat'] = mockChat as GeminiChat;
+
+      // Act: cap boundedTurns at 5 so any regression terminates quickly
+      // instead of looping 100 times.
+      const stream = client.sendMessageStream(
+        [
+          {
+            functionResponse: {
+              id: 'call_1',
+              name: 'list_directory',
+              response: { output: 'file1.txt' },
+            },
+          },
+        ],
+        new AbortController().signal,
+        'prompt-id-invalid-stream-loop',
+        5,
+      );
+      const events = await fromAsync(stream);
+
+      // Assert: InvalidStream must terminate the turn immediately without
+      // invoking checkNextSpeaker or recursing with "Please continue.".
+      expect(mockCheckNextSpeaker).not.toHaveBeenCalled();
+      expect(mockTurnRunFn).toHaveBeenCalledTimes(1);
+      expect(events).toEqual([
+        { type: GeminiEventType.ModelInfo, value: 'default-routed-model' },
+        invalidStreamEvent,
+      ]);
+    });
+
+    it('should not call checkNextSpeaker when turn.run() yields content followed by InvalidStream', async () => {
+      const { checkNextSpeaker } = await import(
+        '../utils/nextSpeakerChecker.js'
+      );
+      const mockCheckNextSpeaker = vi.mocked(checkNextSpeaker);
+      mockCheckNextSpeaker.mockResolvedValue({
+        reasoning: 'Incomplete response, model should speak next.',
+        next_speaker: 'model',
+      });
+
+      const invalidStreamEvent = {
+        type: GeminiEventType.InvalidStream,
+        value: {
+          type: 'NO_FINISH_REASON' as const,
+          message: 'Model stream ended without a finish reason.',
+        },
+      };
+      mockTurnRunFn.mockImplementation(() =>
+        (async function* () {
+          yield { type: GeminiEventType.Content, value: 'Partial output...' };
+          yield invalidStreamEvent;
+        })(),
+      );
+
+      const mockChat: Partial<GeminiChat> = {
+        addHistory: vi.fn(),
+        setTools: vi.fn(),
+        getHistory: vi.fn().mockReturnValue([]),
+        getLastPromptTokenCount: vi.fn(),
+      };
+      client['chat'] = mockChat as GeminiChat;
+
+      const events = await fromAsync(
+        client.sendMessageStream(
+          [{ text: 'Hi' }],
+          new AbortController().signal,
+          'prompt-id-partial-invalid-stream',
+          5,
+        ),
+      );
+
+      expect(mockCheckNextSpeaker).not.toHaveBeenCalled();
+      expect(mockTurnRunFn).toHaveBeenCalledTimes(1);
+      expect(events).toEqual([
+        { type: GeminiEventType.ModelInfo, value: 'default-routed-model' },
+        { type: GeminiEventType.Content, value: 'Partial output...' },
+        invalidStreamEvent,
+      ]);
+    });
+
+    it('should stop recursing if a "Please continue." turn triggered by checkNextSpeaker yields InvalidStream', async () => {
+      const { checkNextSpeaker } = await import(
+        '../utils/nextSpeakerChecker.js'
+      );
+      const mockCheckNextSpeaker = vi.mocked(checkNextSpeaker);
+      mockCheckNextSpeaker.mockResolvedValue({
+        reasoning:
+          'The last message was a filler model message with no content (nothing for user to act on), model should speak next.',
+        next_speaker: 'model',
+      });
+
+      const invalidStreamEvent = {
+        type: GeminiEventType.InvalidStream,
+        value: {
+          type: 'NO_RESPONSE_TEXT' as const,
+          message: 'Model stream ended with empty response text.',
+        },
+      };
+      mockTurnRunFn
+        .mockReturnValueOnce(
+          // Turn 1: empty STOP after tool response -> allowed, triggers checkNextSpeaker
+          (async function* () {
+            yield {
+              type: GeminiEventType.Finished,
+              value: { reason: FinishReason.STOP, usageMetadata: undefined },
+            };
+          })(),
+        )
+        .mockImplementation(() =>
+          // Turn 2 ("Please continue."): yields InvalidStream -> must stop here
+          (async function* () {
+            yield invalidStreamEvent;
+          })(),
+        );
+
+      const mockChat: Partial<GeminiChat> = {
+        addHistory: vi.fn(),
+        setTools: vi.fn(),
+        getHistory: vi.fn().mockReturnValue([]),
+        getLastPromptTokenCount: vi.fn(),
+      };
+      client['chat'] = mockChat as GeminiChat;
+
+      const events = await fromAsync(
+        client.sendMessageStream(
+          [
+            {
+              functionResponse: {
+                id: 'call_1',
+                name: 'list_directory',
+                response: { output: 'file1.txt' },
+              },
+            },
+          ],
+          new AbortController().signal,
+          'prompt-id-continue-then-invalid-stream',
+          5,
+        ),
+      );
+
+      expect(mockCheckNextSpeaker).toHaveBeenCalledTimes(1);
+      expect(mockTurnRunFn).toHaveBeenCalledTimes(2);
+      expect(mockTurnRunFn).toHaveBeenNthCalledWith(
+        2,
+        { model: 'default-routed-model', isChatModel: true },
+        [{ text: 'Please continue.' }],
+        expect.any(AbortSignal),
+        expect.anything(),
+      );
+      expect(events).toEqual([
+        { type: GeminiEventType.ModelInfo, value: 'default-routed-model' },
+        {
+          type: GeminiEventType.Finished,
+          value: { reason: FinishReason.STOP, usageMetadata: undefined },
+        },
+        invalidStreamEvent,
+      ]);
     });
 
     describe('Editor context delta', () => {
