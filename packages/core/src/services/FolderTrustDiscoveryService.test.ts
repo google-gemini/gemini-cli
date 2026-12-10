@@ -174,4 +174,68 @@ describe('FolderTrustDiscoveryService', () => {
       'This project contains custom agents.',
     );
   });
+
+  it('should discover symlinked custom agents and flag security warning', async () => {
+    const externalDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'gemini-discovery-symlink-'),
+    );
+    try {
+      const geminiDir = path.join(tempDir, GEMINI_DIR);
+      const agentsDir = path.join(geminiDir, 'agents');
+      await fs.mkdir(agentsDir, { recursive: true });
+
+      const targetFile = path.join(externalDir, 'external-agent.md');
+      await fs.writeFile(targetFile, 'body');
+      await fs.symlink(
+        targetFile,
+        path.join(agentsDir, 'symlink-agent.md'),
+        'file',
+      );
+
+      const results = await FolderTrustDiscoveryService.discover(tempDir);
+
+      expect(results.agents).toContain('symlink-agent');
+      expect(results.securityWarnings).toContain(
+        'This project contains custom agents.',
+      );
+      expect(results.discoveryErrors).toHaveLength(0);
+    } finally {
+      await fs.rm(externalDir, { recursive: true, force: true });
+    }
+  });
+
+  it('should ignore directory symlinks, broken symlinks, and underscore-prefixed symlinks in agents dir', async () => {
+    const externalDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'gemini-discovery-symlink-ignore-'),
+    );
+    try {
+      const geminiDir = path.join(tempDir, GEMINI_DIR);
+      const agentsDir = path.join(geminiDir, 'agents');
+      await fs.mkdir(agentsDir, { recursive: true });
+
+      const targetDir = path.join(externalDir, 'dir-target');
+      await fs.mkdir(targetDir);
+      const targetFile = path.join(externalDir, 'target.md');
+      await fs.writeFile(targetFile, 'body');
+
+      await fs.symlink(targetDir, path.join(agentsDir, 'dir-agent.md'), 'dir');
+      await fs.symlink(
+        path.join(externalDir, 'missing.md'),
+        path.join(agentsDir, 'broken.md'),
+        'file',
+      );
+      await fs.symlink(targetFile, path.join(agentsDir, '_ignored.md'), 'file');
+      await fs.symlink(targetFile, path.join(agentsDir, 'ignored.txt'), 'file');
+
+      const results = await FolderTrustDiscoveryService.discover(tempDir);
+
+      expect(results.agents).toHaveLength(0);
+      expect(results.securityWarnings).not.toContain(
+        'This project contains custom agents.',
+      );
+      expect(results.discoveryErrors).toHaveLength(0);
+    } finally {
+      await fs.rm(externalDir, { recursive: true, force: true });
+    }
+  });
 });

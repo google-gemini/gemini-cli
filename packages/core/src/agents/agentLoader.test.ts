@@ -707,6 +707,128 @@ Hidden`,
       expect(result.agents).toHaveLength(0);
       expect(result.errors).toHaveLength(1);
     });
+
+    it('should load symlinked markdown agent files (absolute, relative, and chained)', async () => {
+      const externalDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'agent-symlink-target-'),
+      );
+      try {
+        const absTarget = path.join(externalDir, 'abs-target.md');
+        await fs.writeFile(
+          absTarget,
+          `---
+name: abs-symlink-agent
+description: Agent via absolute symlink
+---
+Absolute symlink prompt`,
+        );
+
+        const relTarget = path.join(externalDir, 'rel-target.md');
+        await fs.writeFile(
+          relTarget,
+          `---
+name: rel-symlink-agent
+description: Agent via relative symlink
+---
+Relative symlink prompt`,
+        );
+
+        const chainTarget = path.join(externalDir, 'chain-target.md');
+        await fs.writeFile(
+          chainTarget,
+          `---
+name: chained-symlink-agent
+description: Agent via chained symlink
+---
+Chained symlink prompt`,
+        );
+        const intermediateLink = path.join(externalDir, 'intermediate.md');
+        await fs.symlink(chainTarget, intermediateLink, 'file');
+
+        await fs.symlink(absTarget, path.join(tempDir, 'abs.md'), 'file');
+        await fs.symlink(
+          path.relative(tempDir, relTarget),
+          path.join(tempDir, 'rel.md'),
+          'file',
+        );
+        await fs.symlink(
+          intermediateLink,
+          path.join(tempDir, 'chained.md'),
+          'file',
+        );
+
+        const result = await loadAgentsFromDirectory(tempDir);
+        expect(result.errors).toHaveLength(0);
+        expect(result.agents.map((a) => a.name).sort()).toEqual([
+          'abs-symlink-agent',
+          'chained-symlink-agent',
+          'rel-symlink-agent',
+        ]);
+      } finally {
+        await fs.rm(externalDir, { recursive: true, force: true });
+      }
+    });
+
+    it('should ignore symlinks to directories, underscore-prefixed symlinks, and non-md symlinks', async () => {
+      const externalDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'agent-symlink-ignore-'),
+      );
+      try {
+        const subDir = path.join(externalDir, 'dir-target');
+        await fs.mkdir(subDir);
+        const validTarget = path.join(externalDir, 'valid-target.md');
+        await fs.writeFile(
+          validTarget,
+          `---
+name: should-be-ignored
+description: Ignored via name or extension
+---
+Prompt`,
+        );
+
+        await fs.symlink(subDir, path.join(tempDir, 'dir-agent.md'), 'dir');
+        await fs.symlink(validTarget, path.join(tempDir, '_hidden.md'), 'file');
+        await fs.symlink(validTarget, path.join(tempDir, 'notes.txt'), 'file');
+
+        const result = await loadAgentsFromDirectory(tempDir);
+        expect(result.agents).toHaveLength(0);
+        expect(result.errors).toHaveLength(0);
+      } finally {
+        await fs.rm(externalDir, { recursive: true, force: true });
+      }
+    });
+
+    it('should record a non-fatal AgentLoadError for broken or cyclic symlinks while loading valid siblings', async () => {
+      await writeAgentMarkdown(
+        `---
+name: valid-sibling
+description: Valid regular agent
+---
+Prompt`,
+        'valid.md',
+      );
+
+      const brokenLinkPath = path.join(tempDir, 'broken.md');
+      await fs.symlink(
+        path.join(tempDir, 'non-existent-target.md'),
+        brokenLinkPath,
+        'file',
+      );
+
+      const cycleA = path.join(tempDir, 'cycle-a.md');
+      const cycleB = path.join(tempDir, 'cycle-b.md');
+      await fs.symlink(cycleB, cycleA, 'file');
+      await fs.symlink(cycleA, cycleB, 'file');
+
+      const result = await loadAgentsFromDirectory(tempDir);
+      expect(result.agents).toHaveLength(1);
+      expect(result.agents[0].name).toBe('valid-sibling');
+      expect(result.errors).toHaveLength(3);
+      for (const err of result.errors) {
+        expect(err).toBeInstanceOf(AgentLoadError);
+        expect(err.message).toContain('Could not resolve symlink:');
+      }
+    });
   });
 
   describe('remote agent auth configuration', () => {

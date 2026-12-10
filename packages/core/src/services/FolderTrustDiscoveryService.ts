@@ -112,12 +112,31 @@ export class FolderTrustDiscoveryService {
         const entries = await fs.readdir(agentsDir, { withFileTypes: true });
         for (const entry of entries) {
           if (
-            entry.isFile() &&
-            entry.name.endsWith('.md') &&
-            !entry.name.startsWith('_')
+            !entry.name.endsWith('.md') ||
+            entry.name.startsWith('_') ||
+            (!entry.isFile() && !entry.isSymbolicLink())
           ) {
-            results.agents.push(path.basename(entry.name, '.md'));
+            continue;
           }
+          if (entry.isSymbolicLink()) {
+            try {
+              const stats = await fs.stat(path.join(agentsDir, entry.name));
+              if (!stats.isFile()) {
+                continue;
+              }
+            } catch (e) {
+              if (
+                !isNodeError(e) ||
+                (e.code !== 'ENOENT' && e.code !== 'ELOOP')
+              ) {
+                debugLogger.debug(
+                  `Skipping unreadable agent symlink ${entry.name}: ${e instanceof Error ? e.message : String(e)}`,
+                );
+              }
+              continue;
+            }
+          }
+          results.agents.push(path.basename(entry.name, '.md'));
         }
         if (results.agents.length > 0) {
           results.securityWarnings.push('This project contains custom agents.');
