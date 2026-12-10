@@ -38,6 +38,7 @@ const mockedFs = vi.mocked(fs);
 describe('migrate command', () => {
   let mockSetValue: Mock;
   let debugLoggerLogSpy: MockInstance;
+  let debugLoggerWarnSpy: MockInstance;
   let debugLoggerErrorSpy: MockInstance;
   let originalCwd: () => string;
 
@@ -47,6 +48,9 @@ describe('migrate command', () => {
     mockSetValue = vi.fn();
     debugLoggerLogSpy = vi
       .spyOn(debugLogger, 'log')
+      .mockImplementation(() => {});
+    debugLoggerWarnSpy = vi
+      .spyOn(debugLogger, 'warn')
       .mockImplementation(() => {});
     debugLoggerErrorSpy = vi
       .spyOn(debugLogger, 'error')
@@ -681,5 +685,315 @@ describe('migrate command', () => {
     expect(debugLoggerLogSpy).toHaveBeenCalledWith(
       '\nMigration complete! Please review the migrated hooks in .gemini/settings.json',
     );
+  });
+
+  it('should warn and preserve entry when migrating SessionStart hook with compact matcher', async () => {
+    const claudeSettings = {
+      hooks: {
+        SessionStart: [
+          {
+            matcher: 'compact',
+            hooks: [
+              {
+                type: 'command',
+                command: 'echo "post-compact"',
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    mockedFs.existsSync.mockReturnValue(true);
+    mockedFs.readFileSync.mockReturnValue(JSON.stringify(claudeSettings));
+
+    await handleMigrateFromClaude();
+
+    expect(mockSetValue).toHaveBeenCalledWith(SettingScope.Workspace, 'hooks', {
+      SessionStart: [
+        {
+          matcher: 'compact',
+          hooks: [
+            {
+              type: 'command',
+              command: 'echo "post-compact"',
+            },
+          ],
+        },
+      ],
+    });
+    expect(debugLoggerWarnSpy).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /SessionStart.*compact.*PreCompress.*additionalContext/i,
+      ),
+    );
+  });
+
+  it('should strip compact and normalize SessionStart alternation to wildcard when all supported sources remain', async () => {
+    const claudeSettings = {
+      hooks: {
+        SessionStart: [
+          {
+            matcher: 'startup|resume|clear|compact',
+            hooks: [
+              {
+                type: 'command',
+                command: 'echo "session hook"',
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    mockedFs.existsSync.mockReturnValue(true);
+    mockedFs.readFileSync.mockReturnValue(JSON.stringify(claudeSettings));
+
+    await handleMigrateFromClaude();
+
+    expect(mockSetValue).toHaveBeenCalledWith(SettingScope.Workspace, 'hooks', {
+      SessionStart: [
+        {
+          matcher: '*',
+          hooks: [
+            {
+              type: 'command',
+              command: 'echo "session hook"',
+            },
+          ],
+        },
+      ],
+    });
+    expect(debugLoggerWarnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('startup|resume|clear|compact'),
+    );
+    expect(debugLoggerWarnSpy).toHaveBeenCalledWith(
+      expect.stringMatching(/PreCompress.*additionalContext/i),
+    );
+  });
+
+  it('should strip compact and split remaining SessionStart sources into exact matcher entries', async () => {
+    const claudeSettings = {
+      hooks: {
+        SessionStart: [
+          {
+            matcher: 'startup|resume|compact',
+            sequential: true,
+            hooks: [
+              {
+                type: 'command',
+                command: 'echo "session hook"',
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    mockedFs.existsSync.mockReturnValue(true);
+    mockedFs.readFileSync.mockReturnValue(JSON.stringify(claudeSettings));
+
+    await handleMigrateFromClaude();
+
+    expect(mockSetValue).toHaveBeenCalledWith(SettingScope.Workspace, 'hooks', {
+      SessionStart: [
+        {
+          matcher: 'startup',
+          sequential: true,
+          hooks: [
+            {
+              type: 'command',
+              command: 'echo "session hook"',
+            },
+          ],
+        },
+        {
+          matcher: 'resume',
+          sequential: true,
+          hooks: [
+            {
+              type: 'command',
+              command: 'echo "session hook"',
+            },
+          ],
+        },
+      ],
+    });
+    expect(debugLoggerWarnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('startup|resume|compact'),
+    );
+    expect(debugLoggerWarnSpy).toHaveBeenCalledWith(
+      expect.stringMatching(/PreCompress.*additionalContext/i),
+    );
+  });
+
+  it('should preserve entry and warn about exact matching when SessionStart alternation has unknown tokens alongside compact', async () => {
+    const claudeSettings = {
+      hooks: {
+        SessionStart: [
+          {
+            matcher: 'startup|compact|fork',
+            hooks: [
+              {
+                type: 'command',
+                command: 'echo "session hook"',
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    mockedFs.existsSync.mockReturnValue(true);
+    mockedFs.readFileSync.mockReturnValue(JSON.stringify(claudeSettings));
+
+    await handleMigrateFromClaude();
+
+    expect(mockSetValue).toHaveBeenCalledWith(SettingScope.Workspace, 'hooks', {
+      SessionStart: [
+        {
+          matcher: 'startup|compact|fork',
+          hooks: [
+            {
+              type: 'command',
+              command: 'echo "session hook"',
+            },
+          ],
+        },
+      ],
+    });
+    expect(debugLoggerWarnSpy).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /startup\|compact\|fork.*exact string matching.*PreCompress.*additionalContext/i,
+      ),
+    );
+  });
+
+  it('should preserve entry and warn about exact matching when SessionStart alternation has unknown tokens without compact', async () => {
+    const claudeSettings = {
+      hooks: {
+        SessionStart: [
+          {
+            matcher: 'startup|fork',
+            hooks: [
+              {
+                type: 'command',
+                command: 'echo "session hook"',
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    mockedFs.existsSync.mockReturnValue(true);
+    mockedFs.readFileSync.mockReturnValue(JSON.stringify(claudeSettings));
+
+    await handleMigrateFromClaude();
+
+    expect(mockSetValue).toHaveBeenCalledWith(SettingScope.Workspace, 'hooks', {
+      SessionStart: [
+        {
+          matcher: 'startup|fork',
+          hooks: [
+            {
+              type: 'command',
+              command: 'echo "session hook"',
+            },
+          ],
+        },
+      ],
+    });
+    expect(debugLoggerWarnSpy).toHaveBeenCalledWith(
+      expect.stringMatching(/startup\|fork.*exact string matching/i),
+    );
+  });
+
+  it('should not warn for supported SessionStart matchers or non-SessionStart compact matchers', async () => {
+    const claudeSettings = {
+      hooks: {
+        SessionStart: [
+          {
+            matcher: 'startup',
+            hooks: [{ type: 'command', command: 'echo "startup"' }],
+          },
+          {
+            matcher: 'compaction',
+            hooks: [{ type: 'command', command: 'echo "compaction"' }],
+          },
+        ],
+        PreToolUse: [
+          {
+            matcher: 'compact',
+            hooks: [{ type: 'command', command: 'echo "tool compact"' }],
+          },
+        ],
+      },
+    };
+
+    mockedFs.existsSync.mockReturnValue(true);
+    mockedFs.readFileSync.mockReturnValue(JSON.stringify(claudeSettings));
+
+    await handleMigrateFromClaude();
+
+    expect(mockSetValue).toHaveBeenCalledWith(SettingScope.Workspace, 'hooks', {
+      SessionStart: [
+        {
+          matcher: 'startup',
+          hooks: [{ type: 'command', command: 'echo "startup"' }],
+        },
+        {
+          matcher: 'compaction',
+          hooks: [{ type: 'command', command: 'echo "compaction"' }],
+        },
+      ],
+      BeforeTool: [
+        {
+          matcher: 'compact',
+          hooks: [{ type: 'command', command: 'echo "tool compact"' }],
+        },
+      ],
+    });
+    expect(debugLoggerWarnSpy).not.toHaveBeenCalled();
+  });
+
+  it('should normalize supported SessionStart alternations without warning', async () => {
+    const claudeSettings = {
+      hooks: {
+        SessionStart: [
+          {
+            matcher: 'startup|resume',
+            hooks: [{ type: 'command', command: 'echo "subset"' }],
+          },
+          {
+            matcher: 'startup|resume|clear',
+            hooks: [{ type: 'command', command: 'echo "all"' }],
+          },
+        ],
+      },
+    };
+
+    mockedFs.existsSync.mockReturnValue(true);
+    mockedFs.readFileSync.mockReturnValue(JSON.stringify(claudeSettings));
+
+    await handleMigrateFromClaude();
+
+    expect(mockSetValue).toHaveBeenCalledWith(SettingScope.Workspace, 'hooks', {
+      SessionStart: [
+        {
+          matcher: 'startup',
+          hooks: [{ type: 'command', command: 'echo "subset"' }],
+        },
+        {
+          matcher: 'resume',
+          hooks: [{ type: 'command', command: 'echo "subset"' }],
+        },
+        {
+          matcher: '*',
+          hooks: [{ type: 'command', command: 'echo "all"' }],
+        },
+      ],
+    });
+    expect(debugLoggerWarnSpy).not.toHaveBeenCalled();
   });
 });
