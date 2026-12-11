@@ -47,6 +47,10 @@ export class GeminiCliAgent {
   /**
    * Create a new conversation session.
    *
+   * The session does not create its core configuration or register
+   * process-wide listeners until {@link GeminiCliSession.initialize} is
+   * called. Call {@link GeminiCliSession.close} when finished with it.
+   *
    * @param options - Optional session configuration. Pass `{ sessionId }` to
    *   use a specific session ID; otherwise a new one is generated.
    * @returns A new {@link GeminiCliSession} instance.
