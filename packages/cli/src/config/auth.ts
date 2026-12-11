@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { AuthType, loadApiKey } from '@google/gemini-cli-core';
+import {
+  AuthType,
+  getErrorMessage,
+  loadApiKey,
+  validateVertexLocation,
+} from '@google/gemini-cli-core';
 import { loadEnvironment, loadSettings } from './settings.js';
 
 export async function validateAuthMethod(
@@ -30,10 +35,18 @@ export async function validateAuthMethod(
   }
 
   if (authMethod === AuthType.USE_VERTEX_AI) {
+    const rawVertexLocation = process.env['GOOGLE_CLOUD_LOCATION'];
+    if (rawVertexLocation) {
+      try {
+        validateVertexLocation(rawVertexLocation);
+      } catch (error) {
+        return getErrorMessage(error);
+      }
+    }
     const hasVertexProject =
       !!process.env['GOOGLE_CLOUD_PROJECT'] ||
       !!process.env['GOOGLE_CLOUD_PROJECT_ID'];
-    const hasVertexLocation = !!process.env['GOOGLE_CLOUD_LOCATION'];
+    const hasVertexLocation = !!rawVertexLocation;
     const hasVertexProjectLocationConfig =
       hasVertexProject && hasVertexLocation;
     const hasGoogleApiKey = !!process.env['GOOGLE_API_KEY'];
