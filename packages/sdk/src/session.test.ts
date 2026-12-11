@@ -5,6 +5,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { GeminiCliSession } from './session.js';
+import { z } from './tool.js';
 import type { GeminiCliAgent } from './agent.js';
 import type { GeminiCliAgentOptions } from './types.js';
 
@@ -148,7 +149,7 @@ describe('GeminiCliSession initialize()', () => {
     await expect(session.initialize()).resolves.toBeUndefined();
   });
 
-  it('is idempotent — calling initialize() twice does not throw', async () => {
+  it('is idempotent — calling initialize() twice does not throw or repeat setup', async () => {
     const session = new GeminiCliSession(
       baseOptions,
       'session-init-2',
@@ -156,6 +157,107 @@ describe('GeminiCliSession initialize()', () => {
     );
     await session.initialize();
     await expect(session.initialize()).resolves.toBeUndefined();
+    expect(mockConfig.refreshAuth).toHaveBeenCalledTimes(1);
+    expect(mockConfig.initialize).toHaveBeenCalledTimes(1);
+  });
+
+  it('coalesces overlapping initialize() calls so auth and setup run only once', async () => {
+    let releaseAuth!: () => void;
+    mockConfig.refreshAuth.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseAuth = resolve;
+        }),
+    );
+
+    const options: GeminiCliAgentOptions = {
+      ...baseOptions,
+      tools: [
+        {
+          name: 'sample_tool',
+          description: 'Sample tool',
+          inputSchema: z.object({}),
+          action: async () => 'ok',
+        },
+      ],
+    };
+    const session = new GeminiCliSession(
+      options,
+      'session-init-concurrent',
+      mockAgent,
+    );
+
+    const first = session.initialize();
+    const second = session.initialize();
+    expect(mockConfig.refreshAuth).toHaveBeenCalledTimes(1);
+
+    releaseAuth();
+    await Promise.all([first, second]);
+
+    expect(mockConfig.refreshAuth).toHaveBeenCalledTimes(1);
+    expect(mockConfig.initialize).toHaveBeenCalledTimes(1);
+    expect(mockToolRegistry.registerTool).toHaveBeenCalledTimes(1);
+  });
+
+  it('coalesces initialize() overlapping with sendStream()', async () => {
+    let releaseAuth!: () => void;
+    mockConfig.refreshAuth.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseAuth = resolve;
+        }),
+    );
+
+    const session = new GeminiCliSession(
+      baseOptions,
+      'session-init-stream-overlap',
+      mockAgent,
+    );
+
+    const initPromise = session.initialize();
+    const stream = session.sendStream('Hello');
+    const firstNextPromise = stream.next();
+    expect(mockConfig.refreshAuth).toHaveBeenCalledTimes(1);
+
+    releaseAuth();
+    const [initResult, nextResult] = await Promise.all([
+      initPromise,
+      firstNextPromise,
+    ]);
+
+    expect(initResult).toBeUndefined();
+    expect(nextResult.done).toBe(true);
+    expect(mockConfig.refreshAuth).toHaveBeenCalledTimes(1);
+    expect(mockConfig.initialize).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects all overlapping callers on initialization failure and allows retry afterward', async () => {
+    const authError = new Error('auth setup failed');
+    let rejectAuth!: (err: Error) => void;
+    mockConfig.refreshAuth.mockImplementationOnce(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectAuth = reject;
+        }),
+    );
+
+    const session = new GeminiCliSession(
+      baseOptions,
+      'session-init-retry',
+      mockAgent,
+    );
+
+    const first = session.initialize();
+    const second = session.initialize();
+    expect(mockConfig.refreshAuth).toHaveBeenCalledTimes(1);
+
+    rejectAuth(authError);
+    await expect(first).rejects.toThrow('auth setup failed');
+    await expect(second).rejects.toThrow('auth setup failed');
+
+    await expect(session.initialize()).resolves.toBeUndefined();
+    expect(mockConfig.refreshAuth).toHaveBeenCalledTimes(2);
+    expect(mockConfig.initialize).toHaveBeenCalledTimes(1);
   });
 
   it('initializes with empty tools array', async () => {

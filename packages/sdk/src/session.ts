@@ -52,6 +52,8 @@ export class GeminiCliSession {
   private readonly instructions: SystemInstructions | undefined;
   private client: GeminiClient | undefined;
   private initialized = false;
+  private initPromise: Promise<void> | undefined;
+  private skillsLoaded = false;
 
   constructor(
     options: GeminiCliAgentOptions,
@@ -111,6 +113,20 @@ export class GeminiCliSession {
    */
   async initialize(): Promise<void> {
     if (this.initialized) return;
+    if (!this.initPromise) {
+      this.initPromise = (async () => {
+        try {
+          await this.doInitialize();
+        } finally {
+          this.initPromise = undefined;
+        }
+      })();
+    }
+    return this.initPromise;
+  }
+
+  private async doInitialize(): Promise<void> {
+    if (this.initialized) return;
 
     const authType = getAuthTypeFromEnv() || AuthType.COMPUTE_ADC;
 
@@ -118,7 +134,7 @@ export class GeminiCliSession {
     await this.config.initialize();
 
     // Load additional skills from options
-    if (this.skillRefs.length > 0) {
+    if (!this.skillsLoaded && this.skillRefs.length > 0) {
       const skillManager = this.config.getSkillManager();
 
       const loadPromises = this.skillRefs.map(async (ref) => {
@@ -139,6 +155,7 @@ export class GeminiCliSession {
       if (loadedSkills.length > 0) {
         skillManager.addSkills(loadedSkills);
       }
+      this.skillsLoaded = true;
     }
 
     // Re-register ActivateSkillTool if we have skills
@@ -165,7 +182,7 @@ export class GeminiCliSession {
       registry.registerTool(sdkTool);
     }
 
-    this.client = loopContext2.geminiClient;
+    const client = loopContext2.geminiClient;
 
     if (this.resumedData) {
       const history: Content[] = this.resumedData.conversation.messages.map(
@@ -181,9 +198,10 @@ export class GeminiCliSession {
           return { role, parts };
         },
       );
-      await this.client.resumeChat(history, this.resumedData);
+      await client.resumeChat(history, this.resumedData);
     }
 
+    this.client = client;
     this.initialized = true;
   }
 
