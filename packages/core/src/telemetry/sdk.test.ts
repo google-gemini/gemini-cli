@@ -19,6 +19,7 @@ import { OTLPLogExporter as OTLPLogExporterHttp } from '@opentelemetry/exporter-
 import { OTLPMetricExporter as OTLPMetricExporterHttp } from '@opentelemetry/exporter-metrics-otlp-http';
 import { Metadata } from '@grpc/grpc-js';
 import { ConsoleSpanExporter } from '@opentelemetry/sdk-trace-node';
+import { PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
 import { NodeSDK } from '@opentelemetry/sdk-node';
 import { GoogleAuth, type JWTInput } from 'google-auth-library';
 import {
@@ -571,6 +572,36 @@ describe('Telemetry SDK', () => {
     // 3. Verify NO error log
     expect(debugLogger.error).not.toHaveBeenCalledWith(
       expect.stringContaining('Telemetry credentials have changed'),
+    );
+  });
+
+  it('should configure NodeSDK with metricReaders instead of deprecated metricReader', async () => {
+    await initializeTelemetry(mockConfig);
+
+    expect(NodeSDK).toHaveBeenCalledTimes(1);
+    const sdkConfig = vi.mocked(NodeSDK).mock.calls[0]?.[0];
+    expect(sdkConfig).toBeDefined();
+    expect(sdkConfig).not.toHaveProperty('metricReader');
+    expect(sdkConfig?.metricReaders).toHaveLength(1);
+    expect(sdkConfig?.metricReaders?.[0]).toBeInstanceOf(
+      PeriodicExportingMetricReader,
+    );
+  });
+
+  it('should only log GEMINI_MEMORY_MONITOR_INTERVAL when debug mode is enabled', async () => {
+    vi.stubEnv('GEMINI_MEMORY_MONITOR_INTERVAL', '');
+    await initializeTelemetry(mockConfig);
+    expect(debugLogger.log).not.toHaveBeenCalledWith(
+      expect.stringContaining('GEMINI_MEMORY_MONITOR_INTERVAL'),
+    );
+
+    await shutdownTelemetry(mockConfig);
+    vi.clearAllMocks();
+    vi.spyOn(mockConfig, 'getDebugMode').mockReturnValue(true);
+
+    await initializeTelemetry(mockConfig);
+    expect(debugLogger.log).toHaveBeenCalledWith(
+      expect.stringContaining('[TELEMETRY] GEMINI_MEMORY_MONITOR_INTERVAL:'),
     );
   });
 });
