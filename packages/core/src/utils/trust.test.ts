@@ -91,6 +91,21 @@ describe('Trust Utility (Core)', () => {
     expect(folders.isPathTrusted(path.resolve('/other'))).toBeUndefined();
   });
 
+  it.skipIf(process.platform === 'win32')(
+    'should preserve literal backslashes in POSIX directory names when matching rules',
+    () => {
+      const config = {
+        '/projects': TrustLevel.TRUST_FOLDER,
+      };
+      fs.writeFileSync(trustedFoldersPath, JSON.stringify(config));
+
+      const folders = loadTrustedFolders();
+
+      expect(folders.isPathTrusted('/projects/sub')).toBe(true);
+      expect(folders.isPathTrusted('/projects\\sibling')).toBeUndefined();
+    },
+  );
+
   it('should handle TRUST_PARENT', () => {
     const config = {
       [path.resolve('/project/.gemini')]: TrustLevel.TRUST_PARENT,

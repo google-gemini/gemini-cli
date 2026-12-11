@@ -9,6 +9,8 @@ import {
   it,
   expect,
   vi,
+  beforeAll,
+  afterAll,
   beforeEach,
   afterEach,
   type MockInstance,
@@ -418,5 +420,312 @@ describe('commandSafety', () => {
     it('should not flag hard link ln without symbolic flag as dangerous', () => {
       expect(isDangerousCommand(['ln', 'target', 'link'])).toBe(false);
     });
+  });
+
+  describe('git command safety', () => {
+    let tempDir: string;
+    let workspaceDir: string;
+    let subDir: string;
+    let outsideDir: string;
+
+    beforeAll(() => {
+      tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'gemini-cli-test-git-safety-'),
+      );
+      workspaceDir = path.join(tempDir, 'workspace');
+      subDir = path.join(workspaceDir, 'subdir');
+      outsideDir = path.join(tempDir, 'outside');
+      fs.mkdirSync(subDir, { recursive: true });
+      fs.mkdirSync(path.join(workspaceDir, 'a', 'b'), { recursive: true });
+      fs.mkdirSync(outsideDir, { recursive: true });
+      fs.symlinkSync(
+        workspaceDir,
+        path.join(workspaceDir, 'a', 'b', 'link'),
+        process.platform === 'win32' ? 'junction' : 'dir',
+      );
+    });
+
+    afterAll(() => {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    });
+
+    it('should reject git --exec-path, --attr-source, global paginate, --no-index, implicit external diff, and paths escaping workspace', () => {
+      expect(
+        isKnownSafeCommand(
+          ['git', `--exec-path=${outsideDir}`, 'status'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', '--exec-path', outsideDir, 'status'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', '--attr-source=HEAD', 'diff'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', '--attr-source', 'HEAD', 'diff'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', '-C', outsideDir, 'diff'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', `-C${outsideDir}`, 'diff'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      // Chained -C where the second arg only escapes because the first changed cwd
+      expect(
+        isKnownSafeCommand(
+          ['git', '-C', '..', '-C', '../outside', 'diff'],
+          subDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      // --git-dir / --work-tree evaluated against final cwd after later -C ..
+      expect(
+        isKnownSafeCommand(
+          [
+            'git',
+            '--git-dir=../outside/.git',
+            '--work-tree=../outside',
+            '-C',
+            '..',
+            'diff',
+          ],
+          subDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      // Symlink-assisted -C escape (both chained and single-arg traversal)
+      expect(
+        isKnownSafeCommand(
+          ['git', '-C', 'a/b/link', '-C', '../outside', 'diff'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', '-C', 'a/b/link/../outside', 'diff'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', `--git-dir=${path.join(outsideDir, '.git')}`, 'diff'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', '--git-dir=', 'diff'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', `--work-tree=${outsideDir}`, 'diff'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', '--work-tree=', 'diff'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['git', '-p', 'diff'], workspaceDir, workspaceDir),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', '--paginate', 'diff'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', 'diff', '--no-index', 'a', 'b'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      // Implicit --no-index external reads via git diff
+      expect(
+        isKnownSafeCommand(
+          ['git', 'diff', '/dev/null', path.join(outsideDir, 'secret.txt')],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', 'diff', 'a.txt', path.join(outsideDir, 'secret.txt')],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', 'diff', '--', '../outside/secret.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['git', 'diff', '-O', '../outside/order'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+    });
+
+    it('should flag unsafe git options (including path-qualified git) as dangerous', () => {
+      expect(
+        isDangerousCommand(['git', `--exec-path=${outsideDir}`, 'status']),
+      ).toBe(true);
+      expect(
+        isDangerousCommand(['git', '--exec-path', outsideDir, 'status']),
+      ).toBe(true);
+      expect(isDangerousCommand(['git', '--attr-source=HEAD', 'diff'])).toBe(
+        true,
+      );
+      expect(isDangerousCommand(['git', '--paginate', 'diff'])).toBe(true);
+      expect(isDangerousCommand(['git', '-p', 'diff'])).toBe(true);
+      expect(
+        isDangerousCommand([
+          '/usr/bin/git',
+          '-c',
+          'diff.evil.command=evil',
+          'diff',
+        ]),
+      ).toBe(true);
+      // Subcommand flags like `git log -p`, `git add -p`, `git commit -c HEAD` are not global overrides
+      expect(isDangerousCommand(['git', 'log', '-p'])).toBe(false);
+      expect(isDangerousCommand(['git', 'add', '-p'])).toBe(false);
+      expect(isDangerousCommand(['git', 'commit', '-c', 'HEAD'])).toBe(false);
+    });
+
+    it('should allow read-only git commands staying within workspace', () => {
+      expect(
+        isKnownSafeCommand(['git', 'status'], workspaceDir, workspaceDir),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(['git', 'log', '-p'], workspaceDir, workspaceDir),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['git', '-C', '.', 'diff'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['git', '-C', 'subdir', '-C', '..', 'diff'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['git', '-Csubdir', 'diff', 'HEAD~1'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['git', '-C', 'a/b/link/subdir', 'diff'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+    });
+
+    it.runIf(process.platform !== 'win32')(
+      'should preserve backslashes in POSIX filenames when resolving symlinks',
+      () => {
+        const escapeLink = path.join(workspaceDir, 'x\\y');
+        const wsLink = path.join(workspaceDir, 'ws\\link');
+        fs.symlinkSync(outsideDir, escapeLink, 'dir');
+        fs.symlinkSync(workspaceDir, wsLink, 'dir');
+
+        expect(
+          isKnownSafeCommand(
+            ['git', 'diff', 'x\\y/secret.txt'],
+            workspaceDir,
+            workspaceDir,
+          ),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(
+            ['git', '-C', 'x\\y', 'diff'],
+            workspaceDir,
+            workspaceDir,
+          ),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(
+            ['git', '-C', 'ws\\link/../outside', 'diff'],
+            workspaceDir,
+            workspaceDir,
+          ),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(
+            ['git', 'diff', 'a\\b.txt'],
+            workspaceDir,
+            workspaceDir,
+          ),
+        ).toBe(true);
+      },
+    );
+
+    it.runIf(process.platform === 'win32')(
+      'should reject Windows drive-relative paths in resolvePathFollowingSymlinks',
+      () => {
+        expect(
+          isKnownSafeCommand(
+            ['git', '-C', 'C:..\\outside', 'diff'],
+            workspaceDir,
+            workspaceDir,
+          ),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(
+            ['git', 'diff', 'NUL', 'D:secret.txt'],
+            workspaceDir,
+            workspaceDir,
+          ),
+        ).toBe(false);
+      },
+    );
   });
 });
