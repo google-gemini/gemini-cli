@@ -467,7 +467,10 @@ export class ApiRequestEvent implements BaseTelemetryEvent {
       ...getCommonAttributes(config),
       'event.name': EVENT_GEN_AI_OPERATION_DETAILS,
       'event.timestamp': this['event.timestamp'],
-      ...toGenerateContentConfigAttributes(this.prompt.generate_content_config),
+      ...toGenerateContentConfigAttributes(
+        this.prompt.generate_content_config,
+        config.getTelemetryLogPromptsEnabled(),
+      ),
       ...requestConventionAttributes,
     };
 
@@ -564,7 +567,10 @@ export class ApiErrorEvent implements BaseTelemetryEvent {
       ...getCommonAttributes(config),
       'event.name': EVENT_GEN_AI_OPERATION_DETAILS,
       'event.timestamp': this['event.timestamp'],
-      ...toGenerateContentConfigAttributes(this.prompt.generate_content_config),
+      ...toGenerateContentConfigAttributes(
+        this.prompt.generate_content_config,
+        config.getTelemetryLogPromptsEnabled(),
+      ),
       ...getConventionAttributes(this),
     };
 
@@ -629,11 +635,12 @@ export const EVENT_GEN_AI_OPERATION_DETAILS =
 
 function toGenerateContentConfigAttributes(
   config?: GenerateContentConfig,
+  includeSystemInstructions = true,
 ): LogAttributes {
   if (!config) {
     return {};
   }
-  return {
+  const attributes: LogAttributes = {
     'gen_ai.request.temperature': config.temperature,
     'gen_ai.request.top_p': config.topP,
     'gen_ai.request.top_k': config.topK,
@@ -644,10 +651,13 @@ function toGenerateContentConfigAttributes(
     'gen_ai.request.max_tokens': config.maxOutputTokens,
     'gen_ai.output.type': toOutputType(config.responseMimeType),
     'gen_ai.request.stop_sequences': config.stopSequences,
-    'gen_ai.system_instructions': JSON.stringify(
-      toSystemInstruction(config.systemInstruction),
-    ),
   };
+  if (includeSystemInstructions) {
+    attributes['gen_ai.system_instructions'] = JSON.stringify(
+      toSystemInstruction(config.systemInstruction),
+    );
+  }
+  return attributes;
 }
 
 export class ApiResponseEvent implements BaseTelemetryEvent {
@@ -747,7 +757,10 @@ export class ApiResponseEvent implements BaseTelemetryEvent {
             ),
           }
         : {}),
-      ...toGenerateContentConfigAttributes(this.prompt.generate_content_config),
+      ...toGenerateContentConfigAttributes(
+        this.prompt.generate_content_config,
+        config.getTelemetryLogPromptsEnabled(),
+      ),
       ...getConventionAttributes(this),
     };
 

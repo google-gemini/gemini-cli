@@ -375,9 +375,13 @@ export class LoggingContentGenerator implements ContentGenerator {
         attributes: {
           [GEN_AI_REQUEST_MODEL]: req.model,
           [GEN_AI_PROMPT_NAME]: userPromptId,
-          [GEN_AI_SYSTEM_INSTRUCTIONS]: safeJsonStringify(
-            req.config?.systemInstruction ?? [],
-          ),
+          ...(this.config.getTelemetryLogPromptsEnabled?.()
+            ? {
+                [GEN_AI_SYSTEM_INSTRUCTIONS]: safeJsonStringify(
+                  req.config?.systemInstruction ?? [],
+                ),
+              }
+            : {}),
           [GEN_AI_TOOL_DEFINITIONS]: safeJsonStringify(req.config?.tools ?? []),
         },
       },
@@ -469,9 +473,13 @@ export class LoggingContentGenerator implements ContentGenerator {
         attributes: {
           [GEN_AI_REQUEST_MODEL]: req.model,
           [GEN_AI_PROMPT_NAME]: userPromptId,
-          [GEN_AI_SYSTEM_INSTRUCTIONS]: safeJsonStringify(
-            req.config?.systemInstruction ?? [],
-          ),
+          ...(this.config.getTelemetryLogPromptsEnabled?.()
+            ? {
+                [GEN_AI_SYSTEM_INSTRUCTIONS]: safeJsonStringify(
+                  req.config?.systemInstruction ?? [],
+                ),
+              }
+            : {}),
           [GEN_AI_TOOL_DEFINITIONS]: safeJsonStringify(req.config?.tools ?? []),
         },
       },

@@ -1093,7 +1093,9 @@ describe('loggers', () => {
             parts: [{ text: 'This prompt should be hidden' }],
           },
         ],
-        generate_content_config: {},
+        generate_content_config: {
+          systemInstruction: 'Private system prompt',
+        },
         model: 'gemini-1.0-pro',
       };
 
@@ -1123,6 +1125,7 @@ describe('loggers', () => {
       );
       expect(attributes['gen_ai.request.model']).toBe('gemini-1.0-pro');
       expect(attributes['gen_ai.provider.name']).toBe('gcp.vertex_ai');
+      expect(attributes).not.toHaveProperty('gen_ai.system_instructions');
       // Ensure prompt messages are NOT included
       expect(attributes['gen_ai.input.messages']).toBeUndefined();
 
