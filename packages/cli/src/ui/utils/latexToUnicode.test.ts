@@ -55,6 +55,29 @@ describe('convertLatexToUnicode', () => {
       expect(convertLatexToUnicode('$$\\alpha + \\beta$$')).toBe('α + β');
     });
 
+    it('strips $...$ around basic algebra without LaTeX commands', () => {
+      expect(convertLatexToUnicode('given $a = b$ here')).toBe(
+        'given a = b here',
+      );
+      expect(convertLatexToUnicode('compute $x + y$ and $x - y$')).toBe(
+        'compute x + y and x - y',
+      );
+      expect(convertLatexToUnicode('since $3 > 2$ and $x <= 10$')).toBe(
+        'since 3 > 2 and x <= 10',
+      );
+      expect(convertLatexToUnicode('solve $2x + 3y = 5$ with $x = -1$')).toBe(
+        'solve 2x + 3y = 5 with x = -1',
+      );
+      expect(
+        convertLatexToUnicode('check $(a + b) = c$, $f(x) = 0$, and $n-1$'),
+      ).toBe('check (a + b) = c, f(x) = 0, and n-1');
+    });
+
+    it('strips $$...$$ around basic display algebra', () => {
+      expect(convertLatexToUnicode('$$x + y = z$$')).toBe('x + y = z');
+      expect(convertLatexToUnicode('$$a - b > 0$$')).toBe('a - b > 0');
+    });
+
     it('leaves currency $5.99 alone', () => {
       expect(convertLatexToUnicode('It costs $5.99 total')).toBe(
         'It costs $5.99 total',
@@ -272,6 +295,145 @@ describe('convertLatexToUnicode', () => {
       expect(convertLatexToUnicode('run $(command)$ to see output')).toBe(
         'run $(command)$ to see output',
       );
+    });
+  });
+
+  describe('issue #30648 regressions', () => {
+    it('leaves shell env vars with underscores intact', () => {
+      const input =
+        'Set $GEMINI_API_KEY and $GOOGLE_CLOUD_PROJECT before running the CLI.';
+      expect(convertLatexToUnicode(input)).toBe(input);
+    });
+
+    it('leaves punctuation-separated shell env vars intact', () => {
+      const input =
+        'Export $GEMINI_API_KEY:$GOOGLE_CLOUD_PROJECT and $MY_x/$MY_y';
+      expect(convertLatexToUnicode(input)).toBe(input);
+    });
+
+    it('leaves shell vars with single-letter subscriptable suffixes intact', () => {
+      const input = 'Compare $MY_x and $MY_y in the script.';
+      expect(convertLatexToUnicode(input)).toBe(input);
+    });
+
+    it('leaves bash $$ PID references in prose intact', () => {
+      const input = 'In bash, $$ is the PID of the shell, so kill $$ stops it.';
+      expect(convertLatexToUnicode(input)).toBe(input);
+    });
+
+    it('leaves bash $$ intact even when prose mentions snake_case or Windows paths', () => {
+      const snakeInput =
+        'In bash, $$ is the current_pid of the shell, so kill $$ stops it.';
+      expect(convertLatexToUnicode(snakeInput)).toBe(snakeInput);
+
+      const pathInput = String.raw`In bash, $$ writes to C:\app\log\server.log, so kill $$ stops it.`;
+      expect(convertLatexToUnicode(pathInput)).toBe(pathInput);
+
+      const programFilesExe = String.raw`In bash, $$ runs C:\Program Files\Pi\app.exe, so kill $$ stops it.`;
+      expect(convertLatexToUnicode(programFilesExe)).toBe(programFilesExe);
+
+      const programFilesDir = String.raw`In bash, $$ opens C:\Program Files with a = 1, so kill $$ stops it.`;
+      expect(convertLatexToUnicode(programFilesDir)).toBe(programFilesDir);
+
+      const rootPiMid = String.raw`In bash, $$ checks C:\Pi, so kill $$ stops it.`;
+      expect(convertLatexToUnicode(rootPiMid)).toBe(rootPiMid);
+
+      const rootPiEnd = String.raw`In bash, $$ writes to C:\Pi$$`;
+      expect(convertLatexToUnicode(rootPiEnd)).toBe(rootPiEnd);
+
+      const rootPiStandalone = String.raw`$$C:\Pi$$`;
+      expect(convertLatexToUnicode(rootPiStandalone)).toBe(rootPiStandalone);
+
+      const rootPiOperator = String.raw`In bash, $$ sets a = 1 in C:\Pi$$`;
+      expect(convertLatexToUnicode(rootPiOperator)).toBe(rootPiOperator);
+
+      const uncInBash = String.raw`In bash, $$ writes to \\server\share\log, so kill $$ stops it.`;
+      expect(convertLatexToUnicode(uncInBash)).toBe(uncInBash);
+    });
+
+    it('leaves PowerShell $env: assignments intact', () => {
+      const input =
+        '$env:GEMINI_API_KEY = "x"; $env:GOOGLE_CLOUD_PROJECT = "y"';
+      expect(convertLatexToUnicode(input)).toBe(input);
+
+      const placeholderInput =
+        '$env:GEMINI_API_KEY=<placeholder>; $env:GOOGLE_CLOUD_PROJECT=<placeholder>';
+      expect(convertLatexToUnicode(placeholderInput)).toBe(placeholderInput);
+
+      const pairedPlaceholder =
+        'Export $GEMINI_API_KEY: <placeholder> and $GOOGLE_CLOUD_PROJECT';
+      expect(convertLatexToUnicode(pairedPlaceholder)).toBe(pairedPlaceholder);
+
+      const pairedDirect =
+        'Use $GEMINI_API_KEY=<placeholder>$ or $env:A = 1$ literally';
+      expect(convertLatexToUnicode(pairedDirect)).toBe(pairedDirect);
+    });
+
+    it('leaves bash $$ prose with hyphens, dates, ranges, and placeholders intact', () => {
+      const hyphenInput =
+        'In bash, $$ is the current-pid of the shell, so kill $$ stops it.';
+      expect(convertLatexToUnicode(hyphenInput)).toBe(hyphenInput);
+
+      const rangeDateInput =
+        'In bash, $$ takes 5-10 seconds on 2026-12-09 with <placeholder> or a <x> b, so kill $$ stops it.';
+      expect(convertLatexToUnicode(rangeDateInput)).toBe(rangeDateInput);
+    });
+
+    it('leaves Windows paths containing LaTeX command names intact', () => {
+      const logPath = String.raw`Logs are written to C:\app\log\server.log`;
+      expect(convertLatexToUnicode(logPath)).toBe(logPath);
+
+      const piPath = String.raw`Install to C:\Program Files\Pi\app.exe`;
+      expect(convertLatexToUnicode(piPath)).toBe(piPath);
+
+      const x86Path = String.raw`Install to C:\Program Files (x86)\Pi\app.exe`;
+      expect(convertLatexToUnicode(x86Path)).toBe(x86Path);
+
+      const rootPath = String.raw`Check C:\Pi and C:\log.txt and C:\$Recycle.Bin`;
+      expect(convertLatexToUnicode(rootPath)).toBe(rootPath);
+
+      const uncAndRelative = String.raw`See \\server\share\log and .\log\server.log`;
+      expect(convertLatexToUnicode(uncAndRelative)).toBe(uncAndRelative);
+    });
+
+    it('still converts real math alongside shell vars and bash $$', () => {
+      expect(convertLatexToUnicode('$x_1$')).toBe('x₁');
+      expect(convertLatexToUnicode('$\\alpha + \\beta$')).toBe('α + β');
+      expect(convertLatexToUnicode('$$\\alpha + \\beta$$')).toBe('α + β');
+      expect(convertLatexToUnicode('$$x_1 + x_2$$')).toBe('x₁ + x₂');
+      expect(convertLatexToUnicode('$2\\pi$ and $\\alpha\\beta$')).toBe(
+        '2π and αβ',
+      );
+      expect(
+        convertLatexToUnicode('Set $GEMINI_API_KEY, then compute $x_1$.'),
+      ).toBe('Set $GEMINI_API_KEY, then compute x₁.');
+      expect(
+        convertLatexToUnicode('In bash, $$ is the PID, and $x_1$ is math.'),
+      ).toBe('In bash, $$ is the PID, and x₁ is math.');
+      expect(
+        convertLatexToUnicode('Set $GEMINI_API_KEY, then solve $x + y = z$.'),
+      ).toBe('Set $GEMINI_API_KEY, then solve x + y = z.');
+    });
+
+    it('converts function signatures with colon-backslash as math', () => {
+      expect(convertLatexToUnicode(String.raw`$f:\Omega \to \mathbb{R}$`)).toBe(
+        'f:Ω → R',
+      );
+      expect(
+        convertLatexToUnicode(String.raw`$f:\mathbb{R} \to \mathbb{R}$`),
+      ).toBe('f:R → R');
+      expect(convertLatexToUnicode(String.raw`$\phi:\mathcal{X}$`)).toBe('φ:X');
+      expect(
+        convertLatexToUnicode(String.raw`$\phi:\mathcal{X} \to \mathcal{Y}$`),
+      ).toBe('φ:X → Y');
+      expect(convertLatexToUnicode(String.raw`$f:\mathbb{R}$`)).toBe('f:R');
+      expect(convertLatexToUnicode(String.raw`$f:\mathcal{X}$`)).toBe('f:X');
+      expect(
+        convertLatexToUnicode(String.raw`$f:\mathbb{R}^n \to \mathbb{R}$`),
+      ).toBe('f:Rⁿ → R');
+      expect(
+        convertLatexToUnicode(String.raw`$$F:\Omega \to \mathbb{R}$$`),
+      ).toBe('F:Ω → R');
     });
   });
 
