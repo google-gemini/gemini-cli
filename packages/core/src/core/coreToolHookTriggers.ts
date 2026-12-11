@@ -75,6 +75,7 @@ export async function executeToolWithHooks(
   config?: Config,
   originalRequestName?: string,
   skipBeforeHook?: boolean,
+  onExecutionSettled?: () => void,
 ): Promise<ToolResult> {
   // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
   const toolInput = (invocation.params || {}) as Record<string, unknown>;
@@ -154,11 +155,16 @@ export async function executeToolWithHooks(
 
   // Execute the actual tool. Tools that support backgrounding can optionally
   // surface an execution ID via the callback.
-  const toolResult: ToolResult = await invocation.execute({
-    ...options,
-    abortSignal: signal,
-    updateOutput: liveOutputCallback,
-  });
+  let toolResult: ToolResult;
+  try {
+    toolResult = await invocation.execute({
+      ...options,
+      abortSignal: signal,
+      updateOutput: liveOutputCallback,
+    });
+  } finally {
+    onExecutionSettled?.();
+  }
 
   // Append notification if parameters were modified
   if (inputWasModified) {
