@@ -662,12 +662,27 @@ export async function loadAgentsFromDirectory(
     return result;
   }
 
-  const files = dirEntries.filter(
+  const candidates = dirEntries.filter(
     (entry) =>
-      entry.isFile() &&
+      (entry.isFile() || entry.isSymbolicLink()) &&
       !entry.name.startsWith('_') &&
       entry.name.endsWith('.md'),
   );
+
+  // Symlinks are only followed when they resolve to a regular file; dangling
+  // links and links to directories are skipped.
+  const files: Dirent[] = [];
+  for (const entry of candidates) {
+    if (entry.isSymbolicLink()) {
+      try {
+        const stat = await fs.stat(path.join(dir, entry.name));
+        if (!stat.isFile()) continue;
+      } catch {
+        continue;
+      }
+    }
+    files.push(entry);
+  }
 
   for (const entry of files) {
     const filePath = path.join(dir, entry.name);
