@@ -7,7 +7,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import stripAnsi from 'strip-ansi';
 import { act } from 'react';
-import * as fs from 'node:fs';
+import fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import {
@@ -42,7 +42,7 @@ import {
 } from './text-buffer.js';
 import { cpLen } from '../../utils/textUtils.js';
 import { type Key } from '../../hooks/useKeypress.js';
-import { escapePath } from '@google/gemini-cli-core';
+import { coreEvents, escapePath } from '@google/gemini-cli-core';
 
 vi.mock('../../contexts/SettingsContext.js', async (importOriginal) => {
   const actual =
@@ -2714,6 +2714,47 @@ Contrary to popular belief, Lorem Ipsum is not simply random text. It has roots 
       const state = getBufferState(result);
       expect(state.text).toBe('helloworld');
       expect(state.lines).toEqual(['helloworld']);
+    });
+  });
+
+  describe('openInExternalEditor', () => {
+    const editPrefix = path.join(os.tmpdir(), 'gemini-edit-');
+
+    it('should remove the temp directory and emit feedback when writing the buffer file fails', async () => {
+      const mkdtempSpy = vi.spyOn(fs, 'mkdtempSync');
+      const feedbackSpy = vi
+        .spyOn(coreEvents, 'emitFeedback')
+        .mockImplementation(() => {});
+      const writeSpy = vi.spyOn(fs, 'writeFileSync').mockImplementation(() => {
+        throw new Error('buffer write failed');
+      });
+
+      try {
+        const { result } = await renderHook(() =>
+          useTextBuffer({ viewport, initialText: 'hello' }),
+        );
+
+        await act(async () => {
+          await result.current.openInExternalEditor();
+        });
+
+        expect(feedbackSpy).toHaveBeenCalledWith(
+          'error',
+          'buffer write failed',
+          expect.any(Error),
+        );
+        expect(mkdtempSpy).toHaveBeenCalledTimes(1);
+        const createdDir: unknown = mkdtempSpy.mock.results[0]?.value;
+        if (typeof createdDir !== 'string') {
+          throw new Error('Expected mkdtempSync to return a path string');
+        }
+        expect(createdDir.startsWith(editPrefix)).toBe(true);
+        expect(fs.existsSync(createdDir)).toBe(false);
+      } finally {
+        writeSpy.mockRestore();
+        mkdtempSpy.mockRestore();
+        feedbackSpy.mockRestore();
+      }
     });
   });
 });
