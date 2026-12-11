@@ -121,7 +121,7 @@ describe('agent-sanitization-utils', () => {
       expect(result).toContain('Done.');
     });
 
-    it('should redact relative, multi-dot, and root PEM/key paths cleanly in linear time', () => {
+    it('should redact relative, multi-dot, root, and Windows PEM/key paths cleanly in linear time', () => {
       expect(sanitizeErrorMessage('certs/prod.pem')).toBe(
         '/path/to/[REDACTED].key',
       );
@@ -129,6 +129,10 @@ describe('agent-sanitization-utils', () => {
         '/path/to/[REDACTED].key',
       );
       expect(sanitizeErrorMessage('prod.pem')).toBe('/path/to/[REDACTED].key');
+      expect(sanitizeErrorMessage('file=C:\\Users\\alice\\cert.p12')).toBe(
+        'file=/path/to/[REDACTED].key',
+      );
+      expect(sanitizeErrorMessage('See .pem files')).toBe('See .pem files');
 
       const start = Date.now();
       const longPath = '/a'.repeat(15000);

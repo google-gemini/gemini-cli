@@ -67,9 +67,9 @@ const SPACE_SEPARATED_REGEX = new RegExp(
   'gi',
 );
 
-// Strictly O(N): anchored on a delimiter/start boundary with a single non-nested run.
-const SENSITIVE_FILE_PATH_REGEX =
-  /(?<![^\s"'`<>|=:([,])(?:[a-zA-Z]:)?[^\s"'`<>|=:([,]*[^\s"'`<>|=:([,/\\.]\.(?:key|pem|p12|pfx)(?=$|[\s"'`<>|,;)\]])/gi;
+// Zero-backtracking token scanner + O(1) suffix check to guarantee strictly O(N) redaction.
+const PATH_TOKEN_REGEX = /(?:[a-zA-Z]:(?=[/\\]))?[^\s"'`<>|=:([,;)\]]+/g;
+const SENSITIVE_FILE_EXT_SUFFIX_REGEX = /[^/\\.]\.(?:key|pem|p12|pfx)$/i;
 
 /**
  * Checks whether an object key or parameter name matches a sensitive pattern.
@@ -213,10 +213,11 @@ export function sanitizeErrorMessage(message: string): string {
   // 5. Handle space-separated sensitive keywords (e.g. "password mypass", "--api-key secret")
   sanitized = sanitized.replace(SPACE_SEPARATED_REGEX, '$1[REDACTED]');
 
-  // 6. Handle sensitive key/certificate file path redaction (linear-time)
-  sanitized = sanitized.replace(
-    SENSITIVE_FILE_PATH_REGEX,
-    '/path/to/[REDACTED].key',
+  // 6. Handle sensitive key/certificate file path redaction (zero-backtracking token scan)
+  sanitized = sanitized.replace(PATH_TOKEN_REGEX, (token) =>
+    SENSITIVE_FILE_EXT_SUFFIX_REGEX.test(token)
+      ? '/path/to/[REDACTED].key'
+      : token,
   );
 
   return sanitized;
