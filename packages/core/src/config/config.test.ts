@@ -261,6 +261,7 @@ vi.mock('../context/memoryContextManager.js', () => ({
     getExtensionMemory: vi.fn().mockReturnValue(''),
     getEnvironmentMemory: vi.fn().mockReturnValue(''),
     getUserProjectMemory: vi.fn().mockReturnValue(''),
+    getMcpInstructions: vi.fn().mockReturnValue(''),
     getLoadedPaths: vi.fn().mockReturnValue(new Set()),
   })),
 }));
@@ -3774,10 +3775,9 @@ describe('Config JIT Initialization', () => {
       refresh: vi.fn(),
       getGlobalMemory: vi.fn().mockReturnValue('Global Memory'),
       getExtensionMemory: vi.fn().mockReturnValue('Extension Memory'),
-      getEnvironmentMemory: vi
-        .fn()
-        .mockReturnValue('Environment Memory\n\nMCP Instructions'),
+      getEnvironmentMemory: vi.fn().mockReturnValue('Environment Memory'),
       getUserProjectMemory: vi.fn().mockReturnValue(''),
+      getMcpInstructions: vi.fn().mockReturnValue('MCP Instructions'),
       getLoadedPaths: vi.fn().mockReturnValue(new Set(['/path/to/GEMINI.md'])),
     } as unknown as MemoryContextManager;
     (MemoryContextManager as unknown as Mock).mockImplementation(
@@ -3803,14 +3803,26 @@ describe('Config JIT Initialization', () => {
     expect(config.getUserMemory()).toEqual({
       global: 'Global Memory',
       extension: 'Extension Memory',
-      project: 'Environment Memory\n\nMCP Instructions',
+      project: 'Environment Memory',
       userProjectMemory: '',
+      mcp: 'MCP Instructions',
     });
 
-    // Tier 1: system instruction gets only global memory
-    expect(config.getSystemInstructionMemory()).toBe('Global Memory');
+    // Tier 1: system instruction includes global + MCP instructions so async MCP refreshes take effect
+    expect(config.getSystemInstructionMemory()).toEqual({
+      global: 'Global Memory',
+      userProjectMemory: '',
+      mcp: 'MCP Instructions',
+    });
 
-    // Tier 2: session memory gets extension + project formatted with XML tags
+    // When both userProjectMemory and mcp are empty, Tier 1 returns plain global string
+    vi.mocked(mockMemoryContextManager.getMcpInstructions).mockReturnValue('');
+    expect(config.getSystemInstructionMemory()).toBe('Global Memory');
+    vi.mocked(mockMemoryContextManager.getMcpInstructions).mockReturnValue(
+      'MCP Instructions',
+    );
+
+    // Tier 2: session memory gets extension + project formatted with XML tags (without duplicating MCP instructions)
     const sessionMemory = config.getSessionMemory();
     expect(sessionMemory).toContain('<loaded_context>');
     expect(sessionMemory).toContain('<extension_context>');
@@ -3818,7 +3830,7 @@ describe('Config JIT Initialization', () => {
     expect(sessionMemory).toContain('</extension_context>');
     expect(sessionMemory).toContain('<project_context>');
     expect(sessionMemory).toContain('Environment Memory');
-    expect(sessionMemory).toContain('MCP Instructions');
+    expect(sessionMemory).not.toContain('MCP Instructions');
     expect(sessionMemory).toContain('</project_context>');
     expect(sessionMemory).toContain('</loaded_context>');
 
@@ -3835,6 +3847,82 @@ describe('Config JIT Initialization', () => {
     // Verify state update (delegated to MemoryContextManager)
     expect(config.getGeminiMdFileCount()).toBe(1);
     expect(config.getGeminiMdFilePaths()).toEqual(['/path/to/GEMINI.md']);
+  });
+
+  it('should surface late-arriving MCP instructions in Tier 1 on refreshMcpContext across connect, replace, and disconnect', async () => {
+    const { PromptProvider } = await import('../prompts/promptProvider.js');
+    const promptProvider = new PromptProvider();
+    let currentMcpInstructions = '';
+    vi.mocked(mockMemoryContextManager.getMcpInstructions).mockImplementation(
+      () => currentMcpInstructions,
+    );
+    config = new Config({
+      sessionId: 'test-session',
+      targetDir: '/tmp/test',
+      debugMode: false,
+      model: 'test-model',
+      cwd: '/tmp/test',
+      interactive: true,
+    });
+    await config.initialize();
+    expect(config.getSystemInstructionMemory()).toBe('Global Memory');
+
+    const geminiClient = config.getGeminiClient();
+    const setToolsSpy = vi
+      .spyOn(geminiClient, 'setTools')
+      .mockResolvedValue(undefined);
+    const renderedSystemPrompts: string[] = [];
+    const updateSysSpy = vi
+      .spyOn(geminiClient, 'updateSystemInstruction')
+      .mockImplementation(() => {
+        renderedSystemPrompts.push(
+          promptProvider.getCoreSystemPrompt(
+            config,
+            config.getSystemInstructionMemory(),
+          ),
+        );
+      });
+    vi.spyOn(geminiClient, 'isInitialized').mockReturnValue(true);
+
+    // 1. Server A connects after interactive startup
+    vi.mocked(mockMemoryContextManager.refresh).mockImplementation(async () => {
+      currentMcpInstructions = 'Server A Instructions';
+    });
+    await config.refreshMcpContext();
+
+    expect(setToolsSpy).toHaveBeenCalledTimes(1);
+    expect(updateSysSpy).toHaveBeenCalledTimes(1);
+    expect(renderedSystemPrompts[0]).toContain(
+      '<mcp_context>\nServer A Instructions\n</mcp_context>',
+    );
+    expect(
+      renderedSystemPrompts[0].split('Server A Instructions'),
+    ).toHaveLength(2);
+    expect(config.getSessionMemory()).not.toContain('Server A Instructions');
+
+    // 2. Refresh replaces Server A with Server B
+    vi.mocked(mockMemoryContextManager.refresh).mockImplementation(async () => {
+      currentMcpInstructions = 'Server B Instructions';
+    });
+    await config.refreshMcpContext();
+
+    expect(renderedSystemPrompts[1]).toContain(
+      '<mcp_context>\nServer B Instructions\n</mcp_context>',
+    );
+    expect(renderedSystemPrompts[1]).not.toContain('Server A Instructions');
+    expect(
+      renderedSystemPrompts[1].split('Server B Instructions'),
+    ).toHaveLength(2);
+
+    // 3. Server B disconnects -> MCP instructions cleared cleanly
+    vi.mocked(mockMemoryContextManager.refresh).mockImplementation(async () => {
+      currentMcpInstructions = '';
+    });
+    await config.refreshMcpContext();
+
+    expect(renderedSystemPrompts[2]).not.toContain('<mcp_context>');
+    expect(renderedSystemPrompts[2]).not.toContain('Server B Instructions');
+    expect(config.getSystemInstructionMemory()).toBe('Global Memory');
   });
 
   describe('memory path access', () => {

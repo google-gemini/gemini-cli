@@ -9,6 +9,7 @@ export interface HierarchicalMemory {
   extension?: string;
   project?: string;
   userProjectMemory?: string;
+  mcp?: string;
 }
 
 /**
@@ -33,6 +34,9 @@ export function flattenMemory(memory?: string | HierarchicalMemory): string {
   }
   if (memory.project?.trim()) {
     sections.push({ name: 'Project', content: memory.project.trim() });
+  }
+  if (memory.mcp?.trim()) {
+    sections.push({ name: 'MCP', content: memory.mcp.trim() });
   }
 
   if (sections.length === 0) return '';

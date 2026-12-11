@@ -570,6 +570,13 @@ ${trimmed}
       `<project_context>\n${memory.project.trim()}\n</project_context>`,
     );
   }
+  if (memory.mcp?.trim()) {
+    const sanitizedMcp = memory.mcp
+      .trim()
+      .replace(/<\/mcp_context>/gi, '<\\/mcp_context>')
+      .replace(/<\/loaded_context>/gi, '<\\/loaded_context>');
+    sections.push(`<mcp_context>\n${sanitizedMcp}\n</mcp_context>`);
+  }
 
   if (sections.length === 0) return '';
   return `\n---\n\n<loaded_context>\n${sections.join('\n')}\n</loaded_context>`;

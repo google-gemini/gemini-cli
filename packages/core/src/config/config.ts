@@ -2585,6 +2585,7 @@ export class Config implements McpContext, AgentLoopContext {
         extension: this.memoryContextManager.getExtensionMemory(),
         project: this.memoryContextManager.getEnvironmentMemory(),
         userProjectMemory: this.memoryContextManager.getUserProjectMemory(),
+        mcp: this.memoryContextManager.getMcpInstructions(),
       };
     }
     return this.userMemory;
@@ -2606,19 +2607,21 @@ export class Config implements McpContext, AgentLoopContext {
   }
 
   /**
-   * Returns Tier 1 memory for the system instruction. Global memory and user
-   * project memory go in the system instruction; extension and project memory
-   * are placed in the first user message instead, per the tiered context model.
-   * User project memory is in Tier 1 so mid-session saves are reflected via
-   * system instruction updates.
+   * Returns Tier 1 memory for the system instruction. Global memory, user
+   * project memory, and MCP server instructions go in the system instruction;
+   * extension and project memory are placed in the first user message instead,
+   * per the tiered context model. User project memory and MCP server
+   * instructions are in Tier 1 so mid-session saves and asynchronous MCP
+   * connections/refreshes are reflected via system instruction updates.
    */
   getSystemInstructionMemory(): string | HierarchicalMemory {
     if (this.memoryContextManager) {
       const global = this.memoryContextManager.getGlobalMemory();
       const userProjectMemory =
         this.memoryContextManager.getUserProjectMemory();
-      if (userProjectMemory?.trim()) {
-        return { global, userProjectMemory };
+      const mcp = this.memoryContextManager.getMcpInstructions();
+      if (userProjectMemory?.trim() || mcp?.trim()) {
+        return { global, userProjectMemory, mcp };
       }
       return global;
     }

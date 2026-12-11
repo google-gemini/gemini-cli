@@ -27,6 +27,7 @@ export class MemoryContextManager {
   private extensionMemory: string = '';
   private projectMemory: string = '';
   private userProjectMemoryContent: string = '';
+  private mcpInstructions: string = '';
 
   constructor(config: Config) {
     this.config = config;
@@ -122,15 +123,12 @@ export class MemoryContextManager {
 
     const mcpInstructions =
       this.config.getMcpClientManager()?.getMcpInstructions() || '';
-    const projectMemoryWithMcp = [
-      hierarchicalMemory.project,
-      mcpInstructions.trimStart(),
-    ]
-      .filter(Boolean)
-      .join('\n\n');
 
     this.projectMemory = this.config.isTrustedFolder()
-      ? projectMemoryWithMcp
+      ? hierarchicalMemory.project || ''
+      : '';
+    this.mcpInstructions = this.config.isTrustedFolder()
+      ? mcpInstructions.trimStart()
       : '';
   }
 
@@ -191,6 +189,10 @@ export class MemoryContextManager {
 
   getUserProjectMemory(): string {
     return this.userProjectMemoryContent;
+  }
+
+  getMcpInstructions(): string {
+    return this.mcpInstructions;
   }
 
   private markAsLoaded(paths: string[]): void {
