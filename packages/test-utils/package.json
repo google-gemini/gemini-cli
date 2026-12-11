@@ -1,6 +1,6 @@
 {
   "name": "@google/gemini-cli-test-utils",
-  "version": "0.75.0-nightly.20261208.g47337ee16",
+  "version": "0.75.0-nightly.20261211.g3b93d2ada",
   "private": true,
   "main": "src/index.ts",
   "license": "Apache-2.0",
