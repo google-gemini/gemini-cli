@@ -169,20 +169,23 @@ export function sanitizeErrorMessage(message: string): string {
       headerLabel.length <= MAX_PEM_HEADER_LENGTH &&
       VALID_PEM_HEADER_REGEX.test(headerLabel);
 
+    if (!isValidPemHeader) {
+      // Advance past this non-PEM header without skipping any subsequent
+      // valid PEM blocks (note endOfBegin may itself start the next -----BEGIN).
+      startIndex = endOfBegin;
+      continue;
+    }
+
     // Find the END header
     const endHeaderStart = sanitized.indexOf('-----END', endOfBegin + 5);
     if (endHeaderStart === -1) {
-      if (isValidPemHeader) {
-        sanitized = sanitized.slice(0, startIndex) + '[REDACTED_PEM]';
-      }
+      sanitized = sanitized.slice(0, startIndex) + '[REDACTED_PEM]';
       break;
     }
 
     const endHeaderEnd = sanitized.indexOf('-----', endHeaderStart + 8);
     if (endHeaderEnd === -1) {
-      if (isValidPemHeader) {
-        sanitized = sanitized.slice(0, startIndex) + '[REDACTED_PEM]';
-      }
+      sanitized = sanitized.slice(0, startIndex) + '[REDACTED_PEM]';
       break;
     }
 

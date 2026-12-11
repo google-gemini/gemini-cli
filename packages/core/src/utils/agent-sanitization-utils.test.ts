@@ -65,6 +65,27 @@ describe('agent-sanitization-utils', () => {
       expect(result).not.toContain('MIIEowIBAAKCAQEA');
     });
 
+    it('should continue scanning past invalid BEGIN headers to redact subsequent valid PEM blocks', () => {
+      const truncatedAfterInvalid =
+        '-----BEGIN invalid!header\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA999truncated';
+      const truncatedResult = sanitizeErrorMessage(truncatedAfterInvalid);
+      expect(truncatedResult).toBe('-----BEGIN invalid!header\n[REDACTED_PEM]');
+      expect(truncatedResult).not.toContain('MIIEowIBAAKCAQEA999');
+
+      const completeAfterInvalid =
+        '-----BEGIN invalid!header----- text -----BEGIN PRIVATE KEY-----\nSECRET_KEY_BODY\n-----END PRIVATE KEY----- after';
+      const completeResult = sanitizeErrorMessage(completeAfterInvalid);
+      expect(completeResult).toBe(
+        '-----BEGIN invalid!header----- text [REDACTED_PEM] after',
+      );
+      expect(completeResult).not.toContain('SECRET_KEY_BODY');
+
+      const start = Date.now();
+      const repeatedInvalid = '-----BEGIN !----- '.repeat(5000);
+      expect(sanitizeErrorMessage(repeatedInvalid)).toBe(repeatedInvalid);
+      expect(Date.now() - start).toBeLessThan(100);
+    });
+
     it('should redact Google API keys, GitHub PATs, AWS keys, JWTs, URL credentials, and suffixed secret keys', () => {
       const fakeGoogleKey = 'AIza' + 'SyA1234567890abcdefghijkLMNOPQRSTU';
       const fakeGhPat = 'ghp_' + '1234567890abcdefghijklmnopQRSTUV';
