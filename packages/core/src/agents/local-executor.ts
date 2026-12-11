@@ -644,7 +644,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
         : DEFAULT_QUERY_STRING;
 
       try {
-        chat.getChatRecordingService()?.saveSubagentMetadata?.({
+        chat?.getChatRecordingService()?.saveSubagentMetadata?.({
           agentName: this.definition.name,
           parentSessionId: this.executionContext.parentSessionId,
           parentCallId: this.parentCallId,
