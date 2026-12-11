@@ -547,14 +547,24 @@ export async function runNonInteractive({
             if (streamFormatter) {
               const display = event.display?.result;
               const displayText = displayContentToString(display);
-              const errorMsg = getTextContent(event.content) ?? 'Tool error';
+              const dataIsError = event.data?.['isError'] === true;
+              const exitCode =
+                typeof event.data?.['exitCode'] === 'number'
+                  ? event.data['exitCode']
+                  : undefined;
+              const isError = Boolean(event.isError) || dataIsError;
+              const errorMsg = event.isError
+                ? (getTextContent(event.content) ?? 'Tool error')
+                : exitCode !== undefined
+                  ? `Command exited with code ${exitCode}`
+                  : 'Tool execution failed';
               streamFormatter.emitEvent({
                 type: JsonStreamEventType.TOOL_RESULT,
                 timestamp: new Date().toISOString(),
                 tool_id: event.requestId,
-                status: event.isError ? 'error' : 'success',
+                status: isError ? 'error' : 'success',
                 output: displayText,
-                error: event.isError
+                error: isError
                   ? {
                       type:
                         typeof event.data?.['errorType'] === 'string'
