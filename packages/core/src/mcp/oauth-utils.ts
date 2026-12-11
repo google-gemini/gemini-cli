@@ -325,6 +325,7 @@ export interface OAuthProtectedResourceMetadata {
   resource_signing_alg_values_supported?: string[];
   resource_encryption_alg_values_supported?: string[];
   resource_encryption_enc_values_supported?: string[];
+  scopes_supported?: string[];
 }
 
 export const FIVE_MIN_BUFFER_MS = 5 * 60 * 1000;
@@ -790,6 +791,17 @@ export class OAuthUtils {
   }
 
   /**
+   * Parse the scope parameter of a WWW-Authenticate header.
+   *
+   * @param header The WWW-Authenticate header value
+   * @returns The scopes if the header has a scope parameter
+   */
+  static parseWWWAuthenticateScope(header: string): string[] | undefined {
+    const match = header.match(/(?:^|[\s,])scope=(?:"([^"]*)"|([^\s,]+))/);
+    return (match?.[1] ?? match?.[2])?.split(' ').filter(Boolean);
+  }
+
+  /**
    * Discover OAuth configuration from WWW-Authenticate header.
    *
    * @param wwwAuthenticate The WWW-Authenticate header value
@@ -862,7 +874,13 @@ export class OAuthUtils {
     );
 
     if (authServerMetadata) {
-      return this.metadataToOAuthConfig(authServerMetadata);
+      const config = this.metadataToOAuthConfig(authServerMetadata);
+      // MCP authorization spec: the challenge scope comes first, then the
+      // protected resource's scopes_supported.
+      const scopes =
+        this.parseWWWAuthenticateScope(wwwAuthenticate) ??
+        resourceMetadata.scopes_supported;
+      return scopes?.length ? { ...config, scopes } : config;
     }
 
     return null;
