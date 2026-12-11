@@ -10,6 +10,7 @@ import path from 'node:path';
 import * as os from 'node:os';
 import {
   deleteSessionArtifactsAsync,
+  deleteSessionFileAndArtifacts,
   deleteSubagentSessionDirAndArtifactsAsync,
   validateAndSanitizeSessionId,
 } from './sessionOperations.js';
@@ -140,6 +141,68 @@ describe('sessionOperations', () => {
         deleteSubagentSessionDirAndArtifactsAsync(
           'non-existent-parent',
           chatsDir,
+          tempDir,
+        ),
+      ).resolves.toBeUndefined();
+    });
+  });
+
+  describe('deleteSessionFileAndArtifacts', () => {
+    beforeEach(async () => {
+      await fs.mkdir(chatsDir, { recursive: true });
+    });
+
+    it('should throw when unlinking the primary session file fails with non-ENOENT error', async () => {
+      const fileName = 'session-test-123.json';
+      const filePath = path.join(chatsDir, fileName);
+      // Create a non-empty directory at filePath so fs.unlink fails with EPERM/EISDIR
+      await fs.mkdir(filePath, { recursive: true });
+      await fs.writeFile(path.join(filePath, 'lock'), 'locked');
+
+      await expect(
+        deleteSessionFileAndArtifacts(chatsDir, fileName, tempDir),
+      ).rejects.toThrow(`Failed to delete session files`);
+    });
+
+    it('should still unlink primary file and throw when artifact deletion fails with non-ENOENT error', async () => {
+      const fileName = 'session-test-456.json';
+      const filePath = path.join(chatsDir, fileName);
+      await fs.writeFile(
+        filePath,
+        JSON.stringify({ sessionId: 'test-session-456' }),
+      );
+
+      // Create a directory at the log file path so fs.unlink fails with EISDIR/EPERM
+      const logsDir = path.join(tempDir, 'logs');
+      await fs.mkdir(logsDir, { recursive: true });
+      const logPath = path.join(logsDir, 'session-test-session-456.jsonl');
+      await fs.mkdir(logPath, { recursive: true });
+
+      // Also create a tool-output dir and subagent dir to verify cleanup continues on partial failure
+      const toolOutputDir = path.join(
+        tempDir,
+        'tool-outputs',
+        'session-test-session-456',
+      );
+      await fs.mkdir(toolOutputDir, { recursive: true });
+      const subagentDir = path.join(chatsDir, 'test-session-456');
+      await fs.mkdir(subagentDir, { recursive: true });
+
+      await expect(
+        deleteSessionFileAndArtifacts(chatsDir, fileName, tempDir),
+      ).rejects.toThrow('Failed to delete session files');
+
+      // Primary file, tool-output dir, and subagent dir should still have been removed
+      await expect(fs.stat(filePath)).rejects.toThrow();
+      await expect(fs.stat(toolOutputDir)).rejects.toThrow();
+      await expect(fs.stat(subagentDir)).rejects.toThrow();
+    });
+
+    it('should resolve without throwing when primary file is already absent (ENOENT)', async () => {
+      await expect(
+        deleteSessionFileAndArtifacts(
+          chatsDir,
+          'missing-session.json',
           tempDir,
         ),
       ).resolves.toBeUndefined();

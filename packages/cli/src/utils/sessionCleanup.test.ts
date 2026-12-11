@@ -782,6 +782,48 @@ describe('Session Cleanup (Refactored)', () => {
       );
       expect(currentSessionFile).toBeDefined();
     });
+
+    it('should still delete subagent directory when main session artifact cleanup fails', async () => {
+      const oldSessionId = 'expired-with-bad-log-12345678';
+      const shortId = oldSessionId.slice(0, 8);
+      const oldTime = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+      const sessionFile = path.join(
+        chatsDir,
+        `session-2025-01-01T00-00-${shortId}.json`,
+      );
+      await fs.writeFile(
+        sessionFile,
+        JSON.stringify({
+          sessionId: oldSessionId,
+          startTime: oldTime.toISOString(),
+          lastUpdated: oldTime.toISOString(),
+          messages: [{ id: '1', type: 'user', content: 'old' }],
+        }),
+      );
+      await fs.utimes(sessionFile, oldTime, oldTime);
+
+      // Create a directory at the log file path so fs.unlink fails with EISDIR/EPERM
+      const logsDir = path.join(testTempDir, 'logs');
+      await fs.mkdir(logsDir, { recursive: true });
+      await fs.mkdir(path.join(logsDir, `session-${oldSessionId}.jsonl`), {
+        recursive: true,
+      });
+
+      // Create a subagent directory that should still be removed
+      const subagentDir = path.join(chatsDir, oldSessionId);
+      await fs.mkdir(subagentDir, { recursive: true });
+      await fs.writeFile(path.join(subagentDir, 'agent1.json'), '{}');
+
+      const config = createMockConfig();
+      const settings: Settings = {
+        general: { sessionRetention: { enabled: true, maxAge: '1d' } },
+      };
+
+      const result = await cleanupExpiredSessions(config, settings);
+
+      expect(result.failed).toBeGreaterThan(0);
+      expect(existsSync(subagentDir)).toBe(false);
+    });
   });
 
   describe('Format parsing & validation', () => {
