@@ -763,6 +763,24 @@ describe('OAuthUtils', () => {
     });
   });
 
+  describe('parseWWWAuthenticateScope', () => {
+    it('should parse the scope parameter', () => {
+      expect(
+        OAuthUtils.parseWWWAuthenticateScope(
+          'Bearer resource_metadata="https://example.com/rm", scope="mcp:read mcp:write"',
+        ),
+      ).toEqual(['mcp:read', 'mcp:write']);
+    });
+
+    it('should return undefined when there is no scope parameter', () => {
+      expect(
+        OAuthUtils.parseWWWAuthenticateScope(
+          'Bearer resource_metadata="https://example.com/rm"',
+        ),
+      ).toBeUndefined();
+    });
+  });
+
   describe('discoverOAuthFromWWWAuthenticate', () => {
     const mockAuthServerMetadata: OAuthAuthorizationServerMetadata = {
       issuer: 'https://auth.example.com',
@@ -801,6 +819,46 @@ describe('OAuthUtils', () => {
         authorizationResponseIssParameterSupported: false,
       });
     });
+
+    it.each([
+      {
+        name: 'the challenge scope',
+        header: 'scope="mcp:read"',
+        resourceScopes: ['mcp:all'],
+        expected: ['mcp:read'],
+      },
+      {
+        name: 'the resource scopes_supported without a challenge scope',
+        header: '',
+        resourceScopes: ['mcp:all'],
+        expected: ['mcp:all'],
+      },
+    ])(
+      'should request $name over the auth server scopes',
+      async ({ header, resourceScopes, expected }) => {
+        mockFetch
+          .mockResolvedValueOnce({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                resource: 'https://example.com',
+                authorization_servers: ['https://auth.example.com'],
+                scopes_supported: resourceScopes,
+              }),
+          })
+          .mockResolvedValueOnce({
+            ok: true,
+            json: () => Promise.resolve(mockAuthServerMetadata),
+          });
+
+        const result = await OAuthUtils.discoverOAuthFromWWWAuthenticate(
+          `Bearer resource_metadata="https://example.com/.well-known/oauth-protected-resource", ${header}`,
+          'https://example.com/',
+        );
+
+        expect(result?.scopes).toEqual(expected);
+      },
+    );
 
     it('should reject WWW-Authenticate discovery when metadata has mismatched issuer or cross-origin token_endpoint', async () => {
       mockFetch
