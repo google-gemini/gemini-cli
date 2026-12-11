@@ -44,7 +44,11 @@ import { tokenLimit } from './tokenLimits.js';
 import { ideContextStore } from '../ide/ideContext.js';
 import type { ModelRouterService } from '../routing/modelRouterService.js';
 import { uiTelemetryService } from '../telemetry/uiTelemetry.js';
-import { ChatCompressionService } from '../context/chatCompressionService.js';
+import {
+  ChatCompressionService,
+  COLLAPSE_HISTORY_BYTE_THRESHOLD,
+  RECENT_TURNS_PROTECTED,
+} from '../context/chatCompressionService.js';
 import type { ChatRecordingService } from '../services/chatRecordingService.js';
 import { createAvailabilityServiceMock } from '../availability/testUtils.js';
 import type { ModelAvailabilityService } from '../availability/modelAvailabilityService.js';
@@ -486,6 +490,82 @@ describe('Gemini Client (client.ts)', () => {
       expect(history[1]).toEqual(extraHistory[0]);
       expect(history[2]).toEqual(extraHistory[1]);
     });
+  });
+
+  describe('tryMaskToolOutputs', () => {
+    it.each([
+      { maskedCount: 0, oldBytes: 4096, rewrites: false },
+      { maskedCount: 1, oldBytes: 4096, rewrites: true },
+      { maskedCount: 0, oldBytes: 128 * 1024 + 4096, rewrites: true },
+    ])(
+      'issue #30537 batches with $maskedCount masked and $oldBytes older bytes',
+      async ({ maskedCount, oldBytes, rewrites }) => {
+        const oldTurn: Content = {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                name: 'shell',
+                response: { output: 'a'.repeat(oldBytes) },
+              },
+            },
+          ],
+        };
+        const history: Content[] = [
+          oldTurn,
+          ...Array.from({ length: RECENT_TURNS_PROTECTED }, () => ({
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: 'shell',
+                  response: { output: 'recent' },
+                },
+              },
+            ],
+          })),
+          {
+            role: 'model',
+            parts: [{ text: 'p'.repeat(COLLAPSE_HISTORY_BYTE_THRESHOLD) }],
+          },
+        ];
+        const newHistory =
+          maskedCount > 0
+            ? [
+                ...history.slice(0, -1),
+                {
+                  role: 'model',
+                  parts: [
+                    { text: 'm'.repeat(COLLAPSE_HISTORY_BYTE_THRESHOLD) },
+                  ],
+                },
+              ]
+            : history;
+        vi.spyOn(client['toolOutputMaskingService'], 'mask').mockResolvedValue({
+          maskedCount,
+          tokensSaved: 0,
+          newHistory,
+        });
+        const setHistory = vi
+          .spyOn(client.getChat(), 'setHistory')
+          .mockImplementation(() => {});
+
+        await client['tryMaskToolOutputs'](history);
+
+        expect(setHistory).toHaveBeenCalledTimes(rewrites ? 1 : 0);
+        if (rewrites) {
+          const first = setHistory.mock.calls[0][0][0];
+          const turn = 'content' in first ? first.content : first;
+          expect(
+            turn.parts?.[0]?.functionResponse?.response?.['output'],
+          ).toContain('Tool output collapsed');
+          const last = setHistory.mock.calls[0][0].at(-1)!;
+          expect('content' in last ? last.content : last).toBe(
+            newHistory.at(-1),
+          );
+        }
+      },
+    );
   });
 
   describe('tryCompressChat', () => {

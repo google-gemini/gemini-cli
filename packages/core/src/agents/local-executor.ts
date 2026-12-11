@@ -35,6 +35,7 @@ import {
   ChatCompressionService,
   calculateHistoryByteSize,
   COLLAPSE_HISTORY_BYTE_THRESHOLD,
+  COLLAPSE_MIN_RECLAIMABLE_BYTES,
   collapseOlderFunctionResponses,
   DEFAULT_COMPRESSION_TOKEN_THRESHOLD,
 } from '../context/chatCompressionService.js';
@@ -933,13 +934,19 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
         ? lastPromptTokenCount
         : estimateTokenCountSync(currentHistory.flatMap((c) => c.parts || []));
 
+    const isOverTokenThreshold = originalTokenCount >= threshold * modelLimit;
+
     // Only collapse older function responses when under context or memory pressure
     if (
-      originalTokenCount >= threshold * modelLimit ||
+      isOverTokenThreshold ||
       calculateHistoryByteSize(currentHistory) >=
         COLLAPSE_HISTORY_BYTE_THRESHOLD
     ) {
-      const collapsedHistory = collapseOlderFunctionResponses(currentHistory);
+      const collapsedHistory = collapseOlderFunctionResponses(currentHistory, {
+        minReclaimableBytes: isOverTokenThreshold
+          ? 0
+          : COLLAPSE_MIN_RECLAIMABLE_BYTES,
+      });
       if (collapsedHistory !== currentHistory) {
         const existingTurns = chat.getHistoryTurns?.(false) ?? [];
         const turns = collapsedHistory.map((c, idx) => ({
