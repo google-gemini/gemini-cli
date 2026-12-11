@@ -11,15 +11,32 @@ import {
   expect,
   beforeEach,
   afterEach,
+  afterAll,
   type Mock,
 } from 'vitest';
 import yargs, { type Argv } from 'yargs';
-import { SettingScope, type LoadedSettings } from '../../config/settings.js';
+import {
+  SettingScope,
+  resetSettingsCacheForTesting,
+  type LoadedSettings,
+} from '../../config/settings.js';
 import { removeCommand } from './remove.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { GEMINI_DIR, debugLogger } from '@google/gemini-cli-core';
+
+// Set GEMINI_CLI_HOME before settings.ts evaluates USER_SETTINGS_PATH at import time.
+const tempHomeDir = await vi.hoisted(async () => {
+  const nodeFs = await import('node:fs');
+  const nodeOs = await import('node:os');
+  const nodePath = await import('node:path');
+  const dir = nodeFs.mkdtempSync(
+    nodePath.join(nodeOs.tmpdir(), 'mcp-remove-home-'),
+  );
+  vi.stubEnv('GEMINI_CLI_HOME', dir);
+  return dir;
+});
 
 vi.mock('fs', async (importOriginal) => {
   const actualFs = await importOriginal<typeof fs>();
@@ -71,7 +88,10 @@ describe('mcp remove command', () => {
         await import('../../config/settings.js'),
         'loadSettings',
       ).mockReturnValue({
-        forScope: () => ({ settings: mockSettings }),
+        forScope: () => ({
+          settings: mockSettings,
+          originalSettings: structuredClone(mockSettings),
+        }),
         setValue: mockSetValue,
         workspace: { path: '/path/to/project' },
         user: { path: '/home/user' },
@@ -88,7 +108,58 @@ describe('mcp remove command', () => {
         SettingScope.Workspace,
         'mcpServers',
         {},
+        {},
       );
+    });
+
+    it('should pass raw originalSettings mcpServers as fourth arg without mutating live settings', async () => {
+      const liveResolvedServers = {
+        'test-server': { command: 'echo "hello"' },
+        'other-server': {
+          command: 'node',
+          env: { API_KEY: 'expanded-secret' },
+        },
+      };
+      const liveOriginalServers = {
+        'test-server': { command: 'echo "hello"' },
+        'other-server': {
+          command: 'node',
+          env: { API_KEY: '$MY_VAR' },
+        },
+      };
+      vi.spyOn(
+        await import('../../config/settings.js'),
+        'loadSettings',
+      ).mockReturnValue({
+        forScope: () => ({
+          settings: { mcpServers: liveResolvedServers },
+          originalSettings: { mcpServers: liveOriginalServers },
+        }),
+        setValue: mockSetValue,
+        workspace: { path: '/path/to/project' },
+        user: { path: '/home/user' },
+      } as unknown as LoadedSettings);
+
+      await parser.parseAsync('remove test-server');
+
+      expect(mockSetValue).toHaveBeenCalledWith(
+        SettingScope.Workspace,
+        'mcpServers',
+        {
+          'other-server': {
+            command: 'node',
+            env: { API_KEY: 'expanded-secret' },
+          },
+        },
+        {
+          'other-server': {
+            command: 'node',
+            env: { API_KEY: '$MY_VAR' },
+          },
+        },
+      );
+      expect(liveResolvedServers).toHaveProperty('test-server');
+      expect(liveOriginalServers).toHaveProperty('test-server');
     });
 
     it('should show a message if server not found', async () => {
@@ -109,7 +180,11 @@ describe('mcp remove command', () => {
         await import('../../config/settings.js'),
         'loadSettings',
       ).mockReturnValue({
-        forScope: () => ({ settings: mockSettings, readOnly: true }),
+        forScope: () => ({
+          settings: mockSettings,
+          originalSettings: structuredClone(mockSettings),
+          readOnly: true,
+        }),
         setValue: mockSetValue,
         workspace: { path: '', readOnly: true },
         user: { path: '/home/user/.gemini/settings.json', readOnly: false },
@@ -338,6 +413,172 @@ describe('mcp remove command', () => {
         debugErrorSpy.mockRestore();
         mockProcessExit.mockRestore();
       }
+    });
+
+    it('should preserve env var placeholders of other MCP servers when removing a server from project settings', async () => {
+      const SECRET_VALUE = 'super-secret-api-token-30682';
+      vi.stubEnv('MY_VAR', SECRET_VALUE);
+
+      const seededSettings = {
+        mcpServers: {
+          'env-server': {
+            command: 'node',
+            args: ['env-server.js'],
+            env: {
+              API_KEY: '$MY_VAR',
+            },
+          },
+          'http-server': {
+            url: 'https://example.com/mcp',
+            type: 'http',
+            headers: {
+              Authorization: 'Bearer ${MY_VAR}',
+            },
+          },
+          'server-to-remove': {
+            command: 'node',
+            args: ['remove.js'],
+          },
+        },
+      };
+      fs.writeFileSync(
+        settingsPath,
+        JSON.stringify(seededSettings, null, 2),
+        'utf-8',
+      );
+
+      await parser.parseAsync('remove server-to-remove');
+
+      const rawOnDisk = fs.readFileSync(settingsPath, 'utf-8');
+      expect(rawOnDisk).not.toContain(SECRET_VALUE);
+
+      const parsed = JSON.parse(rawOnDisk);
+      expect(parsed.mcpServers['server-to-remove']).toBeUndefined();
+      expect(parsed.mcpServers['env-server'].env.API_KEY).toBe('$MY_VAR');
+      expect(parsed.mcpServers['http-server'].headers.Authorization).toBe(
+        'Bearer ${MY_VAR}',
+      );
+    });
+  });
+
+  afterAll(() => {
+    vi.unstubAllEnvs();
+    if (fs.existsSync(tempHomeDir)) {
+      fs.rmSync(tempHomeDir, { recursive: true, force: true });
+    }
+  });
+
+  describe('integration tests with real file I/O (user scope)', () => {
+    const SECRET_VALUE = 'super-secret-api-token-30682';
+    let tempWorkspaceDir: string;
+    let userSettingsPath: string;
+    let cwdSpy: ReturnType<typeof vi.spyOn>;
+    let realParser: Argv;
+
+    beforeEach(() => {
+      vi.resetAllMocks();
+      vi.restoreAllMocks();
+      resetSettingsCacheForTesting();
+
+      tempWorkspaceDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'mcp-remove-workspace-'),
+      );
+      const userSettingsDir = path.join(tempHomeDir, GEMINI_DIR);
+      fs.mkdirSync(userSettingsDir, { recursive: true });
+      userSettingsPath = path.join(userSettingsDir, 'settings.json');
+      if (fs.existsSync(userSettingsPath)) {
+        fs.rmSync(userSettingsPath, { force: true });
+      }
+
+      vi.stubEnv('GEMINI_CLI_HOME', tempHomeDir);
+      vi.stubEnv('MY_VAR', SECRET_VALUE);
+      cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(tempWorkspaceDir);
+      realParser = yargs([]).command(removeCommand);
+    });
+
+    afterEach(() => {
+      cwdSpy.mockRestore();
+      vi.unstubAllEnvs();
+      resetSettingsCacheForTesting();
+
+      if (fs.existsSync(userSettingsPath)) {
+        fs.rmSync(userSettingsPath, { force: true });
+      }
+      if (fs.existsSync(tempWorkspaceDir)) {
+        fs.rmSync(tempWorkspaceDir, { recursive: true, force: true });
+      }
+    });
+
+    it('should preserve env var placeholders of remaining MCP server when removing another server from user settings', async () => {
+      const seededSettings = {
+        mcpServers: {
+          'env-server': {
+            command: 'node',
+            args: ['env-server.js'],
+            env: {
+              API_KEY: '$MY_VAR',
+            },
+          },
+          'http-server': {
+            url: 'https://example.com/mcp',
+            type: 'http',
+            headers: {
+              Authorization: 'Bearer ${MY_VAR}',
+            },
+          },
+        },
+      };
+      fs.writeFileSync(
+        userSettingsPath,
+        JSON.stringify(seededSettings, null, 2),
+        'utf-8',
+      );
+
+      await realParser.parseAsync('remove --scope user env-server');
+
+      const rawOnDisk = fs.readFileSync(userSettingsPath, 'utf-8');
+      expect(rawOnDisk).not.toContain(SECRET_VALUE);
+
+      const parsed = JSON.parse(rawOnDisk);
+      expect(parsed.mcpServers['env-server']).toBeUndefined();
+      expect(parsed.mcpServers['http-server'].headers.Authorization).toBe(
+        'Bearer ${MY_VAR}',
+      );
+    });
+
+    it('should preserve $MY_VAR placeholder when removing the ${MY_VAR} server from user settings', async () => {
+      const seededSettings = {
+        mcpServers: {
+          'env-server': {
+            command: 'node',
+            args: ['env-server.js'],
+            env: {
+              API_KEY: '$MY_VAR',
+            },
+          },
+          'http-server': {
+            url: 'https://example.com/mcp',
+            type: 'http',
+            headers: {
+              Authorization: 'Bearer ${MY_VAR}',
+            },
+          },
+        },
+      };
+      fs.writeFileSync(
+        userSettingsPath,
+        JSON.stringify(seededSettings, null, 2),
+        'utf-8',
+      );
+
+      await realParser.parseAsync('remove --scope user http-server');
+
+      const rawOnDisk = fs.readFileSync(userSettingsPath, 'utf-8');
+      expect(rawOnDisk).not.toContain(SECRET_VALUE);
+
+      const parsed = JSON.parse(rawOnDisk);
+      expect(parsed.mcpServers['http-server']).toBeUndefined();
+      expect(parsed.mcpServers['env-server'].env.API_KEY).toBe('$MY_VAR');
     });
   });
 });
