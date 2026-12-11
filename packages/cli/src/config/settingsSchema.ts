@@ -3350,6 +3350,19 @@ export const SETTINGS_SCHEMA_DEFINITIONS: Record<
         type: 'boolean',
         description: 'Whether to enable the agent.',
       },
+      tools: {
+        type: 'array',
+        description: 'List of tool names available to the agent.',
+        items: { type: 'string' },
+      },
+      mcpServers: {
+        type: 'object',
+        description: 'MCP servers configuration overrides for the agent.',
+        additionalProperties: {
+          type: 'object',
+          ref: 'MCPServerConfig',
+        },
+      },
     },
   },
   CustomTheme: {

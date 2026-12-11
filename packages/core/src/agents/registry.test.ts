@@ -12,10 +12,11 @@ import {
 } from './registry.js';
 import { makeFakeConfig } from '../test-utils/config.js';
 import type { AgentDefinition, LocalAgentDefinition } from './types.js';
-import type {
-  Config,
-  GeminiCLIExtension,
-  ConfigParameters,
+import {
+  MCPServerConfig,
+  type Config,
+  type GeminiCLIExtension,
+  type ConfigParameters,
 } from '../config/config.js';
 import { debugLogger } from '../utils/debugLogger.js';
 import { coreEvents, CoreEvent } from '../utils/events.js';
@@ -1646,6 +1647,144 @@ describe('AgentRegistry', () => {
       expect(getterCalled).toBe(false); // Getter should not have been called yet
       expect(registeredDef.toolConfig?.tools).toEqual(['lazy-tool']);
       expect(getterCalled).toBe(true); // Getter should have been called now
+    });
+
+    it('should preserve mcpServers and other optional fields when applying runConfig overrides', async () => {
+      const markerServer = new MCPServerConfig('node', ['marker.js']);
+      const onBeforeTurn = vi.fn();
+      const agentWithMcp: LocalAgentDefinition = {
+        ...MOCK_AGENT_V1,
+        name: 'CustomMcpAgent',
+        mcpServers: { marker: markerServer },
+        workspaceDirectories: ['/extra/dir'],
+        includeExtensionContext: false,
+        onBeforeTurn,
+      };
+
+      const config = makeMockedConfig({
+        agents: {
+          overrides: {
+            CustomMcpAgent: {
+              runConfig: { maxTurns: 12 },
+            },
+          },
+        },
+      });
+      const registry = new TestableAgentRegistry(config);
+
+      await registry.testRegisterAgent(agentWithMcp);
+
+      const def = registry.getDefinition(
+        'CustomMcpAgent',
+      ) as LocalAgentDefinition;
+      expect(def.runConfig.maxTurns).toBe(12);
+      expect(def.runConfig.maxTimeMinutes).toBe(
+        MOCK_AGENT_V1.runConfig.maxTimeMinutes,
+      );
+      expect(def.mcpServers).toEqual({ marker: markerServer });
+      expect(def.workspaceDirectories).toEqual(['/extra/dir']);
+      expect(def.includeExtensionContext).toBe(false);
+      expect(def.onBeforeTurn).toBe(onBeforeTurn);
+    });
+
+    it('should preserve mcpServers when override only sets enabled: true', async () => {
+      const markerServer = new MCPServerConfig('node', ['marker.js']);
+      const agentWithMcp: LocalAgentDefinition = {
+        ...MOCK_AGENT_V1,
+        name: 'EnabledMcpAgent',
+        mcpServers: { marker: markerServer },
+      };
+
+      const config = makeMockedConfig({
+        agents: {
+          overrides: {
+            EnabledMcpAgent: {
+              enabled: true,
+            },
+          },
+        },
+      });
+      const registry = new TestableAgentRegistry(config);
+
+      await registry.testRegisterAgent(agentWithMcp);
+
+      const def = registry.getDefinition(
+        'EnabledMcpAgent',
+      ) as LocalAgentDefinition;
+      expect(def.mcpServers).toEqual({ marker: markerServer });
+    });
+
+    it('should merge mcpServers overrides with existing agent mcpServers', async () => {
+      const serverA = new MCPServerConfig('node', ['a.js']);
+      const serverB = new MCPServerConfig('node', ['b.js']);
+      const agentWithMcp: LocalAgentDefinition = {
+        ...MOCK_AGENT_V1,
+        name: 'MergedMcpAgent',
+        mcpServers: { serverA },
+      };
+
+      const config = makeMockedConfig({
+        agents: {
+          overrides: {
+            MergedMcpAgent: {
+              mcpServers: { serverB },
+            },
+          },
+        },
+      });
+      const registry = new TestableAgentRegistry(config);
+
+      await registry.testRegisterAgent(agentWithMcp);
+
+      const def = registry.getDefinition(
+        'MergedMcpAgent',
+      ) as LocalAgentDefinition;
+      expect(def.mcpServers).toEqual({ serverA, serverB });
+    });
+
+    it('should apply tools override without throwing TypeError on normal and getter-only toolConfig', async () => {
+      const markerServer = new MCPServerConfig('node', ['marker.js']);
+      let getterCalled = false;
+      const agentWithGetterToolConfig: LocalAgentDefinition = {
+        ...MOCK_AGENT_V1,
+        name: 'GetterToolsAgent',
+        mcpServers: { marker: markerServer },
+        get toolConfig() {
+          getterCalled = true;
+          return { tools: ['original_tool'] };
+        },
+      };
+
+      const config = makeMockedConfig({
+        agents: {
+          overrides: {
+            GetterToolsAgent: {
+              tools: ['read_file'],
+            },
+            codebase_investigator: {
+              tools: ['read_file'],
+            },
+          },
+        },
+      });
+      const registry = new TestableAgentRegistry(config);
+
+      await expect(registry.initialize()).resolves.toBeUndefined();
+      const investigator = registry.getDefinition(
+        'codebase_investigator',
+      ) as LocalAgentDefinition;
+      expect(investigator).toBeDefined();
+      expect(investigator.toolConfig).toEqual({ tools: ['read_file'] });
+
+      await expect(
+        registry.testRegisterAgent(agentWithGetterToolConfig),
+      ).resolves.toBeUndefined();
+      const customDef = registry.getDefinition(
+        'GetterToolsAgent',
+      ) as LocalAgentDefinition;
+      expect(customDef.toolConfig).toEqual({ tools: ['read_file'] });
+      expect(getterCalled).toBe(false);
+      expect(customDef.mcpServers).toEqual({ marker: markerServer });
     });
   });
 
