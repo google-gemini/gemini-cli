@@ -391,6 +391,177 @@ describe('ChatRecordingService', () => {
       expect(conv?.messages).toEqual([]);
     });
 
+    it('should preserve the final complete message when resuming a JSONL file without a trailing newline', async () => {
+      const chatsDir = path.join(testTempDir, 'chats');
+      fs.mkdirSync(chatsDir, { recursive: true });
+      const sessionFile = path.join(chatsDir, 'session-no-eol.jsonl');
+      const now = new Date().toISOString();
+      const initialData = {
+        sessionId: 'no-eol-session',
+        projectHash: 'test-project-hash',
+        startTime: now,
+        lastUpdated: now,
+      };
+      const lastMsg = {
+        id: 'msg-last',
+        type: 'user',
+        timestamp: now,
+        content: 'Important message',
+      };
+      fs.writeFileSync(
+        sessionFile,
+        `${JSON.stringify(initialData)}\n${JSON.stringify(lastMsg)}`,
+      );
+
+      const loaded = await loadConversationRecord(sessionFile);
+      expect(loaded?.messages.map((m) => m.id)).toEqual(['msg-last']);
+
+      await chatRecordingService.initialize({
+        filePath: sessionFile,
+        conversation: loaded!,
+      });
+      chatRecordingService.recordMessage({
+        type: 'user',
+        content: 'Follow up',
+        model: 'gemini-pro',
+      });
+
+      const reloaded = await loadConversationRecord(sessionFile);
+      expect(reloaded?.messages).toHaveLength(2);
+      expect(reloaded?.messages[0].id).toBe('msg-last');
+      expect(reloaded?.messages[1].content).toBe('Follow up');
+    });
+
+    it('should keep subsequent appends readable when resuming a JSONL file ending with an incomplete record without a trailing newline', async () => {
+      const chatsDir = path.join(testTempDir, 'chats');
+      fs.mkdirSync(chatsDir, { recursive: true });
+      const sessionFile = path.join(chatsDir, 'session-incomplete-tail.jsonl');
+      const now = new Date().toISOString();
+      const initialData = {
+        sessionId: 'incomplete-tail-session',
+        projectHash: 'test-project-hash',
+        startTime: now,
+        lastUpdated: now,
+      };
+      const validMsg = {
+        id: 'msg-valid',
+        type: 'user',
+        timestamp: now,
+        content: 'Complete earlier message',
+      };
+      fs.writeFileSync(
+        sessionFile,
+        `${JSON.stringify(initialData)}\n${JSON.stringify(validMsg)}\n{"id":"truncated"`,
+      );
+
+      const loaded = await loadConversationRecord(sessionFile);
+      expect(loaded?.messages.map((m) => m.id)).toEqual(['msg-valid']);
+
+      await chatRecordingService.initialize({
+        filePath: sessionFile,
+        conversation: loaded!,
+      });
+      chatRecordingService.recordMessage({
+        type: 'user',
+        content: 'Follow up after incomplete tail',
+        model: 'gemini-pro',
+      });
+
+      const reloaded = await loadConversationRecord(sessionFile);
+      expect(reloaded?.messages).toHaveLength(2);
+      expect(reloaded?.messages[0].id).toBe('msg-valid');
+      expect(reloaded?.messages[1].content).toBe(
+        'Follow up after incomplete tail',
+      );
+    });
+
+    it.each([
+      { label: 'LF', eol: '\n' },
+      { label: 'CRLF', eol: '\r\n' },
+    ])(
+      'should not insert an extra blank line when resuming a JSONL file ending with $label',
+      async ({ eol }) => {
+        const chatsDir = path.join(testTempDir, 'chats');
+        fs.mkdirSync(chatsDir, { recursive: true });
+        const sessionFile = path.join(
+          chatsDir,
+          `session-${eol === '\n' ? 'lf' : 'crlf'}.jsonl`,
+        );
+        const now = new Date().toISOString();
+        const initialData = {
+          sessionId: 'eol-session',
+          projectHash: 'test-project-hash',
+          startTime: now,
+          lastUpdated: now,
+        };
+        const firstMsg = {
+          id: 'msg-1',
+          type: 'user',
+          timestamp: now,
+          content: 'First',
+        };
+        fs.writeFileSync(
+          sessionFile,
+          `${JSON.stringify(initialData)}${eol}${JSON.stringify(firstMsg)}${eol}`,
+        );
+
+        const loaded = await loadConversationRecord(sessionFile);
+        await chatRecordingService.initialize({
+          filePath: sessionFile,
+          conversation: loaded!,
+        });
+        chatRecordingService.recordMessage({
+          type: 'user',
+          content: 'Second',
+          model: 'gemini-pro',
+        });
+
+        const rawLines = fs.readFileSync(sessionFile, 'utf8').split(/\r?\n/);
+        expect(rawLines[rawLines.length - 1]).toBe('');
+        expect(rawLines.slice(0, -1).every((line) => line.length > 0)).toBe(
+          true,
+        );
+        const reloaded = await loadConversationRecord(sessionFile);
+        expect(reloaded?.messages).toHaveLength(2);
+      },
+    );
+
+    it('should preserve the final message when a subagent appends to an existing JSONL file without a trailing newline', async () => {
+      const chatsDir = path.join(testTempDir, 'chats');
+      fs.mkdirSync(chatsDir, { recursive: true });
+      const subagentFile = path.join(chatsDir, 'test-session-id.jsonl');
+      const now = new Date().toISOString();
+      const initialData = {
+        sessionId: 'test-session-id',
+        projectHash: 'test-project-hash',
+        startTime: now,
+        lastUpdated: now,
+        kind: 'subagent',
+      };
+      const firstMsg = {
+        id: 'sub-1',
+        type: 'user',
+        timestamp: now,
+        content: 'Initial subagent message',
+      };
+      fs.writeFileSync(
+        subagentFile,
+        `${JSON.stringify(initialData)}\n${JSON.stringify(firstMsg)}`,
+      );
+
+      await chatRecordingService.initialize(undefined, 'subagent');
+      chatRecordingService.recordMessage({
+        type: 'user',
+        content: 'Follow-up subagent message',
+        model: 'gemini-pro',
+      });
+
+      const reloaded = await loadConversationRecord(subagentFile);
+      expect(reloaded?.messages).toHaveLength(2);
+      expect(reloaded?.messages[0].id).toBe('sub-1');
+      expect(reloaded?.messages[1].content).toBe('Follow-up subagent message');
+    });
+
     it('should fall back to the in-memory conversation when the file cannot be reloaded', async () => {
       // Regression test for the `/compress` "Failed to load resumed session
       // data from file" bug: when resuming with a filePath that cannot be
