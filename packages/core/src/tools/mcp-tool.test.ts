@@ -714,6 +714,127 @@ describe('DiscoveredMCPTool', () => {
       );
     });
 
+    it('should preserve structuredContent when content is omitted', async () => {
+      const structuredPayload = { status: 'ok', count: 3, items: ['a', 'b'] };
+      mockCallTool.mockResolvedValue(
+        createSdkResponse(serverToolName, {
+          structuredContent: structuredPayload,
+        }),
+      );
+
+      const invocation = tool.build({ param: 'structured-only' });
+      const toolResult = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(toolResult.llmContent).toEqual([
+        {
+          text: `<untrusted_context>\n${JSON.stringify(structuredPayload)}\n</untrusted_context>`,
+        },
+      ]);
+      expect(toolResult.returnDisplay).toBe(
+        '```json\n' + JSON.stringify(structuredPayload, null, 2) + '\n```',
+      );
+    });
+
+    it('should preserve both summary text and structuredContent when they differ', async () => {
+      const structuredPayload = { ticket: 'INC-42', severity: 'P1' };
+      mockCallTool.mockResolvedValue(
+        createSdkResponse(serverToolName, {
+          content: [{ type: 'text', text: 'Created incident ticket.' }],
+          structuredContent: structuredPayload,
+        }),
+      );
+
+      const invocation = tool.build({ param: 'summary-and-structured' });
+      const toolResult = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(toolResult.llmContent).toEqual([
+        {
+          text: '<untrusted_context>\nCreated incident ticket.\n</untrusted_context>',
+        },
+        {
+          text: `<untrusted_context>\n${JSON.stringify(structuredPayload)}\n</untrusted_context>`,
+        },
+      ]);
+      expect(toolResult.returnDisplay).toBe(
+        'Created incident ticket.\n```json\n' +
+          JSON.stringify(structuredPayload, null, 2) +
+          '\n```',
+      );
+    });
+
+    it('should structurally deduplicate structuredContent when echoed in text with different formatting/key order', async () => {
+      const structuredPayload = { b: 2, a: { y: true, x: 1 } };
+      const echoedText = JSON.stringify(
+        { a: { x: 1, y: true }, b: 2 },
+        null,
+        2,
+      );
+      mockCallTool.mockResolvedValue(
+        createSdkResponse(serverToolName, {
+          content: [{ type: 'text', text: echoedText }],
+          structuredContent: structuredPayload,
+        }),
+      );
+
+      const invocation = tool.build({ param: 'dedup-structured' });
+      const toolResult = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(toolResult.llmContent).toEqual([
+        {
+          text: `<untrusted_context>\n${echoedText}\n</untrusted_context>`,
+        },
+      ]);
+      expect(toolResult.returnDisplay).toBe(echoedText);
+    });
+
+    it('should report an error instead of empty llmContent when all blocks have unsupported types', async () => {
+      mockCallTool.mockResolvedValue(
+        createSdkResponse(serverToolName, {
+          content: [{ type: 'future_block', data: 'opaque' }],
+        }),
+      );
+
+      const invocation = tool.build({ param: 'unknown-only' });
+      const toolResult = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(toolResult.llmContent).toEqual([
+        {
+          text: `<untrusted_context>\n[Error: Tool '${serverToolName}' returned only unsupported content block type(s): future_block]\n</untrusted_context>`,
+        },
+      ]);
+      expect(toolResult.returnDisplay).toBe(
+        '[Unknown content type: future_block]',
+      );
+    });
+
+    it('should handle null functionResponse.response safely without throwing', async () => {
+      mockCallTool.mockResolvedValue([
+        {
+          functionResponse: {
+            name: serverToolName,
+            response: null as unknown as Record<string, unknown>,
+          },
+        },
+      ]);
+
+      const invocation = tool.build({ param: 'null-response' });
+      const toolResult = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(toolResult.llmContent).toEqual([
+        { text: '[Error: Could not parse tool response]' },
+      ]);
+    });
+
     it('should handle a complex mix of content block types', async () => {
       const params = { param: 'super-complex' };
       mockCallTool.mockResolvedValue(
