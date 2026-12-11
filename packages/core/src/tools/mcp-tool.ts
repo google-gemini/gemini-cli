@@ -610,6 +610,15 @@ function transformResourceBlock(
 ): Part | Part[] | null {
   const resource = block.resource;
   if (resource?.text) {
+    const headerParts: string[] = [];
+    if (resource.uri) {
+      headerParts.push(resource.uri);
+    }
+    const hasProvenance = headerParts.length > 0 || !!resource.mimeType;
+    if (hasProvenance) {
+      const header = `[Resource${headerParts.length ? ' ' + headerParts.join(' ') : ''}${resource.mimeType ? ` (${resource.mimeType})` : ''}]`;
+      return [{ text: header }, { text: wrapUntrusted(resource.text) }];
+    }
     return { text: wrapUntrusted(resource.text) };
   }
   if (resource?.blob) {
