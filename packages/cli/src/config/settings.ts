@@ -38,6 +38,7 @@ import {
   type MergeStrategy,
   type SettingsSchema,
   type SettingDefinition,
+  type SettingCollectionDefinition,
   getSettingsSchema,
 } from './settingsSchema.js';
 
@@ -278,6 +279,100 @@ export function getDefaultsFromSchema(
   return defaults as Settings;
 }
 
+function getSettingDefinitionForPath(
+  objectPath: readonly string[],
+): SettingDefinition | SettingCollectionDefinition | undefined {
+  let current: SettingDefinition | SettingCollectionDefinition | undefined;
+  let currentSchema: SettingsSchema | undefined = getSettingsSchema();
+
+  for (const key of objectPath) {
+    const next: SettingDefinition | undefined = currentSchema?.[key];
+    if (!next) {
+      if (
+        current &&
+        'additionalProperties' in current &&
+        current.additionalProperties
+      ) {
+        current = current.additionalProperties;
+        currentSchema = current.properties;
+        continue;
+      }
+      return undefined;
+    }
+    current = next;
+    currentSchema = current.properties;
+  }
+
+  return current;
+}
+
+function isObjectDefinition(
+  definition: SettingDefinition | SettingCollectionDefinition | undefined,
+): boolean {
+  return definition?.type === 'object' || definition?.properties !== undefined;
+}
+
+function isInvalidObjectSectionValue(
+  definition: SettingDefinition | SettingCollectionDefinition | undefined,
+  value: unknown,
+): boolean {
+  if (!isObjectDefinition(definition)) {
+    return false;
+  }
+  if (definition?.ref === 'TelemetrySettings' && typeof value === 'boolean') {
+    return false;
+  }
+  return !isRecord(value);
+}
+
+function omitInvalidObjectSections(
+  settings: Settings,
+  schema: SettingsSchema = getSettingsSchema(),
+): Settings {
+  if (!isRecord(settings)) {
+    return {};
+  }
+
+  const sanitized: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(settings)) {
+    const definition = schema[key];
+    if (isInvalidObjectSectionValue(definition, value)) {
+      continue;
+    }
+    if (definition?.properties && isRecord(value)) {
+      sanitized[key] = omitInvalidObjectSections(
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
+        value as Settings,
+        definition.properties,
+      );
+    } else if (
+      definition &&
+      'additionalProperties' in definition &&
+      definition.additionalProperties &&
+      isRecord(value)
+    ) {
+      const childDef = definition.additionalProperties;
+      const sanitizedEntries: Record<string, unknown> = {};
+      for (const [entryKey, entryValue] of Object.entries(value)) {
+        if (isInvalidObjectSectionValue(childDef, entryValue)) {
+          continue;
+        }
+        sanitizedEntries[entryKey] =
+          childDef.properties && isRecord(entryValue)
+            ? omitInvalidObjectSections(
+                entryValue as Settings,
+                childDef.properties,
+              )
+            : entryValue;
+      }
+      sanitized[key] = sanitizedEntries;
+    } else {
+      sanitized[key] = value;
+    }
+  }
+  return sanitized as Settings;
+}
+
 export function mergeSettings(
   system: Settings,
   systemDefaults: Settings,
@@ -299,10 +394,10 @@ export function mergeSettings(
   return customDeepMerge(
     getMergeStrategyForPath,
     schemaDefaults,
-    systemDefaults,
-    user,
-    safeWorkspace,
-    system,
+    omitInvalidObjectSections(systemDefaults),
+    omitInvalidObjectSections(user),
+    omitInvalidObjectSections(safeWorkspace),
+    omitInvalidObjectSections(system),
   ) as MergedSettings;
 }
 
@@ -320,7 +415,7 @@ export function createTestMergedSettings(
   return customDeepMerge(
     getMergeStrategyForPath,
     getDefaultsFromSchema(),
-    overrides,
+    omitInvalidObjectSections(overrides),
   ) as MergedSettings;
 }
 
@@ -921,20 +1016,29 @@ function coerceValidSettings(
     ).filter((p): p is string => typeof p === 'string');
 
     if (objectPath.length === 0) {
-      return expandedSettings;
+      return omitInvalidObjectSections(expandedSettings);
     }
 
     const lastKey = objectPath[objectPath.length - 1];
     const container = getParentRecord(clone, objectPath);
     if (container && Object.hasOwn(container, lastKey)) {
+      const sourceContainer = getParentRecord(expandedSettings, objectPath);
+      const definition = getSettingDefinitionForPath(objectPath);
+      const shouldDropInvalidObject = isInvalidObjectSectionValue(
+        definition,
+        sourceContainer?.[lastKey],
+      );
+
       delete container[lastKey];
-      pathsToRestore.push(objectPath);
+      if (!shouldDropInvalidObject) {
+        pathsToRestore.push(objectPath);
+      }
     }
   }
 
   const partialValidation = validateSettings(clone);
   if (!partialValidation.success || !partialValidation.data) {
-    return expandedSettings;
+    return omitInvalidObjectSections(expandedSettings);
   }
 
   const coerced = partialValidation.data as Settings;
