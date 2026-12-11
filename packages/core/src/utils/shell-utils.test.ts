@@ -22,6 +22,7 @@ import {
   splitCommands,
   stripShellWrapper,
   extractWrappedShellCommands,
+  commandInvokesExecutable,
   normalizeCommand,
   hasRedirection,
   hasUnresolvedShellExpansion,
@@ -483,6 +484,22 @@ describe('stripShellWrapper', () => {
 
   it('should strip zsh -c without quotes', () => {
     expect(stripShellWrapper('zsh -c ls -l')).toEqual('ls -l');
+  });
+
+  it('should strip login shell -lc and -l -c wrappers for sh, bash, and zsh', () => {
+    expect(stripShellWrapper('bash -lc "git diff"')).toEqual('git diff');
+    expect(stripShellWrapper("zsh -lc 'ls -la'")).toEqual('ls -la');
+    expect(stripShellWrapper('sh -lc "echo hi"')).toEqual('echo hi');
+    expect(stripShellWrapper('bash -cl "git status"')).toEqual('git status');
+    expect(stripShellWrapper('bash -l -c "git diff"')).toEqual('git diff');
+    expect(stripShellWrapper('bash --login -c "git diff"')).toEqual('git diff');
+  });
+
+  it('should NOT strip case-mismatched POSIX flags such as -C, -lC, or -Cl', () => {
+    expect(stripShellWrapper('bash -C "ls"')).toEqual('bash -C "ls"');
+    expect(stripShellWrapper('bash -lC ls')).toEqual('bash -lC ls');
+    expect(stripShellWrapper('bash -Cl ls')).toEqual('bash -Cl ls');
+    expect(stripShellWrapper('sh -LC "ls"')).toEqual('sh -LC "ls"');
   });
 
   it('should strip cmd.exe /c', () => {
@@ -1324,5 +1341,109 @@ describe('detectCommandSubstitution & extractWrappedShellCommands (wrapper bypas
     expect(detectCommandSubstitution('powershell.exe ./script.ps1')).toBe(
       false,
     );
+  });
+
+  describe('commandInvokesExecutable', () => {
+    const gitTargets = new Set(['git']);
+
+    it('fails closed when wrapper nesting exceeds max depth or payload is uninspectable', () => {
+      const deepNested =
+        'env sh -c "bash -c \\"sh -c \\\\\\"bash -c \\\\\\\\\\\\\\"sh -c \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"bash -c \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"echo safe\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\"\\\\\\"\\""';
+      expect(commandInvokesExecutable(deepNested, gitTargets)).toBe(true);
+      expect(
+        commandInvokesExecutable(`pwsh -enc ${'A'.repeat(70_000)}`, gitTargets),
+      ).toBe(true);
+    });
+
+    it('detects Windows relative/root backslash paths, .cmd/.bat, and PowerShell embedded blocks', () => {
+      mockPlatform.mockReturnValue('win32');
+      for (const cmd of [
+        '.\\git.exe diff',
+        '..\\Git\\bin\\git.exe diff',
+        '\\Git\\bin\\git.exe diff',
+        'bin\\git.exe diff',
+        'git.cmd diff',
+        'git.bat diff',
+        'C:\\Git\\cmd\\git.cmd diff',
+        'if ($true) { git diff }',
+        'echo $(git diff)',
+        'echo @(git diff)',
+        'echo "hello $(git diff)"',
+      ]) {
+        expect(
+          commandInvokesExecutable(cmd, gitTargets),
+          `Expected true for: ${cmd}`,
+        ).toBe(true);
+      }
+
+      for (const safeCmd of [
+        "echo 'literal $(git diff)'",
+        'echo "literal { git diff }"',
+        'echo "${git}"',
+        'echo git',
+      ]) {
+        expect(
+          commandInvokesExecutable(safeCmd, gitTargets),
+          `Expected false for: ${safeCmd}`,
+        ).toBe(false);
+      }
+    });
+
+    it('detects embedded PowerShell/cmd blocks even when invoked from a POSIX host', () => {
+      mockPlatform.mockReturnValue('linux');
+      expect(
+        commandInvokesExecutable(
+          "pwsh -c 'if ($true) { git diff }'",
+          gitTargets,
+        ),
+      ).toBe(true);
+      expect(
+        commandInvokesExecutable("pwsh -c 'echo $(git diff)'", gitTargets),
+      ).toBe(true);
+      expect(
+        commandInvokesExecutable("pwsh -c 'echo @(git diff)'", gitTargets),
+      ).toBe(true);
+      expect(
+        commandInvokesExecutable('cmd /c ".\\git.exe diff"', gitTargets),
+      ).toBe(true);
+      expect(
+        commandInvokesExecutable('cmd /c "git.cmd diff"', gitTargets),
+      ).toBe(true);
+      expect(
+        commandInvokesExecutable(
+          'pwsh -c "echo \'literal $(git diff)\'"',
+          gitTargets,
+        ),
+      ).toBe(true);
+      expect(
+        commandInvokesExecutable(
+          'pwsh -c "echo \'literal \\$(git diff)\'"',
+          gitTargets,
+        ),
+      ).toBe(false);
+      // Smart quotes are ordinary characters in bash (even on AST parse fallback)
+      expect(
+        commandInvokesExecutable(
+          "bash -c 'echo don’t $(git diff) |'",
+          gitTargets,
+        ),
+      ).toBe(true);
+      expect(
+        commandInvokesExecutable("bash -c 'echo ‘$(git diff)’ |'", gitTargets),
+      ).toBe(true);
+      // PowerShell lone smart apostrophe does not swallow $(...), smart double quotes expand, paired smart single quotes are literal
+      expect(
+        commandInvokesExecutable(
+          "pwsh -c 'echo don’t $(git diff)'",
+          gitTargets,
+        ),
+      ).toBe(true);
+      expect(
+        commandInvokesExecutable("pwsh -c 'echo “$(git diff)”'", gitTargets),
+      ).toBe(true);
+      expect(
+        commandInvokesExecutable("pwsh -c 'echo ‘$(git diff)’'", gitTargets),
+      ).toBe(false);
+    });
   });
 });
