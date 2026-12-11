@@ -230,7 +230,11 @@ export async function readSecureFileBuffer(
   try {
     if (typeof fs.promises.open === 'function') {
       try {
-        fileHandle = await fs.promises.open(filePath, 'r');
+        // O_NONBLOCK keeps opening a FIFO with no writer from blocking a threadpool thread.
+        fileHandle = await fs.promises.open(
+          filePath,
+          fs.constants.O_RDONLY | fs.constants.O_NONBLOCK,
+        );
       } catch {
         // If opening file descriptor failed or is mocked without stat, continue to readFile
       }
@@ -625,6 +629,15 @@ export async function processSingleFileContent(
         returnDisplay: 'Path is a directory.',
         error: `Path is a directory, not a file: ${filePath}`,
         errorType: ToolErrorType.TARGET_IS_DIRECTORY,
+      };
+    }
+    if (!stats.isFile()) {
+      return {
+        llmContent:
+          'Could not read file because the provided path is not a regular file.',
+        returnDisplay: 'Path is not a regular file.',
+        error: `Path is not a regular file: ${filePath}`,
+        errorType: ToolErrorType.READ_CONTENT_FAILURE,
       };
     }
 
