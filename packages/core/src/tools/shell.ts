@@ -85,10 +85,27 @@ import {
   getProactiveToolSuggestions,
   isNetworkReliantCommand,
 } from '../sandbox/utils/proactivePermissions.js';
-import { wrapUntrusted } from '../utils/textUtils.js';
+import { truncateString, wrapUntrusted } from '../utils/textUtils.js';
 
 export const OUTPUT_UPDATE_INTERVAL_MS = 1000;
 export const LIVE_OUTPUT_MAX_BUFFER_CHARS = 100_000;
+export const BACKGROUND_INITIAL_OUTPUT_MAX_CHARS = 5000;
+
+function formatBackgroundLlmContent(
+  pid: number | undefined,
+  initialOutput: string | undefined,
+): string {
+  const baseMessage = `Command moved to background (PID: ${pid}). Use read_background_output (pid: ${pid}) or list_background_processes to inspect status or output.`;
+  const trimmedOutput = initialOutput?.trim() ?? '';
+  if (!trimmedOutput) {
+    return `${baseMessage}\nNo initial output captured yet.`;
+  }
+  const truncatedOutput = truncateString(
+    trimmedOutput,
+    BACKGROUND_INITIAL_OUTPUT_MAX_CHARS,
+  );
+  return `${baseMessage}\nInitial output:\n${truncatedOutput}`;
+}
 
 // Delay so user does not see the output of the process before the process is moved to the background.
 const BACKGROUND_DELAY_MS = 200;
@@ -1073,9 +1090,24 @@ export class ShellToolInvocation extends BaseToolInvocation<
           }
 
           if (!completed) {
+            const initialText =
+              typeof cumulativeOutput === 'string' ? cumulativeOutput : '';
+            const outputSource = (await isRemoteContentCommandAsync(
+              strippedCommand,
+            ))
+              ? REMOTE_SHELL_OUTPUT_SOURCE
+              : undefined;
             return {
-              llmContent: `Command is running in background. PID: ${pid}. Initial output:\n${cumulativeOutput}`,
+              llmContent: wrapUntrusted(
+                formatBackgroundLlmContent(pid, initialText),
+                outputSource,
+              ),
               returnDisplay: `Background process started with PID ${pid}.`,
+              data: {
+                pid,
+                command: this.params.command,
+                initialOutput: initialText,
+              },
             };
           }
         }
@@ -1150,7 +1182,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
           llmContent += ' There was no output before it was cancelled.';
         }
       } else if (this.params.is_background || result.backgrounded) {
-        llmContent = `Command moved to background (PID: ${result.pid}). Output hidden. Press Ctrl+B to view.`;
+        llmContent = formatBackgroundLlmContent(result.pid, result.output);
         data = {
           pid: result.pid,
           command: this.params.command,
@@ -1195,7 +1227,13 @@ export class ShellToolInvocation extends BaseToolInvocation<
         returnDisplay = llmContent;
       } else {
         if (this.params.is_background || result.backgrounded) {
-          returnDisplay = `Command moved to background (PID: ${result.pid}). Output hidden. Press Ctrl+B to view.`;
+          const isInteractive =
+            typeof this.context.config.isInteractive === 'function'
+              ? this.context.config.isInteractive()
+              : true;
+          returnDisplay = isInteractive
+            ? `Command moved to background (PID: ${result.pid}). Output hidden. Press Ctrl+B to view.`
+            : `Command moved to background (PID: ${result.pid}).`;
         } else if (result.aborted) {
           const cancelMsg = timeoutMessage || 'Command cancelled by user.';
           if (result.output.trim()) {
