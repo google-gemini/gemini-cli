@@ -332,6 +332,7 @@ export class HookRunner {
       let stdout = '';
       let stderr = '';
       let timedOut = false;
+      let closed = false;
 
       const shellConfig = getShellConfiguration();
       let command = this.expandCommand(
@@ -364,7 +365,10 @@ export class HookRunner {
           cwd: input.cwd,
           stdio: ['pipe', 'pipe', 'pipe'],
           shell: false,
-          detached: process.platform !== 'win32',
+          // Bun does not call setsid() properly for detached children, causing
+          // immediate SIGHUP; killProcessGroup falls back to per-PID kills.
+          detached:
+            process.platform !== 'win32' && !('bun' in process.versions),
         },
       );
 
@@ -373,7 +377,13 @@ export class HookRunner {
         timedOut = true;
         if (child.pid) {
           // Kill the whole tree: a descendant holding stdio open keeps 'close' from firing.
-          void killProcessGroup({ pid: child.pid, escalate: true });
+          killProcessGroup({
+            pid: child.pid,
+            escalate: true,
+            isExited: () => closed,
+          }).catch((err) => {
+            debugLogger.debug(`Failed to kill hook process group: ${err}`);
+          });
         }
       }, timeout);
 
@@ -411,6 +421,7 @@ export class HookRunner {
 
       // Handle process exit
       child.on('close', (exitCode) => {
+        closed = true;
         clearTimeout(timeoutHandle);
         const duration = Date.now() - startTime;
 
@@ -470,6 +481,7 @@ export class HookRunner {
 
       // Handle process errors
       child.on('error', (error) => {
+        closed = true;
         clearTimeout(timeoutHandle);
         const duration = Date.now() - startTime;
 

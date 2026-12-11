@@ -325,8 +325,11 @@ describe('HookRunner', () => {
           },
         );
 
+        let capturedIsExited: (() => boolean) | undefined;
         // Simulate that killing the process tree triggers the close event
-        vi.mocked(killProcessGroup).mockImplementation(async () => {
+        vi.mocked(killProcessGroup).mockImplementation(async (options) => {
+          capturedIsExited = options.isExited;
+          expect(capturedIsExited?.()).toBe(false);
           setImmediate(() => closeCallback?.(128));
         });
 
@@ -341,7 +344,45 @@ describe('HookRunner', () => {
         expect(killProcessGroup).toHaveBeenCalledWith({
           pid: 1234,
           escalate: true,
+          isExited: expect.any(Function),
         });
+        expect(capturedIsExited?.()).toBe(true);
+      });
+
+      it('should log and ignore rejections from killProcessGroup on timeout', async () => {
+        const shortTimeoutConfig: HookConfig = {
+          type: HookType.Command,
+          command: './hooks/slow.sh',
+          timeout: 50,
+        };
+
+        let closeCallback: ((code: number) => void) | undefined;
+        Object.assign(mockSpawn, { pid: 1234 });
+
+        mockSpawn.mockProcessOn.mockImplementation(
+          (event: string, callback: (code: number) => void) => {
+            if (event === 'close') {
+              closeCallback = callback;
+            }
+          },
+        );
+
+        vi.mocked(killProcessGroup).mockImplementation(async () => {
+          setImmediate(() => closeCallback?.(128));
+          throw new Error('kill failed');
+        });
+
+        const result = await hookRunner.executeHook(
+          shortTimeoutConfig,
+          HookEventName.BeforeTool,
+          mockInput,
+        );
+
+        expect(result.success).toBe(false);
+        expect(result.error?.message).toContain('timed out');
+        expect(mockDebugLogger.debug).toHaveBeenCalledWith(
+          expect.stringContaining('Failed to kill hook process group'),
+        );
       });
 
       it('should expand environment variables in commands', async () => {
@@ -371,7 +412,8 @@ describe('HookRunner', () => {
           ]),
           expect.objectContaining({
             shell: false,
-            detached: process.platform !== 'win32',
+            detached:
+              process.platform !== 'win32' && !('bun' in process.versions),
             env: expect.objectContaining({
               GEMINI_PROJECT_DIR: '/test/project',
               GEMINI_PLANS_DIR: '/test/project/plans',
