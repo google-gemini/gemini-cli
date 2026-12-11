@@ -222,4 +222,28 @@ describe('SdkTool Execution', () => {
     expect(result.error).toBeUndefined();
     expect(result.llmContent).toBe('9007199254740993');
   });
+
+  it('returns an empty result when JSON.stringify drops the value', async () => {
+    const definition = tool(
+      {
+        name: 'unserializableTool',
+        description: 'Returns a value JSON.stringify cannot represent',
+        inputSchema: z.object({}),
+      },
+      async () => ({ toJSON: () => undefined }),
+    );
+
+    const sdkTool = new SdkTool(definition, mockMessageBus);
+    const invocation = sdkTool.createInvocationWithContext(
+      {},
+      mockMessageBus,
+      undefined,
+    );
+    const result = await invocation.execute({
+      abortSignal: new AbortController().signal,
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(result.llmContent).toBe('');
+  });
 });

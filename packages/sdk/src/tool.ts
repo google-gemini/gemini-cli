@@ -102,12 +102,16 @@ function serializeToolResult(result: unknown): string {
   if (result === undefined) {
     return '';
   }
-  return JSON.stringify(
+  // `JSON.stringify` is typed as returning a string, but it returns
+  // `undefined` for a function, a symbol, or an object whose `toJSON` returns
+  // `undefined`, so widen the type rather than trust the declaration.
+  const json: string | undefined = JSON.stringify(
     result,
     (_key: string, value: unknown) =>
       typeof value === 'bigint' ? value.toString() : value,
     2,
   );
+  return json ?? '';
 }
 
 class SdkToolInvocation<T extends z.ZodTypeAny> extends BaseToolInvocation<
