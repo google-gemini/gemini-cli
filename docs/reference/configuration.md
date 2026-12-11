@@ -547,6 +547,14 @@ their corresponding top-level category object in your `settings.json` file.
     session. -1 means unlimited.
   - **Default:** `-1`
 
+- **`model.requestTimeoutMs`** (number):
+
+  - **Description:** How long to wait, in milliseconds, for the API to start
+    responding before a request is aborted and retried. Defaults to 60000. Raise
+    this if long-thinking requests are timing out.
+  - **Default:** `undefined`
+  - **Requires restart:** Yes
+
 - **`model.summarizeToolOutput`** (object):
 
   - **Description:** Enables or disables summarization of tool output. Configure
@@ -1191,15 +1199,7 @@ their corresponding top-level category object in your `settings.json` file.
         ]
       },
       "gemini-2.5-flash": {
-        "default": "gemini-2.5-flash",
-        "contexts": [
-          {
-            "condition": {
-              "useLatestFlash": true
-            },
-            "target": "gemini-3.8-flash"
-          }
-        ]
+        "default": "gemini-2.5-flash"
       },
       "gemini-3-pro-preview": {
         "default": "gemini-3-pro-preview",
@@ -2714,16 +2714,18 @@ the `advanced.excludedEnvVars` setting in your `settings.json` file.
   - Ensure you have the necessary permissions.
   - Example: `export GOOGLE_API_KEY="YOUR_GOOGLE_API_KEY"` (Windows PowerShell:
     `$env:GOOGLE_API_KEY="YOUR_GOOGLE_API_KEY"`).
-- **`GOOGLE_CLOUD_PROJECT`**:
-  - Your Google Cloud Project ID.
+- **`GOOGLE_CLOUD_PROJECT`** (fallback: **`GOOGLE_CLOUD_PROJECT_ID`**):
+  - Your Google Cloud Project ID. Gemini CLI checks `GOOGLE_CLOUD_PROJECT` first
+    and falls back to `GOOGLE_CLOUD_PROJECT_ID`.
   - Required for using Code Assist or Vertex AI.
   - If using Vertex AI, ensure you have the necessary permissions in this
     project.
   - **Cloud Shell note:** When running in a Cloud Shell environment, this
     variable defaults to a special project allocated for Cloud Shell users. If
     you have `GOOGLE_CLOUD_PROJECT` set in your global environment in Cloud
-    Shell, it will be overridden by this default. To use a different project in
-    Cloud Shell, you must define `GOOGLE_CLOUD_PROJECT` in a `.env` file.
+    Shell, it will be overridden by this default unless you set
+    `GOOGLE_CLOUD_PROJECT_ID` or define `GOOGLE_CLOUD_PROJECT` (or
+    `GOOGLE_CLOUD_PROJECT_ID`) in a `.env` file.
   - Example: `export GOOGLE_CLOUD_PROJECT="YOUR_PROJECT_ID"` (Windows
     PowerShell: `$env:GOOGLE_CLOUD_PROJECT="YOUR_PROJECT_ID"`).
 - **`GOOGLE_APPLICATION_CREDENTIALS`** (string):
@@ -3095,6 +3097,13 @@ Sandboxing is disabled by default, but you can enable it in a few ways:
 - Sandbox is enabled when using `--yolo` or `--approval-mode=yolo` by default.
 
 By default, it uses a pre-built `gemini-cli-sandbox` Docker image.
+
+<!-- prettier-ignore -->
+> [!NOTE]
+> The default container sandbox image includes Node.js 22 and the `gemini` CLI
+> without preinstalled global `npm` or `npx`. If your workflows or MCP servers
+> require `npm`/`npx` inside the container, see
+> [Using npm or npx inside the container sandbox](../cli/sandbox.md#using-npm-or-npx-inside-the-container-sandbox).
 
 For project-specific sandboxing needs, you can create a custom Dockerfile at
 `.gemini/sandbox.Dockerfile` in your project's root directory. This Dockerfile

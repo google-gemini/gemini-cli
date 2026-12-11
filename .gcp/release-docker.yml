@@ -63,6 +63,20 @@ steps:
     env:
       - 'GEMINI_SANDBOX=$_CONTAINER_TOOL'
 
+  # Step 9: Mark superseded sandbox container images in Artifact Registry
+  - name: 'us-west1-docker.pkg.dev/gemini-code-dev/gemini-code-containers/gemini-code-builder'
+    id: 'Tag superseded sandbox Docker images'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |-
+        set -e
+        FINAL_IMAGE_URI=$$(cat /workspace/final_image_uri.txt)
+
+        echo "Tagging superseded sandbox images older than: $${FINAL_IMAGE_URI}"
+        node scripts/tag_superseded_sandbox_images.js --image "$${FINAL_IMAGE_URI}" || \
+          echo "Warning: Failed to tag superseded sandbox images; continuing without blocking release." >&2
+
 options:
   defaultLogsBucketBehavior: 'REGIONAL_USER_OWNED_BUCKET'
   dynamicSubstitutions: true

@@ -44,7 +44,12 @@ import type {
 } from '../services/chatRecordingService.js';
 import type { ContentGenerator } from './contentGenerator.js';
 import { LoopDetectionService } from '../services/loopDetectionService.js';
-import { ChatCompressionService } from '../context/chatCompressionService.js';
+import {
+  ChatCompressionService,
+  calculateHistoryByteSize,
+  COLLAPSE_HISTORY_BYTE_THRESHOLD,
+  collapseOlderFunctionResponses,
+} from '../context/chatCompressionService.js';
 import { AgentHistoryProvider } from '../context/agentHistoryProvider.js';
 import type { ContextManager } from '../context/contextManager.js';
 import type { HistoryTurn } from './agentChatHistory.js';
@@ -75,9 +80,52 @@ import {
   CoreEvent,
   type ApprovalModeChangedPayload,
 } from '../utils/events.js';
+import { promptIdContext } from '../utils/promptIdContext.js';
 import { initializeContextManager } from '../context/initializer.js';
 
 const MAX_TURNS = 100;
+
+type TurnStreamOutcome = 'continue' | 'skip_next_speaker' | 'abort';
+
+/**
+ * Classifies how a stream event from `Turn.run()` affects post-stream handling
+ * in `GeminiClient.processTurn()`:
+ * - `'abort'`: return early (skip `cumulativeResponse` update and `checkNextSpeaker`).
+ * - `'skip_next_speaker'`: preserve `cumulativeResponse` (e.g. for a blocked hook's
+ *   `syntheticResponse`), but skip `checkNextSpeaker` so the block is not bypassed.
+ * - `'continue'`: normal turn completion.
+ */
+function classifyTurnEventOutcome(
+  eventType: GeminiEventType,
+): TurnStreamOutcome {
+  switch (eventType) {
+    case GeminiEventType.Error:
+    case GeminiEventType.InvalidStream:
+    case GeminiEventType.AgentExecutionStopped:
+    case GeminiEventType.UserCancelled:
+    case GeminiEventType.MaxSessionTurns:
+    case GeminiEventType.LoopDetected:
+    case GeminiEventType.ContextWindowWillOverflow:
+      return 'abort';
+    case GeminiEventType.AgentExecutionBlocked:
+      return 'skip_next_speaker';
+    case GeminiEventType.Content:
+    case GeminiEventType.ToolCallRequest:
+    case GeminiEventType.ToolCallResponse:
+    case GeminiEventType.ToolCallConfirmation:
+    case GeminiEventType.ChatCompressed:
+    case GeminiEventType.Thought:
+    case GeminiEventType.Finished:
+    case GeminiEventType.Citation:
+    case GeminiEventType.Retry:
+    case GeminiEventType.ModelInfo:
+      return 'continue';
+    default: {
+      const exhaustiveCheck: never = eventType;
+      return exhaustiveCheck;
+    }
+  }
+}
 
 type BeforeAgentHookReturn =
   | {
@@ -701,9 +749,12 @@ export class GeminiClient {
             ? pendingApiHistory[0]
             : rawPendingRequest;
 
-        // Late-bind the prompt: Append the active request to the managed history
-        // only for the purpose of the upcoming API call.
-        apiHistoryOverride = [...apiHistory, finalPendingContent];
+        // Late-bind the prompt: Append all hardened pending turns (including any
+        // trailing sentinel user turn) to the managed history for the API call.
+        apiHistoryOverride =
+          pendingApiHistory.length > 0
+            ? [...apiHistory, ...pendingApiHistory]
+            : [...apiHistory, finalPendingContent];
 
         this.getChat().setHistory(newHistory);
 
@@ -840,7 +891,7 @@ export class GeminiClient {
       role: LlmRole.MAIN,
       apiHistoryOverride,
     });
-    let isError = false;
+    let turnOutcome: TurnStreamOutcome = 'continue';
 
     let loopDetectedAbort = false;
     let loopRecoverResult: { detail?: string } | undefined;
@@ -871,8 +922,12 @@ export class GeminiClient {
         }
       }
       this.updateTelemetryTokenCount();
-      if (event.type === GeminiEventType.Error) {
-        isError = true;
+      const eventOutcome = classifyTurnEventOutcome(event.type);
+      if (
+        eventOutcome === 'abort' ||
+        (eventOutcome === 'skip_next_speaker' && turnOutcome === 'continue')
+      ) {
+        turnOutcome = eventOutcome;
       }
     }
 
@@ -889,7 +944,7 @@ export class GeminiClient {
         displayContent,
       );
     }
-    if (isError) {
+    if (turnOutcome === 'abort') {
       return turn;
     }
 
@@ -907,7 +962,12 @@ export class GeminiClient {
       }
     }
 
-    if (!turn.pendingToolCalls.length && signal && !signal.aborted) {
+    if (
+      turnOutcome === 'continue' &&
+      !turn.pendingToolCalls.length &&
+      signal &&
+      !signal.aborted
+    ) {
       if (
         !this.config.getQuotaErrorOccurred() &&
         !this.config.getSkipNextSpeakerCheck()
@@ -1107,6 +1167,8 @@ export class GeminiClient {
     abortSignal: AbortSignal,
     role: LlmRole,
   ): Promise<GenerateContentResponse> {
+    const requestPromptId = promptIdContext.getStore() ?? this.lastPromptId;
+    const requestRole = role;
     const desiredModelConfig =
       this.config.modelConfigService.getResolvedConfig(modelConfigKey);
     let {
@@ -1126,6 +1188,7 @@ export class GeminiClient {
       if (newConfig) {
         currentAttemptGenerateContentConfig = newConfig;
       }
+      let currentAvailabilityMaxAttempts = availabilityMaxAttempts;
 
       // Define callback to refresh context based on currentAttemptModel which might be updated by fallback handler
       const getAvailabilityContext: () => RetryAvailabilityContext | undefined =
@@ -1152,18 +1215,23 @@ export class GeminiClient {
             });
           currentAttemptModel = resolvedModel;
           currentAttemptGenerateContentConfig = generateContentConfig;
+          currentAvailabilityMaxAttempts = undefined;
         } else if (
           !firstAttempt &&
           (this.config
             .getModelAvailabilityService?.()
             ?.snapshot(currentAttemptModel)?.available ?? true) === false
         ) {
-          const { model: reselectedModel, config: reselectedConfig } =
-            applyModelSelection(this.config, modelConfigKey);
+          const {
+            model: reselectedModel,
+            config: reselectedConfig,
+            maxAttempts: reselectedMaxAttempts,
+          } = applyModelSelection(this.config, modelConfigKey);
           currentAttemptModel = reselectedModel;
           if (reselectedConfig) {
             currentAttemptGenerateContentConfig = reselectedConfig;
           }
+          currentAvailabilityMaxAttempts = reselectedMaxAttempts;
           initialActiveModel = this.config.getActiveModel();
         }
 
@@ -1179,8 +1247,8 @@ export class GeminiClient {
             config: requestConfig,
             contents,
           },
-          this.lastPromptId,
-          role,
+          requestPromptId,
+          requestRole,
         );
       };
       const onPersistent429Callback = async (
@@ -1217,15 +1285,22 @@ export class GeminiClient {
         maxAttempts: availabilityMaxAttempts,
         retryFetchErrors: this.config.getRetryFetchErrors(),
         getAvailabilityContext,
+        signal: abortSignal,
         onRetry: (attempt, error, delayMs) => {
+          const actualMaxAttempts =
+            getAvailabilityContext()?.policy.maxAttempts ??
+            currentAvailabilityMaxAttempts ??
+            this.config.getMaxAttempts();
           coreEvents.emitRetryAttempt({
             attempt,
-            maxAttempts:
-              availabilityMaxAttempts ?? this.config.getMaxAttempts(),
+            maxAttempts: actualMaxAttempts,
             delayMs,
             error: error instanceof Error ? error.message : String(error),
             model: getDisplayString(currentAttemptModel),
             status: getErrorStatus(error),
+            sessionId: this.config.getSessionId?.(),
+            role: requestRole,
+            promptId: requestPromptId,
           });
         },
       });
@@ -1279,10 +1354,12 @@ export class GeminiClient {
         this.hasFailedCompressionAttempt || !force;
     } else if (info.compressionStatus === CompressionStatus.COMPRESSED) {
       if (newHistory) {
-        // capture current session data before resetting
+        // capture current session data before resetting using non-blocking async I/O
         const currentRecordingService =
           this.getChat().getChatRecordingService();
-        const conversation = currentRecordingService.getConversation();
+        const conversation = await (currentRecordingService.getConversationAsync
+          ? currentRecordingService.getConversationAsync()
+          : currentRecordingService.getConversation());
         const filePath = currentRecordingService.getConversationFilePath();
 
         let resumedData: ResumedSessionData | undefined;
@@ -1313,12 +1390,33 @@ export class GeminiClient {
    * Masks bulky tool outputs to save context window space.
    */
   private async tryMaskToolOutputs(history: readonly Content[]): Promise<void> {
+    const chat = this.getChat();
     const result = await this.toolOutputMaskingService.mask(
       history,
       this.config,
     );
-    if (result.maskedCount > 0) {
-      this.getChat().setHistory(result.newHistory);
+    let updatedHistory: readonly Content[] =
+      result.maskedCount > 0 ? result.newHistory : history;
+    if (
+      calculateHistoryByteSize(updatedHistory) >=
+      COLLAPSE_HISTORY_BYTE_THRESHOLD
+    ) {
+      const collapsedHistory = collapseOlderFunctionResponses(updatedHistory);
+      if (collapsedHistory !== updatedHistory) {
+        updatedHistory = collapsedHistory;
+      }
+    }
+    if (updatedHistory !== history) {
+      const existingTurns = chat.getHistoryTurns?.(false);
+      if (existingTurns) {
+        const turns = updatedHistory.map((c, idx) => ({
+          id: existingTurns[idx]?.id ?? randomUUID(),
+          content: c,
+        }));
+        chat.setHistory(turns);
+      } else {
+        chat.setHistory([...updatedHistory]);
+      }
     }
   }
 

@@ -672,9 +672,18 @@ export async function loadAgentsFromDirectory(
   for (const entry of files) {
     const filePath = path.join(dir, entry.name);
     if (entry.isSymbolicLink()) {
-      // Quietly skip broken links and links to non-files.
-      const stats = await fs.stat(filePath).catch(() => undefined);
-      if (!stats?.isFile()) {
+      try {
+        const stats = await fs.stat(filePath);
+        if (!stats.isFile()) {
+          continue;
+        }
+      } catch (statError) {
+        result.errors.push(
+          new AgentLoadError(
+            filePath,
+            `Could not resolve symlink: ${getErrorMessage(statError)}`,
+          ),
+        );
         continue;
       }
     }

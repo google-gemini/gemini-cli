@@ -90,6 +90,9 @@ export class GeminiAgent {
       },
       agentCapabilities: {
         loadSession: true,
+        sessionCapabilities: {
+          close: {},
+        },
         promptCapabilities: {
           image: true,
           audio: true,
@@ -232,5 +235,11 @@ export class GeminiAgent {
       );
     }
     return session.setModel(params.modelId);
+  }
+
+  async unstable_closeSession(
+    params: acp.CloseSessionRequest,
+  ): Promise<acp.CloseSessionResponse> {
+    return this.sessionManager.closeSession(params);
   }
 }

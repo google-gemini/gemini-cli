@@ -35,16 +35,77 @@ export function tmpdir(): string {
 }
 
 /**
- * Replaces the home directory with a tilde.
- * @param path - The path to tildeify.
+ * Returns the per-user directory used for IDE companion discovery files.
+ *
+ * On POSIX systems where `process.getuid` is available, returns a per-user
+ * directory directly under the temporary directory (`${baseTmpDir}/gemini-ide-${uid}`).
+ * On Windows, returns `${baseTmpDir}\gemini\ide`.
+ */
+export function getIdeConnectionDir(baseTmpDir: string = tmpdir()): string {
+  if (process.getuid) {
+    return path.join(baseTmpDir, `gemini-ide-${process.getuid()}`);
+  }
+  return path.join(baseTmpDir, 'gemini', 'ide');
+}
+
+/**
+ * Replaces the home directory prefix with a tilde when it matches on a path-segment boundary.
+ * @param filePath - The path to tildeify.
  * @returns The tildeified path.
  */
-export function tildeifyPath(path: string): string {
+export function tildeifyPath(filePath: string): string {
   const homeDir = homedir();
-  if (path.startsWith(homeDir)) {
-    return path.replace(homeDir, '~');
+  if (!filePath || !homeDir) {
+    return filePath;
   }
-  return path;
+
+  if (process.platform === 'win32') {
+    const trimmedHome = homeDir.replace(/[\\/]+$/, '');
+    if (!trimmedHome || /^[a-zA-Z]:$/.test(trimmedHome)) {
+      return filePath;
+    }
+
+    const normHome = trimmedHome.replace(/\\/g, '/').toLowerCase();
+    const prefix = filePath.slice(0, trimmedHome.length);
+    if (prefix.replace(/\\/g, '/').toLowerCase() === normHome) {
+      if (filePath.length === trimmedHome.length) {
+        return '~';
+      }
+      const nextChar = filePath[trimmedHome.length];
+      if (nextChar === '\\' || nextChar === '/') {
+        return '~' + filePath.slice(trimmedHome.length);
+      }
+    }
+    return filePath;
+  }
+
+  const trimmedHome = homeDir.replace(/\/+$/, '');
+  if (!trimmedHome) {
+    return filePath;
+  }
+
+  if (process.platform === 'darwin') {
+    const normHome = trimmedHome.toLowerCase();
+    const prefix = filePath.slice(0, trimmedHome.length);
+    if (prefix.toLowerCase() === normHome) {
+      if (filePath.length === trimmedHome.length) {
+        return '~';
+      }
+      if (filePath[trimmedHome.length] === '/') {
+        return '~' + filePath.slice(trimmedHome.length);
+      }
+    }
+    return filePath;
+  }
+
+  if (filePath === trimmedHome) {
+    return '~';
+  }
+  if (filePath.startsWith(trimmedHome + '/')) {
+    return '~' + filePath.slice(trimmedHome.length);
+  }
+
+  return filePath;
 }
 
 /**
@@ -320,8 +381,10 @@ export function getProjectHash(projectRoot: string): string {
 }
 
 /**
- * Resolves a path to an absolute path with forward slashes, preserving the
- * original case of every segment.
+ * Resolves a path to an absolute path, preserving the original case of every
+ * segment. On Windows, converts backslash separators to forward slashes; on
+ * POSIX platforms, literal backslashes are valid filename characters and are
+ * preserved.
  *
  * Use this for paths that will be surfaced to the user (e.g. `/memory list`,
  * `--- Context from: ... ---` headers) or used as the storage form passed
@@ -331,13 +394,14 @@ export function getProjectHash(projectRoot: string): string {
 export function toAbsolutePath(p: string): string {
   const isWindows = process.platform === 'win32';
   const pathModule = isWindows ? path.win32 : path;
-  return pathModule.resolve(p).replace(/\\/g, '/');
+  const resolved = pathModule.resolve(p);
+  return pathModule.sep === '\\' ? resolved.replace(/\\/g, '/') : resolved;
 }
 
 /**
  * Normalizes a path for reliable comparison across platforms.
  * - Resolves to an absolute path.
- * - Converts all path separators to forward slashes.
+ * - On Windows, converts backslash path separators to forward slashes.
  * - On case-insensitive platforms (Windows, macOS), converts to lowercase.
  *
  * Use this for comparison keys (Set/Map lookups, equality checks). For paths
@@ -547,8 +611,8 @@ export function toPathKey(p: string): string {
   // Normalize path segments
   let norm = path.normalize(p);
 
-  // Strip trailing slashes (except for root paths)
-  if (norm.length > 1 && (norm.endsWith('/') || norm.endsWith('\\'))) {
+  // Strip trailing path separators (except for root paths)
+  if (norm.length > 1 && (norm.endsWith('/') || norm.endsWith(path.sep))) {
     // On Windows, don't strip the slash from a drive root (e.g., "C:\\")
     if (!/^[a-zA-Z]:[\\/]$/.test(norm)) {
       norm = norm.slice(0, -1);

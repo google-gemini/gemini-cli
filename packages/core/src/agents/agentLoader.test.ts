@@ -4,7 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import {
+  describe,
+  it,
+  expect,
+  beforeEach,
+  afterEach,
+  type TestContext,
+} from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -23,6 +30,7 @@ import {
   getAgentCardLoadOptions,
   getRemoteAgentTargetUrl,
 } from './types.js';
+import { isNodeError } from '../utils/errors.js';
 
 describe('loader', () => {
   let tempDir: string;
@@ -41,6 +49,28 @@ describe('loader', () => {
     const filePath = path.join(tempDir, fileName);
     await fs.writeFile(filePath, content);
     return filePath;
+  }
+
+  async function createSymlinkOrSkip(
+    target: string,
+    linkPath: string,
+    type: 'file' | 'dir',
+    ctx: TestContext,
+  ): Promise<void> {
+    try {
+      await fs.symlink(target, linkPath, type);
+    } catch (e) {
+      if (
+        process.platform === 'win32' &&
+        isNodeError(e) &&
+        e.code === 'EPERM'
+      ) {
+        ctx.skip(
+          'Symlink creation requires elevated privileges or Developer Mode on Windows',
+        );
+      }
+      throw e;
+    }
   }
 
   describe('parseAgentMarkdown', () => {
@@ -699,40 +729,6 @@ Hidden`,
       expect(result.errors).toHaveLength(0);
     });
 
-    it('should load agents from symlinked markdown files', async () => {
-      const targetDir = path.join(tempDir, 'target');
-      await fs.mkdir(targetDir);
-      const targetPath = path.join(targetDir, 'real.md');
-      await fs.writeFile(
-        targetPath,
-        `---
-name: linked-agent
-description: Linked
----
-Prompt`,
-      );
-      await fs.symlink(targetPath, path.join(tempDir, 'linked.md'));
-
-      const result = await loadAgentsFromDirectory(tempDir);
-      expect(result.agents).toHaveLength(1);
-      expect(result.agents[0].name).toBe('linked-agent');
-      expect(result.errors).toHaveLength(0);
-    });
-
-    it('should skip dangling and non-file symlinks', async () => {
-      await fs.symlink(
-        path.join(tempDir, 'missing.md'),
-        path.join(tempDir, 'dangling.md'),
-      );
-      const subDir = path.join(tempDir, 'sub');
-      await fs.mkdir(subDir);
-      await fs.symlink(subDir, path.join(tempDir, 'dir.md'));
-
-      const result = await loadAgentsFromDirectory(tempDir);
-      expect(result.agents).toHaveLength(0);
-      expect(result.errors).toHaveLength(0);
-    });
-
     it('should capture errors for malformed individual files', async () => {
       // Create a malformed Markdown file
       await writeAgentMarkdown('invalid markdown', 'malformed.md');
@@ -740,6 +736,171 @@ Prompt`,
       const result = await loadAgentsFromDirectory(tempDir);
       expect(result.agents).toHaveLength(0);
       expect(result.errors).toHaveLength(1);
+    });
+
+    it('should load symlinked markdown agent files (absolute, relative, and chained)', async (ctx) => {
+      const externalDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'agent-symlink-target-'),
+      );
+      try {
+        const absTarget = path.join(externalDir, 'abs-target.md');
+        await fs.writeFile(
+          absTarget,
+          `---
+name: abs-symlink-agent
+description: Agent via absolute symlink
+---
+Absolute symlink prompt`,
+        );
+
+        const relTarget = path.join(externalDir, 'rel-target.md');
+        await fs.writeFile(
+          relTarget,
+          `---
+name: rel-symlink-agent
+description: Agent via relative symlink
+---
+Relative symlink prompt`,
+        );
+
+        const chainTarget = path.join(externalDir, 'chain-target.md');
+        await fs.writeFile(
+          chainTarget,
+          `---
+name: chained-symlink-agent
+description: Agent via chained symlink
+---
+Chained symlink prompt`,
+        );
+        const intermediateLink = path.join(externalDir, 'intermediate.md');
+        await createSymlinkOrSkip(chainTarget, intermediateLink, 'file', ctx);
+
+        await createSymlinkOrSkip(
+          absTarget,
+          path.join(tempDir, 'abs.md'),
+          'file',
+          ctx,
+        );
+        await createSymlinkOrSkip(
+          path.relative(tempDir, relTarget),
+          path.join(tempDir, 'rel.md'),
+          'file',
+          ctx,
+        );
+        await createSymlinkOrSkip(
+          intermediateLink,
+          path.join(tempDir, 'chained.md'),
+          'file',
+          ctx,
+        );
+
+        const result = await loadAgentsFromDirectory(tempDir);
+        expect(result.errors).toHaveLength(0);
+        expect(result.agents.map((a) => a.name).sort()).toEqual([
+          'abs-symlink-agent',
+          'chained-symlink-agent',
+          'rel-symlink-agent',
+        ]);
+      } finally {
+        await fs.rm(externalDir, { recursive: true, force: true });
+      }
+    });
+
+    it('should ignore symlinks to directories, underscore-prefixed symlinks, and non-md symlinks', async (ctx) => {
+      const externalDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'agent-symlink-ignore-'),
+      );
+      try {
+        const subDir = path.join(externalDir, 'dir-target');
+        await fs.mkdir(subDir);
+        const validTarget = path.join(externalDir, 'valid-target.md');
+        await fs.writeFile(
+          validTarget,
+          `---
+name: should-be-ignored
+description: Ignored via name or extension
+---
+Prompt`,
+        );
+
+        await createSymlinkOrSkip(
+          subDir,
+          path.join(tempDir, 'dir-agent.md'),
+          'dir',
+          ctx,
+        );
+        await createSymlinkOrSkip(
+          validTarget,
+          path.join(tempDir, '_hidden.md'),
+          'file',
+          ctx,
+        );
+        await createSymlinkOrSkip(
+          validTarget,
+          path.join(tempDir, 'notes.txt'),
+          'file',
+          ctx,
+        );
+
+        const result = await loadAgentsFromDirectory(tempDir);
+        expect(result.agents).toHaveLength(0);
+        expect(result.errors).toHaveLength(0);
+      } finally {
+        await fs.rm(externalDir, { recursive: true, force: true });
+      }
+    });
+
+    it('should record a non-fatal AgentLoadError for broken or cyclic symlinks while loading valid siblings', async (ctx) => {
+      await writeAgentMarkdown(
+        `---
+name: valid-sibling
+description: Valid regular agent
+---
+Prompt`,
+        'valid.md',
+      );
+
+      const brokenLinkPath = path.join(tempDir, 'broken.md');
+      await createSymlinkOrSkip(
+        path.join(tempDir, 'non-existent-target.md'),
+        brokenLinkPath,
+        'file',
+        ctx,
+      );
+
+      const cycleA = path.join(tempDir, 'cycle-a.md');
+      const cycleB = path.join(tempDir, 'cycle-b.md');
+      await createSymlinkOrSkip(cycleB, cycleA, 'file', ctx);
+      await createSymlinkOrSkip(cycleA, cycleB, 'file', ctx);
+
+      const result = await loadAgentsFromDirectory(tempDir);
+      expect(result.agents).toHaveLength(1);
+      expect(result.agents[0].name).toBe('valid-sibling');
+      expect(
+        result.errors
+          .map((err) => ({
+            isAgentLoadError: err instanceof AgentLoadError,
+            filePath: err.filePath,
+            message: err.message,
+          }))
+          .sort((a, b) => a.filePath.localeCompare(b.filePath)),
+      ).toEqual([
+        {
+          isAgentLoadError: true,
+          filePath: brokenLinkPath,
+          message: expect.stringContaining('Could not resolve symlink:'),
+        },
+        {
+          isAgentLoadError: true,
+          filePath: cycleA,
+          message: expect.stringContaining('Could not resolve symlink:'),
+        },
+        {
+          isAgentLoadError: true,
+          filePath: cycleB,
+          message: expect.stringContaining('Could not resolve symlink:'),
+        },
+      ]);
     });
   });
 
