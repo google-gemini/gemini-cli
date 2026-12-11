@@ -1362,7 +1362,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
         );
       } catch (error) {
         if (syncErrorCalls.length > 0) {
-          chat.recordCompletedToolCalls(model, syncErrorCalls);
+          chat?.recordCompletedToolCalls(model, syncErrorCalls);
         }
         throw error;
       }
@@ -1393,7 +1393,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       }
 
       // Record completed tool calls for persistent chat history
-      chat.recordCompletedToolCalls(model, [
+      chat?.recordCompletedToolCalls(model, [
         ...syncErrorCalls,
         ...completedCalls,
       ]);
@@ -1475,7 +1475,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
         syncResults.set(call.request.callId, call.response.responseParts);
       }
     } else if (syncErrorCalls.length > 0) {
-      chat.recordCompletedToolCalls(model, syncErrorCalls);
+      chat?.recordCompletedToolCalls(model, syncErrorCalls);
     }
 
     // Ensure at least one response per function call to satisfy the Gemini API protocol.
