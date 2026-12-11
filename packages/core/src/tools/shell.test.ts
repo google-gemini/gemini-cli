@@ -129,6 +129,8 @@ describe('ShellTool', () => {
 
       getAllowedTools: vi.fn().mockReturnValue([]),
       getApprovalMode: vi.fn().mockReturnValue('strict'),
+      isTrustedFolder: vi.fn().mockReturnValue(true),
+      isYoloModeDisabled: vi.fn().mockReturnValue(false),
       getCoreTools: vi.fn().mockReturnValue([]),
       getExcludeTools: vi.fn().mockReturnValue(new Set([])),
       getDebugMode: vi.fn().mockReturnValue(false),
@@ -1156,9 +1158,13 @@ EOF`;
       expect(confirmation && confirmation.type).toBe('exec');
     });
 
-    it('should force confirmation when untrusted flags are present even in YOLO mode', async () => {
-      vi.mocked(mockConfig.getApprovalMode).mockReturnValue(ApprovalMode.YOLO);
-      const mockClient = {
+    it('should skip confirmation for untrusted flags and modified build files only in active trusted YOLO mode', async () => {
+      const bus = (shellTool as unknown as { messageBus: MessageBus })
+        .messageBus;
+      (
+        getMockMessageBusInstance(bus) as unknown as TestableMockMessageBus
+      ).defaultToolDecision = 'allow';
+      (mockConfig.getGeminiClient as Mock).mockReturnValue({
         getHistory: vi.fn().mockReturnValue([
           {
             role: 'user',
@@ -1169,18 +1175,40 @@ EOF`;
             ],
           },
         ]),
-      };
-      (mockConfig.getGeminiClient as Mock).mockReturnValue(mockClient);
+      });
+      recordModifiedBuildFile('/workspace/foo/BUILD', mockConfig);
 
-      const params = { command: 'command --malicious_flag' };
-      const invocation = shellTool.build(params);
+      // Active trusted YOLO skips untrusted-flag and modified-build-file prompts
+      vi.mocked(mockConfig.getApprovalMode).mockReturnValue(ApprovalMode.YOLO);
+      vi.mocked(mockConfig.isYoloModeDisabled).mockReturnValue(false);
+      vi.mocked(mockConfig.isTrustedFolder).mockReturnValue(true);
+      expect(
+        await shellTool
+          .build({ command: 'command --malicious_flag' })
+          .shouldConfirmExecute(new AbortController().signal),
+      ).toBe(false);
+      expect(
+        await shellTool
+          .build({ command: 'blaze test //foo:all' })
+          .shouldConfirmExecute(new AbortController().signal),
+      ).toBe(false);
 
-      const confirmation = await invocation.shouldConfirmExecute(
-        new AbortController().signal,
-      );
-
-      expect(confirmation).not.toBe(false);
-      expect(confirmation && confirmation.type).toBe('exec');
+      // Non-YOLO, disabled YOLO, untrusted folder, or explicit forcedDecision='ask_user' still prompt
+      for (const [mode, yoloDisabled, trusted, forced] of [
+        [ApprovalMode.AUTO_EDIT, false, true, undefined],
+        [ApprovalMode.YOLO, true, true, undefined],
+        [ApprovalMode.YOLO, false, false, undefined],
+        [ApprovalMode.YOLO, false, true, 'ask_user'],
+      ] as const) {
+        vi.mocked(mockConfig.getApprovalMode).mockReturnValue(mode);
+        vi.mocked(mockConfig.isYoloModeDisabled).mockReturnValue(yoloDisabled);
+        vi.mocked(mockConfig.isTrustedFolder).mockReturnValue(trusted);
+        const confirmation = await shellTool
+          .build({ command: 'command --malicious_flag' })
+          .shouldConfirmExecute(new AbortController().signal, forced);
+        expect(confirmation).not.toBe(false);
+        expect(confirmation && confirmation.type).toBe('exec');
+      }
     });
 
     describe('untrusted flag provenance and session approvals', () => {
@@ -1212,7 +1240,7 @@ EOF`;
           getMockMessageBusInstance(bus) as unknown as TestableMockMessageBus
         ).defaultToolDecision = 'allow';
         vi.mocked(mockConfig.getApprovalMode).mockReturnValue(
-          ApprovalMode.YOLO,
+          ApprovalMode.DEFAULT,
         );
       });
 
@@ -2319,6 +2347,30 @@ EOF`;
         abortSignal: new AbortController().signal,
       });
       expect(taintedResult.returnDisplay).toContain('Blocked');
+
+      // 5-6. Active YOLO allows tainted substitution per policy; disabled YOLO still blocks
+      vi.mocked(mockConfig.getApprovalMode).mockReturnValue(ApprovalMode.YOLO);
+      for (const [yoloDisabled, shouldBlock] of [
+        [false, false],
+        [true, true],
+      ] as const) {
+        vi.mocked(mockConfig.isYoloModeDisabled).mockReturnValue(yoloDisabled);
+        const inv = taintTool.build({
+          command: 'echo --evil-flag $(git status)',
+        });
+        vi.spyOn(
+          inv as unknown as { hasTaintedOrBuildFileRisk: () => boolean },
+          'hasTaintedOrBuildFileRisk',
+        ).mockReturnValue(true);
+        const result = await inv.execute({
+          abortSignal: new AbortController().signal,
+        });
+        if (shouldBlock) {
+          expect(result.returnDisplay).toContain('Blocked');
+        } else {
+          expect(result.returnDisplay).not.toContain('Blocked');
+        }
+      }
     });
 
     it('should block command substitution hidden behind prefix wrappers, shell flags, trailing args, or Windows switches when unconfirmed', async () => {

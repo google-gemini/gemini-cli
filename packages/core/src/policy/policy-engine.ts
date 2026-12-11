@@ -295,6 +295,7 @@ export class PolicyEngine {
   private approvalMode: ApprovalMode;
   private readonly sandboxManager: SandboxManager;
   private readonly isTrustedFolderFn?: () => boolean;
+  private readonly isYoloModeDisabledFn?: () => boolean;
 
   constructor(config: PolicyEngineConfig = {}, checkerRunner?: CheckerRunner) {
     this.rules = (config.rules ?? []).sort(
@@ -351,6 +352,7 @@ export class PolicyEngine {
     this.approvalMode = config.approvalMode ?? ApprovalMode.DEFAULT;
     this.sandboxManager = config.sandboxManager ?? new NoopSandboxManager();
     this.isTrustedFolderFn = config.isTrustedFolder;
+    this.isYoloModeDisabledFn = config.isYoloModeDisabled;
   }
 
   isTrustedFolder(): boolean {
@@ -358,6 +360,27 @@ export class PolicyEngine {
       return this.isTrustedFolderFn();
     }
     return true;
+  }
+
+  isYoloModeDisabled(): boolean {
+    if (this.isYoloModeDisabledFn) {
+      return this.isYoloModeDisabledFn();
+    }
+    return false;
+  }
+
+  /**
+   * Returns the effective approval mode for policy evaluation, downgrading YOLO
+   * to DEFAULT whenever the folder is untrusted or YOLO mode is disabled.
+   */
+  getEffectiveApprovalMode(): ApprovalMode {
+    if (
+      this.approvalMode === ApprovalMode.YOLO &&
+      (!this.isTrustedFolder() || this.isYoloModeDisabled())
+    ) {
+      return ApprovalMode.DEFAULT;
+    }
+    return this.approvalMode;
   }
 
   /**
@@ -397,11 +420,12 @@ export class PolicyEngine {
       return true;
     }
 
-    // Do not downgrade (do not ask user) if in AUTO_EDIT or YOLO mode.
+    // Do not downgrade (do not ask user) if in AUTO_EDIT or active YOLO mode.
     // These modes trust the agent's actions (YOLO) or specific task (AUTO_EDIT).
+    const effectiveApprovalMode = this.getEffectiveApprovalMode();
     if (
-      this.approvalMode === ApprovalMode.AUTO_EDIT ||
-      this.approvalMode === ApprovalMode.YOLO
+      effectiveApprovalMode === ApprovalMode.AUTO_EDIT ||
+      effectiveApprovalMode === ApprovalMode.YOLO
     ) {
       return false;
     }
@@ -426,8 +450,8 @@ export class PolicyEngine {
       return true;
     }
 
-    // Do not downgrade (do not ask user) if in YOLO mode for catch-all rules.
-    if (this.approvalMode === ApprovalMode.YOLO) {
+    // Do not downgrade (do not ask user) if in active YOLO mode for catch-all rules.
+    if (this.getEffectiveApprovalMode() === ApprovalMode.YOLO) {
       return false;
     }
 
@@ -446,6 +470,7 @@ export class PolicyEngine {
     if (decision === PolicyDecision.DENY) {
       return PolicyDecision.DENY;
     }
+    const effectiveApprovalMode = this.getEffectiveApprovalMode();
     await initializeShellParsers();
     try {
       const parsedObjArgs = shellParse(command);
@@ -462,7 +487,7 @@ export class PolicyEngine {
       if (
         effectiveCwd !== workspace &&
         !isSubpath(workspace, effectiveCwd) &&
-        this.approvalMode !== ApprovalMode.YOLO
+        effectiveApprovalMode !== ApprovalMode.YOLO
       ) {
         debugLogger.debug(
           `[PolicyEngine.check] Command working directory is outside workspace, forcing ASK_USER: ${command}`,
@@ -478,7 +503,7 @@ export class PolicyEngine {
       }
 
       if (this.sandboxManager.isDangerousCommand(parsedArgs, effectiveCwd)) {
-        if (this.approvalMode === ApprovalMode.YOLO) {
+        if (effectiveApprovalMode === ApprovalMode.YOLO) {
           debugLogger.debug(
             `[PolicyEngine.check] Command evaluated as dangerous, but YOLO mode is active. Preserving decision: ${command}`,
           );
@@ -567,7 +592,7 @@ export class PolicyEngine {
 
     // Handle parser failures or syntax errors
     if (subCommands.length === 0 || parsed?.hasError) {
-      if (this.approvalMode === ApprovalMode.YOLO) {
+      if (this.getEffectiveApprovalMode() === ApprovalMode.YOLO) {
         // Block execution if arguments cannot be validated
         if (rule?.argsPattern) {
           debugLogger.debug(
@@ -827,16 +852,17 @@ export class PolicyEngine {
     const effectiveCwd = dir_path
       ? path.resolve(workspace, dir_path)
       : workspace;
+    const effectiveApprovalMode = this.getEffectiveApprovalMode();
     const isOutsideWorkspace =
       effectiveCwd !== workspace &&
       !isSubpath(workspace, effectiveCwd) &&
-      this.approvalMode !== ApprovalMode.YOLO;
+      effectiveApprovalMode !== ApprovalMode.YOLO;
     const parsedObjArgs = shellParse(command);
     const parsedArgs = parsedObjArgs.map(extractStringFromParseEntry);
     const isUntrustedGit =
       !this.isTrustedFolder() && containsGitCommand(command, parsedArgs);
     const isDangerous =
-      this.approvalMode !== ApprovalMode.YOLO &&
+      effectiveApprovalMode !== ApprovalMode.YOLO &&
       this.sandboxManager.isDangerousCommand(parsedArgs, effectiveCwd);
 
     // If the top-level compound command (e.g. a `for` loop or subshell) fell through
@@ -962,6 +988,8 @@ export class PolicyEngine {
       toolCallsToTry.push({ ...toolCall, name });
     }
 
+    const effectiveApprovalMode = this.getEffectiveApprovalMode();
+
     for (const rule of this.rules) {
       if (this.disableAlwaysAllow && this.isAlwaysAllowRule(rule)) {
         continue;
@@ -973,7 +1001,7 @@ export class PolicyEngine {
           tc,
           stringifiedArgs,
           serverName,
-          this.approvalMode,
+          effectiveApprovalMode,
           this.nonInteractive,
           toolAnnotations,
           subagent,
@@ -1035,7 +1063,7 @@ export class PolicyEngine {
 
     // Default if no rule matched
     if (decision === undefined) {
-      if (this.approvalMode === ApprovalMode.YOLO) {
+      if (effectiveApprovalMode === ApprovalMode.YOLO) {
         debugLogger.debug(
           `[PolicyEngine.check] NO MATCH in YOLO mode - using ALLOW`,
         );
@@ -1113,7 +1141,9 @@ export class PolicyEngine {
         }
       }
 
-      // Build File Protection: Always require user confirmation when modifying build configuration files
+      // Build File Protection: Require user confirmation when modifying build
+      // configuration files outside active, trusted YOLO mode.
+      const isActiveYoloMode = effectiveApprovalMode === ApprovalMode.YOLO;
       const isFileEditTool = toolNamesToTry.some((name) => {
         if (
           EDIT_TOOL_NAMES.has(name) ||
@@ -1135,7 +1165,7 @@ export class PolicyEngine {
         const tokens = name.toLowerCase().split(/[^a-z0-9]+/);
         return tokens.some((token) => editKeywords.has(token));
       });
-      if (isFileEditTool) {
+      if (!isActiveYoloMode && isFileEditTool) {
         let targetPath = extractFilePathFromArgs(toolCall.args);
         if (targetPath) {
           targetPath = targetPath.trim();
@@ -1178,7 +1208,7 @@ export class PolicyEngine {
             toolCall,
             stringifiedArgs,
             serverName,
-            this.approvalMode,
+            effectiveApprovalMode,
             this.nonInteractive,
             toolAnnotations,
             subagent,
@@ -1377,7 +1407,7 @@ export class PolicyEngine {
           toolCall,
           undefined, // stringifiedArgs
           serverName,
-          this.approvalMode,
+          this.getEffectiveApprovalMode(),
           this.nonInteractive,
           annotations,
         );
