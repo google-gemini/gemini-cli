@@ -146,4 +146,80 @@ describe('SdkTool Execution', () => {
     expect(result.error?.message).toBe('Standard error');
     expect(result.llmContent).toContain('Error: Standard error');
   });
+
+  it('returns an empty result when the action returns nothing', async () => {
+    const definition = tool(
+      {
+        name: 'sideEffectTool',
+        description: 'Performs a side effect',
+        inputSchema: z.object({}),
+      },
+      async () => undefined,
+    );
+
+    const sdkTool = new SdkTool(definition, mockMessageBus);
+    const invocation = sdkTool.createInvocationWithContext(
+      {},
+      mockMessageBus,
+      undefined,
+    );
+    const result = await invocation.execute({
+      abortSignal: new AbortController().signal,
+    });
+
+    expect(result.llmContent).toBe('');
+    expect(result.returnDisplay).toBe('');
+    expect(result.error).toBeUndefined();
+  });
+
+  it('serializes bigint results instead of throwing', async () => {
+    const definition = tool(
+      {
+        name: 'bigintTool',
+        description: 'Returns a bigint',
+        inputSchema: z.object({}),
+      },
+      async () => ({ size: 9007199254740993n, count: 2n }),
+    );
+
+    const sdkTool = new SdkTool(definition, mockMessageBus);
+    const invocation = sdkTool.createInvocationWithContext(
+      {},
+      mockMessageBus,
+      undefined,
+    );
+    const result = await invocation.execute({
+      abortSignal: new AbortController().signal,
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(JSON.parse(result.llmContent as string)).toEqual({
+      size: '9007199254740993',
+      count: '2',
+    });
+  });
+
+  it('serializes a top-level bigint result', async () => {
+    const definition = tool(
+      {
+        name: 'topLevelBigintTool',
+        description: 'Returns a bigint',
+        inputSchema: z.object({}),
+      },
+      async () => 9007199254740993n,
+    );
+
+    const sdkTool = new SdkTool(definition, mockMessageBus);
+    const invocation = sdkTool.createInvocationWithContext(
+      {},
+      mockMessageBus,
+      undefined,
+    );
+    const result = await invocation.execute({
+      abortSignal: new AbortController().signal,
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(result.llmContent).toBe('9007199254740993');
+  });
 });

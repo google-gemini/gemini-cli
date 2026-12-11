@@ -84,6 +84,32 @@ export interface Tool<T extends z.ZodTypeAny> extends ToolDefinition<T> {
   action: (params: z.infer<T>, context?: SessionContext) => Promise<unknown>;
 }
 
+/**
+ * Serializes a tool result into the text the model receives.
+ *
+ * `JSON.stringify` alone is not enough here: it returns `undefined` for an
+ * `undefined` result and throws on a `bigint`, so an action that returns
+ * nothing would send an empty response and an action that returns a bigint
+ * would fail the whole tool call.
+ */
+function serializeToolResult(result: unknown): string {
+  if (typeof result === 'string') {
+    return result;
+  }
+  if (typeof result === 'bigint') {
+    return result.toString();
+  }
+  if (result === undefined) {
+    return '';
+  }
+  return JSON.stringify(
+    result,
+    (_key: string, value: unknown) =>
+      typeof value === 'bigint' ? value.toString() : value,
+    2,
+  );
+}
+
 class SdkToolInvocation<T extends z.ZodTypeAny> extends BaseToolInvocation<
   z.infer<T>,
   ToolResult
@@ -112,8 +138,7 @@ class SdkToolInvocation<T extends z.ZodTypeAny> extends BaseToolInvocation<
   }: ExecuteOptions): Promise<ToolResult> {
     try {
       const result = await this.action(this.params, this.context);
-      const output =
-        typeof result === 'string' ? result : JSON.stringify(result, null, 2);
+      const output = serializeToolResult(result);
       return {
         llmContent: output,
         returnDisplay: output,
