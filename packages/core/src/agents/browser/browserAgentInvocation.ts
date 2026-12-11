@@ -112,6 +112,7 @@ export class BrowserAgentInvocation extends BaseToolInvocation<
     const { abortSignal: signal, updateOutput } = options;
     const invocationStartMs = Date.now();
     let browserManager;
+    let agentId: string | undefined;
     let recentActivity: SubagentActivityItem[] = [];
     let sessionMode: 'persistent' | 'isolated' | 'existing' = 'persistent';
     let visionEnabled = false;
@@ -313,6 +314,7 @@ export class BrowserAgentInvocation extends BaseToolInvocation<
         this.context,
         onActivity,
       );
+      agentId = executor.agentId;
 
       const output = await executor.run(this.params, signal);
 
@@ -363,6 +365,7 @@ ${output.result}`;
       return {
         llmContent: [{ text: resultContent }],
         returnDisplay: progress,
+        ...(agentId ? { data: { agentId } } : {}),
       };
     } catch (error) {
       const rawErrorMessage =
@@ -397,6 +400,7 @@ ${output.result}`;
       return {
         llmContent: [{ text: llmContent }],
         returnDisplay: progress,
+        ...(agentId ? { data: { agentId } } : {}),
         error: {
           message: errorMessage,
           type: ToolErrorType.EXECUTION_FAILED,

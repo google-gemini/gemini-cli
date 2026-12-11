@@ -80,6 +80,7 @@ class LocalSubagentProtocol implements AgentProtocol {
   private _resultResolve!: (output: OutputObject) => void;
   private _resultReject!: (err: unknown) => void;
   private _resultPromise: Promise<OutputObject> | undefined;
+  private _agentId: string | undefined;
 
   // Buffered config from send({update})
   private _bufferedConfig: Record<string, unknown> = {};
@@ -176,6 +177,13 @@ class LocalSubagentProtocol implements AgentProtocol {
     return this._resultPromise;
   }
 
+  /**
+   * Returns the unique agentId of the underlying LocalAgentExecutor once created.
+   */
+  get agentId(): string | undefined {
+    return this._agentId;
+  }
+
   // ---------------------------------------------------------------------------
   // Core: execution
   // ---------------------------------------------------------------------------
@@ -229,6 +237,7 @@ class LocalSubagentProtocol implements AgentProtocol {
       this.context,
       onActivity,
     );
+    this._agentId = executor.agentId;
 
     const output = await executor.run(params, signal);
 
@@ -434,5 +443,12 @@ export class LocalSubagentSession extends AgentSession {
    */
   getResult(): Promise<OutputObject> {
     return this._localProtocol.getResult();
+  }
+
+  /**
+   * Returns the unique agentId of the underlying LocalAgentExecutor once created.
+   */
+  get agentId(): string | undefined {
+    return this._localProtocol.agentId;
   }
 }

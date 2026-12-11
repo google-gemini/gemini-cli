@@ -20,6 +20,7 @@ const {
   mockSetSystemInstruction,
   mockRecordCompletedToolCalls,
   mockSaveSummary,
+  mockSaveSubagentMetadata,
   mockCompress,
   mockMaybeDiscoverMcpServer,
   mockStopMcp,
@@ -36,6 +37,7 @@ const {
   mockSetSystemInstruction: vi.fn(),
   mockRecordCompletedToolCalls: vi.fn(),
   mockSaveSummary: vi.fn(),
+  mockSaveSubagentMetadata: vi.fn(),
   mockCompress: vi.fn(),
   mockMaybeDiscoverMcpServer: vi.fn().mockResolvedValue(undefined),
   mockStopMcp: vi.fn().mockResolvedValue(undefined),
@@ -162,6 +164,7 @@ vi.mock('../core/geminiChat.js', () => ({
     recordCompletedToolCalls: mockRecordCompletedToolCalls,
     getChatRecordingService: vi.fn().mockReturnValue({
       saveSummary: mockSaveSummary,
+      saveSubagentMetadata: mockSaveSubagentMetadata,
     }),
   })),
 }));
@@ -473,6 +476,7 @@ describe('LocalAgentExecutor', () => {
           recordCompletedToolCalls: mockRecordCompletedToolCalls,
           getChatRecordingService: vi.fn().mockReturnValue({
             saveSummary: mockSaveSummary,
+            saveSubagentMetadata: mockSaveSubagentMetadata,
           }),
         }) as unknown as GeminiChat,
     );
@@ -1237,6 +1241,19 @@ describe('LocalAgentExecutor', () => {
       );
       expect(mockSaveSummary).toHaveBeenCalledTimes(1);
       expect(mockSaveSummary).toHaveBeenCalledWith('Found file1.txt');
+      expect(mockSaveSubagentMetadata).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agentName: definition.name,
+          objective: expect.any(String),
+        }),
+      );
+      expect(mockSaveSubagentMetadata).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          terminateReason: AgentTerminateMode.GOAL,
+          turnCount: 2,
+          durationMs: expect.any(Number),
+        }),
+      );
       const agentId = executor['agentId'];
       expect(mockedPromptIdContext.run).toHaveBeenNthCalledWith(
         1,
@@ -1277,6 +1294,257 @@ describe('LocalAgentExecutor', () => {
             }),
           }),
         ]),
+      );
+    });
+
+    it('should fall back to generic_tool when a parse-error function call has a missing name', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME], {}, 'none');
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      // Turn 1: malformed JSON args AND missing tool name
+      mockModelResponse([
+        {
+          name: undefined,
+          args: '{invalid-json' as unknown as Record<string, unknown>,
+          id: 'bad-call-1',
+        },
+      ]);
+
+      // Turn 2: agent recovers and completes
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { result: 'Recovered' },
+          id: 'call2',
+        },
+      ]);
+      mockScheduleAgentTools.mockResolvedValueOnce([
+        {
+          status: 'success',
+          request: {
+            callId: 'call2',
+            name: COMPLETE_TASK_TOOL_NAME,
+            args: { result: 'Recovered' },
+            prompt_id: 'p1',
+          },
+          response: {
+            resultDisplay: 'Done',
+            responseParts: [
+              {
+                functionResponse: {
+                  name: COMPLETE_TASK_TOOL_NAME,
+                  id: 'call2',
+                  response: { result: 'Done' },
+                },
+              },
+            ],
+            data: {
+              taskCompleted: true,
+              submittedOutput: 'Recovered',
+            },
+          },
+        },
+      ]);
+
+      const output = await executor.run(
+        { goal: 'Recover from malformed call' },
+        new AbortController().signal,
+      );
+      expect(output.terminate_reason).toBe(AgentTerminateMode.GOAL);
+
+      // Verify Turn 2 received a valid functionResponse name ('generic_tool')
+      const turn2Parts = mockSendMessageStream.mock.calls[1][1] as Array<{
+        functionResponse?: { name?: string; id?: string };
+      }>;
+      expect(turn2Parts[0]?.functionResponse?.name).toBe('generic_tool');
+      expect(turn2Parts[0]?.functionResponse?.id).toBe('bad-call-1');
+
+      // Verify the parse error was recorded with 'generic_tool'
+      expect(mockRecordCompletedToolCalls).toHaveBeenNthCalledWith(
+        1,
+        expect.any(String),
+        expect.arrayContaining([
+          expect.objectContaining({
+            status: 'error',
+            request: expect.objectContaining({
+              callId: 'bad-call-1',
+              name: 'generic_tool',
+            }),
+          }),
+        ]),
+      );
+    });
+
+    it('should fall back to generic_tool when a function call has a missing name and valid args', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME], {}, 'none');
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      // Turn 1: valid args object, but missing tool name
+      mockModelResponse([
+        {
+          name: undefined,
+          args: { path: '.' },
+          id: 'missing-name-1',
+        },
+      ]);
+
+      // Turn 2: agent recovers and completes
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { result: 'Recovered from missing name' },
+          id: 'call2',
+        },
+      ]);
+      mockScheduleAgentTools.mockResolvedValueOnce([
+        {
+          status: 'success',
+          request: {
+            callId: 'call2',
+            name: COMPLETE_TASK_TOOL_NAME,
+            args: { result: 'Recovered from missing name' },
+            prompt_id: 'p1',
+          },
+          response: {
+            resultDisplay: 'Done',
+            responseParts: [
+              {
+                functionResponse: {
+                  name: COMPLETE_TASK_TOOL_NAME,
+                  id: 'call2',
+                  response: { result: 'Done' },
+                },
+              },
+            ],
+            data: {
+              taskCompleted: true,
+              submittedOutput: 'Recovered from missing name',
+            },
+          },
+        },
+      ]);
+
+      const output = await executor.run(
+        { goal: 'Recover from missing name' },
+        new AbortController().signal,
+      );
+      expect(output.terminate_reason).toBe(AgentTerminateMode.GOAL);
+
+      const turn2Parts = mockSendMessageStream.mock.calls[1][1] as Array<{
+        functionResponse?: {
+          name?: string;
+          id?: string;
+          response?: { error?: string };
+        };
+      }>;
+      expect(turn2Parts[0]?.functionResponse?.name).toBe('generic_tool');
+      expect(turn2Parts[0]?.functionResponse?.id).toBe('missing-name-1');
+      expect(turn2Parts[0]?.functionResponse?.response?.error).toBe(
+        'Function call is missing a tool name.',
+      );
+
+      expect(mockRecordCompletedToolCalls).toHaveBeenNthCalledWith(
+        1,
+        expect.any(String),
+        expect.arrayContaining([
+          expect.objectContaining({
+            status: 'error',
+            request: expect.objectContaining({
+              callId: 'missing-name-1',
+              name: 'generic_tool',
+            }),
+            response: expect.objectContaining({
+              resultDisplay: 'Function call is missing a tool name.',
+            }),
+          }),
+        ]),
+      );
+    });
+
+    it('should still record syncErrorCalls when scheduleAgentTools throws on a mixed turn', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME], {}, 'none');
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      // Mixed turn: one unauthorized tool (syncErrorCall) + one valid tool request
+      mockModelResponse([
+        {
+          name: 'unauthorized_tool',
+          args: {},
+          id: 'sync-err-1',
+        },
+        {
+          name: LS_TOOL_NAME,
+          args: { path: '.' },
+          id: 'valid-call-1',
+        },
+      ]);
+      mockScheduleAgentTools.mockRejectedValueOnce(
+        new Error('scheduler abort'),
+      );
+
+      await expect(
+        executor.run(
+          { goal: 'Mixed turn failure' },
+          new AbortController().signal,
+        ),
+      ).rejects.toThrow('scheduler abort');
+
+      expect(mockRecordCompletedToolCalls).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.arrayContaining([
+          expect.objectContaining({
+            status: 'error',
+            request: expect.objectContaining({
+              callId: 'sync-err-1',
+              name: 'unauthorized_tool',
+            }),
+          }),
+        ]),
+      );
+      expect(mockSaveSubagentMetadata).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          terminateReason: AgentTerminateMode.ERROR,
+          error: expect.stringContaining('scheduler abort'),
+        }),
+      );
+    });
+
+    it('should record ABORTED terminateReason in saveSubagentMetadata when externally aborted', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME], {}, 'none');
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+      const controller = new AbortController();
+      const abortErr = new Error('Aborted');
+      abortErr.name = 'AbortError';
+
+      mockSendMessageStream.mockImplementationOnce(async () => {
+        controller.abort();
+        throw abortErr;
+      });
+
+      await expect(
+        executor.run({ goal: 'Abort metadata test' }, controller.signal),
+      ).rejects.toThrow('Aborted');
+
+      expect(mockSaveSubagentMetadata).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          terminateReason: AgentTerminateMode.ABORTED,
+        }),
       );
     });
 
@@ -2357,6 +2625,12 @@ describe('LocalAgentExecutor', () => {
         expect.any(AbortSignal),
         LlmRole.SUBAGENT,
       );
+      expect(mockSaveSubagentMetadata).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          model: 'routed-model',
+          terminateReason: AgentTerminateMode.GOAL,
+        }),
+      );
     });
 
     it('should cache the routing decision across multiple turns', async () => {
@@ -2602,6 +2876,12 @@ describe('LocalAgentExecutor', () => {
         mockConfig,
         expect.objectContaining({
           terminate_reason: AgentTerminateMode.TIMEOUT,
+        }),
+      );
+      expect(mockSaveSubagentMetadata).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          terminateReason: AgentTerminateMode.TIMEOUT,
+          error: expect.stringContaining('Agent timed out after 0.5 minutes.'),
         }),
       );
     });

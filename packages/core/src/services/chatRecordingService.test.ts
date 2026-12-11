@@ -51,6 +51,7 @@ import {
 } from './chatRecordingService.js';
 import type { WorkspaceContext } from '../utils/workspaceContext.js';
 import { CoreToolCallStatus } from '../scheduler/types.js';
+import { AgentTerminateMode } from '../agents/types.js';
 import type { Part } from '@google/genai';
 import type { Config } from '../config/config.js';
 import { getProjectHash } from '../utils/paths.js';
@@ -328,6 +329,39 @@ describe('ChatRecordingService', () => {
 
       expect(conversation.kind).toBe('subagent');
       expect(conversation.directories).toEqual(mockDirectories);
+    });
+
+    it('should persist and merge subagentMetadata updates via saveSubagentMetadata', async () => {
+      await chatRecordingService.initialize(undefined, 'subagent');
+
+      chatRecordingService.saveSubagentMetadata({
+        agentName: 'codebase_investigator',
+        parentSessionId: 'parent-session-123',
+        parentCallId: 'call-parent-1',
+        model: 'gemini-3-flash-preview',
+        objective: 'Inspect bugCommand.ts',
+      });
+      chatRecordingService.saveSubagentMetadata({
+        terminateReason: AgentTerminateMode.GOAL,
+        turnCount: 4,
+        durationMs: 2500,
+      });
+
+      const sessionFile = chatRecordingService.getConversationFilePath()!;
+      const conversation = (await loadConversationRecord(
+        sessionFile,
+      )) as ConversationRecord;
+
+      expect(conversation.subagentMetadata).toEqual({
+        agentName: 'codebase_investigator',
+        parentSessionId: 'parent-session-123',
+        parentCallId: 'call-parent-1',
+        model: 'gemini-3-flash-preview',
+        objective: 'Inspect bugCommand.ts',
+        terminateReason: AgentTerminateMode.GOAL,
+        turnCount: 4,
+        durationMs: 2500,
+      });
     });
 
     it('should resume from an existing session if provided', async () => {

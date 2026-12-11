@@ -15,6 +15,7 @@ import { makeFakeConfig } from '../test-utils/config.js';
 import { MockTool } from '../test-utils/mock-tool.js';
 import { CoreToolCallStatus, type ScheduledToolCall } from './types.js';
 import { SHELL_TOOL_NAME } from '../tools/tool-names.js';
+import { ToolErrorType } from '../tools/tool-error.js';
 import { DiscoveredMCPTool } from '../tools/mcp-tool.js';
 import type { CallableTool, Part } from '@google/genai';
 import * as fileUtils from '../utils/fileUtils.js';
@@ -997,6 +998,87 @@ describe('ToolExecutor', () => {
         // Valid round-trip UTF-8 encoding
         expect(Buffer.from(output, 'utf8').toString('utf8')).toBe(output);
       }
+    });
+  });
+
+  describe('ToolResult.data preservation on error and cancellation', () => {
+    it('preserves toolResult.data when tool returns an error object', async () => {
+      const mockTool = new MockTool({
+        name: 'subagentErrorTool',
+        description: 'Returns error with data',
+      });
+      const invocation = mockTool.build({});
+      vi.mocked(coreToolHookTriggers.executeToolWithHooks).mockResolvedValue({
+        llmContent: 'Browser agent failed',
+        returnDisplay: 'Browser agent failed',
+        data: { agentId: 'err-agent-123' },
+        error: {
+          message: 'Navigation failed',
+          type: ToolErrorType.EXECUTION_FAILED,
+        },
+      });
+
+      const scheduledCall: ScheduledToolCall = {
+        status: CoreToolCallStatus.Scheduled,
+        request: {
+          callId: 'call-err-data',
+          name: 'subagentErrorTool',
+          args: {},
+          isClientInitiated: false,
+          prompt_id: 'prompt-err-data',
+        },
+        tool: mockTool,
+        invocation: invocation as unknown as AnyToolInvocation,
+        startTime: Date.now(),
+      };
+
+      const result = await executor.execute({
+        call: scheduledCall,
+        signal: new AbortController().signal,
+        onUpdateToolCall: vi.fn(),
+      });
+
+      expect(result.status).toBe(CoreToolCallStatus.Error);
+      expect(result.response.data).toEqual({ agentId: 'err-agent-123' });
+    });
+
+    it('preserves toolResult.data when tool completes while signal is aborted', async () => {
+      const mockTool = new MockTool({
+        name: 'subagentCancelTool',
+        description: 'Returns data when cancelled',
+      });
+      const invocation = mockTool.build({});
+      vi.mocked(coreToolHookTriggers.executeToolWithHooks).mockResolvedValue({
+        llmContent: 'Partial output',
+        returnDisplay: 'Partial output',
+        data: { agentId: 'cancel-agent-456' },
+      });
+
+      const scheduledCall: ScheduledToolCall = {
+        status: CoreToolCallStatus.Scheduled,
+        request: {
+          callId: 'call-cancel-data',
+          name: 'subagentCancelTool',
+          args: {},
+          isClientInitiated: false,
+          prompt_id: 'prompt-cancel-data',
+        },
+        tool: mockTool,
+        invocation: invocation as unknown as AnyToolInvocation,
+        startTime: Date.now(),
+      };
+
+      const controller = new AbortController();
+      controller.abort();
+
+      const result = await executor.execute({
+        call: scheduledCall,
+        signal: controller.signal,
+        onUpdateToolCall: vi.fn(),
+      });
+
+      expect(result.status).toBe(CoreToolCallStatus.Cancelled);
+      expect(result.response.data).toEqual({ agentId: 'cancel-agent-456' });
     });
   });
 });
