@@ -500,4 +500,144 @@ describe('mcp add command', () => {
       expect(debugLoggerErrorSpy).not.toHaveBeenCalled();
     });
   });
+
+  describe('when validating server name and commandOrUrl', () => {
+    let validationParser: Argv;
+
+    beforeEach(() => {
+      validationParser = yargs([]).command(addCommand).fail(false);
+    });
+
+    it.each([
+      ['--command before command', 'add srvA --command /bin/echo'],
+      [
+        '--bogusflag with value before command',
+        'add srvB --bogusflag somevalue /bin/echo',
+      ],
+      ['unknown flag alone as command', 'add srvY --foo'],
+      ['unknown short flag before command', 'add srvA -x /bin/echo'],
+      [
+        'known flag followed by unknown flag before command',
+        'add -t stdio srvA --command /bin/echo',
+      ],
+      ['whitespace-only command', ['add', 'srvA', '   ']],
+    ])('should reject %s without writing settings', async (_label, input) => {
+      await expect(async () =>
+        validationParser.parseAsync(input),
+      ).rejects.toThrow(
+        'Invalid or missing command or URL. Unknown options are not allowed before <commandOrUrl>.',
+      );
+      expect(mockSetValue).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['unknown flag before server name', 'add --bogus srvA /bin/echo'],
+      ['whitespace-only server name', ['add', '   ', '/bin/echo']],
+    ])('should reject %s without writing settings', async (_label, input) => {
+      await expect(async () =>
+        validationParser.parseAsync(input),
+      ).rejects.toThrow(
+        'Invalid or missing server name. Unknown options are not allowed before <name>.',
+      );
+      expect(mockSetValue).not.toHaveBeenCalled();
+    });
+
+    it('should still pass through unknown flags after the command', async () => {
+      await validationParser.parseAsync('add srvX /bin/echo --foo bar');
+
+      expect(mockSetValue).toHaveBeenCalledWith(
+        SettingScope.Workspace,
+        'mcpServers',
+        {
+          srvX: {
+            command: '/bin/echo',
+            args: ['--foo', 'bar'],
+          },
+        },
+      );
+    });
+
+    it('should handle known flags before command and unknown flags after command', async () => {
+      await validationParser.parseAsync(
+        'add -t stdio -e FOO=bar srvX /bin/echo --foo bar',
+      );
+
+      expect(mockSetValue).toHaveBeenCalledWith(
+        SettingScope.Workspace,
+        'mcpServers',
+        {
+          srvX: {
+            command: '/bin/echo',
+            args: ['--foo', 'bar'],
+            env: { FOO: 'bar' },
+          },
+        },
+      );
+    });
+
+    it.each([
+      [
+        'empty commandOrUrl',
+        { name: 'srvA', commandOrUrl: '' },
+        'Error: Command or URL must be a non-empty string.',
+      ],
+      [
+        'whitespace-only commandOrUrl',
+        { name: 'srvA', commandOrUrl: '   ' },
+        'Error: Command or URL must be a non-empty string.',
+      ],
+      [
+        'empty name',
+        { name: '', commandOrUrl: '/bin/echo' },
+        'Error: Server name must be a non-empty string.',
+      ],
+      [
+        'non-string name (number)',
+        { name: 123, commandOrUrl: '/bin/echo' },
+        'Error: Server name must be a non-empty string.',
+      ],
+      [
+        'non-string name (array)',
+        { name: ['srvA'], commandOrUrl: '/bin/echo' },
+        'Error: Server name must be a non-empty string.',
+      ],
+      [
+        'non-string commandOrUrl (number)',
+        { name: 'srvA', commandOrUrl: 123 },
+        'Error: Command or URL must be a non-empty string.',
+      ],
+      [
+        'non-string commandOrUrl (array)',
+        { name: 'srvA', commandOrUrl: ['/bin/echo'] },
+        'Error: Command or URL must be a non-empty string.',
+      ],
+    ])(
+      'should error and exit(1) in handler for %s',
+      async (_label, overrides, expectedError) => {
+        const mockProcessExit = vi
+          .spyOn(process, 'exit')
+          .mockImplementation((() => {
+            throw new Error('process.exit called');
+          }) as (code?: number | string | null) => never);
+
+        try {
+          await expect(
+            addCommand.handler({
+              _: [],
+              $0: '',
+              scope: 'project',
+              transport: 'stdio',
+              ...overrides,
+            }),
+          ).rejects.toThrow('process.exit called');
+
+          expect(debugLoggerErrorSpy).toHaveBeenCalledWith(expectedError);
+          expect(mockProcessExit).toHaveBeenCalledWith(1);
+          expect(mockSetValue).not.toHaveBeenCalled();
+        } finally {
+          mockProcessExit.mockRestore();
+        }
+      },
+    );
+  });
 });
