@@ -85,6 +85,48 @@ import { initializeContextManager } from '../context/initializer.js';
 
 const MAX_TURNS = 100;
 
+type TurnStreamOutcome = 'continue' | 'skip_next_speaker' | 'abort';
+
+/**
+ * Classifies how a stream event from `Turn.run()` affects post-stream handling
+ * in `GeminiClient.processTurn()`:
+ * - `'abort'`: return early (skip `cumulativeResponse` update and `checkNextSpeaker`).
+ * - `'skip_next_speaker'`: preserve `cumulativeResponse` (e.g. for a blocked hook's
+ *   `syntheticResponse`), but skip `checkNextSpeaker` so the block is not bypassed.
+ * - `'continue'`: normal turn completion.
+ */
+function classifyTurnEventOutcome(
+  eventType: GeminiEventType,
+): TurnStreamOutcome {
+  switch (eventType) {
+    case GeminiEventType.Error:
+    case GeminiEventType.InvalidStream:
+    case GeminiEventType.AgentExecutionStopped:
+    case GeminiEventType.UserCancelled:
+    case GeminiEventType.MaxSessionTurns:
+    case GeminiEventType.LoopDetected:
+    case GeminiEventType.ContextWindowWillOverflow:
+      return 'abort';
+    case GeminiEventType.AgentExecutionBlocked:
+      return 'skip_next_speaker';
+    case GeminiEventType.Content:
+    case GeminiEventType.ToolCallRequest:
+    case GeminiEventType.ToolCallResponse:
+    case GeminiEventType.ToolCallConfirmation:
+    case GeminiEventType.ChatCompressed:
+    case GeminiEventType.Thought:
+    case GeminiEventType.Finished:
+    case GeminiEventType.Citation:
+    case GeminiEventType.Retry:
+    case GeminiEventType.ModelInfo:
+      return 'continue';
+    default: {
+      const exhaustiveCheck: never = eventType;
+      return exhaustiveCheck;
+    }
+  }
+}
+
 type BeforeAgentHookReturn =
   | {
       type: GeminiEventType.AgentExecutionStopped;
@@ -849,7 +891,7 @@ export class GeminiClient {
       role: LlmRole.MAIN,
       apiHistoryOverride,
     });
-    let isError = false;
+    let turnOutcome: TurnStreamOutcome = 'continue';
 
     let loopDetectedAbort = false;
     let loopRecoverResult: { detail?: string } | undefined;
@@ -880,8 +922,12 @@ export class GeminiClient {
         }
       }
       this.updateTelemetryTokenCount();
-      if (event.type === GeminiEventType.Error) {
-        isError = true;
+      const eventOutcome = classifyTurnEventOutcome(event.type);
+      if (
+        eventOutcome === 'abort' ||
+        (eventOutcome === 'skip_next_speaker' && turnOutcome === 'continue')
+      ) {
+        turnOutcome = eventOutcome;
       }
     }
 
@@ -898,7 +944,7 @@ export class GeminiClient {
         displayContent,
       );
     }
-    if (isError) {
+    if (turnOutcome === 'abort') {
       return turn;
     }
 
@@ -916,7 +962,12 @@ export class GeminiClient {
       }
     }
 
-    if (!turn.pendingToolCalls.length && signal && !signal.aborted) {
+    if (
+      turnOutcome === 'continue' &&
+      !turn.pendingToolCalls.length &&
+      signal &&
+      !signal.aborted
+    ) {
       if (
         !this.config.getQuotaErrorOccurred() &&
         !this.config.getSkipNextSpeakerCheck()
