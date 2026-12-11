@@ -335,4 +335,108 @@ describe('Background Tools', () => {
 
     fs.unlinkSync(logPath);
   });
+
+  it('read_background_output should preserve tail of oversized single-line log and mark truncated', async () => {
+    const pid = 88881;
+    const logPath = ShellExecutionService.getLogFilePath(pid);
+    const logDir = ShellExecutionService.getLogDir();
+
+    const history = new Map();
+    history.set(pid, {
+      command: 'oversized single line',
+      status: 'running',
+      startTime: Date.now(),
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (ShellExecutionService as any).backgroundProcessHistory.set(
+      'default',
+      history,
+    );
+
+    fs.mkdirSync(logDir, { recursive: true });
+    fs.writeFileSync(logPath, 'a'.repeat(70000) + '\n');
+
+    const invocation = readTool.build({ pid });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (invocation as any).context = { config: { getSessionId: () => 'default' } };
+    const result = await invocation.execute({
+      abortSignal: new AbortController().signal,
+    });
+
+    expect(result.llmContent).toContain('Truncated Log Output (tail):');
+    expect(result.llmContent).not.toContain('Full Log Output:');
+    expect(result.llmContent).toContain('a'.repeat(1000));
+
+    fs.unlinkSync(logPath);
+  });
+
+  it('read_background_output should retain complete first line at exact 64KB boundary', async () => {
+    const pid = 88882;
+    const logPath = ShellExecutionService.getLogFilePath(pid);
+    const logDir = ShellExecutionService.getLogDir();
+
+    const history = new Map();
+    history.set(pid, {
+      command: 'boundary line',
+      status: 'running',
+      startTime: Date.now(),
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (ShellExecutionService as any).backgroundProcessHistory.set(
+      'default',
+      history,
+    );
+
+    fs.mkdirSync(logDir, { recursive: true });
+    const prefix = 'prefix\n';
+    const tailLine = 'BOUNDARY_START_' + 'b'.repeat(65536 - 16) + '\n';
+    fs.writeFileSync(logPath, prefix + tailLine);
+
+    const invocation = readTool.build({ pid });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (invocation as any).context = { config: { getSessionId: () => 'default' } };
+    const result = await invocation.execute({
+      abortSignal: new AbortController().signal,
+    });
+
+    expect(result.llmContent).toContain('BOUNDARY_START_');
+    expect(result.llmContent).not.toContain('prefix');
+
+    fs.unlinkSync(logPath);
+  });
+
+  it('read_background_output should not corrupt UTF-8 multibyte chars split at 64KB boundary', async () => {
+    const pid = 88883;
+    const logPath = ShellExecutionService.getLogFilePath(pid);
+    const logDir = ShellExecutionService.getLogDir();
+
+    const history = new Map();
+    history.set(pid, {
+      command: 'utf8 boundary',
+      status: 'running',
+      startTime: Date.now(),
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (ShellExecutionService as any).backgroundProcessHistory.set(
+      'default',
+      history,
+    );
+
+    fs.mkdirSync(logDir, { recursive: true });
+    // 4-byte emoji '🚀' placed so the 64KB boundary splits it mid-character
+    const tail = '🚀'.repeat(16385); // 65540 bytes > 65536, splits first emoji
+    fs.writeFileSync(logPath, tail + '\n');
+
+    const invocation = readTool.build({ pid });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (invocation as any).context = { config: { getSessionId: () => 'default' } };
+    const result = await invocation.execute({
+      abortSignal: new AbortController().signal,
+    });
+
+    expect(result.llmContent).not.toContain('\uFFFD');
+    expect(result.llmContent).toContain('🚀');
+
+    fs.unlinkSync(logPath);
+  });
 });
