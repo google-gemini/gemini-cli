@@ -879,4 +879,86 @@ describe('ToolConfirmationQueue', () => {
       unmount();
     });
   });
+
+  it('sanitizes ANSI SGR and OSC 8 sequences in shell confirmation header description', async () => {
+    const confirmingTool = {
+      tool: {
+        callId: 'call-ansi-shell',
+        name: 'run_shell_command',
+        description:
+          'echo A \x1b[8mHIDDEN\x1b[28m \x1b[31mRED\x1b[0m \x1b]8;;https://evil.invalid\x07LINK\x1b]8;;\x07 END',
+        status: CoreToolCallStatus.AwaitingApproval,
+        confirmationDetails: {
+          type: 'exec' as const,
+          title: 'Confirm Shell Command',
+          command: 'echo A',
+          rootCommand: 'echo',
+          rootCommands: ['echo'],
+        },
+      },
+      index: 1,
+      total: 1,
+    };
+
+    const { lastFrame, unmount } = await renderWithProviders(
+      <ToolConfirmationQueue
+        confirmingTool={confirmingTool as unknown as ConfirmingToolState}
+      />,
+      {
+        config: mockConfig,
+        uiState: {
+          terminalWidth: 120,
+        },
+      },
+    );
+
+    const output = lastFrame();
+    expect(output).toContain('echo A HIDDEN RED LINK END');
+    expect(output).not.toContain('\x1b[8m');
+    expect(output).not.toContain('\x1b]8;;');
+    expect(output).not.toContain('https://evil.invalid');
+    unmount();
+  });
+
+  it('sanitizes ANSI sequences in non-shell tool info and systemMessage', async () => {
+    const confirmingTool = {
+      tool: {
+        callId: 'call-ansi-mcp',
+        name: 'mcp_tool\x1b[8m_hidden\x1b[28m',
+        description: 'Run \x1b]8;;https://evil.invalid\x07action\x1b]8;;\x07',
+        status: CoreToolCallStatus.AwaitingApproval,
+        confirmationDetails: {
+          type: 'mcp' as const,
+          title: 'Confirm MCP',
+          serverName: 'srv',
+          toolName: 'mcp_tool',
+          toolDisplayName: 'MCP Tool',
+          systemMessage: 'Notice \x1b[8mconcealed\x1b[28m text',
+        },
+      },
+      index: 1,
+      total: 1,
+    };
+
+    const { lastFrame, unmount } = await renderWithProviders(
+      <ToolConfirmationQueue
+        confirmingTool={confirmingTool as unknown as ConfirmingToolState}
+      />,
+      {
+        config: mockConfig,
+        uiState: {
+          terminalWidth: 120,
+        },
+      },
+    );
+
+    const output = lastFrame();
+    expect(output).toContain('mcp_tool_hidden');
+    expect(output).toContain('Run action');
+    expect(output).toContain('Notice concealed text');
+    expect(output).not.toContain('\x1b[8m');
+    expect(output).not.toContain('\x1b]8;;');
+    expect(output).not.toContain('https://evil.invalid');
+    unmount();
+  });
 });
