@@ -866,6 +866,7 @@ class EditToolInvocation
       fileDiff,
       originalContent: editData.currentContent,
       newContent: editData.newContent,
+      isNewFile: editData.isNewFile,
       isBuildFile: isBuildFile(this.resolvedPath),
       onConfirm: async (_outcome: ToolConfirmationOutcome) => {
         // Mode transitions (e.g. AUTO_EDIT) and policy updates are now
