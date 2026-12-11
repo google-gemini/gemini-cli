@@ -55,6 +55,7 @@ import {
   toAcpToolKind,
   buildAvailableModes,
   RequestPermissionResponseSchema,
+  accountQuotaMeta,
 } from './acpUtils.js';
 import { z } from 'zod';
 import { getAcpErrorMessage } from './acpErrors.js';
@@ -403,6 +404,7 @@ export class Session {
             quota: {
               token_count: { input_tokens: 0, output_tokens: 0 },
               model_usage: [],
+              ...accountQuotaMeta(this.context.config),
             },
           },
         };
@@ -441,6 +443,7 @@ export class Session {
               },
             }),
           ),
+          ...accountQuotaMeta(this.context.config),
         },
       },
     });

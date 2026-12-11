@@ -6,6 +6,7 @@
 
 import {
   type AnsiOutput,
+  type BucketInfo,
   type Config,
   type ToolResult,
   type ToolCallConfirmationDetails,
@@ -33,6 +34,17 @@ export function hasMeta(
   obj: unknown,
 ): obj is { _meta?: Record<string, unknown> } {
   return typeof obj === 'object' && obj !== null && '_meta' in obj;
+}
+
+/**
+ * The account quota Gemini CLI last fetched from Code Assist, as fields of
+ * `_meta.quota`. It adds no request: `refreshAuth` fetches the quota and each
+ * model response refreshes it. Empty when there is no Code Assist quota, such
+ * as with an API key or Vertex AI.
+ */
+export function accountQuotaMeta(config: Config): { buckets?: BucketInfo[] } {
+  const buckets = config.getLastRetrievedQuota()?.buckets;
+  return buckets ? { buckets } : {};
 }
 
 export const RequestPermissionResponseSchema = z.object({

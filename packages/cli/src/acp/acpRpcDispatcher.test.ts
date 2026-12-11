@@ -52,6 +52,7 @@ describe('GeminiAgent - RPC Dispatcher', () => {
       getFileSystemService: vi.fn(),
       setFileSystemService: vi.fn(),
       getContentGeneratorConfig: vi.fn(),
+      getLastRetrievedQuota: vi.fn().mockReturnValue(undefined),
       getActiveModel: vi.fn().mockReturnValue('gemini-pro'),
       getModel: vi.fn().mockReturnValue('gemini-pro'),
       getGeminiClient: vi.fn().mockReturnValue({
@@ -165,6 +166,38 @@ describe('GeminiAgent - RPC Dispatcher', () => {
       'security.auth.selectedType',
       AuthType.LOGIN_WITH_GOOGLE,
     );
+  });
+
+  it('should return the account quota that authentication fetched', async () => {
+    const quota = {
+      buckets: [
+        {
+          modelId: 'gemini-2.5-pro',
+          remainingFraction: 0.75,
+          resetTime: '2026-12-03T00:00:00Z',
+          tokenType: 'REQUESTS',
+        },
+      ],
+    };
+    // refreshAuth is what fetches the quota, so it must be read afterwards.
+    mockConfig.refreshAuth.mockImplementation(async () => {
+      mockConfig.getLastRetrievedQuota.mockReturnValue(quota);
+    });
+
+    const response = await agent.authenticate({
+      methodId: AuthType.LOGIN_WITH_GOOGLE,
+    });
+
+    expect(response).toEqual({ _meta: { quota: { buckets: quota.buckets } } });
+  });
+
+  it('should return no quota when authentication fetched none', async () => {
+    const response = await agent.authenticate({
+      methodId: AuthType.USE_GEMINI,
+      _meta: { 'api-key': 'test-api-key' },
+    } as unknown as acp.AuthenticateRequest);
+
+    expect(response).toEqual({});
   });
 
   it('should authenticate correctly with api-key in _meta', async () => {
