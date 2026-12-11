@@ -11,6 +11,7 @@ import type {
   OAuthTokens,
 } from '@modelcontextprotocol/sdk/shared/auth.js';
 import type { MCPServerConfig } from '../config/config.js';
+import { UnauthorizedError } from '../utils/errors.js';
 import { MCPOAuthProvider } from './oauth-provider.js';
 import { FIVE_MIN_BUFFER_MS } from './oauth-utils.js';
 
@@ -24,7 +25,6 @@ export class DynamicStoredOAuthProvider implements OAuthClientProvider {
     token_endpoint_auth_method: 'none',
   };
 
-  private clientInfo?: OAuthClientInformation;
   private readonly oauthProvider = new MCPOAuthProvider();
   private cachedToken?: OAuthTokens;
   private tokenExpiryTime?: number;
@@ -35,11 +35,29 @@ export class DynamicStoredOAuthProvider implements OAuthClientProvider {
   ) {}
 
   clientInformation(): OAuthClientInformation | undefined {
-    return this.clientInfo;
+    return undefined;
   }
 
-  saveClientInformation(clientInformation: OAuthClientInformation): void {
-    this.clientInfo = clientInformation;
+  private clearCachedToken(): void {
+    this.cachedToken = undefined;
+    this.tokenExpiryTime = undefined;
+  }
+
+  private createReauthError(): UnauthorizedError {
+    return new UnauthorizedError(
+      `MCP server '${this.serverName}' rejected stored OAuth token. Please re-authenticate using: /mcp auth ${this.serverName}`,
+    );
+  }
+
+  /**
+   * Invoked at the start of the MCP SDK's `auth()` recovery flow (e.g. on 401/403).
+   * Because this provider only supplies stored tokens and cannot complete an
+   * interactive browser flow or dynamic client registration, abort immediately
+   * before the SDK performs `.well-known` discovery or client registration.
+   */
+  discoveryState(): never {
+    this.clearCachedToken();
+    throw this.createReauthError();
   }
 
   private isCachedTokenValid(): boolean {
@@ -63,8 +81,7 @@ export class DynamicStoredOAuthProvider implements OAuthClientProvider {
     );
 
     if (!tokenMeta?.accessToken) {
-      this.cachedToken = undefined;
-      this.tokenExpiryTime = undefined;
+      this.clearCachedToken();
       return undefined;
     }
 
@@ -84,13 +101,17 @@ export class DynamicStoredOAuthProvider implements OAuthClientProvider {
       return this.cachedToken;
     }
 
-    this.cachedToken = undefined;
-    this.tokenExpiryTime = undefined;
+    this.clearCachedToken();
     return freshTokens;
   }
 
   saveTokens(_tokens: OAuthTokens): void {}
-  redirectToAuthorization(_authorizationUrl: URL): void {}
+
+  redirectToAuthorization(_authorizationUrl: URL): never {
+    this.clearCachedToken();
+    throw this.createReauthError();
+  }
+
   saveCodeVerifier(_codeVerifier: string): void {}
   codeVerifier(): string {
     return '';
