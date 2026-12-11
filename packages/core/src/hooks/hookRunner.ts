@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { spawn, execSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import {
   HookEventName,
   ConfigSource,
@@ -23,6 +23,7 @@ import {
 import type { Config } from '../config/config.js';
 import type { LLMRequest } from './hookTranslator.js';
 import { debugLogger } from '../utils/debugLogger.js';
+import { killProcessGroup } from '../utils/process-utils.js';
 import { sanitizeEnvironment } from '../services/environmentSanitization.js';
 import {
   escapeShellArg,
@@ -331,6 +332,7 @@ export class HookRunner {
       let stdout = '';
       let stderr = '';
       let timedOut = false;
+      let closed = false;
 
       const shellConfig = getShellConfiguration();
       let command = this.expandCommand(
@@ -363,39 +365,26 @@ export class HookRunner {
           cwd: input.cwd,
           stdio: ['pipe', 'pipe', 'pipe'],
           shell: false,
+          // Bun does not call setsid() properly for detached children, causing
+          // immediate SIGHUP; killProcessGroup falls back to per-PID kills.
+          detached:
+            process.platform !== 'win32' && !('bun' in process.versions),
         },
       );
 
       // Set up timeout
       const timeoutHandle = setTimeout(() => {
         timedOut = true;
-
-        if (process.platform === 'win32' && child.pid) {
-          try {
-            execSync(`taskkill /pid ${child.pid} /f /t`, { timeout: 2000 });
-          } catch (e) {
-            // Ignore errors if process is already dead or access denied
-            debugLogger.debug(`Taskkill failed: ${e}`);
-          }
-        } else {
-          child.kill('SIGTERM');
+        if (child.pid) {
+          // Kill the whole tree: a descendant holding stdio open keeps 'close' from firing.
+          killProcessGroup({
+            pid: child.pid,
+            escalate: true,
+            isExited: () => closed,
+          }).catch((err) => {
+            debugLogger.debug(`Failed to kill hook process group: ${err}`);
+          });
         }
-
-        // Force kill after 5 seconds
-        setTimeout(() => {
-          if (!child.killed) {
-            if (process.platform === 'win32' && child.pid) {
-              try {
-                execSync(`taskkill /pid ${child.pid} /f /t`, { timeout: 2000 });
-              } catch (e) {
-                // Ignore
-                debugLogger.debug(`Taskkill failed: ${e}`);
-              }
-            } else {
-              child.kill('SIGKILL');
-            }
-          }
-        }, 5000);
       }, timeout);
 
       // Send input to stdin
@@ -432,6 +421,7 @@ export class HookRunner {
 
       // Handle process exit
       child.on('close', (exitCode) => {
+        closed = true;
         clearTimeout(timeoutHandle);
         const duration = Date.now() - startTime;
 
@@ -491,6 +481,7 @@ export class HookRunner {
 
       // Handle process errors
       child.on('error', (error) => {
+        closed = true;
         clearTimeout(timeoutHandle);
         const duration = Date.now() - startTime;
 
