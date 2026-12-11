@@ -1439,10 +1439,17 @@ describe('LocalAgentExecutor', () => {
       expect(output.terminate_reason).toBe(AgentTerminateMode.GOAL);
 
       const turn2Parts = mockSendMessageStream.mock.calls[1][1] as Array<{
-        functionResponse?: { name?: string; id?: string };
+        functionResponse?: {
+          name?: string;
+          id?: string;
+          response?: { error?: string };
+        };
       }>;
       expect(turn2Parts[0]?.functionResponse?.name).toBe('generic_tool');
       expect(turn2Parts[0]?.functionResponse?.id).toBe('missing-name-1');
+      expect(turn2Parts[0]?.functionResponse?.response?.error).toBe(
+        'Function call is missing a tool name.',
+      );
 
       expect(mockRecordCompletedToolCalls).toHaveBeenNthCalledWith(
         1,
@@ -1453,6 +1460,9 @@ describe('LocalAgentExecutor', () => {
             request: expect.objectContaining({
               callId: 'missing-name-1',
               name: 'generic_tool',
+            }),
+            response: expect.objectContaining({
+              resultDisplay: 'Function call is missing a tool name.',
             }),
           }),
         ]),

@@ -833,6 +833,8 @@ describe('subagentBugReportService', () => {
                 dir_path: projectRoot,
                 file_path: path.join(projectRoot, 'src/index.ts'),
                 secret_file: path.join(projectRoot, 'secrets/internal.txt'),
+                file_content: path.join(projectRoot, 'src/ignored-content.ts'),
+                root_cause: path.join(projectRoot, 'src/ignored-cause.ts'),
                 redirect_url: 'https://example.com/callback/path',
                 profile: '/tmp/user-profile.json',
                 paths: [
@@ -840,6 +842,8 @@ describe('subagentBugReportService', () => {
                   'prod.pem',
                   path.join(projectRoot, '.env'),
                   '/Users/alice/.ssh/id_rsa',
+                  '/Users/alice/.aws/./credentials',
+                  '/Users/alice/.kube/sub/../config',
                   path.join(projectRoot, 'credentials.json'),
                   path.join(projectRoot, '.env.example'),
                 ],
@@ -858,17 +862,7 @@ describe('subagentBugReportService', () => {
 
     expect(artifact).not.toBeNull();
     const touched = artifact!.subagents[0].touchedPaths;
-    expect(touched).toContain('.');
-    expect(touched).toContain('src/index.ts');
-    expect(touched).toContain('.env.example');
-    expect(touched).not.toContain('secrets/internal.txt');
-    expect(touched).not.toContain('https://example.com/callback/path');
-    expect(touched).not.toContain('/tmp/user-profile.json');
-    expect(touched).not.toEqual(
-      expect.arrayContaining([
-        expect.stringMatching(/prod\.pem|\.env$|id_rsa|credentials\.json/i),
-      ]),
-    );
+    expect(touched).toEqual(['.', 'src/index.ts', '.env.example']);
   });
 
   it('redacts GEMINI_CLI_HOME case-insensitively without prefix collisions on sibling home directories', async () => {
@@ -989,6 +983,8 @@ describe('subagentBugReportService', () => {
 
   it('prioritizes failing and most-recent subagents in formatSubagentSummaryForBugInfo and sanitizes inline labels', async () => {
     const parentSessionId = 'parent-summary-priority';
+    // Place the failing subagent at the OLDEST index (i === 1) so it only
+    // appears in the 5-item summary if failure prioritization is working.
     for (let i = 1; i <= 15; i++) {
       const id = `agent-${String(i).padStart(2, '0')}`;
       await writeJsonl(
@@ -1002,16 +998,16 @@ describe('subagentBugReportService', () => {
             kind: 'subagent',
             subagentMetadata: {
               agentName:
-                i === 15
+                i === 1
                   ? 'failing_agent api_key=leak123456\ninjected'
                   : `goal_agent_${i}`,
               model:
-                i === 15
+                i === 1
                   ? 'gemini-3-flash token=modelsecret99'
                   : 'gemini-3-flash',
               parentSessionId,
               terminateReason:
-                i === 15 ? AgentTerminateMode.ERROR : AgentTerminateMode.GOAL,
+                i === 1 ? AgentTerminateMode.ERROR : AgentTerminateMode.GOAL,
             },
           },
         ],
@@ -1026,10 +1022,14 @@ describe('subagentBugReportService', () => {
 
     expect(artifact).not.toBeNull();
     const summaryText = formatSubagentSummaryForBugInfo(artifact!);
-    expect(summaryText).toContain('* **Subagents Run:** 15');
-    expect(summaryText).toContain('failing_agent');
-    expect(summaryText).toContain('goal_agent_14');
-    expect(summaryText).not.toContain('goal_agent_1 ');
+    const summaryLines = summaryText.split('\n');
+    expect(summaryLines).toContain('* **Subagents Run:** 15');
+    expect(summaryLines).toContain(
+      '  * failing_agent api_key=[REDACTED] injected (id: agent-01, model: gemini-3-flash token=[REDACTED], reason: ERROR, tools: 0)',
+    );
+    expect(summaryText).toContain('goal_agent_15');
+    expect(summaryText).toContain('goal_agent_12');
+    expect(summaryText).not.toContain('goal_agent_2 ');
     expect(summaryText).not.toContain('leak123456');
     expect(summaryText).not.toContain('modelsecret99');
     expect(summaryText).toContain('... and 10 more');
@@ -1238,9 +1238,293 @@ describe('subagentBugReportService', () => {
 
     const outPath = path.join(tempDir, 'secure-subagents.json');
     await writeSubagentBugReportFile(artifact!, outPath);
+    const writtenContent = await fs.readFile(outPath, 'utf-8');
+    expect(Buffer.byteLength(writtenContent, 'utf8')).toBeLessThanOrEqual(
+      512 * 1024,
+    );
     if (process.platform !== 'win32') {
       const stats = await fs.stat(outPath);
       expect(stats.mode & 0o777).toBe(0o600);
     }
+  });
+
+  it('omits content-reading functionResponse outputs in user messages while keeping errors, and never falls back to GEMINI.md on empty turn-0 query', async () => {
+    const parentSessionId = 'parent-content-response-and-turn0';
+    const agentId = 'agent-content-1';
+
+    await writeJsonl(
+      path.join(tempDir, 'chats', parentSessionId, `${agentId}.jsonl`),
+      [
+        {
+          sessionId: agentId,
+          projectHash: 'hash',
+          startTime: '2026-01-01T00:00:01.000Z',
+          lastUpdated: '2026-01-01T00:00:05.000Z',
+          kind: 'subagent',
+          subagentMetadata: {
+            agentName: 'codebase_investigator',
+            parentSessionId,
+            terminateReason: AgentTerminateMode.GOAL,
+          },
+        },
+        {
+          id: 'u0',
+          timestamp: '2026-01-01T00:00:01.000Z',
+          type: 'user',
+          content: [
+            { text: 'PRIVATE GEMINI.md ENVIRONMENT MEMORY' },
+            { text: '   \n  ' },
+          ],
+        },
+        {
+          id: 'u1',
+          timestamp: '2026-01-01T00:00:02.000Z',
+          type: 'user',
+          content: [
+            {
+              functionResponse: {
+                id: 'call-read-ok',
+                name: 'read_file',
+                response: {
+                  output: 'CONFIDENTIAL SOURCE CODE BODY',
+                },
+              },
+            },
+            {
+              functionResponse: {
+                id: 'call-read-err',
+                name: 'read_file',
+                response: {
+                  error: 'ENOENT: missing file',
+                },
+              },
+            },
+          ],
+        },
+      ],
+    );
+
+    const artifact = await collectSubagentBugReportContext({
+      tempDir,
+      sessionIds: [parentSessionId],
+      projectRoot,
+    });
+
+    expect(artifact).not.toBeNull();
+    const sub = artifact!.subagents[0];
+    // Turn-0 whitespace query must NOT fall back to content[0] (GEMINI.md)
+    expect(sub.objective).toBeUndefined();
+    expect(sub.transcriptTail[0].content).toBeUndefined();
+
+    // User functionResponse omits successful read_file output while keeping error
+    const u1Content = sub.transcriptTail[1].content ?? '';
+    expect(u1Content).not.toContain('CONFIDENTIAL SOURCE CODE BODY');
+    expect(u1Content).toContain(
+      '[functionResponse: read_file (output omitted)]',
+    );
+    expect(u1Content).toContain('ENOENT: missing file');
+  });
+
+  it('caps per-value argument nodes and trims a single oversized subagent below 512 KB on disk', async () => {
+    const parentSessionId = 'parent-single-subagent-budget';
+    const agentId = 'agent-huge-single';
+
+    // Build a wide nested object (30 keys x 20 items = 600+ nodes) to verify node cap
+    const wideNestedArgs: Record<string, unknown> = {};
+    for (let k = 0; k < 25; k++) {
+      wideNestedArgs[`group_${k}`] = Array.from(
+        { length: 20 },
+        (_, i) => `item_${k}_${i}_${'x'.repeat(200)}`,
+      );
+    }
+
+    // Create 15,000 distinct tool names (forcing an oversized byName map > 512 KB)
+    // plus 20 failed calls with wide args so Phase 3 single-subagent fallback must run.
+    const toolCalls = Array.from({ length: 15000 }, (_, idx) => ({
+      id: `tc-${idx}`,
+      name: `dynamic_mcp_tool_with_very_long_name_${String(idx).padStart(5, '0')}`,
+      args: idx < 20 ? wideNestedArgs : {},
+      status: idx < 20 ? CoreToolCallStatus.Error : CoreToolCallStatus.Success,
+      timestamp: '2026-01-01T00:00:02.000Z',
+      ...(idx < 20
+        ? { result: [{ text: `failure ${idx}: ${'E'.repeat(1500)}` }] }
+        : {}),
+    }));
+
+    await writeJsonl(
+      path.join(tempDir, 'chats', parentSessionId, `${agentId}.jsonl`),
+      [
+        {
+          sessionId: agentId,
+          projectHash: 'hash',
+          startTime: '2026-01-01T00:00:01.000Z',
+          lastUpdated: '2026-01-01T00:00:10.000Z',
+          kind: 'subagent',
+          subagentMetadata: {
+            agentName: 'heavy_single_agent',
+            parentSessionId,
+            terminateReason: AgentTerminateMode.ERROR,
+          },
+        },
+        {
+          id: 'g1',
+          timestamp: '2026-01-01T00:00:02.000Z',
+          type: 'gemini',
+          content: 'done',
+          toolCalls,
+        },
+      ],
+    );
+
+    const artifact = await collectSubagentBugReportContext({
+      tempDir,
+      sessionIds: [parentSessionId],
+      projectRoot,
+    });
+
+    expect(artifact).not.toBeNull();
+    expect(artifact!.subagents).toHaveLength(1);
+    const outPath = path.join(tempDir, 'single-huge-subagent.json');
+    await writeSubagentBugReportFile(artifact!, outPath);
+    const writtenContent = await fs.readFile(outPath, 'utf-8');
+    expect(Buffer.byteLength(writtenContent, 'utf8')).toBeLessThanOrEqual(
+      512 * 1024,
+    );
+
+    const sub = artifact!.subagents[0];
+    // Phase 3 stripped args from failed tool calls and compacted byName
+    expect(sub.toolCalls.failed.every((tc) => tc.args === undefined)).toBe(
+      true,
+    );
+    expect(Object.keys(sub.toolCalls.byName).length).toBeLessThanOrEqual(21);
+    expect(sub.redaction.omissionNotice).toContain(
+      'trimmed oversized subagent fields',
+    );
+  });
+
+  it('enforces per-value total node cap on wide nested tool arguments', async () => {
+    const parentSessionId = 'parent-node-cap';
+    const agentId = 'agent-node-cap-1';
+
+    // 25 keys x 20 items = 500+ nodes (each dimension is below its individual
+    // 30-key / 20-item limit, so only the 200-node per-value cap truncates it).
+    const wideArgs: Record<string, string[]> = {};
+    for (let k = 0; k < 25; k++) {
+      wideArgs[`group_${k}`] = Array.from({ length: 20 }, (_, i) => `v${i}`);
+    }
+
+    await writeJsonl(
+      path.join(tempDir, 'chats', parentSessionId, `${agentId}.jsonl`),
+      [
+        {
+          sessionId: agentId,
+          projectHash: 'hash',
+          startTime: '2026-01-01T00:00:01.000Z',
+          lastUpdated: '2026-01-01T00:00:02.000Z',
+          kind: 'subagent',
+          subagentMetadata: {
+            agentName: 'node_cap_agent',
+            parentSessionId,
+            terminateReason: AgentTerminateMode.GOAL,
+          },
+        },
+        {
+          id: 'g1',
+          timestamp: '2026-01-01T00:00:02.000Z',
+          type: 'gemini',
+          content: 'done',
+          toolCalls: [
+            {
+              id: 'tc-wide',
+              name: 'custom_tool',
+              args: wideArgs,
+              status: CoreToolCallStatus.Success,
+              timestamp: '2026-01-01T00:00:02.000Z',
+            },
+          ],
+        },
+      ],
+    );
+
+    const artifact = await collectSubagentBugReportContext({
+      tempDir,
+      sessionIds: [parentSessionId],
+      projectRoot,
+    });
+
+    expect(artifact).not.toBeNull();
+    const argsObj = artifact!.subagents[0].transcriptTail[0].toolCalls?.[0]
+      .args as Record<string, unknown>;
+    expect(argsObj['__truncatedKeys']).toMatch(/keys omitted/);
+    // Fewer than 25 group_* keys survived because the 200-node budget ran out
+    const survivedGroups = Object.keys(argsObj).filter((k) =>
+      k.startsWith('group_'),
+    );
+    expect(survivedGroups.length).toBeLessThan(25);
+  });
+
+  it('does not match a parent link with a different agentId during Pass-2 parentCallId fallback', async () => {
+    const parentSessionId = 'parent-pass2-agentid-guard';
+    const childId = 'child-actual';
+
+    await writeJsonl(
+      path.join(tempDir, 'chats', parentSessionId, `${childId}.jsonl`),
+      [
+        {
+          sessionId: childId,
+          projectHash: 'hash',
+          startTime: '2026-01-01T00:00:01.000Z',
+          lastUpdated: '2026-01-01T00:00:02.000Z',
+          kind: 'subagent',
+          subagentMetadata: {
+            agentName: 'agent_actual',
+            parentSessionId,
+            parentCallId: 'shared-call',
+            terminateReason: AgentTerminateMode.GOAL,
+          },
+        },
+      ],
+    );
+
+    const parentConversation: ConversationRecord = {
+      sessionId: parentSessionId,
+      projectHash: 'hash',
+      startTime: '2026-01-01T00:00:00.000Z',
+      lastUpdated: '2026-01-01T00:00:05.000Z',
+      kind: 'main',
+      messages: [
+        {
+          id: 'p1',
+          timestamp: '2026-01-01T00:00:04.000Z',
+          type: 'gemini',
+          content: '',
+          toolCalls: [
+            {
+              id: 'shared-call',
+              name: 'invoke_agent',
+              args: { agent_name: 'agent_other' },
+              status: CoreToolCallStatus.Error,
+              timestamp: '2026-01-01T00:00:04.000Z',
+              agentId: 'missing-other-child',
+            },
+          ],
+        },
+      ],
+    };
+
+    const artifact = await collectSubagentBugReportContext({
+      tempDir,
+      sessionIds: [parentSessionId],
+      parentConversation,
+      projectRoot,
+    });
+
+    expect(artifact).not.toBeNull();
+    const actualSub = artifact!.subagents.find((s) => s.agentId === childId)!;
+    const otherSub = artifact!.subagents.find(
+      (s) => s.agentId === 'missing-other-child',
+    )!;
+    expect(actualSub.parentToolStatus).toBeUndefined();
+    expect(otherSub.parentToolStatus).toBe(CoreToolCallStatus.Error);
   });
 });

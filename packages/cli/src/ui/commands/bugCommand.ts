@@ -163,12 +163,14 @@ export const bugCommand: SlashCommand = {
               targetSubagentPath,
             );
             subagentFilePath = targetSubagentPath;
-            info += formatSubagentSummaryForBugInfo(subagentArtifact);
           } catch (err) {
             debugLogger.error(
               'Failed to write subagent context for bug report:',
               err,
             );
+          }
+          if (subagentFilePath) {
+            info += formatSubagentSummaryForBugInfo(subagentArtifact);
           }
         }
       }

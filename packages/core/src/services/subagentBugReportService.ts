@@ -37,10 +37,9 @@ import { CoreToolCallStatus } from '../scheduler/types.js';
 import {
   isSensitiveKey,
   sanitizeErrorMessage,
-  sanitizeThoughtContent,
 } from '../utils/agent-sanitization-utils.js';
 import { isRecord } from '../utils/markdownUtils.js';
-import { homedir, tildeifyPath } from '../utils/paths.js';
+import { homedir } from '../utils/paths.js';
 import { validateAndSanitizeSessionId } from '../utils/sessionOperations.js';
 import { isNodeError } from '../utils/errors.js';
 import { debugLogger } from '../utils/debugLogger.js';
@@ -57,6 +56,7 @@ const MAX_BUG_REPORT_ARG_ARRAY_LENGTH = 20;
 const MAX_BUG_REPORT_ARG_KEYS = 30;
 const MAX_BUG_REPORT_ARG_KEY_LENGTH = 100;
 const MAX_BUG_REPORT_ARG_DEPTH = 5;
+const MAX_BUG_REPORT_ARG_NODES = 200;
 const MAX_BUG_REPORT_OBJECTIVE_LENGTH = 1000;
 const MAX_BUG_REPORT_SUMMARY_INFO_ENTRIES = 5;
 const MAX_BUG_REPORT_THOUGHTS_PER_MESSAGE = 10;
@@ -65,8 +65,9 @@ const MAX_BUG_REPORT_RESULT_PREVIEW_LENGTH = 500;
 const MAX_BUG_REPORT_AGENT_NAME_LENGTH = 64;
 const MAX_BUG_REPORT_MODEL_NAME_LENGTH = 80;
 const MAX_BUG_REPORT_ARTIFACT_BYTES = 512 * 1024;
+const MAX_BUG_REPORT_BY_NAME_FALLBACK_ENTRIES = 20;
 
-const PATH_KEY_TOKENS = new Set([
+const PATH_KEY_TOKENS: ReadonlySet<string> = new Set([
   'path',
   'paths',
   'file',
@@ -80,9 +81,10 @@ const PATH_KEY_TOKENS = new Set([
   'cwd',
   'root',
   'folder',
+  'folders',
 ]);
 
-const SENSITIVE_FILE_EXTENSIONS = new Set([
+const SENSITIVE_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
   '.pem',
   '.key',
   '.p12',
@@ -92,16 +94,16 @@ const SENSITIVE_FILE_EXTENSIONS = new Set([
   '.kdbx',
 ]);
 
-const SAFE_ENV_TEMPLATES = new Set([
+const SAFE_ENV_TEMPLATES: ReadonlySet<string> = new Set([
   '.env.example',
   '.env.sample',
   '.env.template',
   '.env.dist',
 ]);
 
-const SENSITIVE_DIR_SEGMENTS = new Set(['.ssh', '.gnupg']);
+const SENSITIVE_DIR_SEGMENTS: ReadonlySet<string> = new Set(['.ssh', '.gnupg']);
 
-const SENSITIVE_BASENAMES = new Set([
+const SENSITIVE_BASENAMES: ReadonlySet<string> = new Set([
   'id_rsa',
   'id_dsa',
   'id_ecdsa',
@@ -120,7 +122,7 @@ const SENSITIVE_BASENAMES = new Set([
   '.htpasswd',
 ]);
 
-const CONTENT_READING_TOOL_NAMES = new Set<string>([
+const CONTENT_READING_TOOL_NAMES: ReadonlySet<string> = new Set<string>([
   READ_FILE_TOOL_NAME,
   READ_MANY_FILES_TOOL_NAME,
   SHELL_TOOL_NAME,
@@ -131,23 +133,32 @@ const CONTENT_READING_TOOL_NAMES = new Set<string>([
   READ_MCP_RESOURCE_TOOL_NAME,
 ]);
 
-const OBJECTIVE_ARG_KEYS = ['prompt', 'objective', 'request', 'task', 'query'];
-const FAILED_TOOL_STATUSES = new Set<string>([
+const OBJECTIVE_ARG_KEYS: readonly string[] = [
+  'prompt',
+  'objective',
+  'request',
+  'task',
+  'query',
+];
+const FAILED_TOOL_STATUSES: ReadonlySet<string> = new Set<string>([
   CoreToolCallStatus.Error,
   CoreToolCallStatus.Cancelled,
   SubagentState.ERROR,
   SubagentState.CANCELLED,
 ]);
 
-const TERMINATE_MODE_BY_VALUE = new Map<string, AgentTerminateMode>(
-  Object.values(AgentTerminateMode).map((mode) => [mode, mode]),
-);
-const CORE_TOOL_STATUS_BY_VALUE = new Map<string, CoreToolCallStatus>(
-  Object.values(CoreToolCallStatus).map((status) => [status, status]),
-);
-const SUBAGENT_STATE_BY_VALUE = new Map<string, SubagentState>(
-  Object.values(SubagentState).map((state) => [state, state]),
-);
+const TERMINATE_MODE_BY_VALUE: ReadonlyMap<string, AgentTerminateMode> =
+  new Map<string, AgentTerminateMode>(
+    Object.values(AgentTerminateMode).map((mode) => [mode, mode]),
+  );
+const CORE_TOOL_STATUS_BY_VALUE: ReadonlyMap<string, CoreToolCallStatus> =
+  new Map<string, CoreToolCallStatus>(
+    Object.values(CoreToolCallStatus).map((status) => [status, status]),
+  );
+const SUBAGENT_STATE_BY_VALUE: ReadonlyMap<string, SubagentState> = new Map<
+  string,
+  SubagentState
+>(Object.values(SubagentState).map((state) => [state, state]));
 
 export type BugReportToolStatus = CoreToolCallStatus | SubagentState;
 
@@ -388,12 +399,23 @@ function sanitizeInlineLabel(rawValue: string, maxLength: number): string {
   return `${cleaned.slice(0, Math.max(1, maxLength - 3))}...`;
 }
 
+interface NodeBudget {
+  remaining: number;
+}
+
 function sanitizeAndBoundValue(
   value: unknown,
   tracker: TruncationTracker,
   depth = 0,
   seen: WeakSet<object> = new WeakSet<object>(),
+  nodeBudget: NodeBudget = { remaining: MAX_BUG_REPORT_ARG_NODES },
 ): unknown {
+  if (nodeBudget.remaining <= 0) {
+    tracker.truncatedFields += 1;
+    return '[TRUNCATED: max nodes reached]';
+  }
+  nodeBudget.remaining -= 1;
+
   if (value === null || value === undefined) {
     return value;
   }
@@ -422,14 +444,26 @@ function sanitizeAndBoundValue(
   seen.add(value);
   try {
     if (Array.isArray(value)) {
-      const limited = value
-        .slice(0, MAX_BUG_REPORT_ARG_ARRAY_LENGTH)
-        .map((item) => sanitizeAndBoundValue(item, tracker, depth + 1, seen));
-      if (value.length > MAX_BUG_REPORT_ARG_ARRAY_LENGTH) {
-        tracker.truncatedFields += 1;
+      const limited: unknown[] = [];
+      const maxItems = Math.min(value.length, MAX_BUG_REPORT_ARG_ARRAY_LENGTH);
+      for (let idx = 0; idx < maxItems; idx++) {
+        if (nodeBudget.remaining <= 0) {
+          break;
+        }
         limited.push(
-          `[TRUNCATED: ${value.length - MAX_BUG_REPORT_ARG_ARRAY_LENGTH} items omitted]`,
+          sanitizeAndBoundValue(
+            value[idx],
+            tracker,
+            depth + 1,
+            seen,
+            nodeBudget,
+          ),
         );
+      }
+      const omittedItems = value.length - limited.length;
+      if (omittedItems > 0) {
+        tracker.truncatedFields += 1;
+        limited.push(`[TRUNCATED: ${omittedItems} items omitted]`);
       }
       return limited;
     }
@@ -437,27 +471,44 @@ function sanitizeAndBoundValue(
     if (isRecord(value)) {
       const result: Record<string, unknown> = {};
       const entries = Object.entries(value);
-      const limitedEntries = entries.slice(0, MAX_BUG_REPORT_ARG_KEYS);
-      for (const [rawKey, nested] of limitedEntries) {
+      const maxEntries = Math.min(entries.length, MAX_BUG_REPORT_ARG_KEYS);
+      let includedKeys = 0;
+      for (let idx = 0; idx < maxEntries; idx++) {
+        if (nodeBudget.remaining <= 0) {
+          break;
+        }
+        const [rawKey, nested] = entries[idx];
         const safeKey = sanitizeAndBoundText(
           rawKey,
           MAX_BUG_REPORT_ARG_KEY_LENGTH,
           tracker,
         );
-        const safeVal = isSensitiveKey(rawKey)
-          ? '[REDACTED]'
-          : sanitizeAndBoundValue(nested, tracker, depth + 1, seen);
+        let safeVal: unknown;
+        if (isSensitiveKey(rawKey)) {
+          nodeBudget.remaining -= 1;
+          safeVal = '[REDACTED]';
+        } else {
+          safeVal = sanitizeAndBoundValue(
+            nested,
+            tracker,
+            depth + 1,
+            seen,
+            nodeBudget,
+          );
+        }
         Object.defineProperty(result, safeKey, {
           value: safeVal,
           enumerable: true,
           writable: true,
           configurable: true,
         });
+        includedKeys += 1;
       }
-      if (entries.length > MAX_BUG_REPORT_ARG_KEYS) {
+      const omittedKeys = entries.length - includedKeys;
+      if (omittedKeys > 0) {
         tracker.truncatedFields += 1;
         Object.defineProperty(result, '__truncatedKeys', {
-          value: `[TRUNCATED: ${entries.length - MAX_BUG_REPORT_ARG_KEYS} keys omitted]`,
+          value: `[TRUNCATED: ${omittedKeys} keys omitted]`,
           enumerable: true,
           writable: true,
           configurable: true,
@@ -485,6 +536,7 @@ function sanitizeAndBoundArgs(
 function partListToReadableString(
   content: PartListUnion | null | undefined,
   tracker?: TruncationTracker,
+  omitContentReadingOutputs = true,
 ): string {
   if (content === null || content === undefined) {
     return '';
@@ -510,12 +562,19 @@ function partListToReadableString(
       const name = getStringField(part['functionCall'], 'name') ?? 'unknown';
       segments.push(`[functionCall: ${name}]`);
     } else if (isRecord(part['functionResponse'])) {
+      const funcName = getStringField(part['functionResponse'], 'name');
       const resp = part['functionResponse']['response'];
       if (isRecord(resp)) {
         const errStr = getStringField(resp, 'error');
         const outStr = getStringField(resp, 'output');
         if (errStr !== undefined) {
           segments.push(errStr);
+        } else if (
+          omitContentReadingOutputs &&
+          funcName &&
+          CONTENT_READING_TOOL_NAMES.has(funcName)
+        ) {
+          segments.push(`[functionResponse: ${funcName} (output omitted)]`);
         } else if (outStr !== undefined) {
           segments.push(outStr);
         } else {
@@ -548,7 +607,7 @@ function extractToolCallError(
   toolCall: ToolCallRecord,
   tracker: TruncationTracker,
 ): string | undefined {
-  const fromResult = partListToReadableString(toolCall.result, tracker);
+  const fromResult = partListToReadableString(toolCall.result, tracker, false);
   if (fromResult.trim().length > 0) {
     return fromResult.trim();
   }
@@ -570,11 +629,11 @@ function isPathLikeKey(key: string): boolean {
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
-  return tokens.some((token) => PATH_KEY_TOKENS.has(token));
+  return tokens.length > 0 && PATH_KEY_TOKENS.has(tokens[tokens.length - 1]);
 }
 
 function isSensitiveFilePath(filePath: string): boolean {
-  const normalized = filePath.replace(/\\/g, '/');
+  const normalized = path.posix.normalize(filePath.replace(/\\/g, '/'));
   const segments = normalized.split('/').filter(Boolean);
   if (segments.length === 0) {
     return false;
@@ -653,7 +712,7 @@ function normalizeTouchedPath(
     return null;
   }
 
-  normalized = redactHomeDir(tildeifyPath(normalized)).replace(/\\/g, '/');
+  normalized = redactHomeDir(normalized).replace(/\\/g, '/');
   if (isSensitiveFilePath(normalized)) {
     return null;
   }
@@ -755,6 +814,17 @@ function extractObjectiveFromArgs(
   return undefined;
 }
 
+function extractTextFromPart(part: unknown): string | undefined {
+  if (typeof part === 'string') {
+    return part.trim() || undefined;
+  }
+  if (isRecord(part)) {
+    const textVal = getStringField(part, 'text')?.trim();
+    if (textVal) return textVal;
+  }
+  return undefined;
+}
+
 function extractFirstUserQuery(
   messages: readonly MessageRecord[],
 ): string | undefined {
@@ -765,18 +835,20 @@ function extractFirstUserQuery(
     return content.trim() || undefined;
   }
   if (Array.isArray(content)) {
-    // LocalAgentExecutor appends the agent query as the final text part after
-    // optional environment memory (GEMINI.md) and steering hints.
-    for (let i = content.length - 1; i >= 0; i--) {
-      const part = content[i];
-      if (typeof part === 'string' && part.trim()) {
-        return part.trim();
-      }
-      if (isRecord(part)) {
-        const textVal = getStringField(part, 'text')?.trim();
-        if (textVal) return textVal;
-      }
+    if (content.length === 0) {
+      return undefined;
     }
+    // LocalAgentExecutor appends the agent query as the final part after
+    // optional environment memory (GEMINI.md) and steering hints. When
+    // multiple parts exist, inspect only the final part so an empty or
+    // whitespace query never falls back to content[0] (environmentMemory).
+    if (content.length > 1) {
+      return extractTextFromPart(content[content.length - 1]);
+    }
+    return (
+      extractTextFromPart(content[0]) ??
+      (partListToReadableString(content[0]).trim() || undefined)
+    );
   }
   const fallback = partListToReadableString(content).trim();
   return fallback || undefined;
@@ -940,12 +1012,12 @@ function buildTranscriptEntry(
       }
       thoughts = cappedThoughts.map((t) => ({
         subject: sanitizeAndBoundText(
-          sanitizeThoughtContent(t.subject),
+          t.subject,
           MAX_BUG_REPORT_ARG_STRING_LENGTH,
           tracker,
         ),
         description: sanitizeAndBoundText(
-          sanitizeThoughtContent(t.description),
+          t.description,
           MAX_BUG_REPORT_TEXT_LENGTH,
           tracker,
         ),
@@ -961,12 +1033,12 @@ function buildTranscriptEntry(
       }
       toolCalls = cappedToolCalls.map((tc) => {
         const status = toBugReportToolStatus(tc.status);
+        const isFailed = FAILED_TOOL_STATUSES.has(status);
         const omitRawOutput =
-          !FAILED_TOOL_STATUSES.has(status) &&
-          CONTENT_READING_TOOL_NAMES.has(tc.name);
+          !isFailed && CONTENT_READING_TOOL_NAMES.has(tc.name);
         const resultStr = omitRawOutput
           ? ''
-          : partListToReadableString(tc.result, tracker).trim();
+          : partListToReadableString(tc.result, tracker, !isFailed).trim();
         return {
           id: tc.id,
           name: tc.name,
@@ -1022,11 +1094,9 @@ function extractLatestNonToolActivityError(
 
 function isFailedSubagentOutcome(
   terminateReason: AgentTerminateMode | undefined,
-  metaError: string | undefined,
   progressState: SubagentState | undefined,
   parentToolStatus: CoreToolCallStatus | undefined,
 ): boolean {
-  if (metaError) return true;
   if (
     terminateReason !== undefined &&
     terminateReason !== AgentTerminateMode.GOAL &&
@@ -1181,7 +1251,6 @@ function buildContextFromChildRecording(
     !rawFatalError &&
     isFailedSubagentOutcome(
       terminateReason,
-      meta?.error,
       parentLink?.progress?.state,
       parentLink?.parentToolStatus,
     )
@@ -1318,7 +1387,7 @@ function buildContextFromParentOnlyLink(
       type: item.type,
       content: sanitizeAndBoundText(
         item.type === 'thought'
-          ? sanitizeThoughtContent(item.content)
+          ? item.content
           : `${item.content} [${item.status}]${item.description ? `: ${item.description}` : ''}`,
         MAX_BUG_REPORT_TEXT_LENGTH,
         tracker,
@@ -1347,7 +1416,6 @@ function buildContextFromParentOnlyLink(
   if (
     isFailedSubagentOutcome(
       terminateReason,
-      undefined,
       link.progress?.state,
       link.parentToolStatus,
     )
@@ -1490,11 +1558,24 @@ function selectPrioritizedItems<T>(
   };
 }
 
+function serializeSubagentBugReportArtifact(
+  artifact: BugReportSubagentArtifact,
+): string {
+  return JSON.stringify(artifact, null, 2);
+}
+
+function measureArtifactBytes(artifact: BugReportSubagentArtifact): number {
+  return Buffer.byteLength(
+    serializeSubagentBugReportArtifact(artifact),
+    'utf8',
+  );
+}
+
 function enforceArtifactSizeBudget(
   artifact: BugReportSubagentArtifact,
   maxBytes = MAX_BUG_REPORT_ARTIFACT_BYTES,
 ): BugReportSubagentArtifact {
-  if (Buffer.byteLength(JSON.stringify(artifact), 'utf8') <= maxBytes) {
+  if (measureArtifactBytes(artifact) <= maxBytes) {
     return artifact;
   }
 
@@ -1508,7 +1589,7 @@ function enforceArtifactSizeBudget(
   });
 
   // Phase 1: Progressively trim transcript tails (non-failed runs first, then longest).
-  while (Buffer.byteLength(JSON.stringify(makeArtifact()), 'utf8') > maxBytes) {
+  while (measureArtifactBytes(makeArtifact()) > maxBytes) {
     let targetIdx = -1;
     let bestScore = -1;
 
@@ -1560,12 +1641,150 @@ function enforceArtifactSizeBudget(
   // Phase 2: If still over budget, drop lowest-priority subagents (oldest non-failed first).
   while (
     subagents.length > 1 &&
-    Buffer.byteLength(JSON.stringify(makeArtifact()), 'utf8') > maxBytes
+    measureArtifactBytes(makeArtifact()) > maxBytes
   ) {
     const nonFailedIdx = subagents.findIndex((s) => !isNonGoalOrFailed(s));
     const dropIdx = nonFailedIdx !== -1 ? nonFailedIdx : 0;
     subagents.splice(dropIdx, 1);
     omittedSubagents += 1;
+  }
+
+  // Phase 3: Final fallback if a single remaining subagent still exceeds the
+  // serialized byte budget (e.g. oversized failed tool args, huge byName maps,
+  // or large summary/objective/error fields).
+  if (
+    subagents.length === 1 &&
+    measureArtifactBytes(makeArtifact()) > maxBytes
+  ) {
+    const updateSingle = (
+      updater: (
+        current: BugReportSubagentContext,
+      ) => Partial<BugReportSubagentContext>,
+    ): void => {
+      const current = subagents[0];
+      const nextTruncatedFields = current.redaction.truncatedFields + 1;
+      const extraNotice = current.redaction.sourceRecordingAvailable
+        ? 'Artifact size limit reached; trimmed oversized subagent fields.'
+        : 'Full child session recording was unavailable; populated from parent tool call activity metadata; artifact size limit reached; trimmed oversized subagent fields.';
+      const omissionNotice = buildOmissionNotice(
+        current.redaction.omittedMessages,
+        current.redaction.includedMessages,
+        current.redaction.totalMessages,
+        nextTruncatedFields,
+        extraNotice,
+      );
+      subagents[0] = {
+        ...current,
+        ...updater(current),
+        redaction: {
+          ...current.redaction,
+          fullTranscriptOmitted: true,
+          truncatedFields: nextTruncatedFields,
+          ...(omissionNotice ? { omissionNotice } : {}),
+        },
+      };
+    };
+
+    // 3a. Strip args from failed tool calls while preserving error messages.
+    if (subagents[0].toolCalls.failed.some((tc) => tc.args !== undefined)) {
+      updateSingle((current) => ({
+        toolCalls: {
+          ...current.toolCalls,
+          failed: current.toolCalls.failed.map((tc) => ({
+            id: tc.id,
+            name: tc.name,
+            status: tc.status,
+            ...(tc.timestamp !== undefined ? { timestamp: tc.timestamp } : {}),
+            ...(tc.error !== undefined ? { error: tc.error } : {}),
+          })),
+        },
+      }));
+    }
+
+    // 3b. Progressively halve failed tool call entries (keeping most recent).
+    while (
+      subagents[0].toolCalls.failed.length > 0 &&
+      measureArtifactBytes(makeArtifact()) > maxBytes
+    ) {
+      const nextKeep = Math.floor(subagents[0].toolCalls.failed.length / 2);
+      updateSingle((current) => ({
+        toolCalls: {
+          ...current.toolCalls,
+          failed: nextKeep > 0 ? current.toolCalls.failed.slice(-nextKeep) : [],
+        },
+      }));
+    }
+
+    // 3c. Cap oversized byName map to top entries (+ __other), or clear if still over.
+    if (
+      measureArtifactBytes(makeArtifact()) > maxBytes &&
+      Object.keys(subagents[0].toolCalls.byName).length >
+        MAX_BUG_REPORT_BY_NAME_FALLBACK_ENTRIES
+    ) {
+      updateSingle((current) => {
+        const sortedEntries = Object.entries(current.toolCalls.byName).sort(
+          (a, b) => b[1] - a[1],
+        );
+        const topEntries = sortedEntries.slice(
+          0,
+          MAX_BUG_REPORT_BY_NAME_FALLBACK_ENTRIES,
+        );
+        const otherCount = sortedEntries
+          .slice(MAX_BUG_REPORT_BY_NAME_FALLBACK_ENTRIES)
+          .reduce((sum, [, count]) => sum + count, 0);
+        const compactMap = new Map<string, number>(topEntries);
+        if (otherCount > 0) {
+          compactMap.set(
+            '__other',
+            (compactMap.get('__other') ?? 0) + otherCount,
+          );
+        }
+        return {
+          toolCalls: {
+            ...current.toolCalls,
+            byName: countMapToRecord(compactMap),
+          },
+        };
+      });
+    }
+
+    if (
+      measureArtifactBytes(makeArtifact()) > maxBytes &&
+      Object.keys(subagents[0].toolCalls.byName).length > 0
+    ) {
+      updateSingle((current) => ({
+        toolCalls: {
+          ...current.toolCalls,
+          byName: {},
+        },
+      }));
+    }
+
+    // 3d. Clear touchedPaths, summary, objective, and error if still over budget.
+    if (
+      measureArtifactBytes(makeArtifact()) > maxBytes &&
+      subagents[0].touchedPaths.length > 0
+    ) {
+      updateSingle(() => ({ touchedPaths: [] }));
+    }
+    if (
+      measureArtifactBytes(makeArtifact()) > maxBytes &&
+      subagents[0].summary !== undefined
+    ) {
+      updateSingle(() => ({ summary: undefined }));
+    }
+    if (
+      measureArtifactBytes(makeArtifact()) > maxBytes &&
+      subagents[0].objective !== undefined
+    ) {
+      updateSingle(() => ({ objective: undefined }));
+    }
+    if (
+      measureArtifactBytes(makeArtifact()) > maxBytes &&
+      subagents[0].error !== undefined
+    ) {
+      updateSingle(() => ({ error: undefined }));
+    }
   }
 
   return makeArtifact();
@@ -1625,6 +1844,7 @@ export async function collectSubagentBugReportContext(
     const callIdMatch = parentLinks.find(
       (link) =>
         !matchedParentCallIds.has(link.parentCallId) &&
+        link.agentId === undefined &&
         link.parentCallId === metaParentCallId,
     );
     if (callIdMatch) {
@@ -1791,7 +2011,7 @@ export async function writeSubagentBugReportFile(
 ): Promise<void> {
   const dir = path.dirname(filePath);
   await fs.mkdir(dir, { recursive: true });
-  await fs.writeFile(filePath, JSON.stringify(artifact, null, 2), {
+  await fs.writeFile(filePath, serializeSubagentBugReportArtifact(artifact), {
     encoding: 'utf-8',
     mode: 0o600,
   });
