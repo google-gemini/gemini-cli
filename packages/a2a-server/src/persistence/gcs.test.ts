@@ -25,7 +25,7 @@ import {
 import { GCSTaskStore, NoOpTaskStore } from './gcs.js';
 import { logger } from '../utils/logger.js';
 import * as configModule from '../config/config.js';
-import { getPersistedState, METADATA_KEY } from '../types.js';
+import { CoderAgentEvent, getPersistedState, METADATA_KEY } from '../types.js';
 
 // Mock dependencies
 const fsMocks = vi.hoisted(() => ({
@@ -309,6 +309,66 @@ describe('GCSTaskStore', () => {
       };
       await expect(store.save(maliciousTask)).rejects.toThrow(
         'Invalid taskId: ../../../malicious-task',
+      );
+    });
+
+    it('should resolve and archive the task workspace via setTargetDir instead of process.cwd()', async () => {
+      const taskAgentSettings = {
+        kind: CoderAgentEvent.StateAgentSettingsEvent,
+        workspacePath: '/tmp/task-workspace',
+      };
+      mockGetPersistedState.mockReturnValueOnce({
+        _agentSettings: taskAgentSettings,
+        _taskState: 'submitted',
+      });
+      mockSetTargetDir.mockResolvedValueOnce('/tmp/task-workspace');
+
+      const store = new GCSTaskStore(bucketName);
+      await store.save(mockTask);
+
+      expect(mockSetTargetDir).toHaveBeenCalledWith(taskAgentSettings);
+      expect(mockFse.pathExists).toHaveBeenCalledWith('/tmp/task-workspace');
+      expect(fsMocks.readdir).toHaveBeenCalledWith('/tmp/task-workspace');
+      expect(mockTar.c).toHaveBeenCalledWith(
+        expect.objectContaining({ cwd: '/tmp/task-workspace' }),
+        ['file1.txt'],
+      );
+    });
+
+    it('should reject before saving metadata if setTargetDir fails', async () => {
+      mockSetTargetDir.mockRejectedValueOnce(
+        new Error('Workspace path outside allowed root'),
+      );
+
+      const store = new GCSTaskStore(bucketName);
+      await expect(store.save(mockTask)).rejects.toThrow(
+        'Workspace path outside allowed root',
+      );
+      expect(mockFile.save).not.toHaveBeenCalled();
+      expect(mockTar.c).not.toHaveBeenCalled();
+    });
+
+    it('should skip workspace save when setTargetDir reports missing directory while saving metadata', async () => {
+      const taskAgentSettings = {
+        kind: CoderAgentEvent.StateAgentSettingsEvent,
+        workspacePath: '/tmp/missing-workspace',
+      };
+      mockGetPersistedState.mockReturnValueOnce({
+        _agentSettings: taskAgentSettings,
+        _taskState: 'submitted',
+      });
+      mockSetTargetDir.mockRejectedValueOnce(
+        new Error('Workspace path /tmp/missing-workspace does not exist'),
+      );
+
+      const store = new GCSTaskStore(bucketName);
+      await store.save(mockTask);
+
+      expect(mockFile.save).toHaveBeenCalledTimes(1);
+      expect(mockFse.pathExists).not.toHaveBeenCalled();
+      expect(mockTar.c).not.toHaveBeenCalled();
+      expect(logger.info).toHaveBeenCalledWith(
+        expect.stringContaining('not found, skipping workspace save'),
       );
     });
   });

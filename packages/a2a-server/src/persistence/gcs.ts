@@ -102,10 +102,21 @@ export class GCSTaskStore implements TaskStore {
     if (!persistedState) {
       throw new Error(`Task ${taskId} is missing persisted state in metadata.`);
     }
-    const workDir = process.cwd();
 
     const metadataObjectPath = this.getObjectPath(taskId, 'metadata');
     const workspaceObjectPath = this.getObjectPath(taskId, 'workspace');
+    let workDir: string | undefined;
+    try {
+      workDir = await setTargetDir(persistedState._agentSettings);
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('does not exist')) {
+        logger.info(
+          `Workspace directory not found, skipping workspace save for task ${taskId}.`,
+        );
+      } else {
+        throw error;
+      }
+    }
 
     const dataToStore = task.metadata;
 
@@ -122,7 +133,7 @@ export class GCSTaskStore implements TaskStore {
         `Task ${taskId} metadata saved to GCS: gs://${this.bucketName}/${metadataObjectPath}`,
       );
 
-      if (await fse.pathExists(workDir)) {
+      if (workDir && (await fse.pathExists(workDir))) {
         const entries = await fsPromises.readdir(workDir);
         if (entries.length > 0) {
           const tmpArchiveFile = join(tmpdir(), getTmpArchiveFilename(taskId));
@@ -219,7 +230,7 @@ export class GCSTaskStore implements TaskStore {
             `Workspace directory ${workDir} is empty, skipping workspace save for task ${taskId}.`,
           );
         }
-      } else {
+      } else if (workDir) {
         logger.info(
           `Workspace directory ${workDir} not found, skipping workspace save for task ${taskId}.`,
         );
