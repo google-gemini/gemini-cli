@@ -101,6 +101,7 @@ vi.mock('node:fs', () => {
 // --- Mocks ---
 interface MockTurnContext {
   getResponseText: Mock<() => string>;
+  pendingToolCalls: unknown[];
 }
 
 const mockTurnRunFn = vi.fn();
@@ -2256,11 +2257,9 @@ ${JSON.stringify(
             'Model stream ended with empty response text but contained reasoning thoughts.',
         },
       };
-      mockTurnRunFn.mockImplementation(() =>
-        (async function* () {
-          yield invalidStreamEvent;
-        })(),
-      );
+      mockTurnRunFn.mockImplementation(async function* () {
+        yield invalidStreamEvent;
+      });
 
       const mockChat: Partial<GeminiChat> = {
         addHistory: vi.fn(),
@@ -2315,12 +2314,10 @@ ${JSON.stringify(
           message: 'Model stream ended without a finish reason.',
         },
       };
-      mockTurnRunFn.mockImplementation(() =>
-        (async function* () {
-          yield { type: GeminiEventType.Content, value: 'Partial output...' };
-          yield invalidStreamEvent;
-        })(),
-      );
+      mockTurnRunFn.mockImplementation(async function* () {
+        yield { type: GeminiEventType.Content, value: 'Partial output...' };
+        yield invalidStreamEvent;
+      });
 
       const mockChat: Partial<GeminiChat> = {
         addHistory: vi.fn(),
@@ -2367,21 +2364,17 @@ ${JSON.stringify(
         },
       };
       mockTurnRunFn
-        .mockReturnValueOnce(
+        .mockImplementationOnce(async function* () {
           // Turn 1: empty STOP after tool response -> allowed, triggers checkNextSpeaker
-          (async function* () {
-            yield {
-              type: GeminiEventType.Finished,
-              value: { reason: FinishReason.STOP, usageMetadata: undefined },
-            };
-          })(),
-        )
-        .mockImplementation(() =>
+          yield {
+            type: GeminiEventType.Finished,
+            value: { reason: FinishReason.STOP, usageMetadata: undefined },
+          };
+        })
+        .mockImplementation(async function* () {
           // Turn 2 ("Please continue."): yields InvalidStream -> must stop here
-          (async function* () {
-            yield invalidStreamEvent;
-          })(),
-        );
+          yield invalidStreamEvent;
+        });
 
       const mockChat: Partial<GeminiChat> = {
         addHistory: vi.fn(),
@@ -2455,11 +2448,9 @@ ${JSON.stringify(
           next_speaker: 'model',
         });
 
-        mockTurnRunFn.mockImplementation(() =>
-          (async function* () {
-            yield event;
-          })(),
-        );
+        mockTurnRunFn.mockImplementation(async function* () {
+          yield event;
+        });
 
         const mockChat: Partial<GeminiChat> = {
           addHistory: vi.fn(),
@@ -4079,6 +4070,92 @@ ${JSON.stringify(
         expect(resetChatSpy).toHaveBeenCalledTimes(1);
 
         resetChatSpy.mockRestore();
+      });
+
+      it('should preserve cumulativeResponse for AfterAgent without calling checkNextSpeaker when AgentExecutionBlocked emits a syntheticResponse', async () => {
+        const { checkNextSpeaker } = await import(
+          '../utils/nextSpeakerChecker.js'
+        );
+        const mockCheckNextSpeaker = vi.mocked(checkNextSpeaker);
+        mockCheckNextSpeaker.mockResolvedValue({
+          reasoning:
+            'The last message was a function response, so the model should speak next.',
+          next_speaker: 'model',
+        });
+
+        const promptId = 'test-prompt-blocked-synthetic';
+        const signal = new AbortController().signal;
+
+        // Turn 1: produces text + a tool call, keeping hookState alive across turns
+        mockTurnRunFn.mockImplementationOnce(async function* (
+          this: MockTurnContext,
+        ) {
+          this.getResponseText.mockReturnValue('Turn 1 text');
+          this.pendingToolCalls.push({
+            callId: 'call_1',
+            name: 'list_directory',
+            args: {},
+          });
+          yield { type: GeminiEventType.Content, value: 'Turn 1 text' };
+        });
+
+        await fromAsync(
+          client.sendMessageStream([{ text: 'Run tool' }], signal, promptId),
+        );
+        expect(mockHookSystem.fireAfterAgentEvent).not.toHaveBeenCalled();
+
+        // Turn 2 (same promptId): BeforeModel/AfterModel blocks with a syntheticResponse
+        mockTurnRunFn.mockImplementation(async function* (
+          this: MockTurnContext,
+        ) {
+          this.getResponseText.mockReturnValue('Blocked synthetic response');
+          yield {
+            type: GeminiEventType.AgentExecutionBlocked,
+            value: { reason: 'Blocked by BeforeModel hook' },
+          };
+          yield {
+            type: GeminiEventType.Content,
+            value: 'Blocked synthetic response',
+          };
+          yield {
+            type: GeminiEventType.Finished,
+            value: { reason: FinishReason.STOP, usageMetadata: undefined },
+          };
+        });
+
+        const turn2Events = await fromAsync(
+          client.sendMessageStream(
+            [
+              {
+                functionResponse: {
+                  id: 'call_1',
+                  name: 'list_directory',
+                  response: { output: 'file1.txt' },
+                },
+              },
+            ],
+            signal,
+            promptId,
+            5,
+          ),
+        );
+
+        expect(mockCheckNextSpeaker).not.toHaveBeenCalled();
+        expect(mockTurnRunFn).toHaveBeenCalledTimes(2);
+        expect(turn2Events).toContainEqual({
+          type: GeminiEventType.AgentExecutionBlocked,
+          value: { reason: 'Blocked by BeforeModel hook' },
+        });
+        expect(turn2Events).toContainEqual({
+          type: GeminiEventType.Content,
+          value: 'Blocked synthetic response',
+        });
+        expect(mockHookSystem.fireAfterAgentEvent).toHaveBeenCalledTimes(1);
+        expect(mockHookSystem.fireAfterAgentEvent).toHaveBeenCalledWith(
+          'Run tool',
+          'Turn 1 text\nBlocked synthetic response',
+          false,
+        );
       });
     });
   });
