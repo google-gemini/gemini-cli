@@ -1052,7 +1052,7 @@ export const ToolConfirmationMessage: React.FC<
       {!!confirmationDetails.systemMessage && (
         <Box marginBottom={1}>
           <Text color={theme.status.warning}>
-            {confirmationDetails.systemMessage}
+            {sanitizeForDisplay(confirmationDetails.systemMessage)}
           </Text>
         </Box>
       )}
