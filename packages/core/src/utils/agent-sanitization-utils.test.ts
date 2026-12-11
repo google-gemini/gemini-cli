@@ -140,6 +140,37 @@ describe('agent-sanitization-utils', () => {
       expect(Date.now() - start).toBeLessThan(100);
       expect(result).toBe(longPath);
     });
+
+    it('should redact URL credentials across edge cases in strictly linear time', () => {
+      // Standard, empty-username, colons-in-password, multiple URLs, and nested ://
+      expect(
+        sanitizeErrorMessage(
+          'from https://:myToken@github.com/org/repo.git to postgres+psycopg2://u:p:a:s@db.internal:5432/prod',
+        ),
+      ).toBe(
+        'from https://[REDACTED]:[REDACTED]@github.com/org/repo.git to postgres+psycopg2://[REDACTED]:[REDACTED]@db.internal:5432/prod',
+      );
+      expect(
+        sanitizeErrorMessage('proxy=http://a:http://alice:s3cr3t@secret.local'),
+      ).toBe('proxy=http://a:http://[REDACTED]:[REDACTED]@secret.local');
+
+      // Non-credential URLs and invalid schemes should be left untouched
+      expect(
+        sanitizeErrorMessage(
+          'ssh://git@github.com:22/repo https://example.com:8080/users/alice@example.com http://user:@host 123://u:p@host',
+        ),
+      ).toBe(
+        'ssh://git@github.com:22/repo https://example.com:8080/users/alice@example.com http://user:@host 123://u:p@host',
+      );
+
+      // ReDoS regression: long repetition of scheme characters (e.g. 'A' * 50000)
+      const start = Date.now();
+      const longAlpha = 'A'.repeat(50000);
+      expect(sanitizeErrorMessage(longAlpha)).toBe(longAlpha);
+      const longAlphaWithSep = 'A'.repeat(50000) + '://host:8080/path';
+      expect(sanitizeErrorMessage(longAlphaWithSep)).toBe(longAlphaWithSep);
+      expect(Date.now() - start).toBeLessThan(100);
+    });
   });
 
   describe('sanitizeToolArgs', () => {

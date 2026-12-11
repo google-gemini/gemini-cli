@@ -36,8 +36,117 @@ const DEFAULT_MAX_SANITIZE_DEPTH = 20;
 const MAX_PEM_HEADER_LENGTH = 64;
 const VALID_PEM_HEADER_REGEX = /^[A-Za-z0-9 ._-]+$/;
 
-const URL_CREDENTIALS_REGEX =
-  /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s:@"'`<>]*):([^/\s@"'`<>]+)@/g;
+function isAsciiAlpha(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isUrlSchemeChar(code: number): boolean {
+  return (
+    isAsciiAlpha(code) ||
+    (code >= 48 && code <= 57) || // 0-9
+    code === 43 || // +
+    code === 45 || // -
+    code === 46 // .
+  );
+}
+
+function isUrlAuthDelimiter(ch: string): boolean {
+  return (
+    ch === '/' ||
+    ch === '"' ||
+    ch === "'" ||
+    ch === '`' ||
+    ch === '<' ||
+    ch === '>' ||
+    ch.trim() === ''
+  );
+}
+
+/**
+ * Redacts embedded credentials in URLs (e.g. `scheme://user:pass@host`) in
+ * strictly O(N) time without regex backtracking.
+ */
+function redactUrlCredentials(input: string): string {
+  let searchFrom = 0;
+  let lastCopied = 0;
+  let chunks: string[] | null = null;
+
+  while (searchFrom < input.length) {
+    const sepIndex = input.indexOf('://', searchFrom);
+    if (sepIndex === -1) {
+      break;
+    }
+
+    // Verify there is a valid scheme suffix ([a-zA-Z][a-zA-Z0-9+.-]*) before
+    // '://'. Since '/' and ':' are not scheme characters, backward scans for
+    // distinct '://' occurrences never overlap (O(N) total).
+    let hasSchemeAlpha = false;
+    for (let j = sepIndex - 1; j >= 0; j--) {
+      const code = input.charCodeAt(j);
+      if (!isUrlSchemeChar(code)) {
+        break;
+      }
+      if (isAsciiAlpha(code)) {
+        hasSchemeAlpha = true;
+        break;
+      }
+    }
+
+    const authStart = sepIndex + 3;
+    if (!hasSchemeAlpha) {
+      searchFrom = authStart;
+      continue;
+    }
+
+    // Scan authority portion after '://' for `user:pass@` where user excludes
+    // `/`, whitespace, `:`, `@`, quotes, `<`, `>` and pass is non-empty and
+    // excludes `/`, whitespace, `@`, quotes, `<`, `>`.
+    let colonIndex = -1;
+    let atIndex = -1;
+    let i = authStart;
+    while (i < input.length) {
+      const ch = input[i];
+      if (ch === '@') {
+        if (colonIndex !== -1 && i > colonIndex + 1) {
+          atIndex = i;
+        }
+        break;
+      }
+      if (isUrlAuthDelimiter(ch)) {
+        break;
+      }
+      if (ch === ':' && colonIndex === -1) {
+        colonIndex = i;
+      }
+      i++;
+    }
+
+    if (atIndex !== -1) {
+      if (!chunks) {
+        chunks = [];
+      }
+      chunks.push(input.slice(lastCopied, authStart), '[REDACTED]:[REDACTED]@');
+      lastCopied = atIndex + 1;
+      searchFrom = lastCopied;
+    } else if (
+      i < input.length &&
+      input[i] === '/' &&
+      i > authStart &&
+      input[i - 1] === ':'
+    ) {
+      // Preserve a nested '://' starting at `i - 1` (e.g. `http://a:http://u:p@h`).
+      searchFrom = i - 1;
+    } else {
+      searchFrom = Math.max(authStart, i);
+    }
+  }
+
+  if (!chunks) {
+    return input;
+  }
+  chunks.push(input.slice(lastCopied));
+  return chunks.join('');
+}
 
 const KNOWN_SECRET_TOKEN_REGEX =
   /\b(?:AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b/g;
@@ -199,10 +308,7 @@ export function sanitizeErrorMessage(message: string): string {
   }
 
   // 2. Redact URLs with embedded credentials (e.g. postgres://user:pass@host)
-  sanitized = sanitized.replace(
-    URL_CREDENTIALS_REGEX,
-    '$1[REDACTED]:[REDACTED]@',
-  );
+  sanitized = redactUrlCredentials(sanitized);
 
   // 3. Redact known high-confidence token formats (Google API keys, GitHub PATs, AWS keys, JWTs)
   sanitized = sanitized.replace(KNOWN_SECRET_TOKEN_REGEX, '[REDACTED]');
