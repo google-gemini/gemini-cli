@@ -16,6 +16,11 @@ import {
   stripShellWrapper,
 } from '../../utils/shell-utils.js';
 import { isSubpath, resolveToRealPath } from '../../utils/paths.js';
+import {
+  isDangerousGitCommand,
+  isGitCommand,
+  isSafeGitCommand,
+} from '../utils/commandSafety.js';
 
 /**
  * Determines if a command is strictly approved for execution on Windows.
@@ -75,6 +80,63 @@ export async function isStrictlyApproved(
   });
 }
 
+function resolvePathFollowingSymlinksWin32(
+  arg: string,
+  cwd: string,
+): string | null {
+  // Fail closed on Windows drive-relative paths (e.g. `C:..\outside`, `D:secret.txt`)
+  // because they depend on per-drive working directory state that cannot be verified statically.
+  if (/^[A-Za-z]:(?![/\\])/.test(arg)) {
+    return null;
+  }
+
+  let base: string;
+  let rest: string;
+  if (arg === '~' || arg.startsWith('~/') || arg.startsWith('~\\')) {
+    base = os.homedir();
+    rest = arg.slice(2);
+  } else if (path.win32.isAbsolute(arg) || path.isAbsolute(arg)) {
+    const parsed = path.win32.parse(arg);
+    base = parsed.root || path.win32.resolve(arg);
+    rest = parsed.root ? arg.slice(parsed.root.length) : '';
+  } else {
+    base = cwd;
+    rest = arg;
+  }
+
+  let curr = base;
+  try {
+    const baseStat = fs.lstatSync(curr, { throwIfNoEntry: false });
+    if (baseStat?.isSymbolicLink()) {
+      curr = fs.realpathSync(curr);
+    }
+  } catch {
+    return null;
+  }
+
+  const segments = rest.split(/[/\\]+/);
+  for (const seg of segments) {
+    if (!seg || seg === '.') {
+      continue;
+    }
+    if (seg === '..') {
+      curr = path.win32.dirname(curr);
+      continue;
+    }
+    curr = path.win32.join(curr, seg);
+    try {
+      const stat = fs.lstatSync(curr, { throwIfNoEntry: false });
+      if (stat?.isSymbolicLink()) {
+        curr = fs.realpathSync(curr);
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  return curr;
+}
+
 function isPathEscapingWorkspace(
   arg: string,
   workspaceRoot: string,
@@ -86,48 +148,34 @@ function isPathEscapingWorkspace(
     return true;
   }
 
-  let target: string;
-  if (arg === '~' || arg.startsWith('~/') || arg.startsWith('~\\')) {
-    const homeDir = os.homedir();
-    target = path.win32.resolve(homeDir, arg.slice(2));
-    if (!isSubpath(workspaceRoot, target)) {
-      return true;
-    }
-  } else if (arg.startsWith('~')) {
-    return true;
-  } else if (path.win32.isAbsolute(arg) || path.isAbsolute(arg)) {
-    target = path.win32.resolve(arg);
-    if (!isSubpath(workspaceRoot, target)) {
-      return true;
-    }
-  } else {
-    target = path.win32.resolve(cwd, arg);
-    if (!isSubpath(workspaceRoot, target)) {
-      return true;
-    }
-  }
-
-  let curr = target;
-  while (
-    curr &&
-    isSubpath(workspaceRoot, curr) &&
-    curr !== path.win32.dirname(curr)
+  if (
+    arg.startsWith('~') &&
+    arg !== '~' &&
+    !arg.startsWith('~/') &&
+    !arg.startsWith('~\\')
   ) {
-    try {
-      const stat = fs.lstatSync(curr, { throwIfNoEntry: false });
-      if (stat?.isSymbolicLink()) {
-        const real = fs.realpathSync(curr);
-        if (!isSubpath(workspaceRoot, real)) {
-          return true;
-        }
-      }
-    } catch {
-      // ignore
-    }
-    curr = path.win32.dirname(curr);
+    return true;
   }
 
-  return false;
+  const resolved = resolvePathFollowingSymlinksWin32(arg, cwd);
+  if (resolved === null) {
+    return true;
+  }
+
+  if (isSubpath(workspaceRoot, resolved)) {
+    return false;
+  }
+
+  try {
+    const realWorkspace = fs.realpathSync(workspaceRoot);
+    if (realWorkspace !== workspaceRoot && isSubpath(realWorkspace, resolved)) {
+      return false;
+    }
+  } catch {
+    // workspaceRoot does not exist on disk; rely on lexical workspaceRoot check above.
+  }
+
+  return true;
 }
 
 /**
@@ -299,10 +347,26 @@ export function isKnownSafeCommand(
 
   // We allow git on Windows if it's read-only, using the same logic as POSIX
   if (cmd === 'git') {
-    // For simplicity in this branch, we'll allow standard git read operations
-    // In a full implementation, we'd port the sub-command validation too.
-    const sub = args[1]?.toLowerCase();
-    return ['status', 'log', 'diff', 'show', 'branch'].includes(sub);
+    return isSafeGitCommand(args, {
+      isPathEscaping: (arg, currentCwd) =>
+        isPathEscapingWorkspace(
+          arg,
+          effectiveWorkspace,
+          currentCwd ?? effectiveCwd,
+        ),
+      resolveNextCwd: (dirArg, currentCwd) => {
+        const base = currentCwd ?? effectiveCwd;
+        const next =
+          resolvePathFollowingSymlinksWin32(dirArg, base) ??
+          path.win32.resolve(base, dirArg);
+        try {
+          return resolveToRealPath(next);
+        } catch {
+          return next;
+        }
+      },
+      initialCwd: effectiveCwd,
+    });
   }
 
   return false;
@@ -343,6 +407,10 @@ export function isDangerousCommand(
     'set-item',
     'new-item',
   ]);
+
+  if (isGitCommand(args[0])) {
+    return isDangerousGitCommand(args);
+  }
 
   return dangerous.has(cmd);
 }

@@ -1731,11 +1731,22 @@ function stripSingleShellWrapper(command: string): string {
       .slice(exeToken.value.lastIndexOf('/') + 1)
       .toLowerCase();
     if (posixBase === 'sh' || posixBase === 'bash' || posixBase === 'zsh') {
-      const flagToken = readWrapperToken(command, exeToken.nextIndex);
+      let cursor = exeToken.nextIndex;
+      let flagToken = readWrapperToken(command, cursor);
+      while (
+        flagToken &&
+        !flagToken.quoted &&
+        (flagToken.value === '-l' || flagToken.value === '--login')
+      ) {
+        cursor = flagToken.nextIndex;
+        flagToken = readWrapperToken(command, cursor);
+      }
       if (
         flagToken &&
         !flagToken.quoted &&
-        flagToken.value.toLowerCase() === '-c' &&
+        (flagToken.value === '-c' ||
+          flagToken.value === '-lc' ||
+          flagToken.value === '-cl') &&
         flagToken.nextIndex < command.length &&
         /\s/.test(command[flagToken.nextIndex])
       ) {
@@ -2092,7 +2103,7 @@ function normalizeWrapperExecutable(tokenValue: string): string {
   );
   const base = tokenValue.slice(slashIdx + 1).toLowerCase();
   if (
-    base.endsWith('.exe') &&
+    (base.endsWith('.exe') || base.endsWith('.cmd') || base.endsWith('.bat')) &&
     base !== 'cmd.exe' &&
     base !== 'powershell.exe' &&
     base !== 'pwsh.exe'
@@ -2602,11 +2613,14 @@ function isAttachedRedirectionToken(raw: string): boolean {
   return /^(?:\d+|&)?(?:>>?|>\||<<?<?|<>|>&|<&)\S+/.test(raw);
 }
 
-function tokenizeForWrapperInspection(segment: string): WrapperWordToken[] {
+function tokenizeForWrapperInspection(
+  segment: string,
+  shell?: ShellType,
+): WrapperWordToken[] {
   const rawTokens: WrapperWordToken[] = [];
   let i = 0;
   const len = segment.length;
-  const isPosixShell = getShellConfiguration().shell === 'bash';
+  const isPosixShell = (shell ?? getShellConfiguration().shell) === 'bash';
 
   const hasLaterQuote = (
     fromIndex: number,
@@ -2777,10 +2791,10 @@ function tokenizeForWrapperInspection(segment: string): WrapperWordToken[] {
           continue;
         }
         const isWindowsDrivePath = /^[A-Za-z]:/.test(value);
-        const isWindowsUncPath = !isPosixShell && value.startsWith('\\');
+        const isWindowsPathContext = !isPosixShell;
         const isPathSafeChar = /[A-Za-z0-9._\-/\\]/.test(next);
         value +=
-          (isWindowsDrivePath || isWindowsUncPath) && isPathSafeChar
+          (isWindowsDrivePath || isWindowsPathContext) && isPathSafeChar
             ? ch + next
             : next;
         i += 2;
@@ -2811,12 +2825,16 @@ function tokenizeForWrapperInspection(segment: string): WrapperWordToken[] {
   return tokens;
 }
 
-function extractWrappersFromSegment(
+function inspectSegmentWrappersAndExecutable(
   segment: string,
-): ExtractedShellWrapperPayload[] {
-  const tokens = tokenizeForWrapperInspection(segment);
+  shell?: ShellType,
+): {
+  executable: string | null;
+  wrappers: ExtractedShellWrapperPayload[];
+} {
+  const tokens = tokenizeForWrapperInspection(segment, shell);
   if (tokens.length === 0) {
-    return [];
+    return { executable: null, wrappers: [] };
   }
 
   const results: ExtractedShellWrapperPayload[] = [];
@@ -2927,7 +2945,7 @@ function extractWrappersFromSegment(
         break;
       }
       if (splitStringHandled) {
-        return results;
+        return { executable: null, wrappers: results };
       }
       continue;
     }
@@ -2980,7 +2998,7 @@ function extractWrappersFromSegment(
           results.push({ command: joined, shell: 'bash' });
         }
       }
-      return results;
+      return { executable: null, wrappers: results };
     }
 
     const spec = Object.prototype.hasOwnProperty.call(
@@ -3008,7 +3026,7 @@ function extractWrappersFromSegment(
           break;
         }
         if (spec.abortFlags?.has(arg)) {
-          return results;
+          return { executable: null, wrappers: results };
         }
         if (
           spec.skipPositionalUnlessFlags &&
@@ -3033,7 +3051,7 @@ function extractWrappersFromSegment(
               spec.abortShortChars &&
               Array.from(matchedChars).some((c) => spec.abortShortChars!.has(c))
             ) {
-              return results;
+              return { executable: null, wrappers: results };
             }
             if (
               Array.from(matchedChars).some((c) => shortSkipUnlessChars.has(c))
@@ -3049,7 +3067,7 @@ function extractWrappersFromSegment(
             arg.length === 2 &&
             spec.abortShortChars.has(arg[1])
           ) {
-            return results;
+            return { executable: null, wrappers: results };
           }
           idx++;
           continue;
@@ -3066,7 +3084,7 @@ function extractWrappersFromSegment(
   }
 
   if (idx >= tokens.length) {
-    return results;
+    return { executable: null, wrappers: results };
   }
 
   const exeBase = normalizeWrapperExecutable(tokens[idx].value);
@@ -3138,7 +3156,7 @@ function extractWrappersFromSegment(
         results.push({ command: script, shell: 'bash' });
       }
     }
-    return results;
+    return { executable: exeBase, wrappers: results };
   }
 
   // 2. Shell eval builtin.
@@ -3157,7 +3175,7 @@ function extractWrappersFromSegment(
         results.push({ command: script, shell: 'bash' });
       }
     }
-    return results;
+    return { executable: exeBase, wrappers: results };
   }
 
   // 3. Windows cmd / cmd.exe wrappers (/c, /k, /r and pre-switches).
@@ -3184,7 +3202,7 @@ function extractWrappersFromSegment(
             results.push({ command: candidate, shell: 'cmd' });
           }
         }
-        return results;
+        return { executable: exeBase, wrappers: results };
       }
       if (
         (lower.startsWith('/c') ||
@@ -3207,7 +3225,7 @@ function extractWrappersFromSegment(
             results.push({ command: candidate, shell: 'cmd' });
           }
         }
-        return results;
+        return { executable: exeBase, wrappers: results };
       }
       if (/^\/[a-z](?::\S+)?$/i.test(arg.value)) {
         j++;
@@ -3215,7 +3233,7 @@ function extractWrappersFromSegment(
       }
       break;
     }
-    return results;
+    return { executable: exeBase, wrappers: results };
   }
 
   // 4. PowerShell / pwsh wrappers (-Command/-c/-com..., /c, default -Command,
@@ -3256,7 +3274,7 @@ function extractWrappersFromSegment(
         colonIdx !== -1 ? arg.value.slice(colonIdx + 1) : undefined;
 
       if (isPowerShellFileFlag(flagName)) {
-        return results;
+        return { executable: exeBase, wrappers: results };
       }
       if (isPowerShellCommandFlag(flagName)) {
         const rawRemainder =
@@ -3279,7 +3297,7 @@ function extractWrappersFromSegment(
               ]
             : tokens.slice(j + 1);
         extractPowerShellRemainder(rawRemainder, tailTokens);
-        return results;
+        return { executable: exeBase, wrappers: results };
       }
       if (isPowerShellEncodedCommandFlag(flagName)) {
         const encodedArg =
@@ -3301,7 +3319,7 @@ function extractWrappersFromSegment(
             results.push({ command: decoded, shell: 'powershell' });
           }
         }
-        return results;
+        return { executable: exeBase, wrappers: results };
       }
       if (isPowerShellValueFlag(flagName)) {
         j += attachedValue !== undefined ? 1 : 2;
@@ -3332,7 +3350,344 @@ function extractWrappersFromSegment(
     }
   }
 
-  return results;
+  return { executable: exeBase, wrappers: results };
+}
+
+function extractWrappersFromSegment(
+  segment: string,
+  shell?: ShellType,
+): ExtractedShellWrapperPayload[] {
+  return inspectSegmentWrappersAndExecutable(segment, shell).wrappers;
+}
+
+function hasLaterQuoteChar(
+  text: string,
+  fromIndex: number,
+  predicate: (c: string | undefined) => boolean,
+): boolean {
+  for (let k = fromIndex; k < text.length; k++) {
+    if (predicate(text[k])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findMatchingDelimiter(
+  text: string,
+  openIdx: number,
+  openChar: string,
+  closeChar: string,
+  shell: ShellType,
+): number {
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inSmartSingle = false;
+  let inSmartDouble = false;
+
+  for (let i = openIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (inSmartSingle) {
+      if (isPowerShellSingleQuote(ch)) {
+        inSmartSingle = false;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (shell === 'powershell' && ch === '`' && i + 1 < text.length) {
+      i++;
+      continue;
+    }
+    if (inSmartDouble) {
+      if (isPowerShellDoubleQuote(ch)) {
+        inSmartDouble = false;
+      }
+      continue;
+    }
+    if (shell === 'bash' && ch === '\\' && i + 1 < text.length) {
+      i++;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (
+      shell === 'powershell' &&
+      !inDouble &&
+      isPowerShellSingleQuote(ch) &&
+      hasLaterQuoteChar(text, i + 1, isPowerShellSingleQuote)
+    ) {
+      inSmartSingle = true;
+      continue;
+    }
+    if (
+      shell === 'powershell' &&
+      !inDouble &&
+      isPowerShellDoubleQuote(ch) &&
+      hasLaterQuoteChar(text, i + 1, isPowerShellDoubleQuote)
+    ) {
+      inSmartDouble = true;
+      continue;
+    }
+    if (!inDouble) {
+      if (ch === openChar) {
+        depth++;
+      } else if (ch === closeChar) {
+        depth--;
+        if (depth === 0) {
+          return i;
+        }
+      }
+    }
+  }
+  return -1;
+}
+
+/**
+ * Extracts embedded command blocks (`$(...)`, `@(...)`, `<(...)`, `>(...)`,
+ * backticks, and unquoted `{ ... }` / `( ... )`) when tree-sitter-bash AST
+ * decomposition is unavailable (e.g. PowerShell/cmd payloads or parse fallback).
+ */
+function extractEmbeddedCommandBlocks(
+  command: string,
+  shell: ShellType,
+): string[] {
+  const blocks: string[] = [];
+  let inSingle = false;
+  let inDouble = false;
+  let inSmartSingle = false;
+  let inSmartDouble = false;
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (inSmartSingle) {
+      if (isPowerShellSingleQuote(ch)) {
+        inSmartSingle = false;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (shell === 'powershell' && ch === '`' && i + 1 < command.length) {
+      i++;
+      continue;
+    }
+    if (shell === 'bash' && ch === '\\' && i + 1 < command.length) {
+      i++;
+      continue;
+    }
+    if (ch === "'" && !inDouble && !inSmartDouble) {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"' && !inSingle && !inSmartDouble) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (
+      shell === 'powershell' &&
+      !inDouble &&
+      !inSmartDouble &&
+      isPowerShellSingleQuote(ch) &&
+      hasLaterQuoteChar(command, i + 1, isPowerShellSingleQuote)
+    ) {
+      inSmartSingle = true;
+      continue;
+    }
+    if (shell === 'powershell' && !inDouble && isPowerShellDoubleQuote(ch)) {
+      if (inSmartDouble) {
+        inSmartDouble = false;
+        continue;
+      }
+      if (hasLaterQuoteChar(command, i + 1, isPowerShellDoubleQuote)) {
+        inSmartDouble = true;
+        continue;
+      }
+    }
+    const inAnyDouble = inDouble || inSmartDouble;
+    if (!inAnyDouble && ch === '<' && command[i + 1] === '#') {
+      const closeIdx = command.indexOf('#>', i + 2);
+      if (closeIdx === -1) {
+        break;
+      }
+      i = closeIdx + 1;
+      continue;
+    }
+    if (!inAnyDouble && ch === '#' && (i === 0 || /\s/.test(command[i - 1]))) {
+      const nlIdx = command.indexOf('\n', i + 1);
+      if (nlIdx === -1) {
+        break;
+      }
+      i = nlIdx;
+      continue;
+    }
+
+    const next = command[i + 1];
+    if (
+      (ch === '$' && next === '(') ||
+      (shell === 'powershell' && !inAnyDouble && ch === '@' && next === '(') ||
+      (!inAnyDouble && (ch === '<' || ch === '>') && next === '(')
+    ) {
+      const closeIdx = findMatchingDelimiter(command, i + 1, '(', ')', shell);
+      if (closeIdx !== -1) {
+        const inner = command.slice(i + 2, closeIdx).trim();
+        if (inner) {
+          blocks.push(inner);
+        }
+        i = closeIdx;
+        continue;
+      }
+    }
+
+    if (shell !== 'powershell' && ch === '`') {
+      let endIdx = i + 1;
+      while (endIdx < command.length) {
+        if (command[endIdx] === '\\' && endIdx + 1 < command.length) {
+          endIdx += 2;
+          continue;
+        }
+        if (command[endIdx] === '`') {
+          break;
+        }
+        endIdx++;
+      }
+      if (endIdx < command.length && command[endIdx] === '`') {
+        const inner = command.slice(i + 1, endIdx).trim();
+        if (inner) {
+          blocks.push(inner);
+        }
+        i = endIdx;
+        continue;
+      }
+    }
+
+    if (!inAnyDouble && (ch === '{' || ch === '(')) {
+      // Skip variable expansion `${...}`
+      if (ch === '{' && i > 0 && command[i - 1] === '$') {
+        continue;
+      }
+      const closeChar = ch === '{' ? '}' : ')';
+      const closeIdx = findMatchingDelimiter(command, i, ch, closeChar, shell);
+      if (closeIdx !== -1) {
+        const inner = command.slice(i + 1, closeIdx).trim();
+        if (inner) {
+          blocks.push(inner);
+        }
+        i = closeIdx;
+      }
+    }
+  }
+
+  return blocks;
+}
+
+function commandInvokesExecutableInternal(
+  command: string,
+  targetExecutables: ReadonlySet<string>,
+  shell: ShellType,
+  depth: number,
+  visited: Set<string>,
+): boolean {
+  const trimmed = command.trim();
+  if (!trimmed) {
+    return false;
+  }
+  if (depth > MAX_SHELL_WRAPPER_DEPTH) {
+    return true;
+  }
+  const stateKey = `${shell}:${trimmed}`;
+  if (visited.has(stateKey)) {
+    return false;
+  }
+  if (visited.size >= MAX_WRAPPER_DETECTION_STATES) {
+    return true;
+  }
+  visited.add(stateKey);
+
+  const astSegments =
+    shell === 'bash' ? collectAstCommandSegments(trimmed) : null;
+  const segments =
+    astSegments ?? splitShellSegmentsForWrapperInspection(trimmed);
+
+  for (const segment of segments) {
+    const { executable, wrappers } = inspectSegmentWrappersAndExecutable(
+      segment,
+      shell,
+    );
+    if (executable && targetExecutables.has(executable)) {
+      return true;
+    }
+    for (const payload of wrappers) {
+      if (payload.uninspectable) {
+        return true;
+      }
+      if (
+        commandInvokesExecutableInternal(
+          payload.command,
+          targetExecutables,
+          payload.shell,
+          depth + 1,
+          visited,
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+
+  if (astSegments === null) {
+    for (const block of extractEmbeddedCommandBlocks(trimmed, shell)) {
+      if (
+        commandInvokesExecutableInternal(
+          block,
+          targetExecutables,
+          shell,
+          depth + 1,
+          visited,
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Checks whether a shell command invokes any of the specified executables
+ * (matched by normalized basename, e.g. `'git'`), inspecting compound segments,
+ * leading shell keywords, env assignments, prefix utilities, and recursively
+ * unwrapped shell payloads. Fails closed when nesting exceeds the depth limit
+ * or contains an uninspectable payload.
+ */
+export function commandInvokesExecutable(
+  command: string,
+  targetExecutables: ReadonlySet<string>,
+): boolean {
+  const shell = getShellConfiguration().shell;
+  return commandInvokesExecutableInternal(
+    command,
+    targetExecutables,
+    shell,
+    0,
+    new Set<string>(),
+  );
 }
 
 /**
@@ -3353,16 +3708,15 @@ export function extractWrappedShellCommands(
     return [];
   }
 
-  const configuration = getShellConfiguration();
+  const shell = getShellConfiguration().shell;
   const segments =
-    (configuration.shell === 'bash'
-      ? collectAstCommandSegments(trimmed)
-      : null) ?? splitShellSegmentsForWrapperInspection(trimmed);
+    (shell === 'bash' ? collectAstCommandSegments(trimmed) : null) ??
+    splitShellSegmentsForWrapperInspection(trimmed);
 
   const payloads: ExtractedShellWrapperPayload[] = [];
   const seen = new Set<string>();
   for (const segment of segments) {
-    for (const payload of extractWrappersFromSegment(segment)) {
+    for (const payload of extractWrappersFromSegment(segment, shell)) {
       if (payload.uninspectable) {
         const key = `${payload.shell}:__uninspectable__`;
         if (!seen.has(key)) {
