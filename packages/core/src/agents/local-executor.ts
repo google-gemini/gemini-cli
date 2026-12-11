@@ -644,7 +644,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
         : DEFAULT_QUERY_STRING;
 
       try {
-        chat?.getChatRecordingService()?.saveSubagentMetadata?.({
+        chat?.getChatRecordingService?.()?.saveSubagentMetadata?.({
           agentName: this.definition.name,
           parentSessionId: this.executionContext.parentSessionId,
           parentCallId: this.parentCallId,
@@ -935,7 +935,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
           : undefined);
       if (chat) {
         try {
-          chat.getChatRecordingService()?.saveSubagentMetadata?.({
+          chat.getChatRecordingService?.()?.saveSubagentMetadata?.({
             model: this.lastResolvedModel ?? this.definition.modelConfig.model,
             terminateReason: recordedTerminateReason,
             ...(recordedError ? { error: recordedError } : {}),

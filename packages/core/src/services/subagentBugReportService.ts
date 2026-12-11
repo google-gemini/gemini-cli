@@ -336,10 +336,21 @@ function redactHomeDir(text: string): string {
   if (!text) return text;
 
   const candidateHomes = new Set<string>();
-  const configuredHome = homedir();
-  const osHome = os.homedir();
-  if (configuredHome) candidateHomes.add(configuredHome);
-  if (osHome) candidateHomes.add(osHome);
+  try {
+    const configuredHome = homedir();
+    if (configuredHome) candidateHomes.add(configuredHome);
+  } catch (error) {
+    debugLogger.warn('Failed to resolve configured home directory:', error);
+  }
+  try {
+    const osHome = os.homedir();
+    if (osHome) candidateHomes.add(osHome);
+  } catch (error) {
+    debugLogger.warn('Failed to resolve OS home directory:', error);
+  }
+  if (candidateHomes.size === 0) {
+    return text;
+  }
 
   const sortedHomes = Array.from(candidateHomes)
     .map((h) => h.replace(/[\\/]+$/, ''))
