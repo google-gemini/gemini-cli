@@ -4,12 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
+import {
+  vi,
+  describe,
+  it,
+  expect,
+  beforeEach,
+  afterEach,
+  type TestContext,
+} from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { FolderTrustDiscoveryService } from './FolderTrustDiscoveryService.js';
 import { GEMINI_DIR } from '../utils/paths.js';
+import { isNodeError } from '../utils/errors.js';
 
 describe('FolderTrustDiscoveryService', () => {
   let tempDir: string;
@@ -24,6 +33,28 @@ describe('FolderTrustDiscoveryService', () => {
     vi.restoreAllMocks();
     await fs.rm(tempDir, { recursive: true, force: true });
   });
+
+  async function createSymlinkOrSkip(
+    target: string,
+    linkPath: string,
+    type: 'file' | 'dir',
+    ctx: TestContext,
+  ): Promise<void> {
+    try {
+      await fs.symlink(target, linkPath, type);
+    } catch (e) {
+      if (
+        process.platform === 'win32' &&
+        isNodeError(e) &&
+        e.code === 'EPERM'
+      ) {
+        ctx.skip(
+          'Symlink creation requires elevated privileges or Developer Mode on Windows',
+        );
+      }
+      throw e;
+    }
+  }
 
   it('should discover commands, skills, mcps, and hooks', async () => {
     const geminiDir = path.join(tempDir, GEMINI_DIR);
@@ -175,7 +206,7 @@ describe('FolderTrustDiscoveryService', () => {
     );
   });
 
-  it('should discover symlinked custom agents and flag security warning', async () => {
+  it('should discover symlinked custom agents and flag security warning', async (ctx) => {
     const externalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'gemini-discovery-symlink-'),
     );
@@ -186,15 +217,16 @@ describe('FolderTrustDiscoveryService', () => {
 
       const targetFile = path.join(externalDir, 'external-agent.md');
       await fs.writeFile(targetFile, 'body');
-      await fs.symlink(
+      await createSymlinkOrSkip(
         targetFile,
         path.join(agentsDir, 'symlink-agent.md'),
         'file',
+        ctx,
       );
 
       const results = await FolderTrustDiscoveryService.discover(tempDir);
 
-      expect(results.agents).toContain('symlink-agent');
+      expect(results.agents).toEqual(['symlink-agent']);
       expect(results.securityWarnings).toContain(
         'This project contains custom agents.',
       );
@@ -204,7 +236,7 @@ describe('FolderTrustDiscoveryService', () => {
     }
   });
 
-  it('should ignore directory symlinks, broken symlinks, and underscore-prefixed symlinks in agents dir', async () => {
+  it('should ignore directory symlinks, broken symlinks, cyclic symlinks, and underscore-prefixed symlinks in agents dir', async (ctx) => {
     const externalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'gemini-discovery-symlink-ignore-'),
     );
@@ -218,14 +250,34 @@ describe('FolderTrustDiscoveryService', () => {
       const targetFile = path.join(externalDir, 'target.md');
       await fs.writeFile(targetFile, 'body');
 
-      await fs.symlink(targetDir, path.join(agentsDir, 'dir-agent.md'), 'dir');
-      await fs.symlink(
+      await createSymlinkOrSkip(
+        targetDir,
+        path.join(agentsDir, 'dir-agent.md'),
+        'dir',
+        ctx,
+      );
+      await createSymlinkOrSkip(
         path.join(externalDir, 'missing.md'),
         path.join(agentsDir, 'broken.md'),
         'file',
+        ctx,
       );
-      await fs.symlink(targetFile, path.join(agentsDir, '_ignored.md'), 'file');
-      await fs.symlink(targetFile, path.join(agentsDir, 'ignored.txt'), 'file');
+      const cycleA = path.join(agentsDir, 'cycle-a.md');
+      const cycleB = path.join(agentsDir, 'cycle-b.md');
+      await createSymlinkOrSkip(cycleB, cycleA, 'file', ctx);
+      await createSymlinkOrSkip(cycleA, cycleB, 'file', ctx);
+      await createSymlinkOrSkip(
+        targetFile,
+        path.join(agentsDir, '_ignored.md'),
+        'file',
+        ctx,
+      );
+      await createSymlinkOrSkip(
+        targetFile,
+        path.join(agentsDir, 'ignored.txt'),
+        'file',
+        ctx,
+      );
 
       const results = await FolderTrustDiscoveryService.discover(tempDir);
 
@@ -238,4 +290,48 @@ describe('FolderTrustDiscoveryService', () => {
       await fs.rm(externalDir, { recursive: true, force: true });
     }
   });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'should surface unexpected fs.stat errors on agent symlinks in discoveryErrors',
+    async (ctx) => {
+      const externalDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'gemini-discovery-symlink-eacces-'),
+      );
+      const lockedDir = path.join(externalDir, 'locked');
+      try {
+        const geminiDir = path.join(tempDir, GEMINI_DIR);
+        const agentsDir = path.join(geminiDir, 'agents');
+        await fs.mkdir(agentsDir, { recursive: true });
+        await fs.mkdir(lockedDir);
+
+        const lockedTarget = path.join(lockedDir, 'secret-agent.md');
+        await fs.writeFile(lockedTarget, 'body');
+        await createSymlinkOrSkip(
+          lockedTarget,
+          path.join(agentsDir, 'unreadable-agent.md'),
+          'file',
+          ctx,
+        );
+        await fs.writeFile(path.join(agentsDir, 'valid-agent.md'), 'body');
+
+        await fs.chmod(lockedDir, 0o000);
+        try {
+          const results = await FolderTrustDiscoveryService.discover(tempDir);
+
+          expect(results.agents).toEqual(['valid-agent']);
+          expect(results.securityWarnings).toContain(
+            'This project contains custom agents.',
+          );
+          expect(results.discoveryErrors).toHaveLength(1);
+          expect(results.discoveryErrors[0]).toContain(
+            'Failed to inspect agent symlink unreadable-agent.md:',
+          );
+        } finally {
+          await fs.chmod(lockedDir, 0o755);
+        }
+      } finally {
+        await fs.rm(externalDir, { recursive: true, force: true });
+      }
+    },
+  );
 });

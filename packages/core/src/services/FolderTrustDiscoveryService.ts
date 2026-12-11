@@ -126,13 +126,18 @@ export class FolderTrustDiscoveryService {
               }
             } catch (e) {
               if (
-                !isNodeError(e) ||
-                (e.code !== 'ENOENT' && e.code !== 'ELOOP')
+                isNodeError(e) &&
+                (e.code === 'ENOENT' || e.code === 'ELOOP')
               ) {
-                debugLogger.debug(
-                  `Skipping unreadable agent symlink ${entry.name}: ${e instanceof Error ? e.message : String(e)}`,
-                );
+                continue;
               }
+              debugLogger.debug(
+                `Skipping unreadable agent symlink ${entry.name}:`,
+                e,
+              );
+              results.discoveryErrors.push(
+                `Failed to inspect agent symlink ${entry.name}: ${e instanceof Error ? e.message : String(e)}`,
+              );
               continue;
             }
           }

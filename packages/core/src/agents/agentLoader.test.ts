@@ -4,7 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import {
+  describe,
+  it,
+  expect,
+  beforeEach,
+  afterEach,
+  type TestContext,
+} from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -23,6 +30,7 @@ import {
   getAgentCardLoadOptions,
   getRemoteAgentTargetUrl,
 } from './types.js';
+import { isNodeError } from '../utils/errors.js';
 
 describe('loader', () => {
   let tempDir: string;
@@ -41,6 +49,28 @@ describe('loader', () => {
     const filePath = path.join(tempDir, fileName);
     await fs.writeFile(filePath, content);
     return filePath;
+  }
+
+  async function createSymlinkOrSkip(
+    target: string,
+    linkPath: string,
+    type: 'file' | 'dir',
+    ctx: TestContext,
+  ): Promise<void> {
+    try {
+      await fs.symlink(target, linkPath, type);
+    } catch (e) {
+      if (
+        process.platform === 'win32' &&
+        isNodeError(e) &&
+        e.code === 'EPERM'
+      ) {
+        ctx.skip(
+          'Symlink creation requires elevated privileges or Developer Mode on Windows',
+        );
+      }
+      throw e;
+    }
   }
 
   describe('parseAgentMarkdown', () => {
@@ -708,7 +738,7 @@ Hidden`,
       expect(result.errors).toHaveLength(1);
     });
 
-    it('should load symlinked markdown agent files (absolute, relative, and chained)', async () => {
+    it('should load symlinked markdown agent files (absolute, relative, and chained)', async (ctx) => {
       const externalDir = await fs.mkdtemp(
         path.join(os.tmpdir(), 'agent-symlink-target-'),
       );
@@ -743,18 +773,25 @@ description: Agent via chained symlink
 Chained symlink prompt`,
         );
         const intermediateLink = path.join(externalDir, 'intermediate.md');
-        await fs.symlink(chainTarget, intermediateLink, 'file');
+        await createSymlinkOrSkip(chainTarget, intermediateLink, 'file', ctx);
 
-        await fs.symlink(absTarget, path.join(tempDir, 'abs.md'), 'file');
-        await fs.symlink(
+        await createSymlinkOrSkip(
+          absTarget,
+          path.join(tempDir, 'abs.md'),
+          'file',
+          ctx,
+        );
+        await createSymlinkOrSkip(
           path.relative(tempDir, relTarget),
           path.join(tempDir, 'rel.md'),
           'file',
+          ctx,
         );
-        await fs.symlink(
+        await createSymlinkOrSkip(
           intermediateLink,
           path.join(tempDir, 'chained.md'),
           'file',
+          ctx,
         );
 
         const result = await loadAgentsFromDirectory(tempDir);
@@ -769,7 +806,7 @@ Chained symlink prompt`,
       }
     });
 
-    it('should ignore symlinks to directories, underscore-prefixed symlinks, and non-md symlinks', async () => {
+    it('should ignore symlinks to directories, underscore-prefixed symlinks, and non-md symlinks', async (ctx) => {
       const externalDir = await fs.mkdtemp(
         path.join(os.tmpdir(), 'agent-symlink-ignore-'),
       );
@@ -786,9 +823,24 @@ description: Ignored via name or extension
 Prompt`,
         );
 
-        await fs.symlink(subDir, path.join(tempDir, 'dir-agent.md'), 'dir');
-        await fs.symlink(validTarget, path.join(tempDir, '_hidden.md'), 'file');
-        await fs.symlink(validTarget, path.join(tempDir, 'notes.txt'), 'file');
+        await createSymlinkOrSkip(
+          subDir,
+          path.join(tempDir, 'dir-agent.md'),
+          'dir',
+          ctx,
+        );
+        await createSymlinkOrSkip(
+          validTarget,
+          path.join(tempDir, '_hidden.md'),
+          'file',
+          ctx,
+        );
+        await createSymlinkOrSkip(
+          validTarget,
+          path.join(tempDir, 'notes.txt'),
+          'file',
+          ctx,
+        );
 
         const result = await loadAgentsFromDirectory(tempDir);
         expect(result.agents).toHaveLength(0);
@@ -798,7 +850,7 @@ Prompt`,
       }
     });
 
-    it('should record a non-fatal AgentLoadError for broken or cyclic symlinks while loading valid siblings', async () => {
+    it('should record a non-fatal AgentLoadError for broken or cyclic symlinks while loading valid siblings', async (ctx) => {
       await writeAgentMarkdown(
         `---
 name: valid-sibling
@@ -809,25 +861,46 @@ Prompt`,
       );
 
       const brokenLinkPath = path.join(tempDir, 'broken.md');
-      await fs.symlink(
+      await createSymlinkOrSkip(
         path.join(tempDir, 'non-existent-target.md'),
         brokenLinkPath,
         'file',
+        ctx,
       );
 
       const cycleA = path.join(tempDir, 'cycle-a.md');
       const cycleB = path.join(tempDir, 'cycle-b.md');
-      await fs.symlink(cycleB, cycleA, 'file');
-      await fs.symlink(cycleA, cycleB, 'file');
+      await createSymlinkOrSkip(cycleB, cycleA, 'file', ctx);
+      await createSymlinkOrSkip(cycleA, cycleB, 'file', ctx);
 
       const result = await loadAgentsFromDirectory(tempDir);
       expect(result.agents).toHaveLength(1);
       expect(result.agents[0].name).toBe('valid-sibling');
-      expect(result.errors).toHaveLength(3);
-      for (const err of result.errors) {
-        expect(err).toBeInstanceOf(AgentLoadError);
-        expect(err.message).toContain('Could not resolve symlink:');
-      }
+      expect(
+        result.errors
+          .map((err) => ({
+            isAgentLoadError: err instanceof AgentLoadError,
+            filePath: err.filePath,
+            message: err.message,
+          }))
+          .sort((a, b) => a.filePath.localeCompare(b.filePath)),
+      ).toEqual([
+        {
+          isAgentLoadError: true,
+          filePath: brokenLinkPath,
+          message: expect.stringContaining('Could not resolve symlink:'),
+        },
+        {
+          isAgentLoadError: true,
+          filePath: cycleA,
+          message: expect.stringContaining('Could not resolve symlink:'),
+        },
+        {
+          isAgentLoadError: true,
+          filePath: cycleB,
+          message: expect.stringContaining('Could not resolve symlink:'),
+        },
+      ]);
     });
   });
 
