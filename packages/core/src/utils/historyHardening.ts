@@ -126,22 +126,41 @@ export function isSyntheticBinaryAckTurn(content: Content): boolean {
   );
 }
 
+function isBinaryAckSeparator(content: Content): boolean {
+  return (
+    content.role === 'model' &&
+    content.parts?.length === 1 &&
+    content.parts[0]?.text === SYNTHETIC_BINARY_ACK_TEXT
+  );
+}
+
+function hasTrailingToolResponseContent(contents: readonly Content[]): boolean {
+  if (contents.at(-1)?.role !== 'user') {
+    return false;
+  }
+  for (let i = contents.length - 1; i >= 0; i--) {
+    const content = contents[i];
+    if (!content) {
+      return false;
+    }
+    if (content.role === 'user') {
+      if ((content.parts ?? []).some((p) => !!p?.functionResponse)) {
+        return true;
+      }
+      continue;
+    }
+    if (isBinaryAckSeparator(content)) {
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
 function hasTrailingToolResponseUserTurn(
   turns: readonly HistoryTurn[],
 ): boolean {
-  if (turns.at(-1)?.content?.role !== 'user') {
-    return false;
-  }
-  for (
-    let i = turns.length - 1;
-    i >= 0 && turns[i]?.content?.role === 'user';
-    i--
-  ) {
-    if ((turns[i]?.content?.parts ?? []).some((p) => !!p?.functionResponse)) {
-      return true;
-    }
-  }
-  return false;
+  return hasTrailingToolResponseContent(turns.map((t) => t.content));
 }
 
 /**
@@ -170,9 +189,16 @@ function stripThoughts(history: HistoryTurn[]): HistoryTurn[] {
       (p) => p && !isInternalThought(p) && !isEmptyTextOnlyPart(p),
     );
     if (nonThoughtParts.length === 0) {
-      if (
+      if (isSyntheticBinaryAckTurn(turn.content)) {
+        result.push({
+          id: turn.id,
+          content: {
+            ...turn.content,
+            parts: [{ text: SYNTHETIC_BINARY_ACK_TEXT }],
+          },
+        });
+      } else if (
         turn.content.role === 'model' &&
-        !isSyntheticBinaryAckTurn(turn.content) &&
         hasTrailingToolResponseUserTurn(result)
       ) {
         result.push({
@@ -488,12 +514,30 @@ export function scrubHistory(history: HistoryTurn[]): HistoryTurn[] {
       (p) => p && !isInternalThought(p) && !isEmptyTextOnlyPart(p),
     );
     if (nonThoughtParts.length === 0) {
-      const prev = result.at(-1);
-      if (
+      if (isSyntheticBinaryAckTurn(turn.content)) {
+        const ackParts: Part[] = [{ text: SYNTHETIC_BINARY_ACK_TEXT }];
+        const lastIdx = result.length - 1;
+        const last = result[lastIdx];
+        if (last && last.content.role === 'model') {
+          result[lastIdx] = {
+            id: last.id,
+            content: {
+              ...last.content,
+              parts: [...(last.content.parts || []), ...ackParts],
+            },
+          };
+        } else {
+          result.push({
+            id: turn.id,
+            content: {
+              role: 'model',
+              parts: ackParts,
+            },
+          });
+        }
+      } else if (
         turn.content.role === 'model' &&
-        prev?.content.role === 'user' &&
-        (prev.content.parts ?? []).some((p) => !!p?.functionResponse) &&
-        !isSyntheticBinaryAckTurn(turn.content)
+        hasTrailingToolResponseUserTurn(result)
       ) {
         result.push({
           id: turn.id,
@@ -543,12 +587,24 @@ export function scrubContents(contents: Content[]): Content[] {
       (p) => p && !isInternalThought(p) && !isEmptyTextOnlyPart(p),
     );
     if (nonThoughtParts.length === 0) {
-      const prev = result.at(-1);
-      if (
+      if (isSyntheticBinaryAckTurn(content)) {
+        const ackParts: Part[] = [{ text: SYNTHETIC_BINARY_ACK_TEXT }];
+        const lastIdx = result.length - 1;
+        const last = result[lastIdx];
+        if (last && last.role === 'model') {
+          result[lastIdx] = {
+            role: last.role,
+            parts: [...(last.parts || []), ...ackParts],
+          };
+        } else {
+          result.push({
+            role: 'model',
+            parts: ackParts,
+          });
+        }
+      } else if (
         content.role === 'model' &&
-        prev?.role === 'user' &&
-        (prev.parts ?? []).some((p) => !!p?.functionResponse) &&
-        !isSyntheticBinaryAckTurn(content)
+        hasTrailingToolResponseContent(result)
       ) {
         result.push({
           role: 'model',

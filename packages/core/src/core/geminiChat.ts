@@ -65,6 +65,7 @@ import {
   scrubHistory,
   scrubContents,
   INTERRUPTED_RESPONSE_PLACEHOLDER,
+  SYNTHETIC_BINARY_ACK_TEXT,
   isSyntheticBinaryAckTurn,
 } from '../utils/historyHardening.js';
 export { INTERRUPTED_RESPONSE_PLACEHOLDER };
@@ -257,7 +258,12 @@ function isToolResponseTurnAt(
       }
       continue;
     }
-    if (isSyntheticBinaryAckTurn(content)) {
+    if (
+      isSyntheticBinaryAckTurn(content) ||
+      (content.role === 'model' &&
+        content.parts?.length === 1 &&
+        content.parts[0]?.text === SYNTHETIC_BINARY_ACK_TEXT)
+    ) {
       continue;
     }
     return false;
@@ -2252,9 +2258,16 @@ export function stripThoughts(history: HistoryTurn[]): HistoryTurn[] {
     );
 
     if (nonThoughtParts.length === 0) {
-      if (
+      if (isSyntheticBinaryAckTurn(turn.content)) {
+        result.push({
+          ...turn,
+          content: {
+            ...turn.content,
+            parts: [{ text: SYNTHETIC_BINARY_ACK_TEXT }],
+          },
+        });
+      } else if (
         turn.content.role === 'model' &&
-        !isSyntheticBinaryAckTurn(turn.content) &&
         isToolResponseTurnAt(result, result.length - 1)
       ) {
         result.push({
