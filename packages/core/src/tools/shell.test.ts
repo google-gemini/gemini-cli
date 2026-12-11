@@ -382,6 +382,58 @@ describe('ShellTool', () => {
       expect(fs.existsSync(extractedTmpFile)).toBe(false);
     });
 
+    it('should skip and log unrecognized non-numeric lines in background PID output', async () => {
+      const debugErrorSpy = vi.spyOn(debugLogger, 'error');
+      const invocation = shellTool.build({ command: 'my-command &' });
+      const promise = invocation.execute({ abortSignal: mockAbortSignal });
+
+      fs.writeFileSync(
+        extractedTmpFile,
+        `note: job table refreshed${os.EOL}54322${os.EOL}`,
+      );
+
+      resolveShellExecution({ pid: 54321 });
+
+      const result = await promise;
+      expect(result.llmContent).toContain('Background PIDs: 54322');
+      expect(result.llmContent).not.toContain('NaN');
+      expect(debugErrorSpy).toHaveBeenCalledWith(
+        'background pid output: note: job table refreshed',
+      );
+    });
+
+    it('should omit Background PIDs when background PID output has no numeric lines', async () => {
+      const invocation = shellTool.build({ command: 'my-command' });
+      const promise = invocation.execute({ abortSignal: mockAbortSignal });
+
+      fs.writeFileSync(extractedTmpFile, `unexpected text${os.EOL}`);
+
+      resolveShellExecution();
+
+      const result = await promise;
+      expect(result.llmContent).not.toContain('Background PIDs:');
+      expect(result.llmContent).not.toContain('NaN');
+    });
+
+    it('should skip known sysmond messages in background PID output without logging them', async () => {
+      const debugErrorSpy = vi.spyOn(debugLogger, 'error');
+      const invocation = shellTool.build({ command: 'my-command &' });
+      const promise = invocation.execute({ abortSignal: mockAbortSignal });
+
+      fs.writeFileSync(
+        extractedTmpFile,
+        `sysmond service not found${os.EOL}54322${os.EOL}`,
+      );
+
+      resolveShellExecution({ pid: 54321 });
+
+      const result = await promise;
+      expect(result.llmContent).toContain('Background PIDs: 54322');
+      expect(debugErrorSpy).not.toHaveBeenCalledWith(
+        'background pid output: sysmond service not found',
+      );
+    });
+
     it('should disable PTY execution when interactive shell is unavailable', async () => {
       (mockConfig.getEnableInteractiveShell as Mock).mockReturnValue(true);
       (mockConfig.isInteractiveShellEnabled as Mock).mockReturnValue(false);
