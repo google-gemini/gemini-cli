@@ -29,6 +29,7 @@ import {
 import type { Config } from '../config/config.js';
 import { ApprovalMode } from '../policy/types.js';
 import type { ToolRegistry } from './tool-registry.js';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { isSubpath, resolveToRealPath } from '../utils/paths.js';
 import fs from 'node:fs';
@@ -342,6 +343,23 @@ describe('WriteFileTool', () => {
   });
 
   describe('getCorrectedFileContent', () => {
+    it.skipIf(process.platform === 'win32')(
+      'should return an error for a FIFO without blocking',
+      async () => {
+        const fifoPath = path.join(rootDir, 'pipe');
+        execFileSync('mkfifo', [fifoPath]);
+
+        const result = await getCorrectedFileContent(
+          mockConfig,
+          fifoPath,
+          'x\n',
+          new AbortController().signal,
+        );
+
+        expect(result.error?.message).toContain('Path is not a regular file');
+      },
+    );
+
     it('should call ensureCorrectFileContent for a new file', async () => {
       const filePath = path.join(rootDir, 'new_corrected_file.txt');
       const proposedContent = 'Proposed new content.';

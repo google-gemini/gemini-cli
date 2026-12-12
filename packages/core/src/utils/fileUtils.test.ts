@@ -708,13 +708,14 @@ describe('fileUtils', () => {
 
     describe('readSecureFileBuffer', () => {
       it.skipIf(process.platform === 'win32')(
-        'should not block on a FIFO with no writer',
+        'should reject a FIFO with no writer without blocking',
         async () => {
           const fifoPath = path.join(testDir, 'secure-buffer.fifo');
           execFileSync('mkfifo', [fifoPath]);
 
-          const buffer = await readSecureFileBuffer(fifoPath);
-          expect(buffer.length).toBe(0);
+          await expect(readSecureFileBuffer(fifoPath)).rejects.toThrow(
+            'Path is not a regular file',
+          );
         },
       );
 

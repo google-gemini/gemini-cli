@@ -245,6 +245,9 @@ export async function readSecureFileBuffer(
             `File device or inode changed during read: ${filePath}`,
           );
         }
+        if (typeof handleStats.isFile === 'function' && !handleStats.isFile()) {
+          throw new Error(`Path is not a regular file: ${filePath}`);
+        }
       }
     }
 
