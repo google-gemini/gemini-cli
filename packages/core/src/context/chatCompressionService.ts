@@ -229,7 +229,14 @@ export function collapseOlderFunctionResponses(
     }
   }
 
+  const collapsedMarkerPattern =
+    /\n\.\.\. \[Tool output collapsed from previous turn: \d+ bytes omitted to conserve memory\] \.\.\.$/;
+
   const collapseString = (str: string): string => {
+    if (collapsedMarkerPattern.test(str)) {
+      return str;
+    }
+
     const totalBytes = Buffer.byteLength(str, 'utf8');
     if (totalBytes <= maxBytesPerOldResponse) {
       return str;
