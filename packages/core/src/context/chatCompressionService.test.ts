@@ -536,6 +536,63 @@ describe('ChatCompressionService', () => {
     expect(result.newHistory).toBeNull();
   });
 
+  it('should fail auto-compression when newTokenCount remains at or above the trigger threshold (#30561)', async () => {
+    const history: Content[] = [
+      { role: 'user', parts: [{ text: 'msg1' }] },
+      { role: 'model', parts: [{ text: 'msg2' }] },
+    ];
+    vi.mocked(mockChat.getHistory).mockReturnValue(history);
+    vi.mocked(mockConfig.getCompressionThreshold).mockResolvedValue(0.15);
+    vi.mocked(tokenLimit).mockReturnValue(1000);
+    vi.mocked(mockChat.getLastPromptTokenCount).mockReturnValue(180);
+    // Reduced slightly (180 -> 160), but still >= trigger threshold (150).
+    vi.spyOn(tokenCalculation, 'calculateRequestTokenCount').mockResolvedValue(
+      160,
+    );
+
+    const result = await service.compress(
+      mockChat,
+      mockPromptId,
+      false,
+      mockModel,
+      mockConfig,
+      false,
+    );
+
+    expect(result.info.compressionStatus).toBe(
+      CompressionStatus.COMPRESSION_FAILED_INFLATED_TOKEN_COUNT,
+    );
+    expect(result.newHistory).toBeNull();
+  });
+
+  it('should fail compression when newTokenCount equals originalTokenCount (#30561)', async () => {
+    const history: Content[] = [
+      { role: 'user', parts: [{ text: 'msg1' }] },
+      { role: 'model', parts: [{ text: 'msg2' }] },
+    ];
+    vi.mocked(mockChat.getHistory).mockReturnValue(history);
+    vi.mocked(mockConfig.getCompressionThreshold).mockResolvedValue(0.5);
+    vi.mocked(tokenLimit).mockReturnValue(1000);
+    vi.mocked(mockChat.getLastPromptTokenCount).mockReturnValue(600);
+    vi.spyOn(tokenCalculation, 'calculateRequestTokenCount').mockResolvedValue(
+      600,
+    );
+
+    const result = await service.compress(
+      mockChat,
+      mockPromptId,
+      false,
+      mockModel,
+      mockConfig,
+      false,
+    );
+
+    expect(result.info.compressionStatus).toBe(
+      CompressionStatus.COMPRESSION_FAILED_INFLATED_TOKEN_COUNT,
+    );
+    expect(result.newHistory).toBeNull();
+  });
+
   describe('Reverse Token Budget Truncation', () => {
     it('should truncate older function responses when budget is exceeded', async () => {
       vi.mocked(mockConfig.getCompressionThreshold).mockResolvedValue(0.5);

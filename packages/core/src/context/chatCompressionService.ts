@@ -653,12 +653,14 @@ export class ChatCompressionService {
         : estimateTokenCountSync(curatedHistory.flatMap((c) => c.parts || []));
 
     // Don't compress if not forced and we are under the limit.
+    let autoCompressionThresholdTokens: number | undefined;
     if (!force) {
       const threshold =
         (await config.getCompressionThreshold()) ??
         DEFAULT_COMPRESSION_TOKEN_THRESHOLD;
+      autoCompressionThresholdTokens = threshold * tokenLimit(model);
       const isOverModelThreshold =
-        originalTokenCount >= threshold * tokenLimit(model);
+        originalTokenCount >= autoCompressionThresholdTokens;
 
       if (!isOverModelThreshold) {
         return {
@@ -847,7 +849,12 @@ export class ChatCompressionService {
       }),
     );
 
-    if (newTokenCount > originalTokenCount) {
+    if (
+      newTokenCount >= originalTokenCount ||
+      (!force &&
+        autoCompressionThresholdTokens !== undefined &&
+        newTokenCount >= autoCompressionThresholdTokens)
+    ) {
       return {
         newHistory: null,
         info: {
