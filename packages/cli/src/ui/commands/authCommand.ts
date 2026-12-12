@@ -13,6 +13,7 @@ import { CommandKind } from './types.js';
 import {
   clearApiKey,
   clearCachedCredentialFile,
+  debugLogger,
 } from '@google/gemini-cli-core';
 import { SettingScope } from '../../config/settings.js';
 
@@ -34,7 +35,15 @@ const authLogoutCommand: SlashCommand = {
   description: 'Sign out and clear all cached credentials',
   kind: CommandKind.BUILT_IN,
   action: async (context, _args): Promise<LogoutActionReturn> => {
-    await Promise.all([clearCachedCredentialFile(), clearApiKey()]);
+    const results = await Promise.allSettled([
+      clearCachedCredentialFile(),
+      clearApiKey(),
+    ]);
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        debugLogger.warn('Failed to clear cached credential:', result.reason);
+      }
+    }
     // Clear the selected auth type so user sees the auth selection menu
     context.services.settings.setValue(
       SettingScope.User,
