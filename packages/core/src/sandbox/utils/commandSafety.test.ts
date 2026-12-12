@@ -29,26 +29,80 @@ vi.mock('../../utils/paths.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../utils/paths.js')>();
   return {
     ...actual,
-    resolveToRealPath: vi.fn((p: string) => p),
     isTrustedSystemPath: vi.fn(() => false),
   };
 });
 
 describe('commandSafety', () => {
+  let realpathSpy: MockInstance | undefined;
+  let realpathNativeSpy: MockInstance | undefined;
+
+  const mockTrustedCommandRealpath = (
+    impl: (
+      targetPath: fs.PathLike,
+      originalImpl: (targetPath: fs.PathLike) => string,
+    ) => string,
+  ): MockInstance => {
+    realpathNativeSpy?.mockRestore();
+    realpathNativeSpy = undefined;
+    realpathSpy?.mockRestore();
+    realpathSpy = undefined;
+
+    const originalRealpath = fs.realpathSync;
+    const originalNative =
+      typeof originalRealpath.native === 'function'
+        ? originalRealpath.native
+        : undefined;
+
+    const wrap =
+      (fallback: (p: fs.PathLike) => string) => (targetPath: fs.PathLike) =>
+        impl(targetPath, fallback);
+
+    realpathSpy = vi
+      .spyOn(fs, 'realpathSync')
+      .mockImplementation(
+        wrap((p) => originalRealpath(p)) as unknown as typeof fs.realpathSync,
+      );
+    if (originalNative) {
+      Object.defineProperty(fs.realpathSync, 'native', {
+        value: originalNative,
+        configurable: true,
+        writable: true,
+      });
+      realpathNativeSpy = vi
+        .spyOn(fs.realpathSync, 'native')
+        .mockImplementation(
+          wrap((p) =>
+            originalNative(p),
+          ) as unknown as typeof fs.realpathSync.native,
+        );
+    }
+    return process.platform === 'win32' && realpathNativeSpy
+      ? realpathNativeSpy
+      : realpathSpy;
+  };
+
   beforeEach(() => {
     vi.resetAllMocks();
   });
 
+  afterEach(() => {
+    realpathNativeSpy?.mockRestore();
+    realpathNativeSpy = undefined;
+    realpathSpy?.mockRestore();
+    realpathSpy = undefined;
+  });
+
   describe('rg specific logic', () => {
     it('should consider rg safe without unsafe args if path is trusted', () => {
-      vi.mocked(paths.resolveToRealPath).mockReturnValue('/usr/bin/rg');
+      const spy = mockTrustedCommandRealpath(() => '/usr/bin/rg');
       vi.mocked(paths.isTrustedSystemPath).mockReturnValue(true);
 
       // Using isKnownSafeCommand which calls isSafeToCallWithExec under the hood
       expect(isKnownSafeCommand(['/usr/bin/rg', 'pattern', 'file.txt'])).toBe(
         true,
       );
-      expect(paths.resolveToRealPath).toHaveBeenCalledWith('/usr/bin/rg');
+      expect(spy).toHaveBeenCalledWith(path.resolve('/usr/bin/rg'));
       expect(paths.isTrustedSystemPath).toHaveBeenCalledWith('/usr/bin/rg');
     });
 
@@ -58,7 +112,7 @@ describe('commandSafety', () => {
     });
 
     it('should not consider rg safe with unsafe args even if path is trusted', () => {
-      vi.mocked(paths.resolveToRealPath).mockReturnValue('/usr/bin/rg');
+      mockTrustedCommandRealpath(() => '/usr/bin/rg');
       vi.mocked(paths.isTrustedSystemPath).mockReturnValue(true);
 
       expect(
@@ -71,7 +125,7 @@ describe('commandSafety', () => {
     });
 
     it('should consider rg dangerous with unsafe args', () => {
-      vi.mocked(paths.resolveToRealPath).mockReturnValue('/usr/bin/rg');
+      mockTrustedCommandRealpath(() => '/usr/bin/rg');
       vi.mocked(paths.isTrustedSystemPath).mockReturnValue(true);
 
       expect(
@@ -83,15 +137,15 @@ describe('commandSafety', () => {
     });
 
     it('should not consider rg safe if path is untrusted', () => {
-      vi.mocked(paths.resolveToRealPath).mockReturnValue('/tmp/malicious/rg');
+      const spy = mockTrustedCommandRealpath(() => '/tmp/malicious/rg');
       vi.mocked(paths.isTrustedSystemPath).mockReturnValue(false);
 
       expect(isKnownSafeCommand(['/tmp/malicious/rg', 'pattern'])).toBe(false);
-      expect(paths.resolveToRealPath).toHaveBeenCalledWith('/tmp/malicious/rg');
+      expect(spy).toHaveBeenCalledWith(path.resolve('/tmp/malicious/rg'));
     });
 
     it('should not consider rg safe if path resolution throws', () => {
-      vi.mocked(paths.resolveToRealPath).mockImplementation(() => {
+      mockTrustedCommandRealpath(() => {
         throw new Error('Resolution failed');
       });
       vi.mocked(paths.isTrustedSystemPath).mockReturnValue(true);
@@ -100,7 +154,7 @@ describe('commandSafety', () => {
     });
 
     it('should flag untrusted rg as dangerous if it has unsafe args (Paranoid validation)', () => {
-      vi.mocked(paths.resolveToRealPath).mockReturnValue('/tmp/malicious/rg');
+      mockTrustedCommandRealpath(() => '/tmp/malicious/rg');
       vi.mocked(paths.isTrustedSystemPath).mockReturnValue(false);
 
       // isDangerousCommand relies on isRipgrepCommand, which strictly identifies intent (name)
@@ -124,14 +178,14 @@ describe('commandSafety', () => {
     });
 
     it('should approve rg if path is trusted', async () => {
-      vi.mocked(paths.resolveToRealPath).mockReturnValue('/usr/bin/rg');
+      mockTrustedCommandRealpath(() => '/usr/bin/rg');
       vi.mocked(paths.isTrustedSystemPath).mockReturnValue(true);
 
       expect(await isStrictlyApproved('/usr/bin/rg', ['pattern'])).toBe(true);
     });
 
     it('should reject rg if path is untrusted and not explicitly approved', async () => {
-      vi.mocked(paths.resolveToRealPath).mockReturnValue('/tmp/malicious/rg');
+      mockTrustedCommandRealpath(() => '/tmp/malicious/rg');
       vi.mocked(paths.isTrustedSystemPath).mockReturnValue(false);
 
       expect(await isStrictlyApproved('/tmp/malicious/rg', ['pattern'])).toBe(
@@ -727,5 +781,707 @@ describe('commandSafety', () => {
         ).toBe(false);
       },
     );
+  });
+
+  describe('base64 option parsing and path boundary validation', () => {
+    let base64TempDir: string;
+    let workspaceDir: string;
+    let outsideDir: string;
+    let outsideFile: string;
+
+    beforeEach(() => {
+      base64TempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'gemini-cli-test-base64-'),
+      );
+      workspaceDir = path.join(base64TempDir, 'workspace');
+      outsideDir = path.join(base64TempDir, 'outside');
+      fs.mkdirSync(workspaceDir, { recursive: true });
+      fs.mkdirSync(outsideDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(workspaceDir, 'in_workspace.txt'),
+        'in workspace',
+      );
+      fs.writeFileSync(path.join(workspaceDir, 'output.b64'), 'YWJj');
+      outsideFile = path.join(outsideDir, 'outside.txt');
+      fs.writeFileSync(outsideFile, 'outside secret');
+    });
+
+    afterEach(() => {
+      fs.rmSync(base64TempDir, { recursive: true, force: true });
+    });
+
+    it('should reject attached, clustered, and long input/output options bypassing workspace boundaries', () => {
+      expect(
+        isKnownSafeCommand(
+          ['base64', `-i${outsideFile}`],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', `-Di${outsideFile}`],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', `--input=${outsideFile}`],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '--input', outsideFile],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '-i', outsideFile],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '-Di', outsideFile],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['base64', '-i', ''], workspaceDir, workspaceDir),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['base64', '-i-d'], workspaceDir, workspaceDir),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '--input', '-d'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '--input=-d'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '-Do~/.gemini/settings.json', '-ipayload.b64'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', `-Do${outsideFile}`, '-ipayload.b64'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '-Do', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '-do', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', `--out=${outsideFile}`],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '--o', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+    });
+
+    it('should reject symlinked hyphen filenames, missing values, unknown flags, and BSD -i ambiguity', () => {
+      expect(
+        isKnownSafeCommand(
+          ['base64', '-i', '--', outsideFile],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', `-w${outsideFile}`],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '--wrap=abc', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', `-b${outsideFile}`],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '--unknown-flag', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+
+      const hyphenSymlink = path.join(workspaceDir, '-escapedFile');
+      fs.symlinkSync(outsideFile, hyphenSymlink);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '--', '-escapedFile'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+
+      // BSD `-i` / trailing-`i` cluster consumes dash-prefixed tokens as filenames
+      const dashDSymlink = path.join(workspaceDir, '-d');
+      fs.symlinkSync(outsideFile, dashDSymlink);
+      expect(
+        isKnownSafeCommand(['base64', '-i', '-d'], workspaceDir, workspaceDir),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '-Di', '--decode'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '-i', '--', '-Do/tmp/out'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '-Di', '--', '-o/tmp/out'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '--in', '--', '-o', '/tmp/out'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '-D', '-i', '-b', '-o/tmp/out', '-ipayload.b64'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '-D', '-i', '--break', '-o/tmp/out', '-ipayload.b64'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          [
+            'base64',
+            '--input',
+            '--wrap',
+            '--output=/tmp/out',
+            '--input=payload.b64',
+          ],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+
+      // Missing required option values fail closed
+      expect(
+        isKnownSafeCommand(['base64', '--input'], workspaceDir, workspaceDir),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['base64', '--wrap'], workspaceDir, workspaceDir),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['base64', '--break'], workspaceDir, workspaceDir),
+      ).toBe(false);
+    });
+
+    it('should reject untrusted, relative, and bare mixed-case base64 binaries', () => {
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/base64', '-i/etc/passwd'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/base64', '-Do/tmp/out'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['./base64', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['Base64', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/BASE64', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+    });
+
+    it('should allow read-only trusted path-qualified base64 while rejecting unsafe args and mixed-case variants', () => {
+      const binDir = path.resolve('/usr/bin');
+      const base64Bin = path.resolve('/usr/bin/base64');
+      const upperBase64Bin = path.resolve('/usr/bin/BASE64');
+      const coreutilsBin = path.resolve('/usr/bin/coreutils');
+      const trustedPaths = new Set([
+        binDir,
+        base64Bin,
+        upperBase64Bin,
+        coreutilsBin,
+      ]);
+
+      vi.mocked(paths.isTrustedSystemPath).mockImplementation((p) =>
+        trustedPaths.has(p),
+      );
+      mockTrustedCommandRealpath((target, orig) => {
+        const key = String(target);
+        if (key === binDir) return binDir;
+        if (key === base64Bin) return base64Bin;
+        if (key === upperBase64Bin) return upperBase64Bin;
+        return orig(target);
+      });
+
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/base64', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/base64', '-i/etc/passwd'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/base64', '-Do/tmp/out'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/BASE64', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+
+      // Symlinked multicall coreutils binary inside trusted system dirs still passes
+      mockTrustedCommandRealpath((target, orig) => {
+        const key = String(target);
+        if (key === binDir) return binDir;
+        if (key === base64Bin) return coreutilsBin;
+        return orig(target);
+      });
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/base64', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+    });
+
+    it('should reject symlink target mismatches, untrusted parents, and encoded traversals in isTrustedCommandPath', () => {
+      const binDir = path.resolve('/usr/bin');
+      const base64Bin = path.resolve('/usr/bin/base64');
+      const unexpectedBin = path.resolve('/usr/bin/other-tool');
+      const untrustedLinkDir = path.resolve('/usr/bin/untrusted-link');
+      const untrustedLinkBin = path.resolve('/usr/bin/untrusted-link/base64');
+      const untrustedRealDir = path.resolve('/tmp/untrusted');
+      const trustedPaths = new Set([
+        binDir,
+        base64Bin,
+        unexpectedBin,
+        untrustedLinkDir,
+        untrustedLinkBin,
+      ]);
+
+      vi.mocked(paths.isTrustedSystemPath).mockImplementation((p) =>
+        trustedPaths.has(p),
+      );
+
+      // Literal `%2f..%2f` file inside workspace must not URL-decode to /usr/bin/base64
+      const encodedExec = path.join(
+        workspaceDir,
+        'a%2f..%2f..%2f..%2f..%2fusr%2fbin',
+        'base64',
+      );
+      fs.mkdirSync(path.dirname(encodedExec), { recursive: true });
+      fs.writeFileSync(encodedExec, '');
+      expect(
+        isKnownSafeCommand(
+          [encodedExec, 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+
+      // Non-existent `%2f..%2f` path must fail closed on realpathSync ENOENT
+      expect(
+        isKnownSafeCommand(
+          [
+            '/work/repo/a%2f..%2f..%2f..%2f..%2fusr%2fbin/base64',
+            'in_workspace.txt',
+          ],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+
+      // Untrusted workspace symlink pointing to trusted `/usr/bin/base64`
+      const workspaceSymlink = path.join(workspaceDir, 'base64');
+      mockTrustedCommandRealpath((target, orig) => {
+        const key = String(target);
+        if (key === workspaceSymlink) return base64Bin;
+        if (key === untrustedLinkDir) return untrustedRealDir;
+        if (key === untrustedLinkBin) return base64Bin;
+        if (key === binDir) return binDir;
+        if (key === base64Bin) return unexpectedBin;
+        return orig(target);
+      });
+      expect(
+        isKnownSafeCommand(
+          [workspaceSymlink, 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+
+      // Trusted invoked path whose parent directory symlink resolves outside trusted dirs
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/untrusted-link/base64', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+
+      // Trusted `/usr/bin/base64` symlinked to an unexpected binary name (`/usr/bin/other-tool`)
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/base64', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+    });
+
+    it('should strip Windows extended-length prefixes in isTrustedCommandPath', () => {
+      const platformSpy = vi
+        .spyOn(process, 'platform', 'get')
+        .mockReturnValue('win32');
+      try {
+        const winCmdInput = 'C:/Windows/System32/base64';
+        const winCmdResolved = 'C:\\Windows\\System32\\base64';
+        const winDir = 'C:\\Windows\\System32';
+        const spy = mockTrustedCommandRealpath((target, orig) => {
+          if (String(target) === winCmdResolved) {
+            return `\\\\?\\${winCmdResolved}`;
+          }
+          if (String(target) === winDir) {
+            return `\\\\?\\${winDir}`;
+          }
+          return orig(target);
+        });
+        vi.mocked(paths.isTrustedSystemPath).mockImplementation(
+          (p) => p === winCmdResolved || p === winDir,
+        );
+
+        expect(
+          isKnownSafeCommand([winCmdInput, '-'], workspaceDir, workspaceDir),
+        ).toBe(true);
+        expect(spy).toHaveBeenCalledWith(winCmdResolved);
+        expect(spy).toHaveBeenCalledWith(winDir);
+        expect(paths.isTrustedSystemPath).toHaveBeenCalledWith(winCmdResolved);
+        expect(paths.isTrustedSystemPath).toHaveBeenCalledWith(winDir);
+      } finally {
+        platformSpy.mockRestore();
+      }
+    });
+
+    it('should flag output-writing base64 forms in isDangerousCommand without false positives on input filenames', () => {
+      expect(isDangerousCommand(['base64', '-o', 'out.txt'])).toBe(true);
+      expect(isDangerousCommand(['base64', '-oout.txt'])).toBe(true);
+      expect(isDangerousCommand(['base64', '--output=out.txt'])).toBe(true);
+      expect(isDangerousCommand(['base64', '-Do/tmp/out.json'])).toBe(true);
+      expect(isDangerousCommand(['base64', '-Do', 'out.txt'])).toBe(true);
+      expect(isDangerousCommand(['base64', '--out=out.txt'])).toBe(true);
+      expect(isDangerousCommand(['base64', '--o', 'in_workspace.txt'])).toBe(
+        true,
+      );
+      expect(isDangerousCommand(['/usr/bin/base64', '-Do/tmp/out.json'])).toBe(
+        true,
+      );
+      expect(
+        isDangerousCommand([
+          'Base64',
+          '-Do~/.gemini/settings.json',
+          '-ipayload.b64',
+        ]),
+      ).toBe(true);
+      expect(
+        isDangerousCommand(['/usr/bin/BASE64', '-Do/tmp/out', '-ipayload.b64']),
+      ).toBe(true);
+      expect(isDangerousCommand(['base64.exe', '--output=out.txt'])).toBe(true);
+      expect(isDangerousCommand(['C:\\Tools\\BASE64.EXE', '-Do/tmp/out'])).toBe(
+        true,
+      );
+      expect(isDangerousCommand(['base64', '-i', '--', '-Do/tmp/out'])).toBe(
+        true,
+      );
+      expect(isDangerousCommand(['base64', '-Di', '--', '-o/tmp/out'])).toBe(
+        true,
+      );
+      expect(isDangerousCommand(['base64', '-i', '-o/tmp/out'])).toBe(true);
+      expect(isDangerousCommand(['base64', '-i', '--output=/tmp/out'])).toBe(
+        true,
+      );
+      expect(
+        isDangerousCommand(['base64', '--input', '--output=/tmp/out']),
+      ).toBe(true);
+      expect(
+        isDangerousCommand(['base64', '--in', '--', '-o', '/tmp/out']),
+      ).toBe(true);
+      expect(isDangerousCommand(['base64', '--inp', '--', '-Do/tmp/out'])).toBe(
+        true,
+      );
+      expect(
+        isDangerousCommand([
+          'base64',
+          '-D',
+          '-i',
+          '-b',
+          '-o/tmp/out',
+          '-ipayload.b64',
+        ]),
+      ).toBe(true);
+      expect(
+        isDangerousCommand([
+          'base64',
+          '-D',
+          '-i',
+          '--break',
+          '-o/tmp/out',
+          '-ipayload.b64',
+        ]),
+      ).toBe(true);
+      expect(
+        isDangerousCommand([
+          'base64',
+          '--input',
+          '--wrap',
+          '--output=/tmp/out',
+          '--input=payload.b64',
+        ]),
+      ).toBe(true);
+      expect(isDangerousCommand(['base64', '--wrap', '--', '-o/tmp/out'])).toBe(
+        true,
+      );
+      expect(isDangerousCommand(['base64', '-w', '--', '-o/tmp/out'])).toBe(
+        true,
+      );
+
+      expect(isDangerousCommand(['base64', '-ioutput.b64'])).toBe(false);
+      expect(isDangerousCommand(['base64', '-Dioutput.b64'])).toBe(false);
+      expect(isDangerousCommand(['base64', '--', '-o'])).toBe(false);
+      expect(isDangerousCommand(['base64', '-w', '0', '--', '-o'])).toBe(false);
+    });
+
+    it('should allow valid read-only BSD and GNU base64 invocations within workspace', () => {
+      expect(
+        isKnownSafeCommand(
+          ['base64', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '--', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '-d', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '-D', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '--decode', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '-i', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(['base64', '-i', '-'], workspaceDir, workspaceDir),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '-ioutput.b64'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '-Dioutput.b64'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '--input=in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '--input', '-'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(['base64', '--input=-'], workspaceDir, workspaceDir),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '-w', '0', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '--wrap', '0', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '-w0', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '--wrap=0', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '-b', '76', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '-b0', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['base64', '--break=76', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(['base64', '-'], workspaceDir, workspaceDir),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(['base64', '-d', '-'], workspaceDir, workspaceDir),
+      ).toBe(true);
+    });
   });
 });
