@@ -6,6 +6,7 @@
 
 import type { GenerateContentConfig } from '@google/genai';
 import type { ModelPolicy } from '../availability/modelPolicy.js';
+import { getModelMetadataFacts } from '../core/modelsMetadata.js';
 import {
   getDisplayString,
   PREVIEW_GEMINI_3_1_MODEL,
@@ -441,9 +442,27 @@ export class ModelConfigService {
       );
     }
 
+    const finalGenerateContentConfig =
+      currentConfig.generateContentConfig ?? {};
+    const factsOutput = currentConfig.model
+      ? getModelMetadataFacts(currentConfig.model)?.output
+      : undefined;
+    if (
+      factsOutput !== undefined &&
+      finalGenerateContentConfig.maxOutputTokens === undefined
+    ) {
+      return {
+        model: currentConfig.model,
+        generateContentConfig: {
+          ...finalGenerateContentConfig,
+          maxOutputTokens: factsOutput,
+        },
+      };
+    }
+
     return {
       model: currentConfig.model,
-      generateContentConfig: currentConfig.generateContentConfig ?? {},
+      generateContentConfig: finalGenerateContentConfig,
     };
   }
 
