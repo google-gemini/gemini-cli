@@ -1711,11 +1711,13 @@ describe('getAllSessionFiles', () => {
     expect(inFlight).toBe(SESSION_READ_CONCURRENCY);
     expect(maxInFlight).toBe(SESSION_READ_CONCURRENCY);
 
-    // Drain batches until all files have completed.
-    while (pending.length > 0) {
+    // Drain all queued reads safely regardless of internal microtask scheduling.
+    for (let i = 0; i < fileCount; i++) {
+      await vi.waitFor(() => {
+        expect(pending.length).toBeGreaterThan(0);
+      });
       const release = pending.shift()!;
       release();
-      await Promise.resolve();
     }
 
     const entries = await resultPromise;
