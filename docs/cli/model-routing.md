@@ -26,6 +26,35 @@ policies.
     the CLI will use an available fallback model for the current turn or the
     remainder of the session.
 
+### Route by complexity score
+
+When you use **Auto (Gemini 3)** and numerical routing is enabled, the
+classifier scores each request from 1 to 100. To choose which model handles each
+score range, set `modelConfigs.numericalRouting` in `settings.json` and restart
+Gemini CLI.
+
+```json
+{
+  "modelConfigs": {
+    "numericalRouting": [
+      { "minScore": 1, "model": "flash-lite" },
+      { "minScore": 10, "model": "gemini-2.5-flash" },
+      { "minScore": 30, "model": "flash" },
+      { "minScore": 80, "model": "pro" }
+    ]
+  }
+}
+```
+
+Use a model ID available to your account or a tier such as `flash-lite`,
+`flash`, or `pro`. List the integer minimum scores in strictly increasing order.
+Gemini CLI uses the last rule whose `minScore` is less than or equal to the
+score. In this example, a score of 29 selects `gemini-2.5-flash`, and a score of
+30 selects `flash`.
+
+If the score falls below the first rule, the list is empty, or any rule is
+invalid, Gemini CLI uses the standard Flash/Pro threshold.
+
 ### Local Model Routing (Experimental)
 
 Gemini CLI supports using a local model for routing decisions. When configured,
