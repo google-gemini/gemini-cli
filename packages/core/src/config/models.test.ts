@@ -518,6 +518,24 @@ describe('resolveModel', () => {
       expect(model).toBe(PREVIEW_GEMINI_3_1_CUSTOM_TOOLS_MODEL);
     });
 
+    it('should preserve an explicit gemini-3-pro-preview request when useGemini3_1 is true (legacy)', () => {
+      expect(resolveModel(PREVIEW_GEMINI_MODEL, true)).toBe(
+        PREVIEW_GEMINI_MODEL,
+      );
+      expect(resolveModel(PREVIEW_GEMINI_MODEL, true, true)).toBe(
+        PREVIEW_GEMINI_MODEL,
+      );
+    });
+
+    it('should preserve an explicit gemini-3-pro-preview request when useGemini3_1 is true (dynamic)', () => {
+      expect(
+        resolveModel(PREVIEW_GEMINI_MODEL, true, false, true, dynamicConfig),
+      ).toBe(PREVIEW_GEMINI_MODEL);
+      expect(
+        resolveModel(PREVIEW_GEMINI_MODEL, true, true, true, dynamicConfig),
+      ).toBe(PREVIEW_GEMINI_MODEL);
+    });
+
     it('should return the Default Pro model when auto-gemini-2.5 is requested', () => {
       const model = resolveModel(DEFAULT_GEMINI_MODEL_AUTO);
       expect(model).toBe(DEFAULT_GEMINI_MODEL);

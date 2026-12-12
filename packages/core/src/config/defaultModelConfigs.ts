@@ -537,14 +537,9 @@ export const DEFAULT_MODEL_CONFIGS: ModelConfigServiceConfig = {
       default: 'gemini-3-pro-preview',
       contexts: [
         { condition: { hasAccessToPreview: false }, target: 'gemini-2.5-pro' },
-        {
-          condition: { useGemini3_1: true, useCustomTools: true },
-          target: 'gemini-3.1-pro-preview-customtools',
-        },
-        {
-          condition: { useGemini3_1: true },
-          target: 'gemini-3.1-pro-preview',
-        },
+        // No useGemini3_1 contexts: an explicit 'gemini-3-pro-preview'
+        // request must resolve to itself. The 3.1 upgrade applies only to
+        // the 'auto'/'pro' aliases below.
       ],
     },
     auto: {
@@ -661,6 +656,12 @@ export const DEFAULT_MODEL_CONFIGS: ModelConfigServiceConfig = {
         {
           condition: { requestedModels: ['gemini-2.5-pro', 'auto-gemini-2.5'] },
           target: 'gemini-2.5-pro',
+        },
+        {
+          // An explicit 'gemini-3-pro-preview' request stays itself; the
+          // 3.1 upgrade below only applies to aliases.
+          condition: { requestedModels: ['gemini-3-pro-preview'] },
+          target: 'gemini-3-pro-preview',
         },
         {
           condition: { useGemini3_1: true, useCustomTools: true },
