@@ -1564,5 +1564,47 @@ describe('NumericalClassifierStrategy', () => {
         },
       });
     });
+
+    it('should defensively return null and fall back to remote scorer when localLiteRtLmClient is undefined', async () => {
+      const warnSpy = vi
+        .spyOn(debugLogger, 'warn')
+        .mockImplementation(() => {});
+      vi.mocked(mockConfig.getGemmaModelRouterSettings).mockReturnValue({
+        enabled: true,
+        classifier: { model: 'gemma3-1b-gpu-custom', mode: 'auto' },
+      });
+      vi.mocked(
+        mockConfig.modelConfigService.getNumericalRoutingRules,
+      ).mockReturnValue(customRules);
+      vi.mocked(mockBaseLlmClient.generateJson).mockResolvedValue({
+        complexity_reasoning: 'Remote fallback when local client missing',
+        complexity_score: 75,
+      });
+
+      const decision = await strategy.route(
+        mockContext,
+        mockConfig,
+        mockBaseLlmClient,
+        undefined as unknown as LocalLiteRtLmClient,
+      );
+
+      expect(mockBaseLlmClient.generateJson).toHaveBeenCalledOnce();
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('GemmaNumericalScorer returned no score'),
+      );
+      expect(warnSpy).not.toHaveBeenCalledWith(
+        expect.stringContaining('GemmaNumericalScorer failed'),
+        expect.anything(),
+      );
+      expect(decision).toEqual({
+        model: PREVIEW_GEMINI_MODEL,
+        metadata: {
+          source: 'NumericalClassifier (Custom)',
+          latencyMs: expect.any(Number),
+          reasoning: `[Score: 75 / Rule: <=100 -> ${PREVIEW_GEMINI_MODEL}] Remote fallback when local client missing`,
+          classifierThreshold: 'custom',
+        },
+      });
+    });
   });
 });

@@ -45,7 +45,7 @@ export interface NumericalScorer {
     context: RoutingContext,
     config: Config,
     baseLlmClient: BaseLlmClient,
-    localLiteRtLmClient: LocalLiteRtLmClient,
+    localLiteRtLmClient?: LocalLiteRtLmClient,
   ): Promise<NumericalScoreResult | null>;
 }
 
@@ -191,7 +191,7 @@ export class RemoteNumericalScorer implements NumericalScorer {
     context: RoutingContext,
     _config: Config,
     baseLlmClient: BaseLlmClient,
-    _localLiteRtLmClient: LocalLiteRtLmClient,
+    _localLiteRtLmClient?: LocalLiteRtLmClient,
   ): Promise<NumericalScoreResult | null> {
     const promptId = getPromptIdWithFallback('classifier-router');
     const finalHistory = getPrunedNumericalHistory(context.history);
@@ -239,8 +239,12 @@ export class GemmaNumericalScorer implements NumericalScorer {
     context: RoutingContext,
     config: Config,
     _baseLlmClient: BaseLlmClient,
-    localLiteRtLmClient: LocalLiteRtLmClient,
+    localLiteRtLmClient?: LocalLiteRtLmClient,
   ): Promise<NumericalScoreResult | null> {
+    if (!localLiteRtLmClient) {
+      return null;
+    }
+
     const classifierModel =
       config.getGemmaModelRouterSettings?.()?.classifier?.model;
     if (
