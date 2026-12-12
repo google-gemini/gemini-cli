@@ -335,4 +335,142 @@ describe('Background Tools', () => {
 
     fs.unlinkSync(logPath);
   });
+
+  it('read_background_output should reject immediately when abortSignal is already aborted', async () => {
+    const pid = 77781;
+    const openSpy = vi.spyOn(fs.promises, 'open');
+    const controller = new AbortController();
+    controller.abort();
+
+    const invocation = readTool.build({ pid, delay_ms: 500 });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (invocation as any).context = { config: { getSessionId: () => 'default' } };
+
+    await expect(
+      invocation.execute({ abortSignal: controller.signal }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(openSpy).not.toHaveBeenCalled();
+  });
+
+  it('read_background_output should cancel delay_ms promptly when aborted mid-delay', async () => {
+    vi.useFakeTimers();
+    try {
+      const pid = 77782;
+      const openSpy = vi.spyOn(fs.promises, 'open');
+      const controller = new AbortController();
+
+      const invocation = readTool.build({ pid, delay_ms: 500 });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (invocation as any).context = {
+        config: { getSessionId: () => 'default' },
+      };
+
+      const promise = invocation.execute({ abortSignal: controller.signal });
+      await Promise.all([
+        expect(promise).rejects.toMatchObject({ name: 'AbortError' }),
+        (async () => {
+          await vi.advanceTimersByTimeAsync(20);
+          controller.abort();
+        })(),
+      ]);
+      expect(openSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('read_background_output should reject with AbortError if aborted during file I/O', async () => {
+    const pid = 77783;
+    const logPath = ShellExecutionService.getLogFilePath(pid);
+    const logDir = ShellExecutionService.getLogDir();
+
+    const history = new Map();
+    history.set(pid, {
+      command: 'abort during read',
+      status: 'running',
+      startTime: Date.now(),
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (ShellExecutionService as any).backgroundProcessHistory.set(
+      'default',
+      history,
+    );
+
+    fs.mkdirSync(logDir, { recursive: true });
+    fs.writeFileSync(logPath, 'line 1\n');
+
+    const controller = new AbortController();
+    const closeMock = vi.fn().mockResolvedValue(undefined);
+    const readMock = vi.fn();
+    vi.spyOn(fs.promises, 'open').mockImplementationOnce(async () => {
+      controller.abort();
+      return {
+        stat: vi.fn(),
+        read: readMock,
+        close: closeMock,
+      } as unknown as fs.promises.FileHandle;
+    });
+
+    try {
+      const invocation = readTool.build({ pid });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (invocation as any).context = {
+        config: { getSessionId: () => 'default' },
+      };
+
+      await expect(
+        invocation.execute({ abortSignal: controller.signal }),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      expect(readMock).not.toHaveBeenCalled();
+      expect(closeMock).toHaveBeenCalledOnce();
+    } finally {
+      fs.unlinkSync(logPath);
+    }
+  });
+
+  it('read_background_output should complete normal delayed reads without aborting', async () => {
+    vi.useFakeTimers();
+    try {
+      const pid = 77784;
+      const logPath = ShellExecutionService.getLogFilePath(pid);
+      const logDir = ShellExecutionService.getLogDir();
+
+      const history = new Map();
+      history.set(pid, {
+        command: 'delayed read',
+        status: 'running',
+        startTime: Date.now(),
+      });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (ShellExecutionService as any).backgroundProcessHistory.set(
+        'default',
+        history,
+      );
+
+      fs.mkdirSync(logDir, { recursive: true });
+      fs.writeFileSync(logPath, 'delayed line\n');
+
+      try {
+        const controller = new AbortController();
+        const removeSpy = vi.spyOn(controller.signal, 'removeEventListener');
+        const invocation = readTool.build({ pid, delay_ms: 200 });
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (invocation as any).context = {
+          config: { getSessionId: () => 'default' },
+        };
+
+        const promise = invocation.execute({ abortSignal: controller.signal });
+        await vi.advanceTimersByTimeAsync(200);
+        const result = await promise;
+
+        expect(result.error).toBeUndefined();
+        expect(result.llmContent).toContain('delayed line');
+        expect(removeSpy).toHaveBeenCalledWith('abort', expect.any(Function));
+      } finally {
+        fs.unlinkSync(logPath);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
