@@ -335,4 +335,100 @@ describe('Background Tools', () => {
 
     fs.unlinkSync(logPath);
   });
+
+  const setupOversizedLog = (pid: number, content: string) => {
+    const logPath = ShellExecutionService.getLogFilePath(pid);
+    const logDir = ShellExecutionService.getLogDir();
+    const history = new Map();
+    history.set(pid, {
+      command: 'oversized command',
+      status: 'running',
+      startTime: Date.now(),
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (ShellExecutionService as any).backgroundProcessHistory.set(
+      'default',
+      history,
+    );
+    fs.mkdirSync(logDir, { recursive: true });
+    fs.writeFileSync(logPath, content);
+    return logPath;
+  };
+
+  const readOversizedLog = async (pid: number, lines?: number) => {
+    const invocation = readTool.build(
+      lines === undefined ? { pid } : { pid, lines },
+    );
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (invocation as any).context = {
+      config: { getSessionId: () => 'default' },
+    };
+    return invocation.execute({
+      abortSignal: new AbortController().signal,
+    });
+  };
+
+  it('read_background_output should preserve the tail of an oversized single line', async () => {
+    const pid = 91001;
+    const logPath = setupOversizedLog(pid, 'a'.repeat(70000) + '\n');
+
+    const result = await readOversizedLog(pid);
+
+    // The 64KB window holds 65535 'a' characters plus the newline.
+    expect(result.llmContent).toBe(
+      'Truncated Log Output (available tail):\n' + 'a'.repeat(65535),
+    );
+
+    fs.unlinkSync(logPath);
+  });
+
+  it('read_background_output should keep the first line when the window starts at a line boundary', async () => {
+    const pid = 91002;
+    // Lines of exactly 128 bytes; 600 lines = 76800 bytes, so the 64KB
+    // window starts at byte 11264 = line 88 exactly.
+    const line = (i: number) => `line-${i}-`.padEnd(127, 'x');
+    const content =
+      Array.from({ length: 600 }, (_, i) => line(i)).join('\n') + '\n';
+    const logPath = setupOversizedLog(pid, content);
+
+    const result = await readOversizedLog(pid, 600);
+
+    expect(result.llmContent).toContain('Truncated Log Output');
+    expect(result.llmContent).toContain(line(88));
+    expect(result.llmContent).not.toContain(line(87));
+
+    fs.unlinkSync(logPath);
+  });
+
+  it('read_background_output should not corrupt a UTF-8 character cut by the byte cap', async () => {
+    const pid = 91003;
+    // 40000 two-byte characters + newline = 80001 bytes; the window starts
+    // on the second byte of a character.
+    const logPath = setupOversizedLog(pid, 'é'.repeat(40000) + '\n');
+
+    const result = await readOversizedLog(pid);
+
+    expect(result.llmContent).toBe(
+      'Truncated Log Output (available tail):\n' + 'é'.repeat(32767),
+    );
+    expect(result.llmContent).not.toContain('\uFFFD');
+
+    fs.unlinkSync(logPath);
+  });
+
+  it('read_background_output should drop a partial first line when more lines follow', async () => {
+    const pid = 91004;
+    const logPath = setupOversizedLog(
+      pid,
+      'a'.repeat(70000) + '\nsecond-line\nthird-line\n',
+    );
+
+    const result = await readOversizedLog(pid);
+
+    expect(result.llmContent).toBe(
+      'Truncated Log Output (available tail):\nsecond-line\nthird-line',
+    );
+
+    fs.unlinkSync(logPath);
+  });
 });

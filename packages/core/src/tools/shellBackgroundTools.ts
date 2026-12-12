@@ -175,6 +175,7 @@ class ReadBackgroundOutputInvocation extends BaseToolInvocation<
 
       let content = '';
       let position = 0;
+      let startsAtLineBoundary = true;
       try {
         const stats = await fileHandle.stat();
         const readSize = Math.min(stats.size, MAX_BUFFER_LOAD_CAP_BYTES);
@@ -182,7 +183,26 @@ class ReadBackgroundOutputInvocation extends BaseToolInvocation<
 
         const buffer = Buffer.alloc(readSize);
         await fileHandle.read(buffer, 0, readSize, position);
-        content = buffer.toString('utf-8');
+        if (position > 0) {
+          // A read starting right after a newline begins at a complete line;
+          // anything else starts mid-line (and possibly mid-character).
+          const previousByte = Buffer.alloc(1);
+          await fileHandle.read(previousByte, 0, 1, position - 1);
+          startsAtLineBoundary = previousByte[0] === 0x0a;
+        }
+        let contentBuffer = buffer;
+        if (position > 0 && !startsAtLineBoundary) {
+          // Drop continuation bytes of a UTF-8 character cut by the byte cap
+          // so a retained tail fragment is not corrupted.
+          let start = 0;
+          while (start < contentBuffer.length) {
+            const byte = contentBuffer[start];
+            if (byte === undefined || (byte & 0xc0) !== 0x80) break;
+            start++;
+          }
+          contentBuffer = contentBuffer.subarray(start);
+        }
+        content = contentBuffer.toString('utf-8');
       } finally {
         await fileHandle.close();
       }
@@ -199,8 +219,10 @@ class ReadBackgroundOutputInvocation extends BaseToolInvocation<
         logLines.pop();
       }
 
-      // Discard first line if we started reading from middle of file to avoid partial lines
-      if (position > 0 && logLines.length > 0) {
+      // Discard a partial first line when more lines follow. A single
+      // oversized line has no following line, so keep its available tail.
+      // A read starting exactly at a line boundary keeps its first line.
+      if (position > 0 && !startsAtLineBoundary && logLines.length > 1) {
         logLines.shift();
       }
 
@@ -211,7 +233,9 @@ class ReadBackgroundOutputInvocation extends BaseToolInvocation<
       const header =
         requestedLinesCount < logLines.length
           ? `Showing last ${requestedLinesCount} of ${logLines.length} lines:\n`
-          : 'Full Log Output:\n';
+          : position > 0
+            ? 'Truncated Log Output (available tail):\n'
+            : 'Full Log Output:\n';
 
       const responseContent = header + output;
 
