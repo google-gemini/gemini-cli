@@ -70,4 +70,29 @@ describe('safeJsonStringify', () => {
     expect(safeJsonStringify(42)).toBe('42');
     expect(safeJsonStringify(true)).toBe('true');
   });
+
+  it('should serialize shared non-circular object and array references without [Circular]', () => {
+    const endTime = [1700000000, 500];
+    const boundaries = [0, 5, 10, 25];
+    const metric = {
+      dataPoints: [
+        { endTime, boundaries, value: 1 },
+        { endTime, boundaries, value: 2 },
+      ],
+    };
+
+    const result = safeJsonStringify(metric);
+    expect(result).toBe(JSON.stringify(metric));
+    expect(result).not.toContain('[Circular]');
+  });
+
+  it('should preserve shared references while still replacing true cycles in the same object', () => {
+    const shared = { x: 1 };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const root: any = { a: shared, b: shared };
+    root.self = root;
+
+    const result = safeJsonStringify(root);
+    expect(result).toBe('{"a":{"x":1},"b":{"x":1},"self":"[Circular]"}');
+  });
 });
