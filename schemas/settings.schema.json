@@ -2764,6 +2764,15 @@
           "additionalProperties": {
             "$ref": "#/$defs/ModelPolicyChain"
           }
+        },
+        "numericalRouting": {
+          "title": "Numerical Routing Rules",
+          "description": "Custom complexity score bands for numerical auto-routing. Each rule maps an inclusive `maxScore` (1-100, strictly ascending) to a target model ID, tier alias (`flash-lite`, `flash`, `pro`), or custom model alias. If the final rule's `maxScore` is below 100, higher scores fall back to `pro`. Workspace settings replace user-level rules; set to `[]` in a workspace to clear user rules.",
+          "markdownDescription": "Custom complexity score bands for numerical auto-routing. Each rule maps an inclusive `maxScore` (1-100, strictly ascending) to a target model ID, tier alias (`flash-lite`, `flash`, `pro`), or custom model alias. If the final rule's `maxScore` is below 100, higher scores fall back to `pro`. Workspace settings replace user-level rules; set to `[]` in a workspace to clear user rules.\n\n- Category: `Model`\n- Requires restart: `yes`",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NumericalRoutingRule"
+          }
         }
       },
       "additionalProperties": false
@@ -3611,6 +3620,14 @@
                   "markdownDescription": "The model to use for the classifier. Only tested on `gemma3-1b-gpu-custom`.\n\n- Category: `Experimental`\n- Requires restart: `yes`\n- Default: `gemma3-1b-gpu-custom`",
                   "default": "gemma3-1b-gpu-custom",
                   "type": "string"
+                },
+                "mode": {
+                  "title": "Gemma Classifier Mode",
+                  "description": "Classification mode for the local Gemma router. `auto` uses 1-100 numerical scoring when `modelConfigs.numericalRouting` rules are configured and binary Flash/Pro routing otherwise. `binary` always uses binary Flash/Pro routing. `numerical` always uses 1-100 numerical scoring.",
+                  "markdownDescription": "Classification mode for the local Gemma router. `auto` uses 1-100 numerical scoring when `modelConfigs.numericalRouting` rules are configured and binary Flash/Pro routing otherwise. `binary` always uses binary Flash/Pro routing. `numerical` always uses 1-100 numerical scoring.\n\n- Category: `Experimental`\n- Requires restart: `yes`\n- Default: `auto`",
+                  "default": "auto",
+                  "type": "string",
+                  "enum": ["auto", "binary", "numerical"]
                 }
               },
               "additionalProperties": false
@@ -4775,6 +4792,25 @@
         }
       },
       "required": ["model"]
+    },
+    "NumericalRoutingRule": {
+      "type": "object",
+      "description": "A complexity score band mapping an inclusive upper score bound to a target model.",
+      "properties": {
+        "maxScore": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "Inclusive upper complexity score bound (1-100) for this rule."
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Target model ID, tier alias (flash-lite, flash, pro), or custom model alias."
+        }
+      },
+      "required": ["maxScore", "model"],
+      "additionalProperties": false
     }
   }
 }

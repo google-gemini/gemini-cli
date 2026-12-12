@@ -21,6 +21,8 @@ import {
   DEFAULT_GEMINI_MODEL_AUTO,
   DEFAULT_GEMINI_MODEL,
   LATEST_GEMINI_FLASH_MODEL,
+  GEMINI_MODEL_ALIAS_AUTO,
+  GEMMA_4_26B_A4B_IT_MODEL,
 } from '../../config/models.js';
 import { promptIdContext } from '../../utils/promptIdContext.js';
 import type { Content } from '@google/genai';
@@ -57,6 +59,8 @@ describe('NumericalClassifierStrategy', () => {
     mockConfig = {
       modelConfigService: {
         getResolvedConfig: vi.fn().mockReturnValue(mockResolvedConfig),
+        getNumericalRoutingRules: vi.fn().mockReturnValue([]),
+        hasAlias: vi.fn().mockReturnValue(false),
       },
       getModel: vi.fn().mockReturnValue(PREVIEW_GEMINI_MODEL_AUTO),
       getSessionId: vi.fn().mockReturnValue('control-group-id'), // Default to Control Group (Hash 71 >= 50)
@@ -64,11 +68,15 @@ describe('NumericalClassifierStrategy', () => {
       getResolvedClassifierThreshold: vi.fn().mockResolvedValue(90),
       getClassifierThreshold: vi.fn().mockResolvedValue(undefined),
       getGemini31Launched: vi.fn().mockResolvedValue(false),
+      getGemini31LaunchedSync: vi.fn().mockReturnValue(false),
       getUseCustomToolModel: vi.fn().mockImplementation(async () => {
         const launched = await mockConfig.getGemini31Launched();
         const authType = mockConfig.getContentGeneratorConfig().authType;
         return launched && authType === AuthType.USE_GEMINI;
       }),
+      getUseCustomToolModelSync: vi.fn().mockReturnValue(false),
+      getHasAccessToPreviewModel: vi.fn().mockReturnValue(true),
+      getGemmaModelRouterSettings: vi.fn().mockReturnValue({ enabled: false }),
       getContentGeneratorConfig: vi.fn().mockReturnValue({
         authType: AuthType.LOGIN_WITH_GOOGLE,
       }),
@@ -79,7 +87,9 @@ describe('NumericalClassifierStrategy', () => {
     mockBaseLlmClient = {
       generateJson: vi.fn(),
     } as unknown as BaseLlmClient;
-    mockLocalLiteRtLmClient = {} as LocalLiteRtLmClient;
+    mockLocalLiteRtLmClient = {
+      generateJson: vi.fn(),
+    } as unknown as LocalLiteRtLmClient;
 
     vi.spyOn(promptIdContext, 'getStore').mockReturnValue('test-prompt-id');
   });
@@ -918,6 +928,683 @@ describe('NumericalClassifierStrategy', () => {
       );
 
       expect(decision?.model).toBe(LATEST_GEMINI_FLASH_MODEL);
+    });
+  });
+
+  describe('Configurable Numerical Routing Rules', () => {
+    const multiBandRules = [
+      { maxScore: 9, model: GEMMA_4_26B_A4B_IT_MODEL },
+      { maxScore: 29, model: 'gemini-2.5-flash' },
+      { maxScore: 79, model: 'flash' },
+      { maxScore: 100, model: 'pro' },
+    ];
+
+    it.each([
+      {
+        score: 1,
+        expectedModel: GEMMA_4_26B_A4B_IT_MODEL,
+        expectedMaxScore: 9,
+      },
+      {
+        score: 9,
+        expectedModel: GEMMA_4_26B_A4B_IT_MODEL,
+        expectedMaxScore: 9,
+      },
+      {
+        score: 10,
+        expectedModel: 'gemini-2.5-flash',
+        expectedMaxScore: 29,
+      },
+      {
+        score: 29,
+        expectedModel: 'gemini-2.5-flash',
+        expectedMaxScore: 29,
+      },
+      {
+        score: 29.5,
+        expectedModel: PREVIEW_GEMINI_FLASH_MODEL,
+        expectedMaxScore: 79,
+      },
+      {
+        score: 79,
+        expectedModel: PREVIEW_GEMINI_FLASH_MODEL,
+        expectedMaxScore: 79,
+      },
+      {
+        score: 80,
+        expectedModel: PREVIEW_GEMINI_MODEL,
+        expectedMaxScore: 100,
+      },
+      {
+        score: 100,
+        expectedModel: PREVIEW_GEMINI_MODEL,
+        expectedMaxScore: 100,
+      },
+    ])(
+      'should route score $score to $expectedModel (band <=$expectedMaxScore)',
+      async ({ score, expectedModel, expectedMaxScore }) => {
+        vi.mocked(
+          mockConfig.modelConfigService.getNumericalRoutingRules,
+        ).mockReturnValue(multiBandRules);
+        vi.mocked(mockBaseLlmClient.generateJson).mockResolvedValue({
+          complexity_reasoning: 'Scored task',
+          complexity_score: score,
+        });
+
+        const decision = await strategy.route(
+          mockContext,
+          mockConfig,
+          mockBaseLlmClient,
+          mockLocalLiteRtLmClient,
+        );
+
+        expect(decision).toEqual({
+          model: expectedModel,
+          metadata: {
+            source: 'NumericalClassifier (Custom)',
+            latencyMs: expect.any(Number),
+            reasoning: `[Score: ${score} / Rule: <=${expectedMaxScore} -> ${expectedModel}] Scored task`,
+            classifierThreshold: 'custom',
+          },
+        });
+      },
+    );
+
+    it('should append an implicit pro upper band when last.maxScore < 100', async () => {
+      vi.mocked(
+        mockConfig.modelConfigService.getNumericalRoutingRules,
+      ).mockReturnValue([{ maxScore: 50, model: 'gemini-2.5-flash' }]);
+      vi.mocked(mockBaseLlmClient.generateJson).mockResolvedValue({
+        complexity_reasoning: 'High complexity task',
+        complexity_score: 75,
+      });
+
+      const decision = await strategy.route(
+        mockContext,
+        mockConfig,
+        mockBaseLlmClient,
+        mockLocalLiteRtLmClient,
+      );
+
+      expect(decision).toEqual({
+        model: PREVIEW_GEMINI_MODEL,
+        metadata: {
+          source: 'NumericalClassifier (Custom)',
+          latencyMs: expect.any(Number),
+          reasoning: `[Score: 75 / Rule: <=100 -> ${PREVIEW_GEMINI_MODEL}] High complexity task`,
+          classifierThreshold: 'custom',
+        },
+      });
+    });
+
+    it('should honor an explicit ceiling when last.maxScore === 100 and never route to pro', async () => {
+      vi.mocked(
+        mockConfig.modelConfigService.getNumericalRoutingRules,
+      ).mockReturnValue([
+        { maxScore: 50, model: 'gemini-2.5-flash' },
+        { maxScore: 100, model: PREVIEW_GEMINI_FLASH_MODEL },
+      ]);
+      vi.mocked(mockBaseLlmClient.generateJson).mockResolvedValue({
+        complexity_reasoning: 'Very complex task',
+        complexity_score: 99,
+      });
+
+      const decision = await strategy.route(
+        mockContext,
+        mockConfig,
+        mockBaseLlmClient,
+        mockLocalLiteRtLmClient,
+      );
+
+      expect(decision).toEqual({
+        model: PREVIEW_GEMINI_FLASH_MODEL,
+        metadata: {
+          source: 'NumericalClassifier (Custom)',
+          latencyMs: expect.any(Number),
+          reasoning: `[Score: 99 / Rule: <=100 -> ${PREVIEW_GEMINI_FLASH_MODEL}] Very complex task`,
+          classifierThreshold: 'custom',
+        },
+      });
+    });
+
+    it('should be eligible on auto-gemini-2.5 even when getNumericalRoutingEnabled returns false', async () => {
+      vi.mocked(mockConfig.getModel).mockReturnValue(DEFAULT_GEMINI_MODEL_AUTO);
+      vi.mocked(mockConfig.getNumericalRoutingEnabled).mockResolvedValue(false);
+      vi.mocked(
+        mockConfig.modelConfigService.getNumericalRoutingRules,
+      ).mockReturnValue([
+        { maxScore: 40, model: 'gemini-2.5-flash' },
+        { maxScore: 100, model: 'pro' },
+      ]);
+      vi.mocked(mockBaseLlmClient.generateJson).mockResolvedValue({
+        complexity_reasoning: 'Complex 2.5 task',
+        complexity_score: 85,
+      });
+
+      const decision = await strategy.route(
+        mockContext,
+        mockConfig,
+        mockBaseLlmClient,
+        mockLocalLiteRtLmClient,
+      );
+
+      expect(decision).toEqual({
+        model: DEFAULT_GEMINI_MODEL,
+        metadata: {
+          source: 'NumericalClassifier (Custom)',
+          latencyMs: expect.any(Number),
+          reasoning: `[Score: 85 / Rule: <=100 -> ${DEFAULT_GEMINI_MODEL}] Complex 2.5 task`,
+          classifierThreshold: 'custom',
+        },
+      });
+    });
+
+    it('should be eligible for subagent context.requestedModel = "auto" when config.getModel() is a concrete model', async () => {
+      vi.mocked(mockConfig.getModel).mockReturnValue(DEFAULT_GEMINI_MODEL);
+      vi.mocked(mockConfig.getNumericalRoutingEnabled).mockResolvedValue(false);
+      vi.mocked(
+        mockConfig.modelConfigService.getNumericalRoutingRules,
+      ).mockReturnValue([
+        { maxScore: 30, model: 'gemini-2.5-flash' },
+        { maxScore: 100, model: 'pro' },
+      ]);
+      vi.mocked(mockBaseLlmClient.generateJson).mockResolvedValue({
+        complexity_reasoning: 'Simple subagent task',
+        complexity_score: 20,
+      });
+
+      const decision = await strategy.route(
+        {
+          ...mockContext,
+          requestedModel: GEMINI_MODEL_ALIAS_AUTO,
+        },
+        mockConfig,
+        mockBaseLlmClient,
+        mockLocalLiteRtLmClient,
+      );
+
+      expect(decision).toEqual({
+        model: 'gemini-2.5-flash',
+        metadata: {
+          source: 'NumericalClassifier (Custom)',
+          latencyMs: expect.any(Number),
+          reasoning:
+            '[Score: 20 / Rule: <=30 -> gemini-2.5-flash] Simple subagent task',
+          classifierThreshold: 'custom',
+        },
+      });
+    });
+
+    it('should still bypass empty-history FunctionResponse when custom rules and Gemma numerical mode are active', async () => {
+      vi.mocked(
+        mockConfig.modelConfigService.getNumericalRoutingRules,
+      ).mockReturnValue(multiBandRules);
+      vi.mocked(mockConfig.getGemmaModelRouterSettings).mockReturnValue({
+        enabled: true,
+        classifier: { model: 'gemma3-1b-gpu-custom', mode: 'numerical' },
+      });
+      mockContext.history = [
+        { role: 'model', parts: [{ functionCall: { name: 'tool' } }] },
+      ];
+      mockContext.request = [
+        { functionResponse: { name: 'tool', response: { ok: true } } },
+      ];
+
+      const decision = await strategy.route(
+        mockContext,
+        mockConfig,
+        mockBaseLlmClient,
+        mockLocalLiteRtLmClient,
+      );
+
+      expect(decision).toBeNull();
+      expect(mockBaseLlmClient.generateJson).not.toHaveBeenCalled();
+      expect(mockLocalLiteRtLmClient.generateJson).not.toHaveBeenCalled();
+    });
+
+    describe('Availability Cascade', () => {
+      const fourBandRules = [
+        { maxScore: 9, model: GEMMA_4_26B_A4B_IT_MODEL },
+        { maxScore: 29, model: 'gemini-2.5-flash' },
+        { maxScore: 79, model: PREVIEW_GEMINI_FLASH_MODEL },
+        { maxScore: 100, model: PREVIEW_GEMINI_MODEL },
+      ];
+
+      it('should downgrade to the next lower band when a matched middle band is unavailable', async () => {
+        const availabilityService = new ModelAvailabilityService();
+        availabilityService.markTerminal(PREVIEW_GEMINI_FLASH_MODEL, 'quota');
+        vi.mocked(mockConfig.getModelAvailabilityService).mockReturnValue(
+          availabilityService,
+        );
+        vi.mocked(
+          mockConfig.modelConfigService.getNumericalRoutingRules,
+        ).mockReturnValue(fourBandRules);
+        vi.mocked(mockBaseLlmClient.generateJson).mockResolvedValue({
+          complexity_reasoning: 'Mid-tier analytical task',
+          complexity_score: 50,
+        });
+
+        const decision = await strategy.route(
+          mockContext,
+          mockConfig,
+          mockBaseLlmClient,
+          mockLocalLiteRtLmClient,
+        );
+
+        expect(decision).toEqual({
+          model: 'gemini-2.5-flash',
+          metadata: {
+            source: 'NumericalClassifier (Custom)',
+            latencyMs: expect.any(Number),
+            reasoning: `[Score: 50 / Rule: <=79 -> gemini-2.5-flash (fallback from ${PREVIEW_GEMINI_FLASH_MODEL})] Mid-tier analytical task`,
+            classifierThreshold: 'custom',
+          },
+        });
+      });
+
+      it('should step up to the adjacent higher band when the matched lowest band is unavailable', async () => {
+        const availabilityService = new ModelAvailabilityService();
+        availabilityService.markTerminal(GEMMA_4_26B_A4B_IT_MODEL, 'quota');
+        vi.mocked(mockConfig.getModelAvailabilityService).mockReturnValue(
+          availabilityService,
+        );
+        vi.mocked(
+          mockConfig.modelConfigService.getNumericalRoutingRules,
+        ).mockReturnValue(fourBandRules);
+        vi.mocked(mockBaseLlmClient.generateJson).mockResolvedValue({
+          complexity_reasoning: 'Trivial lookup',
+          complexity_score: 5,
+        });
+
+        const decision = await strategy.route(
+          mockContext,
+          mockConfig,
+          mockBaseLlmClient,
+          mockLocalLiteRtLmClient,
+        );
+
+        expect(decision).toEqual({
+          model: 'gemini-2.5-flash',
+          metadata: {
+            source: 'NumericalClassifier (Custom)',
+            latencyMs: expect.any(Number),
+            reasoning: `[Score: 5 / Rule: <=9 -> gemini-2.5-flash (fallback from ${GEMMA_4_26B_A4B_IT_MODEL})] Trivial lookup`,
+            classifierThreshold: 'custom',
+          },
+        });
+      });
+
+      it('should return null when all configured bands are unavailable', async () => {
+        const warnSpy = vi
+          .spyOn(debugLogger, 'warn')
+          .mockImplementation(() => {});
+        const availabilityService = new ModelAvailabilityService();
+        availabilityService.markTerminal(GEMMA_4_26B_A4B_IT_MODEL, 'quota');
+        availabilityService.markTerminal('gemini-2.5-flash', 'quota');
+        availabilityService.markTerminal(PREVIEW_GEMINI_FLASH_MODEL, 'quota');
+        availabilityService.markTerminal(PREVIEW_GEMINI_MODEL, 'quota');
+        vi.mocked(mockConfig.getModelAvailabilityService).mockReturnValue(
+          availabilityService,
+        );
+        vi.mocked(
+          mockConfig.modelConfigService.getNumericalRoutingRules,
+        ).mockReturnValue(fourBandRules);
+        vi.mocked(mockBaseLlmClient.generateJson).mockResolvedValue({
+          complexity_reasoning: 'Any task',
+          complexity_score: 50,
+        });
+
+        const decision = await strategy.route(
+          mockContext,
+          mockConfig,
+          mockBaseLlmClient,
+          mockLocalLiteRtLmClient,
+        );
+
+        expect(decision).toBeNull();
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining(
+            'found no available model in configured numericalRouting rules',
+          ),
+        );
+      });
+    });
+  });
+
+  describe('Gemma Numerical Scoring', () => {
+    const customRules = [
+      { maxScore: 25, model: 'gemini-2.5-flash' },
+      { maxScore: 100, model: 'pro' },
+    ];
+
+    it('should use localLiteRtLmClient when gemmaModelRouter is enabled in auto mode with custom rules', async () => {
+      vi.mocked(mockConfig.getGemmaModelRouterSettings).mockReturnValue({
+        enabled: true,
+        classifier: { model: 'gemma3-1b-gpu-custom', mode: 'auto' },
+      });
+      vi.mocked(
+        mockConfig.modelConfigService.getNumericalRoutingRules,
+      ).mockReturnValue(customRules);
+      vi.mocked(mockLocalLiteRtLmClient.generateJson).mockResolvedValue({
+        complexity_reasoning: 'Simple local classification',
+        complexity_score: 15,
+      });
+
+      const decision = await strategy.route(
+        mockContext,
+        mockConfig,
+        mockBaseLlmClient,
+        mockLocalLiteRtLmClient,
+      );
+
+      expect(mockLocalLiteRtLmClient.generateJson).toHaveBeenCalledOnce();
+      expect(mockBaseLlmClient.generateJson).not.toHaveBeenCalled();
+      expect(decision).toEqual({
+        model: 'gemini-2.5-flash',
+        metadata: {
+          source: 'GemmaNumericalClassifier (Custom)',
+          latencyMs: expect.any(Number),
+          reasoning:
+            '[Score: 15 / Rule: <=25 -> gemini-2.5-flash] Simple local classification',
+          classifierThreshold: 'custom',
+        },
+      });
+    });
+
+    it('should use localLiteRtLmClient in numerical mode without custom rules and report Default source', async () => {
+      vi.mocked(mockConfig.getGemmaModelRouterSettings).mockReturnValue({
+        enabled: true,
+        classifier: { model: 'gemma3-1b-gpu-custom', mode: 'numerical' },
+      });
+      vi.mocked(mockLocalLiteRtLmClient.generateJson).mockResolvedValue({
+        complexity_reasoning: 'Routine task',
+        complexity_score: 40,
+      });
+
+      const decision = await strategy.route(
+        mockContext,
+        mockConfig,
+        mockBaseLlmClient,
+        mockLocalLiteRtLmClient,
+      );
+
+      expect(mockLocalLiteRtLmClient.generateJson).toHaveBeenCalledOnce();
+      expect(mockBaseLlmClient.generateJson).not.toHaveBeenCalled();
+      expect(decision).toEqual({
+        model: PREVIEW_GEMINI_FLASH_MODEL,
+        metadata: {
+          source: 'GemmaNumericalClassifier (Default)',
+          latencyMs: expect.any(Number),
+          reasoning: '[Score: 40 / Threshold: 90] Routine task',
+        },
+      });
+    });
+
+    it('should use localLiteRtLmClient in numerical mode without custom rules and report Remote source when remote threshold applies', async () => {
+      vi.mocked(mockConfig.getGemmaModelRouterSettings).mockReturnValue({
+        enabled: true,
+        classifier: { model: 'gemma3-1b-gpu-custom', mode: 'numerical' },
+      });
+      vi.mocked(mockConfig.getClassifierThreshold).mockResolvedValue(70);
+      vi.mocked(mockConfig.getResolvedClassifierThreshold).mockResolvedValue(
+        70,
+      );
+      vi.mocked(mockLocalLiteRtLmClient.generateJson).mockResolvedValue({
+        complexity_reasoning: 'Hard task',
+        complexity_score: 75,
+      });
+
+      const decision = await strategy.route(
+        mockContext,
+        mockConfig,
+        mockBaseLlmClient,
+        mockLocalLiteRtLmClient,
+      );
+
+      expect(mockLocalLiteRtLmClient.generateJson).toHaveBeenCalledOnce();
+      expect(mockBaseLlmClient.generateJson).not.toHaveBeenCalled();
+      expect(decision).toEqual({
+        model: PREVIEW_GEMINI_MODEL,
+        metadata: {
+          source: 'GemmaNumericalClassifier (Remote)',
+          latencyMs: expect.any(Number),
+          reasoning: '[Score: 75 / Threshold: 70] Hard task',
+        },
+      });
+    });
+
+    it('should log warning and transparently fall back to baseLlmClient when localLiteRtLmClient throws', async () => {
+      const warnSpy = vi
+        .spyOn(debugLogger, 'warn')
+        .mockImplementation(() => {});
+      vi.mocked(mockConfig.getGemmaModelRouterSettings).mockReturnValue({
+        enabled: true,
+        classifier: { model: 'gemma3-1b-gpu-custom', mode: 'auto' },
+      });
+      vi.mocked(
+        mockConfig.modelConfigService.getNumericalRoutingRules,
+      ).mockReturnValue(customRules);
+      vi.mocked(mockLocalLiteRtLmClient.generateJson).mockRejectedValue(
+        new Error('Local LiteRT daemon unavailable'),
+      );
+      vi.mocked(mockBaseLlmClient.generateJson).mockResolvedValue({
+        complexity_reasoning: 'Remote fallback score',
+        complexity_score: 12,
+      });
+
+      const decision = await strategy.route(
+        mockContext,
+        mockConfig,
+        mockBaseLlmClient,
+        mockLocalLiteRtLmClient,
+      );
+
+      expect(mockLocalLiteRtLmClient.generateJson).toHaveBeenCalledOnce();
+      expect(mockBaseLlmClient.generateJson).toHaveBeenCalledOnce();
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('GemmaNumericalScorer failed'),
+        expect.any(Error),
+      );
+      expect(decision).toEqual({
+        model: 'gemini-2.5-flash',
+        metadata: {
+          source: 'NumericalClassifier (Custom)',
+          latencyMs: expect.any(Number),
+          reasoning:
+            '[Score: 12 / Rule: <=25 -> gemini-2.5-flash] Remote fallback score',
+          classifierThreshold: 'custom',
+        },
+      });
+    });
+
+    it.each([
+      {
+        label: 'invalid JSON shape',
+        payload: { complexity_reasoning: 'Missing score' },
+      },
+      {
+        label: 'out-of-range score (< 1)',
+        payload: { complexity_reasoning: 'Too low', complexity_score: 0 },
+      },
+      {
+        label: 'out-of-range score (> 100)',
+        payload: { complexity_reasoning: 'Too high', complexity_score: 101 },
+      },
+    ])(
+      'should log warning and transparently fall back to baseLlmClient when localLiteRtLmClient returns $label',
+      async ({ payload }) => {
+        const warnSpy = vi
+          .spyOn(debugLogger, 'warn')
+          .mockImplementation(() => {});
+        vi.mocked(mockConfig.getGemmaModelRouterSettings).mockReturnValue({
+          enabled: true,
+          classifier: { model: 'gemma3-1b-gpu-custom', mode: 'auto' },
+        });
+        vi.mocked(
+          mockConfig.modelConfigService.getNumericalRoutingRules,
+        ).mockReturnValue(customRules);
+        vi.mocked(mockLocalLiteRtLmClient.generateJson).mockResolvedValue(
+          payload,
+        );
+        vi.mocked(mockBaseLlmClient.generateJson).mockResolvedValue({
+          complexity_reasoning: 'Remote fallback score',
+          complexity_score: 80,
+        });
+
+        const decision = await strategy.route(
+          mockContext,
+          mockConfig,
+          mockBaseLlmClient,
+          mockLocalLiteRtLmClient,
+        );
+
+        expect(mockLocalLiteRtLmClient.generateJson).toHaveBeenCalledOnce();
+        expect(mockBaseLlmClient.generateJson).toHaveBeenCalledOnce();
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining('GemmaNumericalScorer failed'),
+          expect.anything(),
+        );
+        expect(decision).toEqual({
+          model: PREVIEW_GEMINI_MODEL,
+          metadata: {
+            source: 'NumericalClassifier (Custom)',
+            latencyMs: expect.any(Number),
+            reasoning: `[Score: 80 / Rule: <=100 -> ${PREVIEW_GEMINI_MODEL}] Remote fallback score`,
+            classifierThreshold: 'custom',
+          },
+        });
+      },
+    );
+
+    it('should log warning and transparently fall back to baseLlmClient when request has no text (image-only)', async () => {
+      const warnSpy = vi
+        .spyOn(debugLogger, 'warn')
+        .mockImplementation(() => {});
+      vi.mocked(mockConfig.getGemmaModelRouterSettings).mockReturnValue({
+        enabled: true,
+        classifier: { model: 'gemma3-1b-gpu-custom', mode: 'auto' },
+      });
+      vi.mocked(
+        mockConfig.modelConfigService.getNumericalRoutingRules,
+      ).mockReturnValue(customRules);
+      mockContext.request = [
+        {
+          inlineData: {
+            mimeType: 'image/png',
+            data: 'iVBORw0KGgo=',
+          },
+        },
+      ];
+      vi.mocked(mockBaseLlmClient.generateJson).mockResolvedValue({
+        complexity_reasoning: 'Multimodal image analysis',
+        complexity_score: 60,
+      });
+
+      const decision = await strategy.route(
+        mockContext,
+        mockConfig,
+        mockBaseLlmClient,
+        mockLocalLiteRtLmClient,
+      );
+
+      expect(mockLocalLiteRtLmClient.generateJson).not.toHaveBeenCalled();
+      expect(mockBaseLlmClient.generateJson).toHaveBeenCalledOnce();
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('GemmaNumericalScorer returned no score'),
+      );
+      expect(decision).toEqual({
+        model: PREVIEW_GEMINI_MODEL,
+        metadata: {
+          source: 'NumericalClassifier (Custom)',
+          latencyMs: expect.any(Number),
+          reasoning: `[Score: 60 / Rule: <=100 -> ${PREVIEW_GEMINI_MODEL}] Multimodal image analysis`,
+          classifierThreshold: 'custom',
+        },
+      });
+    });
+
+    it('should log a warning without throwing when using a non-gemma3-1b-gpu-custom classifier model', async () => {
+      const warnSpy = vi
+        .spyOn(debugLogger, 'warn')
+        .mockImplementation(() => {});
+      vi.mocked(mockConfig.getGemmaModelRouterSettings).mockReturnValue({
+        enabled: true,
+        classifier: { model: 'gemma-4-experimental', mode: 'auto' },
+      });
+      vi.mocked(
+        mockConfig.modelConfigService.getNumericalRoutingRules,
+      ).mockReturnValue(customRules);
+      vi.mocked(mockLocalLiteRtLmClient.generateJson).mockResolvedValue({
+        complexity_reasoning: 'Scored by custom Gemma model',
+        complexity_score: 18,
+      });
+
+      const decision = await strategy.route(
+        mockContext,
+        mockConfig,
+        mockBaseLlmClient,
+        mockLocalLiteRtLmClient,
+      );
+
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          'classifier model "gemma-4-experimental" has not been verified',
+        ),
+      );
+      expect(mockLocalLiteRtLmClient.generateJson).toHaveBeenCalledOnce();
+      expect(mockBaseLlmClient.generateJson).not.toHaveBeenCalled();
+      expect(decision).toEqual({
+        model: 'gemini-2.5-flash',
+        metadata: {
+          source: 'GemmaNumericalClassifier (Custom)',
+          latencyMs: expect.any(Number),
+          reasoning:
+            '[Score: 18 / Rule: <=25 -> gemini-2.5-flash] Scored by custom Gemma model',
+          classifierThreshold: 'custom',
+        },
+      });
+    });
+
+    it('should defensively return null and fall back to remote scorer when localLiteRtLmClient is undefined', async () => {
+      const warnSpy = vi
+        .spyOn(debugLogger, 'warn')
+        .mockImplementation(() => {});
+      vi.mocked(mockConfig.getGemmaModelRouterSettings).mockReturnValue({
+        enabled: true,
+        classifier: { model: 'gemma3-1b-gpu-custom', mode: 'auto' },
+      });
+      vi.mocked(
+        mockConfig.modelConfigService.getNumericalRoutingRules,
+      ).mockReturnValue(customRules);
+      vi.mocked(mockBaseLlmClient.generateJson).mockResolvedValue({
+        complexity_reasoning: 'Remote fallback when local client missing',
+        complexity_score: 75,
+      });
+
+      const decision = await strategy.route(
+        mockContext,
+        mockConfig,
+        mockBaseLlmClient,
+        undefined as unknown as LocalLiteRtLmClient,
+      );
+
+      expect(mockBaseLlmClient.generateJson).toHaveBeenCalledOnce();
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('GemmaNumericalScorer returned no score'),
+      );
+      expect(warnSpy).not.toHaveBeenCalledWith(
+        expect.stringContaining('GemmaNumericalScorer failed'),
+        expect.anything(),
+      );
+      expect(decision).toEqual({
+        model: PREVIEW_GEMINI_MODEL,
+        metadata: {
+          source: 'NumericalClassifier (Custom)',
+          latencyMs: expect.any(Number),
+          reasoning: `[Score: 75 / Rule: <=100 -> ${PREVIEW_GEMINI_MODEL}] Remote fallback when local client missing`,
+          classifierThreshold: 'custom',
+        },
+      });
     });
   });
 });

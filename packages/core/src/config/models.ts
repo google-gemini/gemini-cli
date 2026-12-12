@@ -399,7 +399,7 @@ export function resolveClassifierModel(
     hasAccessToPreview || (config?.getHasAccessToPreviewModel?.() ?? false);
 
   if (config?.getExperimentalDynamicModelConfiguration?.() === true) {
-    return config.modelConfigService.resolveClassifierModelId(
+    const resolved = config.modelConfigService.resolveClassifierModelId(
       modelAlias,
       requestedModel,
       {
@@ -410,6 +410,18 @@ export function resolveClassifierModel(
         useLatestFlashLite: effectiveUseLatestFlashLite,
       },
     );
+    if (!effectiveHasAccessToPreview && isPreviewModel(resolved, config)) {
+      return resolveModel(
+        resolved,
+        useGemini3_1,
+        useCustomToolModel,
+        false,
+        config,
+        effectiveUseLatestFlash,
+        effectiveUseLatestFlashLite,
+      );
+    }
+    return resolved;
   }
 
   if (modelAlias === GEMINI_MODEL_ALIAS_FLASH) {
@@ -456,8 +468,10 @@ export function resolveClassifierModel(
     );
   }
 
+  const targetModel =
+    modelAlias === GEMINI_MODEL_ALIAS_PRO ? requestedModel : modelAlias;
   return resolveModel(
-    requestedModel,
+    targetModel,
     useGemini3_1,
     useCustomToolModel,
     effectiveHasAccessToPreview,

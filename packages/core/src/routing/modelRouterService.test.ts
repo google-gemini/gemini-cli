@@ -220,5 +220,124 @@ describe('ModelRouterService', () => {
         expect.any(ModelRoutingEvent),
       );
     });
+
+    it('should report enable_numerical_routing=true and classifier_threshold="custom" without leaking model names when custom numerical rules are active', async () => {
+      vi.spyOn(mockConfig, 'getNumericalRoutingEnabled').mockResolvedValue(
+        false,
+      );
+      vi.spyOn(mockConfig, 'getResolvedClassifierThreshold').mockResolvedValue(
+        90,
+      );
+      Object.defineProperty(mockConfig, 'modelConfigService', {
+        value: {
+          getNumericalRoutingRules: vi.fn().mockReturnValue([
+            { maxScore: 40, model: 'private-custom-model-secret' },
+            { maxScore: 100, model: 'gemini-2.5-flash' },
+          ]),
+        },
+        configurable: true,
+      });
+      vi.spyOn(mockCompositeStrategy, 'route').mockResolvedValue(
+        strategyDecision,
+      );
+
+      await service.route(mockContext);
+
+      expect(ModelRoutingEvent).toHaveBeenCalledWith(
+        'strategy-chosen-model',
+        'test-router/fallback',
+        10,
+        'Strategy reasoning',
+        false,
+        undefined,
+        ApprovalMode.DEFAULT,
+        true,
+        'custom',
+      );
+      const eventArgs = vi.mocked(ModelRoutingEvent).mock.calls[0];
+      expect(eventArgs[8]).toBe('custom');
+      expect(String(eventArgs[8])).not.toContain('private-custom-model-secret');
+      expect(logModelRouting).toHaveBeenCalledWith(
+        mockConfig,
+        expect.any(ModelRoutingEvent),
+      );
+    });
+
+    it('should preserve resolved remote classifier threshold when no custom numerical rules exist', async () => {
+      vi.spyOn(mockConfig, 'getNumericalRoutingEnabled').mockResolvedValue(
+        false,
+      );
+      vi.spyOn(mockConfig, 'getResolvedClassifierThreshold').mockResolvedValue(
+        75,
+      );
+      Object.defineProperty(mockConfig, 'modelConfigService', {
+        value: {
+          getNumericalRoutingRules: vi.fn().mockReturnValue([]),
+        },
+        configurable: true,
+      });
+      vi.spyOn(mockCompositeStrategy, 'route').mockResolvedValue(
+        strategyDecision,
+      );
+
+      await service.route(mockContext);
+
+      expect(ModelRoutingEvent).toHaveBeenCalledWith(
+        'strategy-chosen-model',
+        'test-router/fallback',
+        10,
+        'Strategy reasoning',
+        false,
+        undefined,
+        ApprovalMode.DEFAULT,
+        false,
+        '75',
+      );
+      expect(logModelRouting).toHaveBeenCalledWith(
+        mockConfig,
+        expect.any(ModelRoutingEvent),
+      );
+    });
+
+    it('should log enable_numerical_routing as true when Gemma numerical mode is active without custom rules', async () => {
+      vi.spyOn(mockConfig, 'getNumericalRoutingEnabled').mockResolvedValue(
+        false,
+      );
+      vi.spyOn(mockConfig, 'getResolvedClassifierThreshold').mockResolvedValue(
+        90,
+      );
+      vi.spyOn(mockConfig, 'getModel').mockReturnValue('auto');
+      vi.spyOn(mockConfig, 'getGemmaModelRouterSettings').mockReturnValue({
+        enabled: true,
+        classifier: {
+          host: 'http://localhost:9379',
+          model: 'gemma3-1b-gpu-custom',
+          mode: 'numerical',
+        },
+      });
+      Object.defineProperty(mockConfig, 'modelConfigService', {
+        value: {
+          getNumericalRoutingRules: vi.fn().mockReturnValue([]),
+        },
+        configurable: true,
+      });
+      vi.spyOn(mockCompositeStrategy, 'route').mockResolvedValue(
+        strategyDecision,
+      );
+
+      await service.route(mockContext);
+
+      expect(ModelRoutingEvent).toHaveBeenCalledWith(
+        'strategy-chosen-model',
+        'test-router/fallback',
+        10,
+        'Strategy reasoning',
+        false,
+        undefined,
+        ApprovalMode.DEFAULT,
+        true,
+        '90',
+      );
+    });
   });
 });

@@ -9,6 +9,21 @@ import type { Config } from '../config/config.js';
 import { debugLogger } from '../utils/debugLogger.js';
 
 /**
+ * Strips leading/trailing markdown code fences (e.g. ```json ... ``` or ``` ... ```)
+ * that local Gemma models sometimes wrap around JSON payloads.
+ */
+function stripMarkdownCodeFences(text: string): string {
+  const trimmed = text.trim();
+  const fencedMatch = trimmed.match(
+    /^```(?:json(?=\s|\{))?\s*([\s\S]*?)\s*```$/i,
+  );
+  if (fencedMatch) {
+    return fencedMatch[1].trim();
+  }
+  return trimmed;
+}
+
+/**
  * A client for making single, non-streaming calls to a local Gemini-compatible API
  * and expecting a JSON response.
  */
@@ -84,7 +99,8 @@ export class LocalLiteRtLmClient {
         );
       }
 
-      const parsed: unknown = JSON.parse(result.text);
+      const cleanedText = stripMarkdownCodeFences(text);
+      const parsed: unknown = JSON.parse(cleanedText);
       const isRecord = (val: unknown): val is Record<string, unknown> =>
         typeof val === 'object' && val !== null && !Array.isArray(val);
       if (isRecord(parsed)) {
