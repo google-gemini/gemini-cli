@@ -1475,6 +1475,7 @@ describe('sandbox', () => {
       });
       process.env['GOOGLE_GEMINI_BASE_URL'] = 'http://gemini.proxy';
       process.env['GOOGLE_VERTEX_BASE_URL'] = 'http://vertex.proxy';
+      process.env['GOOGLE_GENAI_API_VERSION'] = 'v1alpha';
 
       // Mock image check to return true
       interface MockProcessWithStdout extends EventEmitter {
@@ -1510,6 +1511,8 @@ describe('sandbox', () => {
           'GOOGLE_GEMINI_BASE_URL=http://gemini.proxy',
           '--env',
           'GOOGLE_VERTEX_BASE_URL=http://vertex.proxy',
+          '--env',
+          'GOOGLE_GENAI_API_VERSION=v1alpha',
         ]),
         expect.any(Object),
       );

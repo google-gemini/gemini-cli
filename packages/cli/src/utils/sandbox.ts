@@ -835,6 +835,14 @@ export async function start_sandbox(
       );
     }
 
+    // copy GOOGLE_GENAI_API_VERSION
+    if (process.env['GOOGLE_GENAI_API_VERSION']) {
+      args.push(
+        '--env',
+        `GOOGLE_GENAI_API_VERSION=${process.env['GOOGLE_GENAI_API_VERSION']}`,
+      );
+    }
+
     // copy GOOGLE_CLOUD_PROJECT
     if (process.env['GOOGLE_CLOUD_PROJECT']) {
       args.push(
@@ -1358,6 +1366,7 @@ async function start_lxc_sandbox(
       GOOGLE_VERTEX_BASE_URL: process.env['GOOGLE_VERTEX_BASE_URL'],
       GOOGLE_GENAI_USE_VERTEXAI: process.env['GOOGLE_GENAI_USE_VERTEXAI'],
       GOOGLE_GENAI_USE_GCA: process.env['GOOGLE_GENAI_USE_GCA'],
+      GOOGLE_GENAI_API_VERSION: process.env['GOOGLE_GENAI_API_VERSION'],
       GOOGLE_CLOUD_PROJECT: process.env['GOOGLE_CLOUD_PROJECT'],
       GOOGLE_CLOUD_PROJECT_ID: process.env['GOOGLE_CLOUD_PROJECT_ID'],
       GOOGLE_CLOUD_LOCATION: process.env['GOOGLE_CLOUD_LOCATION'],
