@@ -104,6 +104,7 @@ import {
 } from '../services/shellExecutionService.js';
 
 export const MCP_DEFAULT_TIMEOUT_MSEC = 10 * 60 * 1000; // default to 10 minutes
+export const MCP_DISCOVERY_TIMEOUT_MSEC = 30 * 1000; // 30s for discovery RPCs
 
 export type DiscoveredMCPPrompt = Prompt & {
   serverName: string;
@@ -1390,14 +1391,18 @@ export async function connectAndDiscover(
     };
 
     // Attempt to discover both prompts and tools
-    const prompts = await discoverPrompts(mcpServerName, mcpClient, cliConfig);
+    const discoveryTimeout =
+      mcpServerConfig.timeout ?? MCP_DISCOVERY_TIMEOUT_MSEC;
+    const prompts = await discoverPrompts(mcpServerName, mcpClient, cliConfig, {
+      timeout: discoveryTimeout,
+    });
     const tools = await discoverTools(
       mcpServerName,
       mcpServerConfig,
       mcpClient,
       cliConfig,
       toolRegistry.messageBus,
-      { timeout: mcpServerConfig.timeout ?? MCP_DEFAULT_TIMEOUT_MSEC },
+      { timeout: discoveryTimeout },
     );
 
     // If we have neither prompts nor tools, it's a failed discovery
@@ -1466,7 +1471,14 @@ export async function discoverTools(
     // Only request tools if the server supports them.
     if (mcpClient.getServerCapabilities()?.tools == null) return [];
 
-    const response = await mcpClient.listTools({}, options);
+    const discoveryOptions = {
+      ...options,
+      timeout:
+        options?.timeout ??
+        mcpServerConfig.timeout ??
+        MCP_DISCOVERY_TIMEOUT_MSEC,
+    };
+    const response = await mcpClient.listTools({}, discoveryOptions);
     const discoveredTools: DiscoveredMCPTool[] = [];
     for (const toolDef of response.tools) {
       try {
@@ -1661,13 +1673,19 @@ export async function discoverPrompts(
   mcpServerName: string,
   mcpClient: Client,
   cliConfig: McpContext,
-  options?: { signal?: AbortSignal },
+  options?: { timeout?: number; signal?: AbortSignal },
 ): Promise<DiscoveredMCPPrompt[]> {
   // Only request prompts if the server supports them.
   if (mcpClient.getServerCapabilities()?.prompts == null) return [];
 
   try {
-    const response = await mcpClient.listPrompts({}, options);
+    const response = await mcpClient.listPrompts(
+      {},
+      {
+        ...options,
+        timeout: options?.timeout ?? MCP_DISCOVERY_TIMEOUT_MSEC,
+      },
+    );
     return response.prompts.map((prompt) => ({
       ...prompt,
       serverName: mcpServerName,

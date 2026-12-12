@@ -37,8 +37,10 @@ import {
   hasNetworkTransport,
   isEnabled,
   McpClient,
+  MCP_DISCOVERY_TIMEOUT_MSEC,
   populateMcpServerCommand,
   discoverPrompts,
+  discoverTools,
   type McpContext,
 } from './mcp-client.js';
 import { McpComplianceTransport } from './mcp-compliance-transport.js';
@@ -3746,5 +3748,51 @@ describe('connectToMcpServer - OAuth with transport fallback', () => {
     expect(client).toBe(mockedClient);
     expect(mockedClient.connect).toHaveBeenCalledTimes(3);
     expect(mockAuthProvider.authenticate).toHaveBeenCalledOnce();
+  });
+});
+
+describe('discoverTools discovery timeout', () => {
+  it('defaults listTools timeout to MCP_DISCOVERY_TIMEOUT_MSEC when server timeout is unset', async () => {
+    const listTools = vi.fn().mockResolvedValue({ tools: [] });
+    const fakeClient = {
+      getServerCapabilities: () => ({ tools: {} }),
+      listTools,
+    } as unknown as ClientLib.Client;
+    const messageBus = { publish: vi.fn() } as unknown as MessageBus;
+
+    await discoverTools(
+      'probe-server',
+      { command: 'node' },
+      fakeClient,
+      MOCK_CONTEXT,
+      messageBus,
+    );
+
+    expect(listTools).toHaveBeenCalledWith(
+      {},
+      expect.objectContaining({ timeout: MCP_DISCOVERY_TIMEOUT_MSEC }),
+    );
+  });
+
+  it('respects explicit mcpServerConfig.timeout when set', async () => {
+    const listTools = vi.fn().mockResolvedValue({ tools: [] });
+    const fakeClient = {
+      getServerCapabilities: () => ({ tools: {} }),
+      listTools,
+    } as unknown as ClientLib.Client;
+    const messageBus = { publish: vi.fn() } as unknown as MessageBus;
+
+    await discoverTools(
+      'probe-server',
+      { command: 'node', timeout: 5000 },
+      fakeClient,
+      MOCK_CONTEXT,
+      messageBus,
+    );
+
+    expect(listTools).toHaveBeenCalledWith(
+      {},
+      expect.objectContaining({ timeout: 5000 }),
+    );
   });
 });
