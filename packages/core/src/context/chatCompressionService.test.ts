@@ -1357,5 +1357,30 @@ describe('ChatCompressionService', () => {
       expect(turn1Content).not.toContain('[Tool output collapsed');
       expect(turn2Content).not.toContain('[Tool output collapsed');
     });
+
+    it('is idempotent when called repeatedly on already-collapsed tool outputs', () => {
+      const history: Content[] = [
+        {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                name: 'shell',
+                response: { output: 'X'.repeat(5000) },
+              },
+            },
+          ],
+        },
+        ...createRecentToolTurns(3),
+      ];
+
+      const collapsedOnce = collapseOlderFunctionResponses(history);
+      const collapsedTwice = collapseOlderFunctionResponses(collapsedOnce);
+
+      expect(collapsedTwice[0]).toBe(collapsedOnce[0]);
+      expect(collapsedTwice[0].parts?.[0]?.functionResponse?.response).toEqual(
+        collapsedOnce[0].parts?.[0]?.functionResponse?.response,
+      );
+    });
   });
 });
