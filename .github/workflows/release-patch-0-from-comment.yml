@@ -29,9 +29,32 @@ jobs:
           permission: 'write'
           issue-type: 'pull-request'
 
+      - name: 'Verify Commenter Permissions'
+        id: 'verify_permissions'
+        if: "startsWith(github.event.comment.body, '/patch')"
+        uses: 'actions/github-script@00f12e3e20659f42342b1c0226afda7f7c042325'
+        with:
+          github-token: '${{ secrets.GITHUB_TOKEN }}'
+          script: |
+            const username = context.payload.comment.user.login;
+            const { data: perm } = await github.rest.repos.getCollaboratorPermissionLevel({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              username,
+            });
+            const allowed = ['admin', 'maintain', 'write'];
+            if (!allowed.includes(perm.permission)) {
+              core.setOutput('authorized', 'false');
+              core.setFailed(
+                `User @${username} does not have permission to trigger patch releases (permission: ${perm.permission}).`,
+              );
+              return;
+            }
+            core.setOutput('authorized', 'true');
+
       - name: 'Get PR Status'
         id: 'pr_status'
-        if: "startsWith(github.event.comment.body, '/patch')"
+        if: "startsWith(github.event.comment.body, '/patch') && steps.verify_permissions.outputs.authorized == 'true'"
         env:
           GH_TOKEN: '${{ secrets.GITHUB_TOKEN }}'
         run: |
@@ -40,7 +63,7 @@ jobs:
           echo "STATE=$(jq -r .state pr_status.json)" >> "$GITHUB_OUTPUT"
 
       - name: 'Dispatch if Merged'
-        if: "steps.pr_status.outputs.STATE == 'MERGED'"
+        if: "steps.verify_permissions.outputs.authorized == 'true' && steps.pr_status.outputs.STATE == 'MERGED'"
         id: 'dispatch_patch'
         uses: 'actions/github-script@00f12e3e20659f42342b1c0226afda7f7c042325'
         env:
@@ -127,7 +150,7 @@ jobs:
             }
 
       - name: 'Comment on Failure'
-        if: "startsWith(github.event.comment.body, '/patch') && steps.pr_status.outputs.STATE != 'MERGED'"
+        if: "startsWith(github.event.comment.body, '/patch') && steps.verify_permissions.outputs.authorized == 'true' && steps.pr_status.outputs.STATE != 'MERGED'"
         uses: 'peter-evans/create-or-update-comment@67dcc547d311b736a8e6c5c236542148a47adc3d'
         with:
           token: '${{ secrets.GITHUB_TOKEN }}'
