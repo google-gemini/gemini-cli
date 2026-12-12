@@ -23,6 +23,10 @@ import { ApprovalModeStrategy } from './strategies/approvalModeStrategy.js';
 import { logModelRouting } from '../telemetry/loggers.js';
 import { ModelRoutingEvent } from '../telemetry/types.js';
 import { debugLogger } from '../utils/debugLogger.js';
+import {
+  hasCustomNumericalRoutingRules,
+  shouldUseGemmaNumericalRouting,
+} from './strategies/numericalRoutingUtils.js';
 
 /**
  * A centralized service for making model routing decisions.
@@ -76,11 +80,19 @@ export class ModelRouterService {
     const startTime = Date.now();
     let decision: RoutingDecision | undefined;
 
-    const [enableNumericalRouting, thresholdValue] = await Promise.all([
+    const requestedModel = context.requestedModel ?? this.config.getModel();
+    const hasCustomRules = hasCustomNumericalRoutingRules(this.config);
+    const [rawEnableNumericalRouting, thresholdValue] = await Promise.all([
       this.config.getNumericalRoutingEnabled(),
       this.config.getResolvedClassifierThreshold(),
     ]);
-    const classifierThreshold = String(thresholdValue);
+    const enableNumericalRouting =
+      hasCustomRules ||
+      shouldUseGemmaNumericalRouting(requestedModel, this.config) ||
+      rawEnableNumericalRouting;
+    let classifierThreshold = hasCustomRules
+      ? 'custom'
+      : String(thresholdValue);
 
     let failed = false;
     let error_message: string | undefined;
@@ -92,6 +104,10 @@ export class ModelRouterService {
         this.config.getBaseLlmClient(),
         this.config.getLocalLiteRtLmClient(),
       );
+
+      if (decision?.metadata?.classifierThreshold !== undefined) {
+        classifierThreshold = decision.metadata.classifierThreshold;
+      }
 
       debugLogger.debug(
         `[Routing] Selected model: ${decision.model} (Source: ${decision.metadata.source}, Latency: ${decision.metadata.latencyMs}ms)\n\t[Routing] Reasoning: ${decision.metadata.reasoning}`,

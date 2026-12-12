@@ -18,8 +18,11 @@ import {
   DEFAULT_GEMINI_FLASH_LITE_MODEL,
   BASE_GEMINI_FLASH_MODEL,
   DEFAULT_GEMINI_MODEL_AUTO,
+  GEMINI_MODEL_ALIAS_AUTO,
   PREVIEW_GEMINI_3_1_CUSTOM_TOOLS_MODEL,
   PREVIEW_GEMINI_3_1_MODEL,
+  PREVIEW_GEMINI_FLASH_MODEL,
+  PREVIEW_GEMINI_MODEL,
   resetModelsForTesting,
 } from '../config/models.js';
 import { AuthType } from '../core/contentGenerator.js';
@@ -272,6 +275,305 @@ describe('policyHelpers', () => {
         });
       },
     );
+  });
+
+  describe('resolvePolicyChain with custom numerical routing rules', () => {
+    const fourBandRules = [
+      { maxScore: 25, model: 'gemma-4-26b-a4b-it' },
+      { maxScore: 50, model: 'gemini-2.5-flash' },
+      { maxScore: 75, model: PREVIEW_GEMINI_FLASH_MODEL },
+      { maxScore: 100, model: PREVIEW_GEMINI_MODEL },
+    ];
+
+    const twoBandNoPreviewRules = [
+      { maxScore: 50, model: 'gemma-4-26b-a4b-it' },
+      { maxScore: 100, model: 'gemini-2.5-flash' },
+    ];
+
+    const createNumericalConfig = (
+      dynamic: boolean,
+      numericalRouting: Array<{ maxScore: number; model: string }>,
+      overrides: Partial<Config> = {},
+    ): Config =>
+      createMockConfig({
+        getExperimentalDynamicModelConfiguration: () => dynamic,
+        getModel: () => GEMINI_MODEL_ALIAS_AUTO,
+        getHasAccessToPreviewModel: () => true,
+        modelConfigService: new ModelConfigService({
+          ...DEFAULT_MODEL_CONFIGS,
+          numericalRouting,
+        }),
+        ...overrides,
+      });
+
+    const assertAutoPolicyChainStructure = (
+      chain: ReturnType<typeof resolvePolicyChain>,
+      expectedModels: string[],
+    ) => {
+      expect(chain.map((policy) => policy.model)).toEqual(expectedModels);
+      for (let i = 0; i < chain.length - 1; i++) {
+        expect(chain[i]?.isLastResort).toBeUndefined();
+        expect(chain[i]?.maxAttempts).toBe(3);
+        expect(chain[i]?.actions).toEqual({
+          terminal: 'prompt',
+          transient: 'silent',
+          not_found: 'prompt',
+          unknown: 'prompt',
+        });
+        expect(chain[i]?.stateTransitions).toEqual({
+          terminal: 'terminal',
+          transient: 'sticky_retry',
+          not_found: 'terminal',
+          unknown: 'terminal',
+        });
+      }
+      const last = chain[chain.length - 1];
+      expect(last?.isLastResort).toBe(true);
+      expect(last?.maxAttempts).toBe(10);
+      expect(last?.actions).toEqual({
+        terminal: 'prompt',
+        transient: 'prompt',
+        not_found: 'prompt',
+        unknown: 'prompt',
+      });
+      expect(last?.stateTransitions).toEqual({
+        terminal: 'terminal',
+        transient: 'terminal',
+        not_found: 'terminal',
+        unknown: 'terminal',
+      });
+    };
+
+    it('builds closest-downgrade-then-closest-upgrade chain for preferred gemini-2.5-flash with dynamic/legacy parity', () => {
+      const legacyChain = resolvePolicyChain(
+        createNumericalConfig(false, fourBandRules),
+        'gemini-2.5-flash',
+      );
+      const dynamicChain = resolvePolicyChain(
+        createNumericalConfig(true, fourBandRules),
+        'gemini-2.5-flash',
+      );
+
+      expect(dynamicChain).toEqual(legacyChain);
+      assertAutoPolicyChainStructure(legacyChain, [
+        'gemini-2.5-flash',
+        'gemma-4-26b-a4b-it',
+        PREVIEW_GEMINI_FLASH_MODEL,
+        PREVIEW_GEMINI_MODEL,
+      ]);
+    });
+
+    it('steps up to adjacent band for preferred gemma-4-26b-a4b-it without jumping straight to Pro (dynamic/legacy parity)', () => {
+      const legacyChain = resolvePolicyChain(
+        createNumericalConfig(false, fourBandRules),
+        'gemma-4-26b-a4b-it',
+      );
+      const dynamicChain = resolvePolicyChain(
+        createNumericalConfig(true, fourBandRules),
+        'gemma-4-26b-a4b-it',
+      );
+
+      expect(dynamicChain).toEqual(legacyChain);
+      assertAutoPolicyChainStructure(legacyChain, [
+        'gemma-4-26b-a4b-it',
+        'gemini-2.5-flash',
+        PREVIEW_GEMINI_FLASH_MODEL,
+        PREVIEW_GEMINI_MODEL,
+      ]);
+    });
+
+    it('starts from highest effective band and downgrades when preferred model is "auto" (dynamic/legacy parity)', () => {
+      const legacyChain = resolvePolicyChain(
+        createNumericalConfig(false, fourBandRules),
+        GEMINI_MODEL_ALIAS_AUTO,
+      );
+      const dynamicChain = resolvePolicyChain(
+        createNumericalConfig(true, fourBandRules),
+        GEMINI_MODEL_ALIAS_AUTO,
+      );
+
+      expect(dynamicChain).toEqual(legacyChain);
+      assertAutoPolicyChainStructure(legacyChain, [
+        PREVIEW_GEMINI_MODEL,
+        PREVIEW_GEMINI_FLASH_MODEL,
+        'gemini-2.5-flash',
+        'gemma-4-26b-a4b-it',
+      ]);
+    });
+
+    it('does not hijack flash-lite classifier utility chain (dynamic/legacy parity)', () => {
+      const legacyDefaultLite = resolvePolicyChain(
+        createNumericalConfig(false, fourBandRules),
+        DEFAULT_GEMINI_FLASH_LITE_MODEL,
+      );
+      const dynamicDefaultLite = resolvePolicyChain(
+        createNumericalConfig(true, fourBandRules),
+        DEFAULT_GEMINI_FLASH_LITE_MODEL,
+      );
+
+      expect(dynamicDefaultLite).toEqual(legacyDefaultLite);
+      expect(legacyDefaultLite.map((p) => p.model)).toEqual([
+        DEFAULT_GEMINI_FLASH_LITE_MODEL,
+        BASE_GEMINI_FLASH_MODEL,
+        'gemini-2.5-pro',
+      ]);
+      for (const policy of legacyDefaultLite) {
+        expect(policy.actions).toEqual(SILENT_ACTIONS);
+      }
+
+      // Also verify alias 'flash-lite' (used by classifier config) gets the flash-lite chain.
+      const legacyAliasLite = resolvePolicyChain(
+        createNumericalConfig(false, fourBandRules),
+        'flash-lite',
+      );
+      const dynamicAliasLite = resolvePolicyChain(
+        createNumericalConfig(true, fourBandRules),
+        'flash-lite',
+      );
+      expect(dynamicAliasLite).toEqual(legacyAliasLite);
+      expect(legacyAliasLite).toEqual(legacyDefaultLite);
+
+      // Legacy literal 'gemini-2.5-flash-lite' is also never hijacked into custom numerical rules.
+      const legacyLiteral25Lite = resolvePolicyChain(
+        createNumericalConfig(false, fourBandRules),
+        'gemini-2.5-flash-lite',
+      );
+      const dynamicLiteral25Lite = resolvePolicyChain(
+        createNumericalConfig(true, fourBandRules),
+        'gemini-2.5-flash-lite',
+      );
+      expect(dynamicLiteral25Lite).toEqual(legacyLiteral25Lite);
+      expect(legacyLiteral25Lite.map((p) => p.model)).toEqual([
+        'gemini-2.5-flash-lite',
+      ]);
+    });
+
+    it('falls through to standard catalog chain for web-search gemini-3-flash-preview when omitted from custom rules (dynamic/legacy parity)', () => {
+      const legacyChain = resolvePolicyChain(
+        createNumericalConfig(false, twoBandNoPreviewRules),
+        PREVIEW_GEMINI_FLASH_MODEL,
+      );
+      const dynamicChain = resolvePolicyChain(
+        createNumericalConfig(true, twoBandNoPreviewRules),
+        PREVIEW_GEMINI_FLASH_MODEL,
+      );
+
+      expect(dynamicChain).toEqual(legacyChain);
+      expect(legacyChain.map((p) => p.model)).toEqual([
+        PREVIEW_GEMINI_FLASH_MODEL,
+        PREVIEW_GEMINI_MODEL,
+      ]);
+    });
+
+    it('falls through to standard catalog chain with SILENT_ACTIONS for ApprovalMode.PLAN when pro is omitted from custom rules (dynamic/legacy parity)', () => {
+      const legacyChain = resolvePolicyChain(
+        createNumericalConfig(false, twoBandNoPreviewRules, {
+          getApprovalMode: () => ApprovalMode.PLAN,
+        }),
+        PREVIEW_GEMINI_MODEL,
+      );
+      const dynamicChain = resolvePolicyChain(
+        createNumericalConfig(true, twoBandNoPreviewRules, {
+          getApprovalMode: () => ApprovalMode.PLAN,
+        }),
+        PREVIEW_GEMINI_MODEL,
+      );
+
+      expect(dynamicChain).toEqual(legacyChain);
+      expect(legacyChain.map((p) => p.model)).toEqual([
+        PREVIEW_GEMINI_MODEL,
+        PREVIEW_GEMINI_FLASH_MODEL,
+      ]);
+      for (const policy of legacyChain) {
+        expect(policy.actions).toEqual(SILENT_ACTIONS);
+      }
+    });
+
+    it('uses activeModel when preferredModel is omitted (mid-request handleFallback parity)', () => {
+      // Lowest band active -> steps up to 2.5-flash, 3-flash, 3-pro instead of returning 0 candidates
+      const legacyLowest = resolvePolicyChain(
+        createNumericalConfig(false, fourBandRules, {
+          getActiveModel: () => 'gemma-4-26b-a4b-it',
+        }),
+      );
+      const dynamicLowest = resolvePolicyChain(
+        createNumericalConfig(true, fourBandRules, {
+          getActiveModel: () => 'gemma-4-26b-a4b-it',
+        }),
+      );
+      expect(dynamicLowest).toEqual(legacyLowest);
+      expect(legacyLowest.map((p) => p.model)).toEqual([
+        'gemma-4-26b-a4b-it',
+        'gemini-2.5-flash',
+        PREVIEW_GEMINI_FLASH_MODEL,
+        PREVIEW_GEMINI_MODEL,
+      ]);
+
+      // Middle band active -> downgrades first, then steps up
+      const legacyMiddle = resolvePolicyChain(
+        createNumericalConfig(false, fourBandRules, {
+          getActiveModel: () => 'gemini-2.5-flash',
+        }),
+      );
+      const dynamicMiddle = resolvePolicyChain(
+        createNumericalConfig(true, fourBandRules, {
+          getActiveModel: () => 'gemini-2.5-flash',
+        }),
+      );
+      expect(dynamicMiddle).toEqual(legacyMiddle);
+      expect(legacyMiddle.map((p) => p.model)).toEqual([
+        'gemini-2.5-flash',
+        'gemma-4-26b-a4b-it',
+        PREVIEW_GEMINI_FLASH_MODEL,
+        PREVIEW_GEMINI_MODEL,
+      ]);
+
+      // Non-rule Plan Mode Pro active -> falls through to standard Plan Mode catalog chain
+      const legacyPlan = resolvePolicyChain(
+        createNumericalConfig(false, twoBandNoPreviewRules, {
+          getApprovalMode: () => ApprovalMode.PLAN,
+          getActiveModel: () => PREVIEW_GEMINI_MODEL,
+        }),
+      );
+      const dynamicPlan = resolvePolicyChain(
+        createNumericalConfig(true, twoBandNoPreviewRules, {
+          getApprovalMode: () => ApprovalMode.PLAN,
+          getActiveModel: () => PREVIEW_GEMINI_MODEL,
+        }),
+      );
+      expect(dynamicPlan).toEqual(legacyPlan);
+      expect(legacyPlan.map((p) => p.model)).toEqual([
+        PREVIEW_GEMINI_MODEL,
+        PREVIEW_GEMINI_FLASH_MODEL,
+      ]);
+      for (const policy of legacyPlan) {
+        expect(policy.actions).toEqual(SILENT_ACTIONS);
+      }
+    });
+
+    it('preserves flash-lite utility chain when hasLatestFlashLiteGAAccess is true even if rules include flash-lite', () => {
+      const rulesWithFlashLite = [
+        { maxScore: 20, model: 'flash-lite' },
+        { maxScore: 100, model: 'pro' },
+      ];
+      const legacyChain = resolvePolicyChain(
+        createNumericalConfig(false, rulesWithFlashLite, {
+          hasLatestFlashLiteGAAccess: () => true,
+        }),
+        'flash-lite',
+      );
+      const dynamicChain = resolvePolicyChain(
+        createNumericalConfig(true, rulesWithFlashLite, {
+          hasLatestFlashLiteGAAccess: () => true,
+        }),
+        'flash-lite',
+      );
+
+      expect(dynamicChain).toEqual(legacyChain);
+      for (const policy of legacyChain) {
+        expect(policy.actions).toEqual(SILENT_ACTIONS);
+      }
+    });
   });
 
   describe('buildFallbackPolicyContext', () => {

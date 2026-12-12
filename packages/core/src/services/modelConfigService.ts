@@ -5,13 +5,169 @@
  */
 
 import type { GenerateContentConfig } from '@google/genai';
+import { z } from 'zod';
 import type { ModelPolicy } from '../availability/modelPolicy.js';
 import {
   getDisplayString,
   PREVIEW_GEMINI_3_1_MODEL,
   isProModel,
   getAutoModelDescription,
+  GEMINI_MODEL_ALIAS_AUTO,
+  GEMINI_MODEL_ALIAS_FLASH,
+  GEMINI_MODEL_ALIAS_FLASH_LITE,
+  GEMINI_MODEL_ALIAS_PRO,
+  PREVIEW_GEMINI_MODEL_AUTO,
+  DEFAULT_GEMINI_MODEL_AUTO,
 } from '../config/models.js';
+import { debugLogger } from '../utils/debugLogger.js';
+
+const BUILT_IN_AUTO_ALIASES = new Set<string>([
+  GEMINI_MODEL_ALIAS_AUTO.toLowerCase(),
+  PREVIEW_GEMINI_MODEL_AUTO.toLowerCase(),
+  DEFAULT_GEMINI_MODEL_AUTO.toLowerCase(),
+]);
+
+const BUILT_IN_TIER_ALIASES = new Set<string>([
+  GEMINI_MODEL_ALIAS_FLASH,
+  GEMINI_MODEL_ALIAS_FLASH_LITE,
+  GEMINI_MODEL_ALIAS_PRO,
+]);
+
+export interface NumericalRoutingRule {
+  maxScore: number;
+  model: string;
+}
+
+const NumericalRoutingModelSchema = z
+  .string()
+  .trim()
+  .min(1, 'Model must be a non-empty string.')
+  .superRefine((val, ctx) => {
+    const lower = val.toLowerCase();
+    if (lower.startsWith('models/')) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Model "${val}" must not start with "models/".`,
+      });
+      return;
+    }
+    if (lower === 'none') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Model "${val}" cannot be "none".`,
+      });
+      return;
+    }
+    if (BUILT_IN_AUTO_ALIASES.has(lower)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Model "${val}" cannot be an auto model alias.`,
+      });
+    }
+  });
+
+export const NumericalRoutingRuleSchema = z
+  .object({
+    maxScore: z.number().int().min(1).max(100),
+    model: NumericalRoutingModelSchema,
+  })
+  .strict();
+
+export const NumericalRoutingSchema = z
+  .array(NumericalRoutingRuleSchema)
+  .superRefine((rules, ctx) => {
+    for (let i = 1; i < rules.length; i++) {
+      if (rules[i].maxScore <= rules[i - 1].maxScore) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [i, 'maxScore'],
+          message: `maxScore (${rules[i].maxScore}) must be strictly greater than the previous rule's maxScore (${rules[i - 1].maxScore}).`,
+        });
+      }
+    }
+  });
+
+export interface ValidateNumericalRoutingRulesOptions {
+  isAutoAlias?: (model: string) => boolean;
+  resolveAlias?: (alias: string) => {
+    isAlias: boolean;
+    resolvedModel?: string;
+    error?: string;
+  };
+}
+
+export type NumericalRoutingValidationResult =
+  | { valid: true; rules: NumericalRoutingRule[] }
+  | { valid: false; errors: string[] };
+
+export function validateNumericalRoutingRules(
+  rules: unknown,
+  options?: ValidateNumericalRoutingRulesOptions,
+): NumericalRoutingValidationResult {
+  const parsed = NumericalRoutingSchema.safeParse(rules);
+  if (!parsed.success) {
+    const errors = parsed.error.issues.map((issue) => {
+      const pathStr =
+        issue.path.length > 0 ? `[${issue.path.join('.')}]: ` : '';
+      return `${pathStr}${issue.message}`;
+    });
+    return { valid: false, errors };
+  }
+
+  const validRules: NumericalRoutingRule[] = parsed.data;
+  const errors: string[] = [];
+
+  for (let i = 0; i < validRules.length; i++) {
+    const rule = validRules[i];
+    if (options?.isAutoAlias?.(rule.model)) {
+      errors.push(
+        `[${i}.model]: Model "${rule.model}" cannot be an auto model alias.`,
+      );
+      continue;
+    }
+
+    if (options?.resolveAlias) {
+      const resolution = options.resolveAlias(rule.model);
+      if (resolution.isAlias) {
+        if (resolution.error) {
+          errors.push(
+            `[${i}.model]: Alias "${rule.model}" could not be resolved: ${resolution.error}`,
+          );
+          continue;
+        }
+        const resolvedModel = resolution.resolvedModel?.trim();
+        if (!resolvedModel) {
+          errors.push(
+            `[${i}.model]: Alias "${rule.model}" does not resolve to a concrete model.`,
+          );
+          continue;
+        }
+        const resolvedCheck =
+          NumericalRoutingModelSchema.safeParse(resolvedModel);
+        if (!resolvedCheck.success) {
+          const detail = resolvedCheck.error.issues
+            .map((issue) => issue.message)
+            .join('; ');
+          errors.push(
+            `[${i}.model]: Alias "${rule.model}" resolves to invalid target "${resolvedModel}": ${detail}`,
+          );
+          continue;
+        }
+        if (options.isAutoAlias?.(resolvedModel)) {
+          errors.push(
+            `[${i}.model]: Alias "${rule.model}" resolves to auto model alias "${resolvedModel}".`,
+          );
+        }
+      }
+    }
+  }
+
+  if (errors.length > 0) {
+    return { valid: false, errors };
+  }
+
+  return { valid: true, rules: validRules };
+}
 
 // The primary key for the ModelConfig is the model string. However, we also
 // support a secondary key to limit the override scope, typically an agent name.
@@ -131,6 +287,7 @@ export interface ModelConfigServiceConfig {
   modelIdResolutions?: Record<string, ModelResolution>;
   classifierIdResolutions?: Record<string, ModelResolution>;
   modelChains?: Record<string, ModelPolicy[]>;
+  numericalRouting?: NumericalRoutingRule[];
 }
 
 const MAX_ALIAS_CHAIN_DEPTH = 100;
@@ -147,6 +304,8 @@ export interface _ResolvedModelConfig {
 export class ModelConfigService {
   private readonly runtimeAliases: Record<string, ModelConfigAlias> = {};
   private readonly runtimeOverrides: ModelConfigOverride[] = [];
+  private cachedNumericalRoutingRules?: readonly NumericalRoutingRule[];
+  private hasWarnedInvalidNumericalRouting = false;
 
   // TODO(12597): Process config to build a typed alias hierarchy.
   constructor(private readonly config: ModelConfigServiceConfig) {}
@@ -360,14 +519,75 @@ export class ModelConfigService {
 
   registerRuntimeModelConfig(aliasName: string, alias: ModelConfigAlias): void {
     this.runtimeAliases[aliasName] = alias;
+    this.cachedNumericalRoutingRules = undefined;
   }
 
   registerRuntimeModelOverride(override: ModelConfigOverride): void {
     this.runtimeOverrides.push(override);
+    this.cachedNumericalRoutingRules = undefined;
   }
 
   clearRuntimeOverrides(): void {
     this.runtimeOverrides.length = 0;
+    this.cachedNumericalRoutingRules = undefined;
+  }
+
+  hasAlias(aliasName: string): boolean {
+    return (
+      Object.prototype.hasOwnProperty.call(this.runtimeAliases, aliasName) ||
+      Object.prototype.hasOwnProperty.call(
+        this.config.customAliases ?? {},
+        aliasName,
+      ) ||
+      Object.prototype.hasOwnProperty.call(this.config.aliases ?? {}, aliasName)
+    );
+  }
+
+  getNumericalRoutingRules(): readonly NumericalRoutingRule[] {
+    if (this.cachedNumericalRoutingRules !== undefined) {
+      return this.cachedNumericalRoutingRules;
+    }
+
+    if (this.config.numericalRouting === undefined) {
+      this.cachedNumericalRoutingRules = [];
+      return this.cachedNumericalRoutingRules;
+    }
+
+    const result = validateNumericalRoutingRules(this.config.numericalRouting, {
+      isAutoAlias: (model) =>
+        this.config.modelDefinitions?.[model]?.tier === 'auto',
+      resolveAlias: (alias) => {
+        if (BUILT_IN_TIER_ALIASES.has(alias) || !this.hasAlias(alias)) {
+          return { isAlias: false };
+        }
+        try {
+          const resolved = this.getResolvedConfig({
+            model: alias,
+            isChatModel: true,
+          });
+          return { isAlias: true, resolvedModel: resolved.model };
+        } catch (error) {
+          return {
+            isAlias: true,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    });
+
+    if (!result.valid) {
+      if (!this.hasWarnedInvalidNumericalRouting) {
+        this.hasWarnedInvalidNumericalRouting = true;
+        debugLogger.warn(
+          `[ModelConfigService] Invalid modelConfigs.numericalRouting configuration; ignoring custom numerical routing rules:\n${result.errors.map((e) => `  - ${e}`).join('\n')}`,
+        );
+      }
+      this.cachedNumericalRoutingRules = [];
+      return this.cachedNumericalRoutingRules;
+    }
+
+    this.cachedNumericalRoutingRules = result.rules;
+    return this.cachedNumericalRoutingRules;
   }
 
   /**

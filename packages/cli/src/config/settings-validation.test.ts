@@ -475,6 +475,152 @@ describe('settings-validation', () => {
         expect(data.mcpServers?.['test-server'].trust).toBe(true);
       });
     });
+
+    describe('modelConfigs.numericalRouting validation', () => {
+      it('should accept valid ascending numericalRouting rules and empty array', () => {
+        expect(
+          validateSettings({
+            modelConfigs: {
+              numericalRouting: [],
+            },
+          }).success,
+        ).toBe(true);
+
+        const validResult = validateSettings({
+          modelConfigs: {
+            numericalRouting: [
+              { maxScore: 9, model: 'gemma-4-26b-a4b-it' },
+              { maxScore: 29, model: 'gemini-2.5-flash' },
+              { maxScore: 79, model: 'flash' },
+              { maxScore: 100, model: 'pro' },
+            ],
+          },
+        });
+        expect(validResult.success).toBe(true);
+
+        const singleRuleResult = validateSettings({
+          modelConfigs: {
+            numericalRouting: [{ maxScore: 1, model: '  flash-lite  ' }],
+          },
+        });
+        expect(singleRuleResult.success).toBe(true);
+        const data = singleRuleResult.data as Settings;
+        expect(data.modelConfigs?.numericalRouting).toEqual([
+          { maxScore: 1, model: 'flash-lite' },
+        ]);
+      });
+
+      it('should reject unsorted and duplicate maxScore values', () => {
+        const unsorted = validateSettings({
+          modelConfigs: {
+            numericalRouting: [
+              { maxScore: 50, model: 'flash' },
+              { maxScore: 20, model: 'pro' },
+            ],
+          },
+        });
+        expect(unsorted.success).toBe(false);
+        expect(unsorted.error?.issues[0]?.path).toEqual([
+          'modelConfigs',
+          'numericalRouting',
+          1,
+          'maxScore',
+        ]);
+
+        const duplicate = validateSettings({
+          modelConfigs: {
+            numericalRouting: [
+              { maxScore: 50, model: 'flash' },
+              { maxScore: 50, model: 'pro' },
+            ],
+          },
+        });
+        expect(duplicate.success).toBe(false);
+        expect(duplicate.error?.issues[0]?.path).toEqual([
+          'modelConfigs',
+          'numericalRouting',
+          1,
+          'maxScore',
+        ]);
+      });
+
+      it('should reject float and out-of-range maxScore values', () => {
+        for (const maxScore of [0, -10, 101, 29.5]) {
+          const result = validateSettings({
+            modelConfigs: {
+              numericalRouting: [{ maxScore, model: 'flash' }],
+            },
+          });
+          expect(result.success).toBe(false);
+        }
+      });
+
+      it('should reject empty, whitespace, models/-prefixed, auto*, and none model values', () => {
+        const invalidModels = [
+          '',
+          '   ',
+          'models/gemini-2.5-flash',
+          'MODELS/gemma-4-26b-a4b-it',
+          'auto',
+          'auto-gemini-3',
+          'auto-gemini-2.5',
+          'none',
+          'NONE',
+        ];
+
+        for (const model of invalidModels) {
+          const result = validateSettings({
+            modelConfigs: {
+              numericalRouting: [{ maxScore: 50, model }],
+            },
+          });
+          expect(result.success).toBe(false);
+        }
+      });
+
+      it('should reject unknown fields on numericalRouting rules', () => {
+        const result = validateSettings({
+          modelConfigs: {
+            numericalRouting: [
+              { maxScore: 50, model: 'flash', unknownField: true },
+            ],
+          },
+        });
+        expect(result.success).toBe(false);
+      });
+    });
+
+    describe('experimental.gemmaModelRouter.classifier.mode validation', () => {
+      it('should accept auto, binary, and numerical modes', () => {
+        for (const mode of ['auto', 'binary', 'numerical']) {
+          const result = validateSettings({
+            experimental: {
+              gemmaModelRouter: {
+                classifier: { mode },
+              },
+            },
+          });
+          expect(result.success).toBe(true);
+        }
+      });
+
+      it('should reject invalid classifier.mode values', () => {
+        const result = validateSettings({
+          experimental: {
+            gemmaModelRouter: {
+              classifier: { mode: 'invalid-mode' },
+            },
+          },
+        });
+        expect(result.success).toBe(false);
+        expect(result.error?.issues[0]?.path).toEqual([
+          'experimental',
+          'gemmaModelRouter',
+          'classifier',
+          'mode',
+        ]);
+      });
+    });
   });
 
   describe('formatValidationError', () => {

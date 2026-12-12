@@ -12,7 +12,7 @@ import type {
   RoutingDecision,
   RoutingStrategy,
 } from '../routingStrategy.js';
-import { resolveClassifierModel, isGemini3Model } from '../../config/models.js';
+import { resolveClassifierModel } from '../../config/models.js';
 import { createUserContent, Type } from '@google/genai';
 import type { Config } from '../../config/config.js';
 import {
@@ -23,6 +23,7 @@ import { debugLogger } from '../../utils/debugLogger.js';
 import { normalizeModelId } from '../../utils/modelUtils.js';
 import type { LocalLiteRtLmClient } from '../../core/localLiteRtLmClient.js';
 import { LlmRole } from '../../telemetry/types.js';
+import { shouldUseNumericalRouting } from './numericalRoutingUtils.js';
 
 // The number of recent history turns to provide to the router for context.
 const HISTORY_TURNS_FOR_CONTEXT = 4;
@@ -138,11 +139,8 @@ export class ClassifierStrategy implements RoutingStrategy {
   ): Promise<RoutingDecision | null> {
     const startTime = Date.now();
     try {
-      const model = context.requestedModel ?? config.getModel();
-      if (
-        (await config.getNumericalRoutingEnabled()) &&
-        isGemini3Model(model, config)
-      ) {
+      const requestedModel = context.requestedModel ?? config.getModel();
+      if (await shouldUseNumericalRouting(requestedModel, config)) {
         return null;
       }
 
@@ -192,7 +190,7 @@ export class ClassifierStrategy implements RoutingStrategy {
       const useLatestFlashLite = config.hasLatestFlashLiteGAAccess?.() ?? false;
       const selectedModel = normalizeModelId(
         resolveClassifierModel(
-          normalizeModelId(model),
+          normalizeModelId(requestedModel),
           routerResponse.model_choice,
           useGemini3_1,
           useCustomToolModel,

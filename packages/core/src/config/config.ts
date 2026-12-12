@@ -237,6 +237,8 @@ export interface OutputSettings {
   format?: OutputFormat;
 }
 
+export type GemmaClassifierMode = 'auto' | 'binary' | 'numerical';
+
 export interface GemmaModelRouterSettings {
   enabled?: boolean;
   autoStartServer?: boolean;
@@ -244,6 +246,7 @@ export interface GemmaModelRouterSettings {
   classifier?: {
     host?: string;
     model?: string;
+    mode?: GemmaClassifierMode;
   };
 }
 
