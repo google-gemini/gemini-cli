@@ -56,7 +56,9 @@ class ListBackgroundProcessesInvocation extends BaseToolInvocation<
     const lines = processes.map(
       (p) =>
         `- [PID ${p.pid}] ${p.status.toUpperCase()}: \`${p.command}\`${
-          p.exitCode !== undefined ? ` (Exit Code: ${p.exitCode})` : ''
+          p.exitCode !== undefined && p.exitCode !== null
+            ? ` (Exit Code: ${p.exitCode})`
+            : ''
         }${p.signal ? ` (Signal: ${p.signal})` : ''}`,
     );
 

@@ -106,6 +106,35 @@ describe('Background Tools', () => {
     );
   });
 
+  it('list_background_processes should omit Exit Code when exitCode is null', async () => {
+    const pid = 98990;
+    const history = new Map();
+    history.set(pid, {
+      command: 'sleep 60',
+      status: 'exited',
+      exitCode: null,
+      signal: 'SIGTERM',
+      startTime: Date.now(),
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (ShellExecutionService as any).backgroundProcessHistory.set(
+      'default',
+      history,
+    );
+
+    const invocation = listTool.build({});
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (invocation as any).context = { config: { getSessionId: () => 'default' } };
+    const result = await invocation.execute({
+      abortSignal: new AbortController().signal,
+    });
+
+    expect(result.llmContent).toBe(
+      `- [PID ${pid}] EXITED: \`sleep 60\` (Signal: SIGTERM)`,
+    );
+    expect(result.llmContent).not.toContain('(Exit Code: null)');
+  });
+
   it('read_background_output should return error if log file does not exist', async () => {
     const pid = 12345 + Math.floor(Math.random() * 1000);
     const history = new Map();
