@@ -518,6 +518,15 @@ describe('resolveModel', () => {
       expect(model).toBe(PREVIEW_GEMINI_3_1_CUSTOM_TOOLS_MODEL);
     });
 
+    it('should preserve explicit gemini-3-pro-preview even when useGemini3_1 is true', () => {
+      expect(resolveModel(PREVIEW_GEMINI_MODEL, true, false, true)).toBe(
+        PREVIEW_GEMINI_MODEL,
+      );
+      expect(resolveModel(PREVIEW_GEMINI_MODEL, true, true, true)).toBe(
+        PREVIEW_GEMINI_MODEL,
+      );
+    });
+
     it('should return the Default Pro model when auto-gemini-2.5 is requested', () => {
       const model = resolveModel(DEFAULT_GEMINI_MODEL_AUTO);
       expect(model).toBe(DEFAULT_GEMINI_MODEL);
