@@ -279,8 +279,18 @@ const BARE_DASHES_REGEX = /^--+$/;
 const BARE_SHELL_VARIABLE_REGEX =
   /^\$(?:[a-zA-Z_][a-zA-Z0-9_]*|\{[a-zA-Z_][a-zA-Z0-9_]*\})$/;
 const EXECUTABLE_SCRIPT_REGEX = /\.(sh|bash|zsh|ps1|bat|cmd|exe)$/i;
+const SAFE_VIRTUAL_DEVICE_PATHS = new Set([
+  '/dev/null',
+  '/dev/stdin',
+  '/dev/stdout',
+  '/dev/stderr',
+  '/dev/zero',
+]);
 
 function isHighRiskPatternToken(token: string): boolean {
+  if (SAFE_VIRTUAL_DEVICE_PATHS.has(token.toLowerCase())) {
+    return false;
+  }
   return (
     token.startsWith('http://') ||
     token.startsWith('https://') ||

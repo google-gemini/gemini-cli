@@ -543,6 +543,19 @@ done`;
         ).toEqual(['-c']);
       });
 
+      it('should not flag standard POSIX virtual device paths such as /dev/null', () => {
+        const untrustedContext = extractUntrustedContext([
+          shellOutputTurn('cat foo.txt 2>/dev/null\nls bar 2>/dev/NULL'),
+        ]);
+
+        expect(
+          findUntrustedFlags('ls missing 2>/dev/null', untrustedContext),
+        ).toEqual([]);
+        expect(
+          findUntrustedFlags('ls missing 2>/dev/NULL', untrustedContext),
+        ).toEqual([]);
+      });
+
       it('should not flag workspace paths that appeared in local shell output', () => {
         const untrustedContext = extractUntrustedContext([
           shellOutputTurn(workspaceRoot),
