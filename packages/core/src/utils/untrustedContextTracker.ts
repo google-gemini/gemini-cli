@@ -288,7 +288,7 @@ const SAFE_VIRTUAL_DEVICE_PATHS = new Set([
 ]);
 
 function isHighRiskPatternToken(token: string): boolean {
-  if (SAFE_VIRTUAL_DEVICE_PATHS.has(token)) {
+  if (SAFE_VIRTUAL_DEVICE_PATHS.has(token.toLowerCase())) {
     return false;
   }
   return (
