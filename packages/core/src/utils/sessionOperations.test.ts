@@ -10,9 +10,12 @@ import path from 'node:path';
 import * as os from 'node:os';
 import {
   deleteSessionArtifactsAsync,
+  deleteSessionFileAndArtifacts,
+  deleteStoredSession,
   deleteSubagentSessionDirAndArtifactsAsync,
   validateAndSanitizeSessionId,
 } from './sessionOperations.js';
+import type { Config } from '../config/config.js';
 
 describe('sessionOperations', () => {
   let tempDir: string;
@@ -140,6 +143,86 @@ describe('sessionOperations', () => {
         deleteSubagentSessionDirAndArtifactsAsync(
           'non-existent-parent',
           chatsDir,
+          tempDir,
+        ),
+      ).resolves.toBeUndefined();
+    });
+  });
+
+  describe('deleteSessionFileAndArtifacts & deleteStoredSession error propagation (#30583)', () => {
+    it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+      'should propagate non-ENOENT error when unlinking the primary session file fails',
+      async () => {
+        await fs.mkdir(chatsDir, { recursive: true });
+        const file = 'session-2026-12-01T00-00-12345678.json';
+        const filePath = path.join(chatsDir, file);
+        await fs.writeFile(
+          filePath,
+          JSON.stringify({ sessionId: '12345678-aaaa-bbbb-cccc-ddddeeeeffff' }),
+        );
+
+        await fs.chmod(chatsDir, 0o555);
+        try {
+          await expect(
+            deleteSessionFileAndArtifacts(chatsDir, file, tempDir),
+          ).rejects.toThrow(/EACCES|EPERM|permission denied/i);
+        } finally {
+          await fs.chmod(chatsDir, 0o755);
+        }
+      },
+    );
+
+    it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+      'should still clean subagent dir, keep primary file on artifact failure, and succeed on retry',
+      async () => {
+        await fs.mkdir(chatsDir, { recursive: true });
+        const logsDir = path.join(tempDir, 'logs');
+        await fs.mkdir(logsDir, { recursive: true });
+        const sessionId = '12345678-aaaa-bbbb-cccc-ddddeeeeffff';
+        const subagentDir = path.join(chatsDir, sessionId);
+        await fs.mkdir(subagentDir, { recursive: true });
+        await fs.writeFile(
+          path.join(subagentDir, 'subagent-1.json'),
+          JSON.stringify({ sessionId: 'sub-1' }),
+        );
+        const file = 'session-2026-12-01T00-00-12345678.json';
+        const filePath = path.join(chatsDir, file);
+        const logFile = path.join(logsDir, `session-${sessionId}.jsonl`);
+        await fs.writeFile(filePath, JSON.stringify({ sessionId }));
+        await fs.writeFile(logFile, '{}');
+
+        const mockConfig = {
+          storage: { getProjectTempDir: () => tempDir },
+        } as unknown as Config;
+
+        await fs.chmod(logsDir, 0o555);
+        try {
+          await expect(deleteStoredSession(mockConfig, file)).rejects.toThrow(
+            /EACCES|EPERM|permission denied/i,
+          );
+          // Subagent cleanup still ran even though artifact deletion failed.
+          await expect(fs.stat(subagentDir)).rejects.toThrow();
+          // Primary session file is preserved so a retry can finish cleanup.
+          await expect(fs.stat(filePath)).resolves.toBeDefined();
+        } finally {
+          await fs.chmod(logsDir, 0o755);
+        }
+
+        // Retrying after permissions recover completes the deletion cleanly.
+        await expect(
+          deleteStoredSession(mockConfig, file),
+        ).resolves.toBeUndefined();
+        await expect(fs.stat(logFile)).rejects.toThrow();
+        await expect(fs.stat(filePath)).rejects.toThrow();
+      },
+    );
+
+    it('should still ignore ENOENT when session file was concurrently removed', async () => {
+      await fs.mkdir(chatsDir, { recursive: true });
+      await expect(
+        deleteSessionFileAndArtifacts(
+          chatsDir,
+          'session-2026-12-01T00-00-deadbeef.json',
           tempDir,
         ),
       ).resolves.toBeUndefined();
