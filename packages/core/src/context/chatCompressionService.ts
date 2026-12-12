@@ -746,57 +746,112 @@ export class ChatCompressionService {
       ? 'A previous <state_snapshot> exists in the history. You MUST integrate all still-relevant information from that snapshot into the new one, updating it with the more recent events. Do not lose established constraints or critical knowledge.'
       : 'Generate a new <state_snapshot> based on the provided history.';
 
-    const summaryResponse = await config.getBaseLlmClient().generateContent({
-      modelConfigKey: { model: modelStringToModelConfigAlias(model) },
-      contents: [
-        ...historyForSummarizer,
-        {
-          role: 'user',
-          parts: [
-            {
-              text: `${anchorInstruction}\n\nFirst, reason in your scratchpad. Then, generate the updated <state_snapshot>.`,
-            },
-          ],
-        },
-      ],
-      systemInstruction: { text: getCompressionPrompt(config) },
-      promptId,
-      // TODO(joshualitt): wire up a sensible abort signal,
-      abortSignal: abortSignal ?? new AbortController().signal,
-      role: LlmRole.UTILITY_COMPRESSOR,
-    });
-    const summary = getResponseText(summaryResponse) ?? '';
-
-    // Phase 3: The "Probe" Verification (Self-Correction)
-    // We perform a second lightweight turn to ensure no critical information was lost.
-    const verificationResponse = await config
-      .getBaseLlmClient()
-      .generateContent({
+    let summary = '';
+    try {
+      const summaryResponse = await config.getBaseLlmClient().generateContent({
         modelConfigKey: { model: modelStringToModelConfigAlias(model) },
         contents: [
           ...historyForSummarizer,
           {
-            role: 'model',
-            parts: [{ text: summary }],
-          },
-          {
             role: 'user',
             parts: [
               {
-                text: 'Critically evaluate the <state_snapshot> you just generated. Did you omit any specific technical details, file paths, tool results, or user constraints mentioned in the history? If anything is missing or could be more precise, generate a FINAL, improved <state_snapshot>. Otherwise, repeat the exact same <state_snapshot> again.',
+                text: `${anchorInstruction}\n\nFirst, reason in your scratchpad. Then, generate the updated <state_snapshot>.`,
               },
             ],
           },
         ],
         systemInstruction: { text: getCompressionPrompt(config) },
-        promptId: `${promptId}-verify`,
-        role: LlmRole.UTILITY_COMPRESSOR,
+        promptId,
+        // TODO(joshualitt): wire up a sensible abort signal,
         abortSignal: abortSignal ?? new AbortController().signal,
+        role: LlmRole.UTILITY_COMPRESSOR,
       });
+      summary = getResponseText(summaryResponse) ?? '';
+    } catch (error) {
+      if (abortSignal?.aborted) {
+        throw error;
+      }
+      debugLogger.warn(
+        'Chat compression summarizer call failed; skipping compression:',
+        error,
+      );
+      logChatCompression(
+        config,
+        makeChatCompressionEvent({
+          tokens_before: originalTokenCount,
+          tokens_after: originalTokenCount,
+        }),
+      );
+      return {
+        newHistory: null,
+        info: {
+          originalTokenCount,
+          newTokenCount: originalTokenCount,
+          compressionStatus: CompressionStatus.COMPRESSION_FAILED_EMPTY_SUMMARY,
+        },
+      };
+    }
 
-    const finalSummary = (
-      getResponseText(verificationResponse)?.trim() || summary
-    ).trim();
+    if (!summary.trim()) {
+      logChatCompression(
+        config,
+        makeChatCompressionEvent({
+          tokens_before: originalTokenCount,
+          tokens_after: originalTokenCount,
+        }),
+      );
+      return {
+        newHistory: null,
+        info: {
+          originalTokenCount,
+          newTokenCount: originalTokenCount,
+          compressionStatus: CompressionStatus.COMPRESSION_FAILED_EMPTY_SUMMARY,
+        },
+      };
+    }
+
+    // Phase 3: The "Probe" Verification (Self-Correction)
+    // We perform a second lightweight turn to ensure no critical information was lost.
+    let finalSummary = summary.trim();
+    try {
+      const verificationResponse = await config
+        .getBaseLlmClient()
+        .generateContent({
+          modelConfigKey: { model: modelStringToModelConfigAlias(model) },
+          contents: [
+            ...historyForSummarizer,
+            {
+              role: 'model',
+              parts: [{ text: summary }],
+            },
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: 'Critically evaluate the <state_snapshot> you just generated. Did you omit any specific technical details, file paths, tool results, or user constraints mentioned in the history? If anything is missing or could be more precise, generate a FINAL, improved <state_snapshot>. Otherwise, repeat the exact same <state_snapshot> again.',
+                },
+              ],
+            },
+          ],
+          systemInstruction: { text: getCompressionPrompt(config) },
+          promptId: `${promptId}-verify`,
+          role: LlmRole.UTILITY_COMPRESSOR,
+          abortSignal: abortSignal ?? new AbortController().signal,
+        });
+
+      finalSummary = (
+        getResponseText(verificationResponse)?.trim() || summary
+      ).trim();
+    } catch (error) {
+      if (abortSignal?.aborted) {
+        throw error;
+      }
+      debugLogger.warn(
+        'Chat compression verification call failed; falling back to initial summary:',
+        error,
+      );
+    }
 
     if (!finalSummary) {
       logChatCompression(
