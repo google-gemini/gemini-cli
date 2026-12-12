@@ -163,5 +163,24 @@ describe('messageInspectors', () => {
       };
       expect(isFunctionCall(content)).toBe(true);
     });
+
+    it('should return true if content is a mixed model turn containing functionCall and sibling parts', () => {
+      const content = {
+        role: 'model',
+        parts: [
+          {
+            thought: true,
+            text: 'Let me check that for you.',
+          },
+          {
+            functionCall: {
+              name: 'test_tool',
+              args: {},
+            },
+          },
+        ],
+      };
+      expect(isFunctionCall(content)).toBe(true);
+    });
   });
 });
