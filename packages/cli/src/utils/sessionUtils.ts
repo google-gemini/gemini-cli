@@ -236,6 +236,35 @@ export interface ResolveSessionOptions {
   allowEmpty?: boolean;
 }
 
+export const SESSION_READ_CONCURRENCY = 16;
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  mapper: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) {
+    return [];
+  }
+
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(
+    Math.max(1, Math.floor(concurrency)),
+    items.length,
+  );
+
+  const worker = async () => {
+    while (nextIndex < items.length) {
+      const currentIndex = nextIndex++;
+      results[currentIndex] = await mapper(items[currentIndex], currentIndex);
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  return results;
+}
+
 /**
  * Loads all session files (including corrupted ones) from the chats directory.
  * @returns Array of session file entries, with sessionInfo null for corrupted files
@@ -255,7 +284,9 @@ export const getAllSessionFiles = async (
       )
       .sort(); // Sort by filename, which includes timestamp
 
-    const sessionPromises = sessionFiles.map(
+    return await mapWithConcurrency(
+      sessionFiles,
+      SESSION_READ_CONCURRENCY,
       async (file): Promise<SessionFileEntry> => {
         const filePath = path.join(chatsDir, file);
         try {
@@ -347,8 +378,6 @@ export const getAllSessionFiles = async (
         }
       },
     );
-
-    return await Promise.all(sessionPromises);
   } catch (error) {
     // It's expected that the directory might not exist, which is not an error.
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {

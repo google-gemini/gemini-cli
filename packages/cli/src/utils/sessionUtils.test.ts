@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   SessionSelector,
   extractFirstUserMessage,
@@ -12,16 +12,53 @@ import {
   formatRelativeTime,
   SessionError,
   convertSessionToHistoryFormats,
+  getAllSessionFiles,
+  SESSION_READ_CONCURRENCY,
 } from './sessionUtils.js';
 import {
   SESSION_FILE_PREFIX,
   type Storage,
   type MessageRecord,
+  type loadConversationRecord as CoreLoadConversationRecord,
   CoreToolCallStatus,
 } from '@google/gemini-cli-core';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+
+const { mockLoadConversationRecord, setActualLoadConversationRecord } =
+  vi.hoisted(() => {
+    let actualImpl: typeof CoreLoadConversationRecord | undefined;
+    const mock = vi.fn(
+      (
+        ...args: Parameters<typeof CoreLoadConversationRecord>
+      ): ReturnType<typeof CoreLoadConversationRecord> => {
+        if (!actualImpl) {
+          throw new Error('actual loadConversationRecord not initialized');
+        }
+        return actualImpl(...args);
+      },
+    );
+    return {
+      mockLoadConversationRecord: mock,
+      setActualLoadConversationRecord: (
+        fn: typeof CoreLoadConversationRecord,
+      ) => {
+        actualImpl = fn;
+        mock.mockImplementation(fn);
+      },
+    };
+  });
+
+vi.mock('@google/gemini-cli-core', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@google/gemini-cli-core')>();
+  setActualLoadConversationRecord(actual.loadConversationRecord);
+  return {
+    ...actual,
+    loadConversationRecord: mockLoadConversationRecord,
+  };
+});
 
 describe('SessionSelector', () => {
   let tmpDir: string;
@@ -1594,5 +1631,195 @@ describe('convertSessionToHistoryFormats', () => {
     } else {
       throw new Error('Expected tool_group history item');
     }
+  });
+});
+
+describe('getAllSessionFiles', () => {
+  let tmpDir: string;
+  let chatsDir: string;
+
+  beforeEach(async () => {
+    tmpDir = await fs.mkdtemp(
+      path.join(process.cwd(), '.tmp-test-all-sessions-'),
+    );
+    chatsDir = path.join(tmpDir, 'chats');
+    await fs.mkdir(chatsDir, { recursive: true });
+    mockLoadConversationRecord.mockImplementation(
+      (
+        await vi.importActual<typeof import('@google/gemini-cli-core')>(
+          '@google/gemini-cli-core',
+        )
+      ).loadConversationRecord,
+    );
+  });
+
+  afterEach(async () => {
+    mockLoadConversationRecord.mockImplementation(
+      (
+        await vi.importActual<typeof import('@google/gemini-cli-core')>(
+          '@google/gemini-cli-core',
+        )
+      ).loadConversationRecord,
+    );
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('bounds concurrent loadConversationRecord calls to SESSION_READ_CONCURRENCY', async () => {
+    const fileCount = SESSION_READ_CONCURRENCY * 2 + 8;
+    const expectedFiles: string[] = [];
+    for (let i = 0; i < fileCount; i++) {
+      const hex = i.toString(16).padStart(8, '0');
+      const fileName = `${SESSION_FILE_PREFIX}2025-01-01T00-00-${hex}.jsonl`;
+      expectedFiles.push(fileName);
+      await fs.writeFile(path.join(chatsDir, fileName), '');
+    }
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const pending: Array<() => void> = [];
+
+    mockLoadConversationRecord.mockImplementation(async (filePath) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise<void>((resolve) => {
+        pending.push(() => {
+          inFlight--;
+          resolve();
+        });
+      });
+
+      const base = path.basename(filePath);
+      const id = base.slice(-14, -6);
+      return {
+        sessionId: `session-${id}`,
+        projectHash: 'hash',
+        startTime: '2025-01-01T00:00:00.000Z',
+        lastUpdated: '2025-01-01T00:00:00.000Z',
+        messages: [],
+        hasResumableContent: true,
+        firstUserMessage: `msg-${id}`,
+        messageCount: 1,
+      };
+    });
+
+    const resultPromise = getAllSessionFiles(chatsDir);
+
+    // Wait for the initial batch of workers to hit the deferred barrier.
+    await vi.waitFor(() => {
+      expect(pending).toHaveLength(SESSION_READ_CONCURRENCY);
+    });
+    expect(inFlight).toBe(SESSION_READ_CONCURRENCY);
+    expect(maxInFlight).toBe(SESSION_READ_CONCURRENCY);
+
+    // Drain batches until all files have completed.
+    while (pending.length > 0) {
+      const release = pending.shift()!;
+      release();
+      await Promise.resolve();
+    }
+
+    const entries = await resultPromise;
+    expect(maxInFlight).toBeLessThanOrEqual(SESSION_READ_CONCURRENCY);
+    expect(maxInFlight).toBe(SESSION_READ_CONCURRENCY);
+    expect(inFlight).toBe(0);
+    expect(entries.map((e) => e.fileName)).toEqual(expectedFiles);
+    expect(entries.every((e) => e.sessionInfo !== null)).toBe(true);
+  });
+
+  it('preserves sorted filename ordering and session info for normal files', async () => {
+    const files = [
+      {
+        name: `${SESSION_FILE_PREFIX}2025-01-03T10-00-cccccccc.jsonl`,
+        id: '33333333-3333-3333-3333-333333333333',
+        text: 'Third session',
+      },
+      {
+        name: `${SESSION_FILE_PREFIX}2025-01-01T10-00-aaaaaaaa.jsonl`,
+        id: '11111111-1111-1111-1111-111111111111',
+        text: 'First session',
+      },
+      {
+        name: `${SESSION_FILE_PREFIX}2025-01-02T10-00-bbbbbbbb.jsonl`,
+        id: '22222222-2222-2222-2222-222222222222',
+        text: 'Second session',
+      },
+    ];
+
+    for (const f of files) {
+      const lines = [
+        JSON.stringify({
+          sessionId: f.id,
+          projectHash: 'test-hash',
+          startTime: '2025-01-01T00:00:00.000Z',
+          lastUpdated: '2025-01-01T00:00:00.000Z',
+          kind: 'main',
+        }),
+        JSON.stringify({
+          id: 'u1',
+          timestamp: '2025-01-01T00:00:00.000Z',
+          type: 'user',
+          content: [{ text: f.text }],
+        }),
+      ];
+      await fs.writeFile(path.join(chatsDir, f.name), lines.join('\n') + '\n');
+    }
+
+    const entries = await getAllSessionFiles(chatsDir);
+    expect(entries.map((e) => e.fileName)).toEqual([
+      `${SESSION_FILE_PREFIX}2025-01-01T10-00-aaaaaaaa.jsonl`,
+      `${SESSION_FILE_PREFIX}2025-01-02T10-00-bbbbbbbb.jsonl`,
+      `${SESSION_FILE_PREFIX}2025-01-03T10-00-cccccccc.jsonl`,
+    ]);
+    expect(entries.map((e) => e.sessionInfo?.firstUserMessage)).toEqual([
+      'First session',
+      'Second session',
+      'Third session',
+    ]);
+  });
+
+  it('returns sessionInfo: null for corrupt or unreadable files without failing other files', async () => {
+    const validFile = `${SESSION_FILE_PREFIX}2025-01-01T10-00-11111111.jsonl`;
+    const corruptFile = `${SESSION_FILE_PREFIX}2025-01-02T10-00-22222222.jsonl`;
+    const unreadableFile = `${SESSION_FILE_PREFIX}2025-01-03T10-00-33333333.jsonl`;
+
+    await fs.writeFile(
+      path.join(chatsDir, validFile),
+      [
+        JSON.stringify({
+          sessionId: '11111111-1111-1111-1111-111111111111',
+          projectHash: 'test-hash',
+          startTime: '2025-01-01T10:00:00.000Z',
+          lastUpdated: '2025-01-01T10:00:00.000Z',
+          kind: 'main',
+        }),
+        JSON.stringify({
+          id: 'u1',
+          timestamp: '2025-01-01T10:00:00.000Z',
+          type: 'user',
+          content: [{ text: 'Valid session' }],
+        }),
+      ].join('\n') + '\n',
+    );
+    await fs.writeFile(path.join(chatsDir, corruptFile), '{not valid json');
+    await fs.writeFile(path.join(chatsDir, unreadableFile), '');
+
+    const actualCore = await vi.importActual<
+      typeof import('@google/gemini-cli-core')
+    >('@google/gemini-cli-core');
+    mockLoadConversationRecord.mockImplementation(async (filePath, options) => {
+      if (path.basename(filePath) === unreadableFile) {
+        throw new Error('EACCES: permission denied');
+      }
+      return actualCore.loadConversationRecord(filePath, options);
+    });
+
+    const entries = await getAllSessionFiles(chatsDir);
+    expect(entries).toHaveLength(3);
+    expect(entries[0].fileName).toBe(validFile);
+    expect(entries[0].sessionInfo?.id).toBe(
+      '11111111-1111-1111-1111-111111111111',
+    );
+    expect(entries[1]).toEqual({ fileName: corruptFile, sessionInfo: null });
+    expect(entries[2]).toEqual({ fileName: unreadableFile, sessionInfo: null });
   });
 });
