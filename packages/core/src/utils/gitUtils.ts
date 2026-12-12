@@ -8,16 +8,29 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { spawnAsync } from './shell-utils.js';
 
+const UNSAFE_GIT_ENV_VARS = new Set([
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_EXEC_PATH',
+  'GIT_PROXY_COMMAND',
+  'GIT_TEMPLATE_DIR',
+  'GIT_EXTERNAL_DIFF',
+  'GIT_EDITOR',
+  'GIT_SEQUENCE_EDITOR',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_REPLACE_REF_BASE',
+]);
+
 export function getSafeGitEnv(
   baseEnv: Record<string, string | undefined> = process.env,
 ): Record<string, string | undefined> {
   const devNullPath = process.platform === 'win32' ? 'NUL' : '/dev/null';
 
-  // Strip pre-existing GIT_CONFIG_* and GIT_CONFIG_PARAMETERS variables to prevent environment pollution
-  // (non-empty GIT_CONFIG_GLOBAL is explicitly restored below).
+  // Strip pre-existing GIT_CONFIG_* and execution-affecting GIT_* variables
+  // to prevent environment pollution (non-empty GIT_CONFIG_GLOBAL is explicitly
+  // restored below).
   const cleanedEnv: Record<string, string | undefined> = {};
   for (const [key, value] of Object.entries(baseEnv)) {
-    if (!key.startsWith('GIT_CONFIG_') && key !== 'GIT_CONFIG_PARAMETERS') {
+    if (!key.startsWith('GIT_CONFIG_') && !UNSAFE_GIT_ENV_VARS.has(key)) {
       cleanedEnv[key] = value;
     }
   }

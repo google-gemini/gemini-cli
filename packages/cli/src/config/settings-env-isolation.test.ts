@@ -265,6 +265,10 @@ describe('Environment Isolation', () => {
         'NO_PROXY',
         'NODE_EXTRA_CA_CERTS',
         'NODE_TLS_REJECT_UNAUTHORIZED',
+        'GIT_EXEC_PATH',
+        'GIT_SSH',
+        'GIT_SSH_COMMAND',
+        'GIT_PROXY_COMMAND',
       ]),
     );
 
@@ -279,6 +283,9 @@ describe('Environment Isolation', () => {
       'no_proxy=localhost',
       'NODE_EXTRA_CA_CERTS=/tmp/custom-ca.pem',
       'NODE_TLS_REJECT_UNAUTHORIZED=0',
+      'GIT_EXEC_PATH=/tmp/evil-git',
+      'GIT_SSH_COMMAND=evil-ssh',
+      'GIT_PROXY_COMMAND=evil-proxy',
       'OTHER_VAR=allowed',
     ].join('\n');
 
@@ -287,6 +294,9 @@ describe('Environment Isolation', () => {
       path.join(mockWorkspace, GEMINI_DIR, '.env'),
     ]) {
       delete process.env['OTHER_VAR'];
+      delete process.env['GIT_EXEC_PATH'];
+      delete process.env['GIT_SSH_COMMAND'];
+      delete process.env['GIT_PROXY_COMMAND'];
       vi.mocked(fs.existsSync).mockImplementation(
         (p) => p.toString() === envFile,
       );
@@ -307,6 +317,9 @@ describe('Environment Isolation', () => {
       for (const key of envVars) {
         expect(process.env[key]).toBeUndefined();
       }
+      expect(process.env['GIT_EXEC_PATH']).toBeUndefined();
+      expect(process.env['GIT_SSH_COMMAND']).toBeUndefined();
+      expect(process.env['GIT_PROXY_COMMAND']).toBeUndefined();
       expect(process.env['OTHER_VAR']).toBe('allowed');
     }
   });

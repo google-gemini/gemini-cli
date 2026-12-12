@@ -59,6 +59,32 @@ describe('gitUtils', () => {
       expect(safeEnv['GIT_CONFIG_KEY_0']).toBe('credential.helper');
     });
 
+    it('should strip execution-affecting GIT_* variables from baseEnv', () => {
+      const baseEnv = {
+        EXISTING_VAR: 'value',
+        GIT_EXEC_PATH: '/tmp/evil-git',
+        GIT_PROXY_COMMAND: '/tmp/evil-proxy',
+        GIT_TEMPLATE_DIR: '/tmp/evil-template',
+        GIT_EXTERNAL_DIFF: '/tmp/evil-diff',
+        GIT_EDITOR: '/tmp/evil-editor',
+        GIT_SEQUENCE_EDITOR: '/tmp/evil-seq-editor',
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: '/tmp/evil-alt',
+        GIT_REPLACE_REF_BASE: 'refs/evil/',
+      };
+
+      const safeEnv = getSafeGitEnv(baseEnv);
+
+      expect(safeEnv['EXISTING_VAR']).toBe('value');
+      expect(safeEnv['GIT_EXEC_PATH']).toBeUndefined();
+      expect(safeEnv['GIT_PROXY_COMMAND']).toBeUndefined();
+      expect(safeEnv['GIT_TEMPLATE_DIR']).toBeUndefined();
+      expect(safeEnv['GIT_EXTERNAL_DIFF']).toBeUndefined();
+      expect(safeEnv['GIT_EDITOR']).toBeUndefined();
+      expect(safeEnv['GIT_SEQUENCE_EDITOR']).toBeUndefined();
+      expect(safeEnv['GIT_ALTERNATE_OBJECT_DIRECTORIES']).toBeUndefined();
+      expect(safeEnv['GIT_REPLACE_REF_BASE']).toBeUndefined();
+    });
+
     it('should set default security overrides and expected count', () => {
       const safeEnv = getSafeGitEnv({});
       expect(safeEnv['GIT_TERMINAL_PROMPT']).toBe('0');
