@@ -74,6 +74,7 @@ export class McpComplianceTransport extends EventEmitter implements Transport {
     // Let's treat it safely.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-type-assertion, @typescript-eslint/no-unsafe-assignment
     const result = response.result as any;
+    if (!result || typeof result !== 'object') return;
 
     // Check if we have content but missing structuredContent
     if (
@@ -84,7 +85,12 @@ export class McpComplianceTransport extends EventEmitter implements Transport {
     ) {
       // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
       const firstItem = result.content[0];
-      if (firstItem.type === 'text' && typeof firstItem.text === 'string') {
+      if (
+        firstItem &&
+        typeof firstItem === 'object' &&
+        firstItem.type === 'text' &&
+        typeof firstItem.text === 'string'
+      ) {
         try {
           // Attempt to parse the text as JSON
           // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
