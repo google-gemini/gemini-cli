@@ -1666,9 +1666,30 @@ export async function discoverPrompts(
   // Only request prompts if the server supports them.
   if (mcpClient.getServerCapabilities()?.prompts == null) return [];
 
+  const prompts: Prompt[] = [];
+  let cursor: string | undefined;
+  const seenCursors = new Set<string>();
   try {
-    const response = await mcpClient.listPrompts({}, options);
-    return response.prompts.map((prompt) => ({
+    do {
+      const response = await mcpClient.listPrompts(
+        cursor ? { cursor } : {},
+        options,
+      );
+      prompts.push(...(response.prompts ?? []));
+      const nextCursor = response.nextCursor || undefined;
+      if (nextCursor && seenCursors.has(nextCursor)) {
+        debugLogger.warn(
+          `MCP server '${mcpServerName}' returned a duplicate cursor during prompts/list pagination; stopping pagination.`,
+        );
+        break;
+      }
+      if (nextCursor) {
+        seenCursors.add(nextCursor);
+      }
+      cursor = nextCursor;
+    } while (cursor);
+
+    return prompts.map((prompt) => ({
       ...prompt,
       serverName: mcpServerName,
       invoke: (params: Record<string, unknown>) =>
