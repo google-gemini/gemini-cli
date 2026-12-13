@@ -63,6 +63,8 @@ export function extractMcpContext(
  * @param liveOutputCallback Optional callback for live output updates
  * @param options Optional execution options (shell config, execution ID callback, etc.)
  * @param config Config to look up MCP server details for hook context
+ * @param onToolSettled Optional callback invoked once the tool itself has
+ *   settled (resolved or rejected), before any AfterTool hooks run
  * @returns The tool result
  */
 export async function executeToolWithHooks(
@@ -75,6 +77,7 @@ export async function executeToolWithHooks(
   config?: Config,
   originalRequestName?: string,
   skipBeforeHook?: boolean,
+  onToolSettled?: () => void,
 ): Promise<ToolResult> {
   // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
   const toolInput = (invocation.params || {}) as Record<string, unknown>;
@@ -154,11 +157,16 @@ export async function executeToolWithHooks(
 
   // Execute the actual tool. Tools that support backgrounding can optionally
   // surface an execution ID via the callback.
-  const toolResult: ToolResult = await invocation.execute({
-    ...options,
-    abortSignal: signal,
-    updateOutput: liveOutputCallback,
-  });
+  let toolResult: ToolResult;
+  try {
+    toolResult = await invocation.execute({
+      ...options,
+      abortSignal: signal,
+      updateOutput: liveOutputCallback,
+    });
+  } finally {
+    onToolSettled?.();
+  }
 
   // Append notification if parameters were modified
   if (inputWasModified) {
