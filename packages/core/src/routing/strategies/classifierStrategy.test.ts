@@ -253,6 +253,20 @@ describe('ClassifierStrategy', () => {
           { functionResponse: { name: 'test_tool', response: { ok: true } } },
         ],
       },
+      {
+        role: 'model',
+        parts: [
+          { text: 'Checking the result.' },
+          { functionCall: { name: 'verify' } },
+        ],
+      },
+      {
+        role: 'user',
+        parts: [
+          { functionResponse: { name: 'verify', response: { ok: true } } },
+        ],
+      },
+      { role: 'model', parts: [{ text: 'Done.' }] },
       { role: 'user', parts: [{ text: 'another user turn' }] },
     ];
     const mockApiResponse = {
@@ -276,6 +290,7 @@ describe('ClassifierStrategy', () => {
 
     const expectedContents = [
       { role: 'user', parts: [{ text: 'call a tool' }] },
+      { role: 'model', parts: [{ text: 'Done.' }] },
       { role: 'user', parts: [{ text: 'another user turn' }] },
       { role: 'user', parts: [{ text: 'simple task' }] },
     ];
