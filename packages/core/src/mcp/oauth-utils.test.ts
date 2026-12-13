@@ -436,6 +436,28 @@ describe('OAuthUtils', () => {
       });
     });
 
+    it('should prefer resource scopes_supported over auth server scopes', async () => {
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              ...mockResourceMetadata,
+              scopes_supported: ['mcp:read'],
+            }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () => Promise.resolve(mockAuthServerMetadata),
+        });
+
+      const config = await OAuthUtils.discoverOAuthConfig(
+        'https://example.com/mcp',
+      );
+
+      expect(config?.scopes).toEqual(['mcp:read']);
+    });
+
     it('should throw error when resource metadata does not match server URL', async () => {
       mockFetch.mockResolvedValueOnce({
         ok: true,
@@ -779,6 +801,19 @@ describe('OAuthUtils', () => {
         ),
       ).toBeUndefined();
     });
+
+    it('should return undefined when the scope parameter is empty or whitespace', () => {
+      expect(
+        OAuthUtils.parseWWWAuthenticateScope(
+          'Bearer resource_metadata="https://example.com/rm", scope=""',
+        ),
+      ).toBeUndefined();
+      expect(
+        OAuthUtils.parseWWWAuthenticateScope(
+          'Bearer resource_metadata="https://example.com/rm", scope="   "',
+        ),
+      ).toBeUndefined();
+    });
   });
 
   describe('discoverOAuthFromWWWAuthenticate', () => {
@@ -830,6 +865,12 @@ describe('OAuthUtils', () => {
       {
         name: 'the resource scopes_supported without a challenge scope',
         header: '',
+        resourceScopes: ['mcp:all'],
+        expected: ['mcp:all'],
+      },
+      {
+        name: 'the resource scopes_supported when the challenge scope is whitespace',
+        header: 'scope="   "',
         resourceScopes: ['mcp:all'],
         expected: ['mcp:all'],
       },

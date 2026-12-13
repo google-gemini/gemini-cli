@@ -727,7 +727,8 @@ export class OAuthUtils {
               authServerMetadata.registration_endpoint,
             );
           }
-          return config;
+          const scopes = resourceMetadata.scopes_supported;
+          return scopes?.length ? { ...config, scopes } : config;
         }
       }
 
@@ -798,7 +799,8 @@ export class OAuthUtils {
    */
   static parseWWWAuthenticateScope(header: string): string[] | undefined {
     const match = header.match(/(?:^|[\s,])scope=(?:"([^"]*)"|([^\s,]+))/);
-    return (match?.[1] ?? match?.[2])?.split(' ').filter(Boolean);
+    const scopes = (match?.[1] ?? match?.[2])?.split(' ').filter(Boolean);
+    return scopes?.length ? scopes : undefined;
   }
 
   /**
