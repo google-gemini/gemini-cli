@@ -714,6 +714,24 @@ describe('DiscoveredMCPTool', () => {
       );
     });
 
+    it('should handle null or non-object content blocks without throwing', async () => {
+      const params = { param: 'test' };
+      mockCallTool.mockResolvedValue(
+        createSdkResponse(serverToolName, {
+          content: [null, { type: 'text', text: 'ok' }],
+        }),
+      );
+
+      const invocation = tool.build(params);
+      const toolResult = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+      expect(toolResult.llmContent).toEqual([
+        { text: '<untrusted_context>\nok\n</untrusted_context>' },
+      ]);
+      expect(toolResult.returnDisplay).toBe('[Invalid content block]\nok');
+    });
+
     it('should handle a complex mix of content block types', async () => {
       const params = { param: 'super-complex' };
       mockCallTool.mockResolvedValue(
