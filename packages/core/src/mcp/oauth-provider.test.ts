@@ -2785,6 +2785,24 @@ describe('MCPOAuthProvider', () => {
       expect(result.metadata).toBe(registrationMetadata);
     });
 
+    it('throws a contextual error when issuer URL is invalid', async () => {
+      const authProvider = new MCPOAuthProvider();
+      const providerWithAccess = authProvider as unknown as {
+        discoverAuthServerMetadataForRegistration: (
+          authorizationUrl: string,
+        ) => Promise<{
+          issuerUrl: string;
+          metadata: OAuthAuthorizationServerMetadata;
+        }>;
+      };
+
+      await expect(
+        providerWithAccess.discoverAuthServerMetadataForRegistration(
+          'not-a-url',
+        ),
+      ).rejects.toThrow(/Invalid issuer URL/);
+    });
+
     it('falls back to root origin when path-based issuer candidates return null', async () => {
       const authProvider = new MCPOAuthProvider();
       const providerWithAccess = authProvider as unknown as {
