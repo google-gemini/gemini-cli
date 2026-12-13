@@ -45,8 +45,11 @@ export class ApprovalModeStrategy implements RoutingStrategy {
     }
 
     const startTime = Date.now();
-    const approvalMode = config.getApprovalMode();
+    const isPlanning = config.getApprovalMode() === ApprovalMode.PLAN;
     const approvedPlanPath = config.getApprovedPlanPath();
+    if (!isPlanning && !approvedPlanPath) {
+      return null;
+    }
 
     const [useGemini3_1, useCustomToolModel, hasAccessToPreview] =
       await Promise.all([
@@ -57,48 +60,30 @@ export class ApprovalModeStrategy implements RoutingStrategy {
     const useLatestFlash = config.hasLatestFlashGAAccess?.() ?? false;
     const useLatestFlashLite = config.hasLatestFlashLiteGAAccess?.() ?? false;
 
-    // 1. Planning Phase: If ApprovalMode === PLAN, explicitly route to the Pro model.
-    if (approvalMode === ApprovalMode.PLAN) {
-      const proModel = resolveClassifierModel(
-        model,
-        GEMINI_MODEL_ALIAS_PRO,
-        useGemini3_1,
-        useCustomToolModel,
-        hasAccessToPreview,
-        config,
-        useLatestFlash,
-        useLatestFlashLite,
-      );
-      return {
-        model: proModel,
-        metadata: {
-          source: this.name,
-          latencyMs: Date.now() - startTime,
-          reasoning: 'Routing to Pro model because ApprovalMode is PLAN.',
-        },
-      };
-    } else if (approvedPlanPath) {
-      // 2. Implementation Phase: If ApprovalMode !== PLAN AND an approved plan path is set, prefer the Flash model.
-      const flashModel = resolveClassifierModel(
-        model,
-        GEMINI_MODEL_ALIAS_FLASH,
-        useGemini3_1,
-        useCustomToolModel,
-        hasAccessToPreview,
-        config,
-        useLatestFlash,
-        useLatestFlashLite,
-      );
-      return {
-        model: flashModel,
-        metadata: {
-          source: this.name,
-          latencyMs: Date.now() - startTime,
-          reasoning: `Routing to Flash model because an approved plan exists at ${approvedPlanPath}.`,
-        },
-      };
+    const selectedModel = resolveClassifierModel(
+      model,
+      isPlanning ? GEMINI_MODEL_ALIAS_PRO : GEMINI_MODEL_ALIAS_FLASH,
+      useGemini3_1,
+      useCustomToolModel,
+      hasAccessToPreview,
+      config,
+      useLatestFlash,
+      useLatestFlashLite,
+    );
+    const availability = config.getModelAvailabilityService();
+    if (!availability.snapshot(selectedModel).available) {
+      return null;
     }
 
-    return null;
+    return {
+      model: selectedModel,
+      metadata: {
+        source: this.name,
+        latencyMs: Date.now() - startTime,
+        reasoning: isPlanning
+          ? 'Routing to Pro model because ApprovalMode is PLAN.'
+          : `Routing to Flash model because an approved plan exists at ${approvedPlanPath}.`,
+      },
+    };
   }
 }
