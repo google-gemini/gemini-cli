@@ -646,40 +646,43 @@ describe('OpenFilesManager', () => {
     expect(renameDispose).toHaveBeenCalledTimes(1);
   });
 
-  it('should match paths case-insensitively on Windows', () => {
-    const platformSpy = vi
-      .spyOn(process, 'platform', 'get')
-      .mockReturnValue('win32');
-    try {
-      const manager = new OpenFilesManager(context);
+  it.each(['win32', 'darwin'] as const)(
+    'should match paths case-insensitively on %s',
+    (platform) => {
+      const platformSpy = vi
+        .spyOn(process, 'platform', 'get')
+        .mockReturnValue(platform);
+      try {
+        const manager = new OpenFilesManager(context);
 
-      addFile(getUri('C:\\Workspace\\File.ts'));
-      expect(manager.state.workspaceState?.openFiles).toHaveLength(1);
+        addFile(getUri('/Workspace/File.ts'));
+        expect(manager.state.workspaceState?.openFiles).toHaveLength(1);
 
-      // Re-activating with different casing should update, not duplicate
-      addFile(getUri('c:\\workspace\\file.ts'));
-      expect(manager.state.workspaceState?.openFiles).toHaveLength(1);
+        // Re-activating with different casing should update, not duplicate
+        addFile(getUri('/workspace/file.ts'));
+        expect(manager.state.workspaceState?.openFiles).toHaveLength(1);
 
-      // Renaming with different casing should match and update the path
-      onDidRenameFilesListener({
-        files: [
-          {
-            oldUri: getUri('C:\\WORKSPACE\\FILE.TS'),
-            newUri: getUri('C:\\Workspace\\Renamed.ts'),
-          },
-        ],
-      });
-      expect(manager.state.workspaceState?.openFiles?.[0].path).toBe(
-        'C:\\Workspace\\Renamed.ts',
-      );
+        // Renaming with different casing should match and update the path
+        onDidRenameFilesListener({
+          files: [
+            {
+              oldUri: getUri('/WORKSPACE/FILE.TS'),
+              newUri: getUri('/Workspace/Renamed.ts'),
+            },
+          ],
+        });
+        expect(manager.state.workspaceState?.openFiles?.[0].path).toBe(
+          '/Workspace/Renamed.ts',
+        );
 
-      // Removing with different casing should remove the entry
-      onDidCloseTextDocumentListener({
-        uri: getUri('c:\\workspace\\renamed.ts'),
-      } as vscode.TextDocument);
-      expect(manager.state.workspaceState?.openFiles).toHaveLength(0);
-    } finally {
-      platformSpy.mockRestore();
-    }
-  });
+        // Removing with different casing should remove the entry
+        onDidCloseTextDocumentListener({
+          uri: getUri('/workspace/renamed.ts'),
+        } as vscode.TextDocument);
+        expect(manager.state.workspaceState?.openFiles).toHaveLength(0);
+      } finally {
+        platformSpy.mockRestore();
+      }
+    },
+  );
 });
