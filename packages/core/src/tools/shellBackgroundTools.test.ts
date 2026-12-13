@@ -106,6 +106,46 @@ describe('Background Tools', () => {
     );
   });
 
+  it('list_background_processes should omit a null exit code for signal-killed processes', async () => {
+    const pid = 98990;
+    const signalPid = 98991;
+    const history = new Map();
+    history.set(pid, {
+      command: 'backgrounded command',
+      status: 'exited',
+      exitCode: null,
+      startTime: Date.now(),
+    });
+    history.set(signalPid, {
+      command: 'killed command',
+      status: 'exited',
+      exitCode: null,
+      signal: 9,
+      startTime: Date.now(),
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (ShellExecutionService as any).backgroundProcessHistory.set(
+      'default',
+      history,
+    );
+
+    const invocation = listTool.build({});
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (invocation as any).context = { config: { getSessionId: () => 'default' } };
+    const result = await invocation.execute({
+      abortSignal: new AbortController().signal,
+    });
+
+    expect(result.llmContent).not.toContain('(Exit Code: null)');
+    expect(result.llmContent).not.toContain('(Exit Code: undefined)');
+    expect(result.llmContent).toContain(
+      `- [PID ${pid}] EXITED: \`backgrounded command\``,
+    );
+    expect(result.llmContent).toContain(
+      `- [PID ${signalPid}] EXITED: \`killed command\` (Signal: 9)`,
+    );
+  });
+
   it('read_background_output should return error if log file does not exist', async () => {
     const pid = 12345 + Math.floor(Math.random() * 1000);
     const history = new Map();
