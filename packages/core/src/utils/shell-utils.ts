@@ -349,7 +349,7 @@ function parseCommandTree(
   }
 }
 
-function normalizeCommandName(raw: string): string {
+function normalizeCommandName(raw: string, shell: ShellType = 'bash'): string {
   if (raw.length >= 2) {
     const first = raw[0];
     const last = raw[raw.length - 1];
@@ -357,7 +357,7 @@ function normalizeCommandName(raw: string): string {
       return raw.slice(1, -1);
     }
   }
-  return raw.trim();
+  return trimShellCommand(raw, shell);
 }
 
 /**
@@ -437,7 +437,9 @@ function collectCommandDetails(
     if (name) {
       const detail: ParsedCommandDetail = {
         name,
-        text: source.slice(current.startIndex, current.endIndex).trim(),
+        text: trimBashBlanks(
+          source.slice(current.startIndex, current.endIndex),
+        ),
         startIndex: current.startIndex,
       };
 
@@ -531,40 +533,45 @@ export function parseBashCommandDetails(
     return null;
   }
 
-  const details = collectCommandDetails(tree.rootNode, command);
+  try {
+    const details = collectCommandDetails(tree.rootNode, command);
 
-  const hasError =
-    tree.rootNode.hasError ||
-    details.length === 0 ||
-    hasPromptCommandTransform(tree.rootNode);
+    const hasError =
+      tree.rootNode.hasError ||
+      details.length === 0 ||
+      hasPromptCommandTransform(tree.rootNode) ||
+      hasBashBoundaryMismatch(tree.rootNode, command);
 
-  if (hasError) {
-    let query = null;
-    try {
-      query = new Query(bashLanguage, '(ERROR) @error (MISSING) @missing');
-      const captures = query.captures(tree.rootNode);
-      const syntaxErrors = captures.map((capture) => {
-        const { node, name } = capture;
-        const type = name === 'missing' ? 'Missing' : 'Error';
-        return `${type} node: "${node.text}" at ${node.startPosition.row}:${node.startPosition.column}`;
-      });
+    if (hasError) {
+      let query = null;
+      try {
+        query = new Query(bashLanguage, '(ERROR) @error (MISSING) @missing');
+        const captures = query.captures(tree.rootNode);
+        const syntaxErrors = captures.map((capture) => {
+          const { node, name } = capture;
+          const type = name === 'missing' ? 'Missing' : 'Error';
+          return `${type} node: "${node.text}" at ${node.startPosition.row}:${node.startPosition.column}`;
+        });
 
-      debugLogger.log(
-        'Bash command parsing error detected for command:',
-        command,
-        'Syntax Errors:',
-        syntaxErrors,
-      );
-    } catch {
-      // Ignore query errors
-    } finally {
-      query?.delete();
+        debugLogger.log(
+          'Bash command parsing error detected for command:',
+          command,
+          'Syntax Errors:',
+          syntaxErrors,
+        );
+      } catch {
+        // Ignore query errors
+      } finally {
+        query?.delete();
+      }
     }
+    return {
+      details: details.sort((a, b) => a.startIndex - b.startIndex),
+      hasError,
+    };
+  } finally {
+    tree.delete();
   }
-  return {
-    details: details.sort((a, b) => a.startIndex - b.startIndex),
-    hasError,
-  };
 }
 
 interface RawPowerShellCommand {
@@ -630,7 +637,7 @@ function parsePowerShellParserOutput(
         return null;
       }
 
-      const name = normalizeCommandName(commandDetail.name);
+      const name = normalizeCommandName(commandDetail.name, 'powershell');
       const text =
         typeof commandDetail.text === 'string'
           ? commandDetail.text.trim()
@@ -1055,23 +1062,37 @@ function hasBashTreeRedirection(
   const tree = parseCommandTree(command);
   if (!tree) return fallbackCheck();
 
-  const stack: Node[] = [tree.rootNode];
-  while (stack.length > 0) {
-    const current = stack.pop()!;
+  try {
     if (
-      current.type === 'redirected_statement' ||
-      current.type === 'file_redirect' ||
-      current.type === 'heredoc_redirect' ||
-      current.type === 'herestring_redirect'
+      tree.rootNode.hasError ||
+      hasBashBoundaryMismatch(tree.rootNode, command)
     ) {
-      return true;
+      return fallbackCheck();
     }
-    for (let i = current.childCount - 1; i >= 0; i -= 1) {
-      const child = current.child(i);
-      if (child) stack.push(child);
+
+    const stack: Node[] = [tree.rootNode];
+    while (stack.length > 0) {
+      const current = stack.pop();
+      if (!current) {
+        continue;
+      }
+      if (
+        current.type === 'redirected_statement' ||
+        current.type === 'file_redirect' ||
+        current.type === 'heredoc_redirect' ||
+        current.type === 'herestring_redirect'
+      ) {
+        return true;
+      }
+      for (let i = current.childCount - 1; i >= 0; i -= 1) {
+        const child = current.child(i);
+        if (child) stack.push(child);
+      }
     }
+    return false;
+  } finally {
+    tree.delete();
   }
-  return false;
 }
 
 export function hasRedirection(
@@ -1224,14 +1245,401 @@ function hasUnquotedWordSyntax(text: string): boolean {
   return false;
 }
 
-const WHITESPACE = /\s/;
+// Bash splits words only at spaces, tabs, and newlines.
+const WHITESPACE = /[ \t\n]/;
+
+/** Characters after which bash starts a comment at `#`. */
+const COMMENT_PREFIXES: ReadonlySet<string> = new Set([
+  ' ',
+  '\t',
+  '\n',
+  ';',
+  '&',
+  '|',
+  '(',
+  ')',
+]);
+
+/**
+ * Syntax tree node types whose `)` ends a construct, so bash can start a
+ * comment right after it. Elsewhere, such as after an array assignment, bash
+ * keeps `)#` inside the word.
+ */
+const COMMENT_PARENTHESIS_PARENT_TYPES: ReadonlySet<string> = new Set([
+  'subshell',
+  'function_definition',
+  'case_item',
+  'c_style_for_statement',
+]);
+
+/**
+ * Syntax tree node types whose text bash keeps as literal text, including any
+ * form feed, vertical tab, or carriage return.
+ */
+const LITERAL_TEXT_NODE_TYPES: ReadonlySet<string> = new Set([
+  'raw_string',
+  'string',
+  'ansi_c_string',
+  'translated_string',
+  'heredoc_body',
+  'comment',
+]);
+
+/**
+ * Syntax tree node types whose text bash parses again as commands, also inside
+ * double quotes or a heredoc body.
+ */
+const NESTED_COMMAND_NODE_TYPES: ReadonlySet<string> = new Set([
+  'command_substitution',
+  'process_substitution',
+  'subshell',
+]);
+
+/**
+ * Syntax tree node types that keep an escaped space or tab in their text, as
+ * bash does: words, and the patterns of a `[[ ]]` test.
+ */
+const ESCAPED_BLANK_NODE_TYPES: ReadonlySet<string> = new Set([
+  'word',
+  'regex',
+  'extglob_pattern',
+]);
+
+/** Checks whether an odd run of backslashes right before `index` escapes it. */
+function isEscapedAt(command: string, index: number): boolean {
+  let backslashes = 0;
+  while (command[index - 1 - backslashes] === '\\') {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 1;
+}
+
+/**
+ * Checks whether bash starts a comment at a `#` right after the character at
+ * `index`: an unescaped space, tab, newline, `;`, `&`, or `|`. After `(` or
+ * `)`, `#` can be text, for example in arithmetic, `[[ ]]` patterns, or
+ * parameter expansion patterns, and only the syntax tree can tell, so the text
+ * scanners don't treat it as a comment.
+ */
+function isUnescapedBashCommentPrefix(command: string, index: number): boolean {
+  const char = command[index];
+  return (
+    char !== undefined &&
+    char !== '(' &&
+    char !== ')' &&
+    COMMENT_PREFIXES.has(char) &&
+    !isEscapedAt(command, index)
+  );
+}
+
+/** Checks whether a character is whitespace that bash keeps inside a word. */
+function isNonBlankWhitespace(char: string): boolean {
+  return /\s/.test(char) && !WHITESPACE.test(char);
+}
+
+/**
+ * Removes leading and trailing spaces, tabs, and newlines. Unlike
+ * `String.prototype.trim()`, it keeps a form feed, a vertical tab, or a
+ * carriage return, which bash keeps inside a word.
+ */
+function trimBashBlanks(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && WHITESPACE.test(text[start])) {
+    start += 1;
+  }
+  while (end > start && WHITESPACE.test(text[end - 1])) {
+    end -= 1;
+  }
+  return text.slice(start, end);
+}
+
+/**
+ * Trims a command with the whitespace rules of its shell. Bash keeps a form
+ * feed, a vertical tab, or a carriage return inside a word, so only bash
+ * blanks are removed from bash commands.
+ */
+function trimShellCommand(
+  command: string,
+  shell: ShellType = isWindows() ? 'powershell' : 'bash',
+): string {
+  return shell === 'bash' ? trimBashBlanks(command) : command.trim();
+}
+
+/** Returns the pattern for the characters that separate wrapper words. */
+function getWrapperWordSeparator(): RegExp {
+  return isWindows() ? /\s/ : WHITESPACE;
+}
+
+/** Checks whether bash starts a comment at a `#` right after `previous`. */
+function isBashCommentPrefix(
+  root: Node,
+  command: string,
+  previous: number,
+): boolean {
+  const char = command[previous];
+  if (!COMMENT_PREFIXES.has(char)) {
+    return false;
+  }
+  // A backslash at the end of a comment is literal, so it doesn't escape the
+  // newline that follows it.
+  const followsComment =
+    char === '\n' &&
+    previous > 0 &&
+    root.descendantForIndex(previous - 1, previous)?.type === 'comment';
+  if (!followsComment && isEscapedAt(command, previous)) {
+    return false;
+  }
+  if (char !== ')') {
+    return true;
+  }
+  const parent = root.descendantForIndex(previous, previous + 1)?.parent;
+  if (!parent || !COMMENT_PARENTHESIS_PARENT_TYPES.has(parent.type)) {
+    return false;
+  }
+  // Bash doesn't accept a subshell as a command argument, so this parse
+  // doesn't describe what bash runs.
+  return !(parent.type === 'subshell' && parent.parent?.type === 'command');
+}
+
+/** Checks whether the text has a backtick that isn't escaped. */
+function hasUnescapedBacktick(text: string): boolean {
+  return hasUnescapedSequence(text, '`');
+}
+
+/** Checks whether the text has an occurrence of `sequence` that isn't escaped. */
+function hasUnescapedSequence(text: string, sequence: string): boolean {
+  for (
+    let index = text.indexOf(sequence);
+    index !== -1;
+    index = text.indexOf(sequence, index + 1)
+  ) {
+    if (!isEscapedAt(text, index)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Checks whether a heredoc body runs backtick substitutions that
+ * tree-sitter-bash keeps as heredoc text: the delimiter is unquoted, and the
+ * body has an unescaped backtick.
+ */
+function hasHeredocBacktickSubstitution(body: Node): boolean {
+  const redirect = body.parent;
+  if (!redirect) {
+    return false;
+  }
+  for (let i = 0; i < redirect.childCount; i += 1) {
+    const child = redirect.child(i);
+    if (child?.type === 'heredoc_start' && /['"\\]/.test(child.text)) {
+      return false;
+    }
+  }
+  return hasUnescapedBacktick(body.text);
+}
+
+/**
+ * Returns the closest ancestor of `node` with one of the given types, without
+ * crossing a command that bash parses again.
+ */
+function findEnclosingNode(
+  node: Node,
+  types: ReadonlySet<string>,
+): Node | null {
+  for (let parent = node.parent; parent; parent = parent.parent) {
+    if (types.has(parent.type)) {
+      return parent;
+    }
+    if (NESTED_COMMAND_NODE_TYPES.has(parent.type)) {
+      return null;
+    }
+  }
+  return null;
+}
+
+const EXPANSION_NODE_TYPES: ReadonlySet<string> = new Set(['expansion']);
+
+/**
+ * Syntax tree node types in which bash reads single quotes as plain
+ * characters: double-quoted strings and heredoc bodies.
+ */
+const DOUBLE_QUOTE_CONTEXT_NODE_TYPES: ReadonlySet<string> = new Set([
+  'string',
+  'heredoc_body',
+]);
+
+/**
+ * Checks whether a node keeps, as plain text, a command substitution that
+ * bash runs:
+ *
+ * - A heredoc body with an unquoted delimiter and an unescaped backtick.
+ * - A word inside a parameter expansion with an unescaped backtick.
+ * - A `[[ ]]` or parameter expansion pattern with an unescaped backtick, or a
+ *   parameter expansion pattern with an unescaped `$(`.
+ * - Single-quoted text inside a parameter expansion in double quotes or a
+ *   heredoc, where bash reads the quotes as plain characters.
+ */
+function hasUnparsedCommandSubstitution(node: Node): boolean {
+  switch (node.type) {
+    case 'heredoc_body':
+      return hasHeredocBacktickSubstitution(node);
+    case 'word':
+      return (
+        hasUnescapedBacktick(node.text) &&
+        findEnclosingNode(node, EXPANSION_NODE_TYPES) !== null
+      );
+    case 'regex':
+    case 'extglob_pattern':
+      return (
+        hasUnescapedBacktick(node.text) ||
+        (hasUnescapedSequence(node.text, '$(') &&
+          findEnclosingNode(node, EXPANSION_NODE_TYPES) !== null)
+      );
+    case 'raw_string': {
+      if (
+        !hasUnescapedBacktick(node.text) &&
+        !hasUnescapedSequence(node.text, '$(')
+      ) {
+        return false;
+      }
+      const expansion = findEnclosingNode(node, EXPANSION_NODE_TYPES);
+      return (
+        expansion !== null &&
+        findEnclosingNode(expansion, DOUBLE_QUOTE_CONTEXT_NODE_TYPES) !== null
+      );
+    }
+    default:
+      return false;
+  }
+}
+
+/**
+ * Checks whether a heredoc delimiter has quotes that don't wrap all of it,
+ * such as `E'OF'` or `EOF''`. Bash removes them and ends the heredoc at the
+ * unquoted delimiter, while tree-sitter-bash keeps them in the delimiter.
+ */
+function isPartiallyQuotedHeredocDelimiter(text: string): boolean {
+  return /['"]/.test(text) && !/^'[^'\\]*'$|^"[^"\\]*"$/.test(text);
+}
+
+/**
+ * Checks whether `index` is inside literal text (quoted text, a heredoc body,
+ * or a comment) and not inside a command that bash parses again.
+ * `hasBashBoundaryMismatch()` reports heredoc bodies with backtick
+ * substitutions before it calls this function.
+ */
+function isInLiteralText(root: Node, index: number): boolean {
+  for (
+    let node = root.descendantForIndex(index, index + 1);
+    node;
+    node = node.parent
+  ) {
+    if (NESTED_COMMAND_NODE_TYPES.has(node.type)) {
+      return false;
+    }
+    if (LITERAL_TEXT_NODE_TYPES.has(node.type)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Checks whether tree-sitter-bash and bash disagree on where a word or a
+ * comment starts, or where a command ends, so the parsed commands don't match
+ * what bash runs.
+ *
+ * - Bash starts a comment only when `#` begins a word: after a space, a tab, a
+ *   newline, `;`, `&`, `|`, or `(` that isn't escaped, or after the `)` of a
+ *   subshell, a function definition, a case pattern, or an arithmetic `for`
+ *   loop. tree-sitter-bash also starts one after a form feed, a vertical tab,
+ *   a carriage return, an escaped tab or newline, or the `)` of an array.
+ * - Bash keeps a form feed, a vertical tab, or a carriage return inside the
+ *   word, and a backslash before `\r\n` quotes the carriage return, so the
+ *   newline ends the command. tree-sitter-bash treats these characters as
+ *   whitespace and reads a backslash before `\r\n` as a line continuation.
+ *   Inside a command substitution, this applies even when the substitution is
+ *   quoted or in a heredoc body.
+ * - Bash also keeps other whitespace, such as a no-break space, inside the
+ *   word. Other parsers and `String.prototype.trim()` treat it as a separator.
+ * - Bash keeps an escaped tab, and an escaped space at the start of a word,
+ *   inside the word. tree-sitter-bash skips them as whitespace.
+ * - Bash runs command substitutions that tree-sitter-bash keeps as text: see
+ *   `hasUnparsedCommandSubstitution()`.
+ * - Bash ends a heredoc at its delimiter without quotes, while tree-sitter-bash
+ *   keeps quotes that don't wrap the whole delimiter.
+ */
+function hasBashBoundaryMismatch(root: Node, command: string): boolean {
+  const hasHash = command.includes('#');
+  const hasSubstitution = command.includes('`') || command.includes('$(');
+  const hasHeredoc = command.includes('<<');
+  if (hasHash || hasSubstitution || hasHeredoc) {
+    const stack: Node[] = [root];
+    while (stack.length > 0) {
+      const current = stack.pop();
+      if (!current) {
+        continue;
+      }
+      if (
+        hasHash &&
+        current.type === 'comment' &&
+        current.startIndex > 0 &&
+        !isBashCommentPrefix(root, command, current.startIndex - 1)
+      ) {
+        return true;
+      }
+      if (hasSubstitution && hasUnparsedCommandSubstitution(current)) {
+        return true;
+      }
+      if (
+        hasHeredoc &&
+        current.type === 'heredoc_start' &&
+        isPartiallyQuotedHeredocDelimiter(current.text)
+      ) {
+        return true;
+      }
+      for (let i = current.childCount - 1; i >= 0; i -= 1) {
+        const child = current.child(i);
+        if (child) {
+          stack.push(child);
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < command.length; i += 1) {
+    const char = command[i];
+    // Whitespace other than a space, a tab, or a newline, such as a form feed
+    // or a no-break space.
+    if (isNonBlankWhitespace(char) && !isInLiteralText(root, i)) {
+      return true;
+    }
+    // An escaped space inside a word or a pattern stays in that node, so only
+    // escaped blanks that the parser skipped are reported.
+    if (
+      (char === ' ' || char === '\t') &&
+      isEscapedAt(command, i) &&
+      !ESCAPED_BLANK_NODE_TYPES.has(
+        root.descendantForIndex(i - 1, i)?.type ?? '',
+      ) &&
+      !isInLiteralText(root, i)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Checks for a backslash-newline line continuation that changes an argument.
  * Bash removes the pair before it splits words, so `-ex\<newline>ec` runs as
  * `-exec`, and the pair is also removed inside double quotes. A continuation
  * between two separate words (whitespace on either side) doesn't change any
- * argument. Continuations inside single quotes or comments are literal.
+ * argument. Continuations inside single quotes or comments are literal. A
+ * backslash before `\r\n` isn't a continuation in bash: it quotes the carriage
+ * return, and the newline ends the command.
  */
 function hasArgumentLineContinuation(root: Node, command: string): boolean {
   for (
@@ -1240,11 +1648,7 @@ function hasArgumentLineContinuation(root: Node, command: string): boolean {
     newline = command.indexOf('\n', newline + 1)
   ) {
     const end = command[newline - 1] === '\r' ? newline - 1 : newline;
-    let backslashes = 0;
-    while (command[end - 1 - backslashes] === '\\') {
-      backslashes += 1;
-    }
-    if (backslashes % 2 === 0) {
+    if (!isEscapedAt(command, end)) {
       continue;
     }
 
@@ -1267,6 +1671,9 @@ function hasArgumentLineContinuation(root: Node, command: string): boolean {
     }
     if (isLiteral) {
       continue;
+    }
+    if (end !== newline) {
+      return true;
     }
 
     const before = command[backslash - 1];
@@ -1292,8 +1699,10 @@ function hasArgumentLineContinuation(root: Node, command: string): boolean {
  * inside an unquoted word. Tilde expansion isn't reported.
  *
  * Returns `true` when the command can't be parsed (parser unavailable, parse
- * timeout, or syntax errors), and `false` when the configured shell isn't
- * bash.
+ * timeout, or syntax errors) or when the parser and bash disagree on the
+ * command: where a word or a comment starts, where a command or a heredoc
+ * ends, or whether text is a command substitution. Returns `false` when the
+ * configured shell isn't bash.
  */
 export function hasUnresolvedShellExpansion(command: string): boolean {
   if (getShellConfiguration().shell !== 'bash') {
@@ -1309,7 +1718,10 @@ export function hasUnresolvedShellExpansion(command: string): boolean {
   }
 
   try {
-    if (tree.rootNode.hasError) {
+    if (
+      tree.rootNode.hasError ||
+      hasBashBoundaryMismatch(tree.rootNode, command)
+    ) {
       return true;
     }
 
@@ -1518,8 +1930,9 @@ function readWrapperToken(
   command: string,
   startIndex: number,
 ): { value: string; quoted: boolean; nextIndex: number } | null {
+  const wordSeparator = getWrapperWordSeparator();
   let i = startIndex;
-  while (i < command.length && /\s/.test(command[i])) {
+  while (i < command.length && wordSeparator.test(command[i])) {
     i++;
   }
   if (i >= command.length) {
@@ -1532,7 +1945,10 @@ function readWrapperToken(
       return null;
     }
     const afterQuote = closeIdx + 1;
-    if (afterQuote < command.length && !/\s/.test(command[afterQuote])) {
+    if (
+      afterQuote < command.length &&
+      !wordSeparator.test(command[afterQuote])
+    ) {
       return null;
     }
     return {
@@ -1542,7 +1958,7 @@ function readWrapperToken(
     };
   }
   let end = i;
-  while (end < command.length && !/\s/.test(command[end])) {
+  while (end < command.length && !wordSeparator.test(command[end])) {
     end++;
   }
   return {
@@ -1723,7 +2139,7 @@ function unwrapPowerShellCommandArg(rawArg: string): string | null {
 function stripSingleShellWrapper(command: string): string {
   const exeToken = readWrapperToken(command, 0);
   if (!exeToken) {
-    return command.trim();
+    return trimShellCommand(command);
   }
 
   if (!exeToken.quoted && !exeToken.value.includes('\\')) {
@@ -1731,19 +2147,32 @@ function stripSingleShellWrapper(command: string): string {
       .slice(exeToken.value.lastIndexOf('/') + 1)
       .toLowerCase();
     if (posixBase === 'sh' || posixBase === 'bash' || posixBase === 'zsh') {
-      const flagToken = readWrapperToken(command, exeToken.nextIndex);
+      let cursor = exeToken.nextIndex;
+      let flagToken = readWrapperToken(command, cursor);
+      while (
+        flagToken &&
+        !flagToken.quoted &&
+        (flagToken.value === '-l' || flagToken.value === '--login')
+      ) {
+        cursor = flagToken.nextIndex;
+        flagToken = readWrapperToken(command, cursor);
+      }
       if (
         flagToken &&
         !flagToken.quoted &&
-        flagToken.value.toLowerCase() === '-c' &&
+        (flagToken.value === '-c' ||
+          flagToken.value === '-lc' ||
+          flagToken.value === '-cl') &&
         flagToken.nextIndex < command.length &&
-        /\s/.test(command[flagToken.nextIndex])
+        WHITESPACE.test(command[flagToken.nextIndex])
       ) {
-        const newCommand = command.substring(flagToken.nextIndex).trim();
+        const newCommand = trimBashBlanks(
+          command.substring(flagToken.nextIndex),
+        );
         if (newCommand.length >= 2) {
           if (newCommand.startsWith('"')) {
             if (!newCommand.endsWith('"')) {
-              return command.trim();
+              return trimBashBlanks(command);
             }
             const outerHasSubstitution = detectBashSubstitution(newCommand);
             let unwrapped: string | null = null;
@@ -1753,26 +2182,26 @@ function stripSingleShellWrapper(command: string): string {
               if (parsed.length === 1 && typeof firstEntry === 'string') {
                 unwrapped = firstEntry;
               } else if (parsed.length > 1) {
-                return command.trim();
+                return trimBashBlanks(command);
               }
             } catch {
               // Fall through to simple outer quote removal below.
             }
             const candidate = unwrapped ?? newCommand.slice(1, -1);
             if (outerHasSubstitution && !detectBashSubstitution(candidate)) {
-              return command.trim();
+              return trimBashBlanks(command);
             }
             return candidate;
           }
           if (newCommand.startsWith("'")) {
             if (!newCommand.endsWith("'")) {
-              return command.trim();
+              return trimBashBlanks(command);
             }
             const inner = newCommand.slice(1, -1);
             if (!inner.includes("'")) {
               return inner;
             }
-            return command.trim();
+            return trimBashBlanks(command);
           }
         }
         if (
@@ -1782,12 +2211,12 @@ function stripSingleShellWrapper(command: string): string {
           newCommand.startsWith('$"') ||
           /^\d*[<>]/.test(newCommand)
         ) {
-          return command.trim();
+          return trimBashBlanks(command);
         }
         if (
           /['"\\]/.test(newCommand) &&
           !detectBashSubstitution(newCommand) &&
-          extractWrappedShellCommands(command.trim()).some(
+          extractWrappedShellCommands(trimBashBlanks(command)).some(
             (payload) =>
               payload.uninspectable ||
               detectCommandSubstitutionInternal(
@@ -1798,7 +2227,7 @@ function stripSingleShellWrapper(command: string): string {
               ),
           )
         ) {
-          return command.trim();
+          return trimBashBlanks(command);
         }
         return newCommand;
       }
@@ -1829,12 +2258,14 @@ function stripSingleShellWrapper(command: string): string {
       if (
         lowerFlag === '/c' &&
         flagToken.nextIndex < command.length &&
-        /\s/.test(command[flagToken.nextIndex])
+        getWrapperWordSeparator().test(command[flagToken.nextIndex])
       ) {
-        const newCommand = command.substring(flagToken.nextIndex).trim();
+        const newCommand = trimShellCommand(
+          command.substring(flagToken.nextIndex),
+        );
         if (newCommand.length >= 2) {
           const unwrapped = unwrapCmdCommandArg(newCommand);
-          return unwrapped === null ? command.trim() : unwrapped;
+          return unwrapped === null ? trimShellCommand(command) : unwrapped;
         }
         return newCommand;
       }
@@ -1862,12 +2293,14 @@ function stripSingleShellWrapper(command: string): string {
       if (
         (lowerFlag === '-command' || lowerFlag === '-c') &&
         flagToken.nextIndex < command.length &&
-        /\s/.test(command[flagToken.nextIndex])
+        getWrapperWordSeparator().test(command[flagToken.nextIndex])
       ) {
-        const newCommand = command.substring(flagToken.nextIndex).trim();
+        const newCommand = trimShellCommand(
+          command.substring(flagToken.nextIndex),
+        );
         if (newCommand.length >= 2) {
           const unwrapped = unwrapPowerShellCommandArg(newCommand);
-          return unwrapped === null ? command.trim() : unwrapped;
+          return unwrapped === null ? trimShellCommand(command) : unwrapped;
         }
         return newCommand;
       }
@@ -1875,7 +2308,7 @@ function stripSingleShellWrapper(command: string): string {
     }
   }
 
-  return command.trim();
+  return trimShellCommand(command);
 }
 
 const MAX_SHELL_WRAPPER_DEPTH = 5;
@@ -2092,7 +2525,7 @@ function normalizeWrapperExecutable(tokenValue: string): string {
   );
   const base = tokenValue.slice(slashIdx + 1).toLowerCase();
   if (
-    base.endsWith('.exe') &&
+    (base.endsWith('.exe') || base.endsWith('.cmd') || base.endsWith('.bat')) &&
     base !== 'cmd.exe' &&
     base !== 'powershell.exe' &&
     base !== 'pwsh.exe'
@@ -2392,20 +2825,23 @@ function decodeAnsiCEscape(
   }
 }
 
-function splitShellSegmentsForWrapperInspection(command: string): string[] {
+function splitShellSegmentsForWrapperInspection(
+  command: string,
+  shell: ShellType,
+): string[] {
   const segments: string[] = [];
   let start = 0;
   let inSingleQuote = false;
   let inDoubleQuote = false;
 
   const pushSegment = (end: number) => {
-    let seg = command.slice(start, end).trim();
+    let seg = trimShellCommand(command.slice(start, end), shell);
     while (
       seg.length >= 2 &&
       ((seg.startsWith('(') && seg.endsWith(')')) ||
         (seg.startsWith('{') && seg.endsWith('}')))
     ) {
-      seg = seg.slice(1, -1).trim();
+      seg = trimShellCommand(seg.slice(1, -1), shell);
     }
     if (seg) {
       segments.push(seg);
@@ -2453,6 +2889,7 @@ function splitShellSegmentsForWrapperInspection(command: string): string[] {
       continue;
     }
     if (
+      shell === 'powershell' &&
       !inDoubleQuote &&
       isPowerShellSingleQuote(ch) &&
       hasLaterQuote(i + 1, isPowerShellSingleQuote)
@@ -2461,6 +2898,7 @@ function splitShellSegmentsForWrapperInspection(command: string): string[] {
       continue;
     }
     if (
+      shell === 'powershell' &&
       !inDoubleQuote &&
       isPowerShellDoubleQuote(ch) &&
       hasLaterQuote(i + 1, isPowerShellDoubleQuote)
@@ -2480,7 +2918,7 @@ function splitShellSegmentsForWrapperInspection(command: string): string[] {
       continue;
     }
     if (!inDoubleQuote) {
-      if (ch === '<' && command[i + 1] === '#') {
+      if (shell === 'powershell' && ch === '<' && command[i + 1] === '#') {
         const closeIdx = command.indexOf('#>', i + 2);
         if (closeIdx === -1) {
           break;
@@ -2488,7 +2926,13 @@ function splitShellSegmentsForWrapperInspection(command: string): string[] {
         i = closeIdx + 1;
         continue;
       }
-      if (ch === '#' && (i === start || /\s/.test(command[i - 1]))) {
+      if (
+        ch === '#' &&
+        (i === start ||
+          (shell === 'bash'
+            ? isUnescapedBashCommentPrefix(command, i - 1)
+            : /\s/.test(command[i - 1])))
+      ) {
         pushSegment(i);
         const nlIdx = command.indexOf('\n', i + 1);
         if (nlIdx === -1) {
@@ -2504,7 +2948,8 @@ function splitShellSegmentsForWrapperInspection(command: string): string[] {
         (ch === '|' && (i === 0 || command[i - 1] !== '>')) ||
         ch === '&' ||
         ch === '\n' ||
-        ch === '\r'
+        // Bash doesn't end a command at a carriage return.
+        (shell !== 'bash' && ch === '\r')
       ) {
         pushSegment(i);
         start = i + 1;
@@ -2527,7 +2972,10 @@ function collectAstCommandSegments(command: string): string[] | null {
     return null;
   }
   try {
-    if (tree.rootNode.hasError) {
+    if (
+      tree.rootNode.hasError ||
+      hasBashBoundaryMismatch(tree.rootNode, command)
+    ) {
       return null;
     }
     const extractNodeTextWithoutHeredocs = (node: Node): string => {
@@ -2551,7 +2999,7 @@ function collectAstCommandSegments(command: string): string[] | null {
       if (cursor < node.endIndex) {
         out += command.slice(cursor, node.endIndex);
       }
-      return out.trim();
+      return trimBashBlanks(out);
     };
 
     const segments: string[] = [];
@@ -2599,14 +3047,20 @@ function isAttachedRedirectionToken(raw: string): boolean {
   if (isStandaloneRedirectionOp(raw)) {
     return false;
   }
-  return /^(?:\d+|&)?(?:>>?|>\||<<?<?|<>|>&|<&)\S+/.test(raw);
+  return /^(?:\d+|&)?(?:>>?|>\||<<?<?|<>|>&|<&)[^\t\n ]+/.test(raw);
 }
 
-function tokenizeForWrapperInspection(segment: string): WrapperWordToken[] {
+function tokenizeForWrapperInspection(
+  segment: string,
+  shell?: ShellType,
+): WrapperWordToken[] {
   const rawTokens: WrapperWordToken[] = [];
   let i = 0;
   const len = segment.length;
-  const isPosixShell = getShellConfiguration().shell === 'bash';
+  const shellType = shell ?? getShellConfiguration().shell;
+  const isPosixShell = shellType === 'bash';
+  // Bash splits words only at spaces, tabs, and newlines.
+  const wordSeparator = isPosixShell ? WHITESPACE : /\s/;
 
   const hasLaterQuote = (
     fromIndex: number,
@@ -2621,13 +3075,23 @@ function tokenizeForWrapperInspection(segment: string): WrapperWordToken[] {
   };
 
   while (i < len) {
-    while (i < len && /\s/.test(segment[i])) {
-      i++;
+    while (
+      i < len &&
+      (wordSeparator.test(segment[i]) ||
+        (isPosixShell && segment[i] === '\\' && segment[i + 1] === '\n'))
+    ) {
+      // Bash removes an unquoted backslash-newline pair, so it doesn't start
+      // a word.
+      i += segment[i] === '\\' ? 2 : 1;
     }
     if (i >= len || segment[i] === '#') {
       break;
     }
-    if (segment[i] === '<' && segment[i + 1] === '#') {
+    if (
+      shellType === 'powershell' &&
+      segment[i] === '<' &&
+      segment[i + 1] === '#'
+    ) {
       const closeIdx = segment.indexOf('#>', i + 2);
       if (closeIdx === -1) {
         break;
@@ -2651,7 +3115,7 @@ function tokenizeForWrapperInspection(segment: string): WrapperWordToken[] {
         !inSmartSingleQuote &&
         !inDoubleQuote &&
         !inSmartDoubleQuote &&
-        /\s/.test(ch)
+        wordSeparator.test(ch)
       ) {
         break;
       }
@@ -2737,6 +3201,7 @@ function tokenizeForWrapperInspection(segment: string): WrapperWordToken[] {
         continue;
       }
       if (
+        shellType === 'powershell' &&
         !inDoubleQuote &&
         isPowerShellSingleQuote(ch) &&
         hasLaterQuote(i + 1, isPowerShellSingleQuote)
@@ -2747,6 +3212,7 @@ function tokenizeForWrapperInspection(segment: string): WrapperWordToken[] {
         continue;
       }
       if (
+        shellType === 'powershell' &&
         !inDoubleQuote &&
         isPowerShellDoubleQuote(ch) &&
         hasLaterQuote(i + 1, isPowerShellDoubleQuote)
@@ -2776,11 +3242,17 @@ function tokenizeForWrapperInspection(segment: string): WrapperWordToken[] {
           i++;
           continue;
         }
+        // Bash removes an unquoted backslash-newline pair before it splits
+        // words.
+        if (isPosixShell && next === '\n') {
+          i += 2;
+          continue;
+        }
         const isWindowsDrivePath = /^[A-Za-z]:/.test(value);
-        const isWindowsUncPath = !isPosixShell && value.startsWith('\\');
+        const isWindowsPathContext = !isPosixShell;
         const isPathSafeChar = /[A-Za-z0-9._\-/\\]/.test(next);
         value +=
-          (isWindowsDrivePath || isWindowsUncPath) && isPathSafeChar
+          (isWindowsDrivePath || isWindowsPathContext) && isPathSafeChar
             ? ch + next
             : next;
         i += 2;
@@ -2791,7 +3263,10 @@ function tokenizeForWrapperInspection(segment: string): WrapperWordToken[] {
     }
 
     const raw = segment.slice(startIndex, i);
-    rawTokens.push({ raw, value, quoted, startIndex, endIndex: i });
+    // A backslash-newline pair before a blank leaves no word.
+    if (quoted || value.length > 0) {
+      rawTokens.push({ raw, value, quoted, startIndex, endIndex: i });
+    }
   }
 
   // Strip unquoted POSIX redirections so leading or mid-command redirections
@@ -2811,12 +3286,16 @@ function tokenizeForWrapperInspection(segment: string): WrapperWordToken[] {
   return tokens;
 }
 
-function extractWrappersFromSegment(
+function inspectSegmentWrappersAndExecutable(
   segment: string,
-): ExtractedShellWrapperPayload[] {
-  const tokens = tokenizeForWrapperInspection(segment);
+  shell?: ShellType,
+): {
+  executable: string | null;
+  wrappers: ExtractedShellWrapperPayload[];
+} {
+  const tokens = tokenizeForWrapperInspection(segment, shell);
   if (tokens.length === 0) {
-    return [];
+    return { executable: null, wrappers: [] };
   }
 
   const results: ExtractedShellWrapperPayload[] = [];
@@ -2861,7 +3340,7 @@ function extractWrappersFromSegment(
           splitArg: string,
           nextTokenIdx: number,
         ) => {
-          const decodedSplit = decodeEnvSplitString(splitArg).trim();
+          const decodedSplit = trimBashBlanks(decodeEnvSplitString(splitArg));
           const tail = tokens
             .slice(nextTokenIdx)
             .map((t) => t.raw)
@@ -2927,7 +3406,7 @@ function extractWrappersFromSegment(
         break;
       }
       if (splitStringHandled) {
-        return results;
+        return { executable: null, wrappers: results };
       }
       continue;
     }
@@ -2971,16 +3450,17 @@ function extractWrappersFromSegment(
         continue;
       }
       if (idx < tokens.length) {
-        const joined = tokens
-          .slice(idx)
-          .map((t) => t.value)
-          .join(' ')
-          .trim();
+        const joined = trimBashBlanks(
+          tokens
+            .slice(idx)
+            .map((t) => t.value)
+            .join(' '),
+        );
         if (joined) {
           results.push({ command: joined, shell: 'bash' });
         }
       }
-      return results;
+      return { executable: null, wrappers: results };
     }
 
     const spec = Object.prototype.hasOwnProperty.call(
@@ -3008,7 +3488,7 @@ function extractWrappersFromSegment(
           break;
         }
         if (spec.abortFlags?.has(arg)) {
-          return results;
+          return { executable: null, wrappers: results };
         }
         if (
           spec.skipPositionalUnlessFlags &&
@@ -3033,7 +3513,7 @@ function extractWrappersFromSegment(
               spec.abortShortChars &&
               Array.from(matchedChars).some((c) => spec.abortShortChars!.has(c))
             ) {
-              return results;
+              return { executable: null, wrappers: results };
             }
             if (
               Array.from(matchedChars).some((c) => shortSkipUnlessChars.has(c))
@@ -3049,7 +3529,7 @@ function extractWrappersFromSegment(
             arg.length === 2 &&
             spec.abortShortChars.has(arg[1])
           ) {
-            return results;
+            return { executable: null, wrappers: results };
           }
           idx++;
           continue;
@@ -3066,7 +3546,7 @@ function extractWrappersFromSegment(
   }
 
   if (idx >= tokens.length) {
-    return results;
+    return { executable: null, wrappers: results };
   }
 
   const exeBase = normalizeWrapperExecutable(tokens[idx].value);
@@ -3087,7 +3567,7 @@ function extractWrappersFromSegment(
           arg.value.startsWith('--init-command=')
         ) {
           const eqIdx = arg.value.indexOf('=');
-          const script = arg.value.slice(eqIdx + 1).trim();
+          const script = trimBashBlanks(arg.value.slice(eqIdx + 1));
           if (script) {
             results.push({ command: script, shell: 'bash' });
           }
@@ -3101,7 +3581,7 @@ function extractWrappersFromSegment(
           arg.value === '--init-command'
         ) {
           if (j + 1 < tokens.length) {
-            const script = tokens[j + 1].value.trim();
+            const script = trimBashBlanks(tokens[j + 1].value);
             if (script) {
               results.push({ command: script, shell: 'bash' });
             }
@@ -3133,12 +3613,12 @@ function extractWrappersFromSegment(
     }
 
     if (sawCommandFlag && j < tokens.length) {
-      const script = tokens[j].value.trim();
+      const script = trimBashBlanks(tokens[j].value);
       if (script) {
         results.push({ command: script, shell: 'bash' });
       }
     }
-    return results;
+    return { executable: exeBase, wrappers: results };
   }
 
   // 2. Shell eval builtin.
@@ -3148,16 +3628,17 @@ function extractWrappersFromSegment(
       j++;
     }
     if (j < tokens.length) {
-      const script = tokens
-        .slice(j)
-        .map((t) => t.value)
-        .join(' ')
-        .trim();
+      const script = trimBashBlanks(
+        tokens
+          .slice(j)
+          .map((t) => t.value)
+          .join(' '),
+      );
       if (script) {
         results.push({ command: script, shell: 'bash' });
       }
     }
-    return results;
+    return { executable: exeBase, wrappers: results };
   }
 
   // 3. Windows cmd / cmd.exe wrappers (/c, /k, /r and pre-switches).
@@ -3184,7 +3665,7 @@ function extractWrappersFromSegment(
             results.push({ command: candidate, shell: 'cmd' });
           }
         }
-        return results;
+        return { executable: exeBase, wrappers: results };
       }
       if (
         (lower.startsWith('/c') ||
@@ -3207,7 +3688,7 @@ function extractWrappersFromSegment(
             results.push({ command: candidate, shell: 'cmd' });
           }
         }
-        return results;
+        return { executable: exeBase, wrappers: results };
       }
       if (/^\/[a-z](?::\S+)?$/i.test(arg.value)) {
         j++;
@@ -3215,7 +3696,7 @@ function extractWrappersFromSegment(
       }
       break;
     }
-    return results;
+    return { executable: exeBase, wrappers: results };
   }
 
   // 4. PowerShell / pwsh wrappers (-Command/-c/-com..., /c, default -Command,
@@ -3256,7 +3737,7 @@ function extractWrappersFromSegment(
         colonIdx !== -1 ? arg.value.slice(colonIdx + 1) : undefined;
 
       if (isPowerShellFileFlag(flagName)) {
-        return results;
+        return { executable: exeBase, wrappers: results };
       }
       if (isPowerShellCommandFlag(flagName)) {
         const rawRemainder =
@@ -3279,7 +3760,7 @@ function extractWrappersFromSegment(
               ]
             : tokens.slice(j + 1);
         extractPowerShellRemainder(rawRemainder, tailTokens);
-        return results;
+        return { executable: exeBase, wrappers: results };
       }
       if (isPowerShellEncodedCommandFlag(flagName)) {
         const encodedArg =
@@ -3301,7 +3782,7 @@ function extractWrappersFromSegment(
             results.push({ command: decoded, shell: 'powershell' });
           }
         }
-        return results;
+        return { executable: exeBase, wrappers: results };
       }
       if (isPowerShellValueFlag(flagName)) {
         j += attachedValue !== undefined ? 1 : 2;
@@ -3332,7 +3813,356 @@ function extractWrappersFromSegment(
     }
   }
 
-  return results;
+  return { executable: exeBase, wrappers: results };
+}
+
+function extractWrappersFromSegment(
+  segment: string,
+  shell?: ShellType,
+): ExtractedShellWrapperPayload[] {
+  return inspectSegmentWrappersAndExecutable(segment, shell).wrappers;
+}
+
+function hasLaterQuoteChar(
+  text: string,
+  fromIndex: number,
+  predicate: (c: string | undefined) => boolean,
+): boolean {
+  for (let k = fromIndex; k < text.length; k++) {
+    if (predicate(text[k])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findMatchingDelimiter(
+  text: string,
+  openIdx: number,
+  openChar: string,
+  closeChar: string,
+  shell: ShellType,
+): number {
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inSmartSingle = false;
+  let inSmartDouble = false;
+
+  for (let i = openIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (inSmartSingle) {
+      if (isPowerShellSingleQuote(ch)) {
+        inSmartSingle = false;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (shell === 'powershell' && ch === '`' && i + 1 < text.length) {
+      i++;
+      continue;
+    }
+    if (inSmartDouble) {
+      if (isPowerShellDoubleQuote(ch)) {
+        inSmartDouble = false;
+      }
+      continue;
+    }
+    if (shell === 'bash' && ch === '\\' && i + 1 < text.length) {
+      i++;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (
+      shell === 'powershell' &&
+      !inDouble &&
+      isPowerShellSingleQuote(ch) &&
+      hasLaterQuoteChar(text, i + 1, isPowerShellSingleQuote)
+    ) {
+      inSmartSingle = true;
+      continue;
+    }
+    if (
+      shell === 'powershell' &&
+      !inDouble &&
+      isPowerShellDoubleQuote(ch) &&
+      hasLaterQuoteChar(text, i + 1, isPowerShellDoubleQuote)
+    ) {
+      inSmartDouble = true;
+      continue;
+    }
+    if (!inDouble) {
+      if (ch === openChar) {
+        depth++;
+      } else if (ch === closeChar) {
+        depth--;
+        if (depth === 0) {
+          return i;
+        }
+      }
+    }
+  }
+  return -1;
+}
+
+/**
+ * Extracts embedded command blocks (`$(...)`, `@(...)`, `<(...)`, `>(...)`,
+ * backticks, and unquoted `{ ... }` / `( ... )`) when tree-sitter-bash AST
+ * decomposition is unavailable (e.g. PowerShell/cmd payloads or parse fallback).
+ */
+function extractEmbeddedCommandBlocks(
+  command: string,
+  shell: ShellType,
+): string[] {
+  const blocks: string[] = [];
+  let inSingle = false;
+  let inDouble = false;
+  let inSmartSingle = false;
+  let inSmartDouble = false;
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (inSmartSingle) {
+      if (isPowerShellSingleQuote(ch)) {
+        inSmartSingle = false;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (shell === 'powershell' && ch === '`' && i + 1 < command.length) {
+      i++;
+      continue;
+    }
+    if (shell === 'bash' && ch === '\\' && i + 1 < command.length) {
+      i++;
+      continue;
+    }
+    if (ch === "'" && !inDouble && !inSmartDouble) {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"' && !inSingle && !inSmartDouble) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (
+      shell === 'powershell' &&
+      !inDouble &&
+      !inSmartDouble &&
+      isPowerShellSingleQuote(ch) &&
+      hasLaterQuoteChar(command, i + 1, isPowerShellSingleQuote)
+    ) {
+      inSmartSingle = true;
+      continue;
+    }
+    if (shell === 'powershell' && !inDouble && isPowerShellDoubleQuote(ch)) {
+      if (inSmartDouble) {
+        inSmartDouble = false;
+        continue;
+      }
+      if (hasLaterQuoteChar(command, i + 1, isPowerShellDoubleQuote)) {
+        inSmartDouble = true;
+        continue;
+      }
+    }
+    const inAnyDouble = inDouble || inSmartDouble;
+    if (
+      shell === 'powershell' &&
+      !inAnyDouble &&
+      ch === '<' &&
+      command[i + 1] === '#'
+    ) {
+      const closeIdx = command.indexOf('#>', i + 2);
+      if (closeIdx === -1) {
+        break;
+      }
+      i = closeIdx + 1;
+      continue;
+    }
+    if (
+      !inAnyDouble &&
+      ch === '#' &&
+      (i === 0 ||
+        (shell === 'bash'
+          ? isUnescapedBashCommentPrefix(command, i - 1)
+          : /\s/.test(command[i - 1])))
+    ) {
+      const nlIdx = command.indexOf('\n', i + 1);
+      if (nlIdx === -1) {
+        break;
+      }
+      i = nlIdx;
+      continue;
+    }
+
+    const next = command[i + 1];
+    if (
+      (ch === '$' && next === '(') ||
+      (shell === 'powershell' && !inAnyDouble && ch === '@' && next === '(') ||
+      (!inAnyDouble && (ch === '<' || ch === '>') && next === '(')
+    ) {
+      const closeIdx = findMatchingDelimiter(command, i + 1, '(', ')', shell);
+      if (closeIdx !== -1) {
+        const inner = trimShellCommand(command.slice(i + 2, closeIdx), shell);
+        if (inner) {
+          blocks.push(inner);
+        }
+        i = closeIdx;
+        continue;
+      }
+    }
+
+    if (shell !== 'powershell' && ch === '`') {
+      let endIdx = i + 1;
+      while (endIdx < command.length) {
+        if (command[endIdx] === '\\' && endIdx + 1 < command.length) {
+          endIdx += 2;
+          continue;
+        }
+        if (command[endIdx] === '`') {
+          break;
+        }
+        endIdx++;
+      }
+      if (endIdx < command.length && command[endIdx] === '`') {
+        const inner = trimShellCommand(command.slice(i + 1, endIdx), shell);
+        if (inner) {
+          blocks.push(inner);
+        }
+        i = endIdx;
+        continue;
+      }
+    }
+
+    if (!inAnyDouble && (ch === '{' || ch === '(')) {
+      // Skip variable expansion `${...}`
+      if (ch === '{' && i > 0 && command[i - 1] === '$') {
+        continue;
+      }
+      const closeChar = ch === '{' ? '}' : ')';
+      const closeIdx = findMatchingDelimiter(command, i, ch, closeChar, shell);
+      if (closeIdx !== -1) {
+        const inner = trimShellCommand(command.slice(i + 1, closeIdx), shell);
+        if (inner) {
+          blocks.push(inner);
+        }
+        i = closeIdx;
+      }
+    }
+  }
+
+  return blocks;
+}
+
+function commandInvokesExecutableInternal(
+  command: string,
+  targetExecutables: ReadonlySet<string>,
+  shell: ShellType,
+  depth: number,
+  visited: Set<string>,
+): boolean {
+  const trimmed = trimShellCommand(command, shell);
+  if (!trimmed) {
+    return false;
+  }
+  if (depth > MAX_SHELL_WRAPPER_DEPTH) {
+    return true;
+  }
+  const stateKey = `${shell}:${trimmed}`;
+  if (visited.has(stateKey)) {
+    return false;
+  }
+  if (visited.size >= MAX_WRAPPER_DETECTION_STATES) {
+    return true;
+  }
+  visited.add(stateKey);
+
+  const astSegments =
+    shell === 'bash' ? collectAstCommandSegments(trimmed) : null;
+  const segments =
+    astSegments ?? splitShellSegmentsForWrapperInspection(trimmed, shell);
+
+  for (const segment of segments) {
+    const { executable, wrappers } = inspectSegmentWrappersAndExecutable(
+      segment,
+      shell,
+    );
+    if (executable && targetExecutables.has(executable)) {
+      return true;
+    }
+    for (const payload of wrappers) {
+      if (payload.uninspectable) {
+        return true;
+      }
+      if (
+        commandInvokesExecutableInternal(
+          payload.command,
+          targetExecutables,
+          payload.shell,
+          depth + 1,
+          visited,
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+
+  if (astSegments === null) {
+    for (const block of extractEmbeddedCommandBlocks(trimmed, shell)) {
+      if (
+        commandInvokesExecutableInternal(
+          block,
+          targetExecutables,
+          shell,
+          depth + 1,
+          visited,
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Checks whether a shell command invokes any of the specified executables
+ * (matched by normalized basename, e.g. `'git'`), inspecting compound segments,
+ * leading shell keywords, env assignments, prefix utilities, and recursively
+ * unwrapped shell payloads. Fails closed when nesting exceeds the depth limit
+ * or contains an uninspectable payload.
+ */
+export function commandInvokesExecutable(
+  command: string,
+  targetExecutables: ReadonlySet<string>,
+): boolean {
+  const shell = getShellConfiguration().shell;
+  return commandInvokesExecutableInternal(
+    command,
+    targetExecutables,
+    shell,
+    0,
+    new Set<string>(),
+  );
 }
 
 /**
@@ -3348,21 +4178,20 @@ function extractWrappersFromSegment(
 export function extractWrappedShellCommands(
   command: string,
 ): ExtractedShellWrapperPayload[] {
-  const trimmed = command.trim();
+  const shell = getShellConfiguration().shell;
+  const trimmed = trimShellCommand(command, shell);
   if (!trimmed) {
     return [];
   }
 
-  const configuration = getShellConfiguration();
   const segments =
-    (configuration.shell === 'bash'
-      ? collectAstCommandSegments(trimmed)
-      : null) ?? splitShellSegmentsForWrapperInspection(trimmed);
+    (shell === 'bash' ? collectAstCommandSegments(trimmed) : null) ??
+    splitShellSegmentsForWrapperInspection(trimmed, shell);
 
   const payloads: ExtractedShellWrapperPayload[] = [];
   const seen = new Set<string>();
   for (const segment of segments) {
-    for (const payload of extractWrappersFromSegment(segment)) {
+    for (const payload of extractWrappersFromSegment(segment, shell)) {
       if (payload.uninspectable) {
         const key = `${payload.shell}:__uninspectable__`;
         if (!seen.has(key)) {
@@ -3375,7 +4204,7 @@ export function extractWrappedShellCommands(
         }
         continue;
       }
-      const normalized = payload.command.trim();
+      const normalized = trimShellCommand(payload.command, payload.shell);
       if (!normalized || normalized === trimmed) {
         continue;
       }
@@ -3390,7 +4219,7 @@ export function extractWrappedShellCommands(
 }
 
 export function stripShellWrapper(command: string): string {
-  let current = command.trim();
+  let current = trimShellCommand(command);
   for (let depth = 0; depth < MAX_SHELL_WRAPPER_DEPTH; depth++) {
     const next = stripSingleShellWrapper(current);
     if (next === current) {
@@ -3615,7 +4444,7 @@ function detectCommandSubstitutionInternal(
   depth: number,
   visited: Set<string>,
 ): boolean {
-  const trimmed = command.trim();
+  const trimmed = trimShellCommand(command, shell);
   if (!trimmed) {
     return false;
   }
