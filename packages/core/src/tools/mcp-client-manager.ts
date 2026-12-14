@@ -519,6 +519,7 @@ export class McpClientManager {
                 'error',
                 `Error during discovery for MCP server '${name}': ${errorMessage}`,
                 error,
+                name,
               );
             }
           }
@@ -528,6 +529,7 @@ export class McpClientManager {
             'error',
             `Fatal error ensuring MCP server '${name}' is connected: ${errorMessage}`,
             error,
+            name,
           );
         } finally {
           resolve();
