@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -19,16 +19,12 @@ describe('GeminiCliAgent.resumeSession', () => {
   let home: string;
   let cwd: string;
   let chatsDir: string;
-  let originalProfile: string | undefined;
-  let originalHome: string | undefined;
 
   beforeEach(async () => {
     home = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-sdk-resume-home-'));
     cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-sdk-resume-cwd-'));
-    originalProfile = process.env['USERPROFILE'];
-    originalHome = process.env['HOME'];
-    process.env['USERPROFILE'] = home;
-    process.env['HOME'] = home;
+    vi.stubEnv('USERPROFILE', home);
+    vi.stubEnv('HOME', home);
 
     const storage = new Storage(cwd);
     await storage.initialize();
@@ -37,8 +33,7 @@ describe('GeminiCliAgent.resumeSession', () => {
   });
 
   afterEach(() => {
-    process.env['USERPROFILE'] = originalProfile;
-    process.env['HOME'] = originalHome;
+    vi.unstubAllEnvs();
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(cwd, { recursive: true, force: true });
   });
