@@ -79,7 +79,7 @@ See [Releases](https://www.geminicli.com/docs/changelogs) for more details.
 
 New preview releases will be published each week at UTC 23:59 on Tuesdays. These
 releases will not have been fully vetted and may contain regressions or other
-outstanding issues. Please help us test and install with `preview` tag.
+outstanding issues. Please help us test and install with the `preview` tag.
 
 ```bash
 npm install -g @google/gemini-cli@preview
@@ -89,7 +89,7 @@ npm install -g @google/gemini-cli@preview
 
 - New stable releases will be published each week at UTC 20:00 on Tuesdays, this
   will be the full promotion of last week's `preview` release + any bug fixes
-  and validations. Use `latest` tag.
+  and validations. Use the `latest` tag.
 
 ```bash
 npm install -g @google/gemini-cli@latest
@@ -99,7 +99,7 @@ npm install -g @google/gemini-cli@latest
 
 - New releases will be published each day at UTC 00:00. This will be all changes
   from the main branch as represented at time of release. It should be assumed
-  there are pending validations and issues. Use `nightly` tag.
+  there are pending validations and issues. Use the `nightly` tag.
 
 ```bash
 npm install -g @google/gemini-cli@nightly
