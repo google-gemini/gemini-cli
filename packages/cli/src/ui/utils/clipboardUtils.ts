@@ -11,6 +11,8 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import * as path from 'node:path';
 import {
   debugLogger,
+  getErrorMessage,
+  MAX_FILE_SIZE_MB,
   spawnAsync,
   escapePath,
   Storage,
@@ -30,11 +32,12 @@ export const IMAGE_EXTENSIONS = [
   '.heif',
 ];
 
-/** Matches `@google/gemini-cli-core` MAX_FILE_SIZE_MB (20 MiB). */
-export const MAX_SAVED_IMAGE_BYTES = 20 * 1024 * 1024;
+export const MAX_SAVED_IMAGE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
 export const CLIPBOARD_LIST_MAX_BYTES = 64 * 1024;
 export const CLIPBOARD_LIST_TIMEOUT_MS = 3_000;
 export const CLIPBOARD_SAVE_TIMEOUT_MS = 10_000;
+
+const OUTPUT_TOO_LARGE = Symbol('output too large');
 
 export type LinuxClipboardTool = 'wl-paste' | 'xclip';
 
@@ -174,7 +177,7 @@ async function captureCommandOutput(
   args: string[],
   maxBytes: number,
   timeoutMs: number,
-): Promise<Buffer | null> {
+): Promise<Buffer | typeof OUTPUT_TOO_LARGE | null> {
   return new Promise((resolve) => {
     let settled = false;
     const chunks: Buffer[] = [];
@@ -204,7 +207,7 @@ async function captureCommandOutput(
       }
       child.stdout?.destroy();
       terminateChildProcess(child, useProcessGroup);
-      resolve(null);
+      resolve(totalBytes > maxBytes ? OUTPUT_TOO_LARGE : null);
     };
 
     const timer = setTimeout(() => {
@@ -258,6 +261,7 @@ async function captureCommandOutput(
 
 async function listLinuxClipboardTargets(
   tool: LinuxClipboardTool,
+  timeoutMs: number,
 ): Promise<string | null> {
   const args =
     tool === 'wl-paste'
@@ -267,9 +271,9 @@ async function listLinuxClipboardTargets(
     tool,
     args,
     CLIPBOARD_LIST_MAX_BYTES,
-    CLIPBOARD_LIST_TIMEOUT_MS,
+    timeoutMs,
   );
-  return output === null ? null : output.toString('utf8');
+  return Buffer.isBuffer(output) ? output.toString('utf8') : null;
 }
 
 /**
@@ -279,9 +283,9 @@ async function saveFromCommand(
   command: string,
   args: string[],
   destination: string,
-  maxBytes: number = MAX_SAVED_IMAGE_BYTES,
-  timeoutMs: number = CLIPBOARD_SAVE_TIMEOUT_MS,
-): Promise<boolean> {
+  maxBytes: number,
+  timeoutMs: number,
+): Promise<boolean | typeof OUTPUT_TOO_LARGE> {
   return new Promise((resolve) => {
     let settled = false;
     let bytesWritten = 0;
@@ -356,7 +360,9 @@ async function saveFromCommand(
         spawned.child.stdout?.destroy();
         terminateChildProcess(spawned.child, spawned.useProcessGroup);
       }
-      void closeStreamAndCleanup(timedOut).then(() => resolve(false));
+      void closeStreamAndCleanup(timedOut).then(() =>
+        resolve(bytesWritten > maxBytes ? OUTPUT_TOO_LARGE : false),
+      );
     };
 
     const tryComplete = () => {
@@ -444,13 +450,13 @@ async function saveFromCommand(
         return;
       }
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      if (bytesWritten + buffer.length > maxBytes) {
+      bytesWritten += buffer.length;
+      if (bytesWritten > maxBytes) {
         fail(
           `${command} output exceeded maximum size (${maxBytes} bytes). Args: ${args.join(' ')}`,
         );
         return;
       }
-      bytesWritten += buffer.length;
       if (!fileStream.write(buffer)) {
         child.stdout?.pause();
         fileStream.once('drain', () => {
@@ -491,25 +497,7 @@ async function saveFromCommand(
   });
 }
 
-/**
- * Checks if the system clipboard contains an image (macOS, Windows, and Linux)
- * @returns true if clipboard contains an image
- */
-export async function clipboardHasImage(): Promise<boolean> {
-  if (process.platform === 'linux') {
-    const candidates = getLinuxClipboardToolCandidates();
-    for (const tool of candidates) {
-      const targetsOutput = await listLinuxClipboardTargets(tool);
-      if (
-        targetsOutput !== null &&
-        rankLinuxImageTargets(targetsOutput).length > 0
-      ) {
-        return true;
-      }
-    }
-    return false;
-  }
-
+async function nativeClipboardHasImage(): Promise<boolean> {
   if (process.platform === 'win32') {
     try {
       const { stdout } = await spawnAsync('powershell', [
@@ -541,83 +529,137 @@ export async function clipboardHasImage(): Promise<boolean> {
 }
 
 async function saveLinuxClipboardImage(
-  tempDir: string,
-  candidates: LinuxClipboardTool[],
+  targetDir: string,
 ): Promise<string | null> {
-  for (const tool of candidates) {
-    const targetsOutput = await listLinuxClipboardTargets(tool);
-    if (targetsOutput === null) {
+  const deadline = performance.now() + CLIPBOARD_SAVE_TIMEOUT_MS;
+  const remaining = () => Math.ceil(deadline - performance.now());
+  for (const tool of getLinuxClipboardToolCandidates()) {
+    const listBudget = Math.min(remaining(), CLIPBOARD_LIST_TIMEOUT_MS);
+    if (listBudget <= 0) break;
+    const targetsOutput = await listLinuxClipboardTargets(tool, listBudget);
+    if (targetsOutput === null) continue;
+
+    // A successful listing identifies the current clipboard, even for text.
+    const targets = rankLinuxImageTargets(targetsOutput);
+    if (!targets.length) {
+      if (
+        /^image\//im.test(targetsOutput) &&
+        !/^(?:text\/|UTF8_STRING$|STRING$)/im.test(targetsOutput)
+      ) {
+        throw new Error(
+          'Unsupported clipboard image format. Copy the image as PNG or JPEG.',
+        );
+      }
+      return null;
+    }
+
+    return saveLinuxImageTargets(targetDir, tool, targets, remaining);
+  }
+  return null;
+}
+
+async function saveLinuxImageTargets(
+  targetDir: string,
+  tool: LinuxClipboardTool,
+  targets: LinuxImageTarget[],
+  remaining: () => number,
+): Promise<string> {
+  const tempDir = await getProjectClipboardImagesDir(targetDir);
+  await fs.mkdir(tempDir, { recursive: true });
+  let failure =
+    'Could not read or save the clipboard image. Copy it again and retry.';
+  for (const target of targets) {
+    const timeoutMs = remaining();
+    if (timeoutMs <= 0) break;
+    const destPath = path.join(
+      tempDir,
+      `clipboard-${Date.now()}-${randomUUID().slice(0, 8)}${target.extension}`,
+    );
+    const args =
+      tool === 'wl-paste'
+        ? ['--no-newline', '--type', target.rawTarget]
+        : ['-selection', 'clipboard', '-t', target.rawTarget, '-o'];
+
+    if (!target.transcodeBmp) {
+      const saved = await saveFromCommand(
+        tool,
+        args,
+        destPath,
+        MAX_SAVED_IMAGE_BYTES,
+        timeoutMs,
+      );
+      if (saved === OUTPUT_TOO_LARGE) {
+        failure = `Clipboard image exceeds the ${MAX_FILE_SIZE_MB} MiB attachment limit.`;
+      } else if (saved) {
+        return destPath;
+      }
+      debugLogger.debug(
+        `Failed to save clipboard target ${target.rawTarget} using ${tool}`,
+      );
       continue;
     }
 
-    const targets = rankLinuxImageTargets(targetsOutput);
-    for (const target of targets) {
-      const destPath = path.join(
-        tempDir,
-        `clipboard-${Date.now()}-${randomUUID().slice(0, 8)}${target.extension}`,
+    const bmpBuffer = await captureCommandOutput(
+      tool,
+      args,
+      MAX_BMP_INPUT_BYTES,
+      timeoutMs,
+    );
+    if (bmpBuffer === OUTPUT_TOO_LARGE) {
+      failure = 'Clipboard BMP exceeds the 64 MiB input limit.';
+      continue;
+    }
+    if (bmpBuffer === null || bmpBuffer.length === 0) {
+      debugLogger.debug(
+        `Failed to capture BMP target ${target.rawTarget} using ${tool}`,
       );
-      const args =
-        tool === 'wl-paste'
-          ? ['--no-newline', '--type', target.rawTarget]
-          : ['-selection', 'clipboard', '-t', target.rawTarget, '-o'];
+      continue;
+    }
 
-      if (!target.transcodeBmp) {
-        if (await saveFromCommand(tool, args, destPath)) {
-          return destPath;
-        }
-        debugLogger.debug(
-          `Failed to save clipboard target ${target.rawTarget} using ${tool}`,
-        );
-        continue;
-      }
-
-      const bmpBuffer = await captureCommandOutput(
-        tool,
-        args,
-        MAX_BMP_INPUT_BYTES,
-        CLIPBOARD_SAVE_TIMEOUT_MS,
+    let pngBuffer: Buffer;
+    try {
+      const conversionBudget = remaining();
+      if (conversionBudget <= 0) break;
+      pngBuffer = await convertBmpToPng(
+        bmpBuffer,
+        AbortSignal.timeout(conversionBudget),
       );
-      if (bmpBuffer === null || bmpBuffer.length === 0) {
-        debugLogger.debug(
-          `Failed to capture BMP target ${target.rawTarget} using ${tool}`,
-        );
-        continue;
-      }
+    } catch (err) {
+      failure = getErrorMessage(err);
+      debugLogger.debug(
+        `Failed to convert BMP clipboard image from ${target.rawTarget} using ${tool}:`,
+        err,
+      );
+      continue;
+    }
 
-      let pngBuffer: Buffer;
-      try {
-        pngBuffer = await convertBmpToPng(bmpBuffer);
-      } catch (err) {
-        debugLogger.debug(
-          `Failed to convert BMP clipboard image from ${target.rawTarget} using ${tool}:`,
-          err,
-        );
-        continue;
-      }
+    if (remaining() <= 0) break;
+    if (pngBuffer.length > MAX_SAVED_IMAGE_BYTES) {
+      failure = `Converted clipboard image exceeds the ${MAX_FILE_SIZE_MB} MiB attachment limit.`;
+      debugLogger.debug(
+        `Converted PNG size (${pngBuffer.length} bytes) out of allowed bounds (${MAX_SAVED_IMAGE_BYTES} bytes)`,
+      );
+      continue;
+    }
 
-      if (pngBuffer.length === 0 || pngBuffer.length > MAX_SAVED_IMAGE_BYTES) {
-        debugLogger.debug(
-          `Converted PNG size (${pngBuffer.length} bytes) out of allowed bounds (${MAX_SAVED_IMAGE_BYTES} bytes)`,
-        );
-        continue;
-      }
-
-      try {
-        await fs.writeFile(destPath, pngBuffer, { flag: 'wx' });
-        return destPath;
-      } catch (err) {
-        debugLogger.debug(
-          `Failed to write converted PNG clipboard image to ${destPath}:`,
-          err,
-        );
-        if (!(isErrnoException(err) && err.code === 'EEXIST')) {
-          await fs.unlink(destPath).catch(() => {});
-        }
+    try {
+      await fs.writeFile(destPath, pngBuffer, { flag: 'wx' });
+      return destPath;
+    } catch (err) {
+      debugLogger.debug(
+        `Failed to write converted PNG clipboard image to ${destPath}:`,
+        err,
+      );
+      if (!(isErrnoException(err) && err.code === 'EEXIST')) {
+        await fs.unlink(destPath).catch(() => {});
       }
     }
   }
-
-  return null;
+  throw new Error(
+    remaining() <= 0
+      ? 'Clipboard image paste timed out. Copy the image again and retry.'
+      : failure,
+  );
 }
 
 /**
@@ -643,22 +685,17 @@ async function getProjectClipboardImagesDir(
 /**
  * Saves the image from clipboard to a temporary file (macOS, Windows, and Linux)
  * @param targetDir The target directory to create temp files within
- * @returns The path to the saved image file, or null if no image or error
+ * @returns The path to the saved image file, or null to use the text paste fallback. Linux image failures reject with a diagnostic
  */
 export async function saveClipboardImage(
   targetDir: string,
 ): Promise<string | null> {
-  try {
-    if (process.platform === 'linux') {
-      const candidates = getLinuxClipboardToolCandidates();
-      if (candidates.length === 0) {
-        return null;
-      }
-      const tempDir = await getProjectClipboardImagesDir(targetDir);
-      await fs.mkdir(tempDir, { recursive: true });
-      return await saveLinuxClipboardImage(tempDir, candidates);
-    }
+  if (process.platform === 'linux') {
+    return saveLinuxClipboardImage(targetDir);
+  }
+  if (!(await nativeClipboardHasImage())) return null;
 
+  try {
     const tempDir = await getProjectClipboardImagesDir(targetDir);
     await fs.mkdir(tempDir, { recursive: true });
 

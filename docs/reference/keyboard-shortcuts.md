@@ -258,7 +258,8 @@ a `key` combination or an array of `keys`.
 - `Ctrl + V` / `Cmd/Win + V` / `Alt + V`: Paste text or an image from your
   clipboard. On Linux and WSL2 (WSLg), image paste uses `wl-paste` (Wayland) or
   `xclip` (X11), converts `image/bmp` clipboard data to PNG automatically, and
-  enforces a 20 MiB attachment size limit.
+  enforces a 20 MiB attachment size limit. The prompt inserts an `@` reference
+  to the saved image in the project temporary directory.
 - `Ctrl + O`: Expand or collapse paste placeholders (`[Pasted Text: X lines]`)
   inline when the cursor is over the placeholder.
 - `Ctrl + X` (while a plan is presented): Open the plan in an external editor to

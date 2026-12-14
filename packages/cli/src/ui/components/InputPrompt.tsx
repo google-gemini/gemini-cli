@@ -55,6 +55,7 @@ import {
   ApprovalMode,
   coreEvents,
   debugLogger,
+  getErrorMessage,
   escapePath,
   type Config,
 } from '@google/gemini-cli-core';
@@ -65,7 +66,6 @@ import {
 } from '../utils/highlight.js';
 import { useKittyKeyboardProtocol } from '../hooks/useKittyKeyboardProtocol.js';
 import {
-  clipboardHasImage,
   saveClipboardImage,
   cleanupOldClipboardImages,
 } from '../utils/clipboardUtils.js';
@@ -538,39 +538,37 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       setShortcutsHelpVisible(false);
     }
     try {
-      if (await clipboardHasImage()) {
-        const imagePath = await saveClipboardImage(config.getTargetDir());
-        if (imagePath) {
-          // Clean up old images
-          cleanupOldClipboardImages(config.getTargetDir()).catch(() => {
-            // Ignore cleanup errors
-          });
+      const imagePath = await saveClipboardImage(config.getTargetDir());
+      if (imagePath) {
+        // Clean up old images
+        cleanupOldClipboardImages(config.getTargetDir()).catch(() => {
+          // Ignore cleanup errors
+        });
 
-          // Get relative path from current directory
-          const relativePath = path.relative(config.getTargetDir(), imagePath);
+        // Get relative path from current directory
+        const relativePath = path.relative(config.getTargetDir(), imagePath);
 
-          // Insert @path reference at cursor position
-          const insertText = `@${escapePath(relativePath)}`;
-          const currentText = buffer.text;
-          const offset = buffer.getOffset();
+        // Insert @path reference at cursor position
+        const insertText = `@${escapePath(relativePath)}`;
+        const currentText = buffer.text;
+        const offset = buffer.getOffset();
 
-          // Add spaces around the path if needed
-          let textToInsert = insertText;
-          const charBefore = offset > 0 ? currentText[offset - 1] : '';
-          const charAfter =
-            offset < currentText.length ? currentText[offset] : '';
+        // Add spaces around the path if needed
+        let textToInsert = insertText;
+        const charBefore = offset > 0 ? currentText[offset - 1] : '';
+        const charAfter =
+          offset < currentText.length ? currentText[offset] : '';
 
-          if (charBefore && charBefore !== ' ' && charBefore !== '\n') {
-            textToInsert = ' ' + textToInsert;
-          }
-          if (!charAfter || (charAfter !== ' ' && charAfter !== '\n')) {
-            textToInsert = textToInsert + ' ';
-          }
-
-          // Insert at cursor position
-          buffer.replaceRangeByOffset(offset, offset, textToInsert);
-          return;
+        if (charBefore && charBefore !== ' ' && charBefore !== '\n') {
+          textToInsert = ' ' + textToInsert;
         }
+        if (!charAfter || (charAfter !== ' ' && charAfter !== '\n')) {
+          textToInsert = textToInsert + ' ';
+        }
+
+        // Insert at cursor position
+        buffer.replaceRangeByOffset(offset, offset, textToInsert);
+        return;
       }
 
       if (settings.experimental?.useOSC52Paste) {
@@ -591,6 +589,10 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       }
     } catch (error) {
       debugLogger.error('Error handling paste:', error);
+      appEvents.emit(AppEvent.TransientMessage, {
+        message: getErrorMessage(error),
+        type: TransientMessageType.Warning,
+      });
     }
   }, [
     buffer,

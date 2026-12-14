@@ -4,8 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { deflate } from 'node:zlib';
+import { deflate, type ZlibOptions } from 'node:zlib';
 
 const deflateAsync = promisify(deflate);
 
@@ -45,27 +46,37 @@ const CRC32_TABLE = (() => {
   return table;
 })();
 
-function computeCrc32(buf: Buffer, start: number, end: number): number {
+async function computeCrc32(
+  buf: Buffer,
+  start: number,
+  end: number,
+  signal?: AbortSignal,
+): Promise<number> {
   let crc = 0xffffffff;
-  for (let i = start; i < end; i++) {
-    crc = (CRC32_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8)) >>> 0;
+  for (let chunk = start; chunk < end; chunk += 256 * 1024) {
+    if (chunk !== start) await yieldToEventLoop(undefined, { signal });
+    const chunkEnd = Math.min(chunk + 256 * 1024, end);
+    for (let i = chunk; i < chunkEnd; i++) {
+      crc = (CRC32_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8)) >>> 0;
+    }
   }
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-function writePngChunk(
+async function writePngChunk(
   target: Buffer,
   offset: number,
   type: string,
   data: Buffer,
-): number {
+  signal?: AbortSignal,
+): Promise<number> {
   target.writeUInt32BE(data.length, offset);
   target.write(type, offset + 4, 4, 'ascii');
   if (data.length > 0) {
     data.copy(target, offset + 8);
   }
   const crcEnd = offset + 8 + data.length;
-  const crc = computeCrc32(target, offset + 4, crcEnd);
+  const crc = await computeCrc32(target, offset + 4, crcEnd, signal);
   target.writeUInt32BE(crc, crcEnd);
   return crcEnd + 4;
 }
@@ -112,7 +123,11 @@ function extractChannel(pixel: number, desc: ChannelMask): number {
  * Decodes a Windows/WSLg `'BM'` BMP image buffer and encodes it into a PNG
  * buffer asynchronously without external dependencies.
  */
-export async function convertBmpToPng(bmp: Buffer): Promise<Buffer> {
+export async function convertBmpToPng(
+  bmp: Buffer,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  signal?.throwIfAborted();
   if (bmp.length > MAX_BMP_INPUT_BYTES) {
     throw new Error(
       `BMP input size (${bmp.length} bytes) exceeds maximum allowed (${MAX_BMP_INPUT_BYTES} bytes)`,
@@ -321,7 +336,11 @@ export async function convertBmpToPng(bmp: Buffer): Promise<Buffer> {
   const pngRowBytes = 1 + width * channels;
   const scanlines = Buffer.allocUnsafe(height * pngRowBytes);
 
+  // Bound synchronous pixel work per turn even on very wide images.
+  const rowsPerBatch = Math.max(1, Math.floor(65536 / width));
   for (let y = 0; y < height; y++) {
+    if (y > 0 && y % rowsPerBatch === 0)
+      await yieldToEventLoop(undefined, { signal });
     const srcRow = topDown ? y : height - 1 - y;
     const srcRowOffset = pixelDataOffset + srcRow * rowStride;
     let dstOffset = y * pngRowBytes;
@@ -420,7 +439,9 @@ export async function convertBmpToPng(bmp: Buffer): Promise<Buffer> {
     }
   }
 
-  const idatData = await deflateAsync(scanlines);
+  // zlib forwards the signal to its underlying Transform stream.
+  const options: ZlibOptions & { signal?: AbortSignal } = { signal };
+  const idatData = await deflateAsync(scanlines, options);
 
   const ihdrData = Buffer.alloc(13);
   ihdrData.writeUInt32BE(width, 0);
@@ -436,9 +457,9 @@ export async function convertBmpToPng(bmp: Buffer): Promise<Buffer> {
   const png = Buffer.allocUnsafe(totalPngBytes);
   PNG_SIGNATURE.copy(png, 0);
   let offset = PNG_SIGNATURE.length;
-  offset = writePngChunk(png, offset, 'IHDR', ihdrData);
-  offset = writePngChunk(png, offset, 'IDAT', idatData);
-  writePngChunk(png, offset, 'IEND', Buffer.alloc(0));
+  offset = await writePngChunk(png, offset, 'IHDR', ihdrData);
+  offset = await writePngChunk(png, offset, 'IDAT', idatData, signal);
+  await writePngChunk(png, offset, 'IEND', Buffer.alloc(0));
 
   return png;
 }

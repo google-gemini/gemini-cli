@@ -282,6 +282,22 @@ function buildBmp(opts: BuildBmpOptions): Buffer {
 }
 
 describe('convertBmpToPng', () => {
+  it('lets another event-loop callback cancel a large conversion', async () => {
+    const width = 3840;
+    const height = 2160;
+    const bmp = buildBmp({
+      width,
+      rawHeight: height,
+      bpp: 32,
+      pixelData: Buffer.alloc(width * height * 4),
+    });
+    const controller = new AbortController();
+    setImmediate(() => controller.abort());
+    await expect(convertBmpToPng(bmp, controller.signal)).rejects.toMatchObject(
+      { name: 'AbortError' },
+    );
+  });
+
   describe('WSLg CF_DIB 32-bpp BI_BITFIELDS (40-byte BITMAPINFOHEADER + 12-byte masks)', () => {
     it('decodes bottom-up 32-bpp BI_BITFIELDS into an opaque RGB PNG', async () => {
       // 2x2 bottom-up: row 0 in file is bottom row (y=1), row 1 in file is top row (y=0).
