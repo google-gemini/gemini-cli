@@ -136,11 +136,11 @@ export function parseDescriptorFacts(
 
   const actualHex = createHash('sha256').update(raw).digest('hex');
   const expectedHex = desc.digest.slice('sha256:'.length).toLowerCase();
+  const actualBuffer = Buffer.from(actualHex, 'utf8');
+  const expectedBuffer = Buffer.from(expectedHex, 'utf8');
   if (
-    !timingSafeEqual(
-      Buffer.from(actualHex, 'utf8'),
-      Buffer.from(expectedHex, 'utf8'),
-    )
+    actualBuffer.length !== expectedBuffer.length ||
+    !timingSafeEqual(actualBuffer, expectedBuffer)
   ) {
     warn(
       `models-metadata: digest mismatch for ${item.id ?? '<unknown>'}: descriptor says ${desc.digest}, bytes hash to sha256:${actualHex}`,

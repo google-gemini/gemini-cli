@@ -200,6 +200,39 @@ describe('modelsMetadata', () => {
     );
   });
 
+  it('warns and returns undefined on invalid sha256 digest format without throwing', () => {
+    const warn = vi.fn();
+    const desc = makeDescriptor(
+      { limit: { context: 1000 } },
+      { digest: 'sha512:abcd' },
+    );
+
+    const facts = parseDescriptorFacts(
+      { id: 'gemini-2.5-pro', describedby: [desc] },
+      warn,
+    );
+
+    expect(facts).toBeUndefined();
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('invalid sha256 digest'),
+    );
+  });
+
+  it('warns and returns undefined when JSON payload is not a plain object', () => {
+    const warn = vi.fn();
+    const desc = makeDescriptor([1, 2, 3]);
+
+    const facts = parseDescriptorFacts(
+      { id: 'gemini-2.5-pro', describedby: [desc] },
+      warn,
+    );
+
+    expect(facts).toBeUndefined();
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('not a JSON object'),
+    );
+  });
+
   it('registers and clears listing facts in the registry', () => {
     const warn = vi.fn();
     const registered = registerModelListingFacts(
