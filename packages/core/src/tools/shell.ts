@@ -41,6 +41,7 @@ import {
   getShellConfiguration,
   initializeShellParsers,
   stripShellWrapper,
+  hasLoginShellWrapper,
   parseCommandDetails,
   parseCommandDetailsAsync,
   isDefaultParseCommandDetails,
@@ -752,6 +753,13 @@ export class ShellToolInvocation extends BaseToolInvocation<
       setExecutionIdCallback,
     } = options;
     const strippedCommand = stripShellWrapper(this.params.command);
+    // Classification above/below inspects the unwrapped payload, but a
+    // login-shell wrapper (`bash -lc '...'`) must be executed as written so
+    // the profile files are read; running only the payload in the tool's
+    // own non-login shell would lose the login environment.
+    const commandForExecution = hasLoginShellWrapper(this.params.command)
+      ? this.params.command.trim()
+      : strippedCommand;
 
     let isInteractiveGemini: boolean;
     if (!isDefaultIsInteractiveGeminiCommand(isInteractiveGeminiCommand)) {
@@ -826,7 +834,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
 
       // Windows shells do not support the POSIX jobs output used here.
       const commandToExecute = this.wrapCommandForBackgroundPIDs(
-        strippedCommand,
+        commandForExecution,
         tempFilePath,
         isWindows,
       );

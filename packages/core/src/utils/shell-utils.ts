@@ -4231,6 +4231,52 @@ export function stripShellWrapper(command: string): string {
 }
 
 /**
+ * Whether the command is a POSIX login-shell wrapper invocation such as
+ * `bash -lc '...'`, `bash -l -c '...'`, `bash -cl '...'` or
+ * `bash --login -c '...'`.
+ *
+ * `stripShellWrapper` unwraps these so policy and safety classification can
+ * inspect the payload, but execution must keep the wrapper: running only the
+ * payload in the tool's own non-login shell skips the profile files
+ * (`~/.bash_profile`, `~/.profile`, `/etc/profile`) that the login flag was
+ * requested for, losing PATH setup from tools such as nvm, rbenv or
+ * Homebrew's `shellenv`.
+ */
+export function hasLoginShellWrapper(command: string): boolean {
+  const trimmed = trimShellCommand(command);
+  const exeToken = readWrapperToken(trimmed, 0);
+  if (!exeToken || exeToken.quoted || exeToken.value.includes('\\')) {
+    return false;
+  }
+  const posixBase = exeToken.value
+    .slice(exeToken.value.lastIndexOf('/') + 1)
+    .toLowerCase();
+  if (posixBase !== 'sh' && posixBase !== 'bash' && posixBase !== 'zsh') {
+    return false;
+  }
+
+  let cursor = exeToken.nextIndex;
+  let login = false;
+  let flagToken = readWrapperToken(trimmed, cursor);
+  while (
+    flagToken &&
+    !flagToken.quoted &&
+    (flagToken.value === '-l' || flagToken.value === '--login')
+  ) {
+    login = true;
+    cursor = flagToken.nextIndex;
+    flagToken = readWrapperToken(trimmed, cursor);
+  }
+  if (!flagToken || flagToken.quoted) {
+    return false;
+  }
+  if (flagToken.value === '-lc' || flagToken.value === '-cl') {
+    return true;
+  }
+  return login && flagToken.value === '-c';
+}
+
+/**
  * Detects command substitution patterns in a shell command, following bash quoting rules:
  * - Single quotes ('): Everything literal, no substitution possible
  * - Double quotes ("): Command substitution with $() and backticks unless escaped with \
