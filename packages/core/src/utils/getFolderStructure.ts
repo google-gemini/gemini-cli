@@ -17,6 +17,7 @@ import {
   type FileFilteringOptions,
 } from '../config/constants.js';
 import { debugLogger } from './debugLogger.js';
+import { resolveToRealPath } from './paths.js';
 
 const MAX_ITEMS = 200;
 const TRUNCATION_INDICATOR = '...';
@@ -117,11 +118,25 @@ async function readFullStructure(
           error.code === 'ENOENT' ||
           error.code === 'EPERM')
       ) {
-        if (currentPath === rootPath && error.code === 'ENOENT') {
+        const resolvePath = (p: string) => {
+          try {
+            return resolveToRealPath(p);
+          } catch {
+            return path.resolve(p);
+          }
+        };
+        const isWindowsOrMac =
+          process.platform === 'win32' || process.platform === 'darwin';
+        const isRootPath = isWindowsOrMac
+          ? resolvePath(currentPath).toLowerCase() ===
+            resolvePath(rootPath).toLowerCase()
+          : resolvePath(currentPath) === resolvePath(rootPath);
+
+        if (isRootPath) {
           debugLogger.warn(
             `Warning: Could not read directory ${currentPath}: ${error.message}`,
           );
-          return null; // Root directory itself not found
+          return null; // Root directory itself not readable or not found
         }
         if (error.code !== 'ENOENT') {
           debugLogger.warn(
