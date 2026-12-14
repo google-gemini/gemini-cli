@@ -711,6 +711,7 @@ function normalizeTouchedPath(
     trimmed.length > 300 ||
     trimmed.includes('\n') ||
     trimmed.includes('\r') ||
+    trimmed.includes('\0') ||
     (!trimmed.includes('/') &&
       !trimmed.includes('\\') &&
       !trimmed.startsWith('.') &&
@@ -720,9 +721,15 @@ function normalizeTouchedPath(
   }
 
   let normalized = trimmed;
-  if (projectRoot && path.isAbsolute(trimmed)) {
+  if (projectRoot) {
+    if (!path.isAbsolute(trimmed) && /^[a-zA-Z]:[\\/]/.test(trimmed)) {
+      return null;
+    }
     const resolvedRoot = path.resolve(projectRoot);
-    const resolvedTarget = path.resolve(trimmed);
+    const resolvedTarget = path.resolve(
+      resolvedRoot,
+      path.isAbsolute(trimmed) ? trimmed : trimmed.replace(/\\/g, '/'),
+    );
     const relative = path.relative(resolvedRoot, resolvedTarget);
     if (relative === '') {
       normalized = '.';
@@ -732,7 +739,15 @@ function normalizeTouchedPath(
       !path.isAbsolute(relative)
     ) {
       normalized = relative;
+    } else {
+      return null;
     }
+  } else {
+    const posixNormalized = path.posix.normalize(trimmed.replace(/\\/g, '/'));
+    if (posixNormalized.split('/').includes('..')) {
+      return null;
+    }
+    normalized = posixNormalized;
   }
 
   if (isSensitiveFilePath(normalized)) {
