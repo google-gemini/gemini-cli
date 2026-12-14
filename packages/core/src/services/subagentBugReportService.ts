@@ -252,6 +252,7 @@ export interface CollectSubagentBugReportOptions {
 
 interface TruncationTracker {
   truncatedFields: number;
+  readonly homePatterns: readonly RegExp[];
 }
 
 interface ParentSubagentLink {
@@ -332,9 +333,7 @@ function escapeRegExp(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function redactHomeDir(text: string): string {
-  if (!text) return text;
-
+function buildHomeDirPatterns(): readonly RegExp[] {
   const candidateHomes = new Set<string>();
   try {
     const configuredHome = homedir();
@@ -349,7 +348,7 @@ function redactHomeDir(text: string): string {
     debugLogger.warn('Failed to resolve OS home directory:', error);
   }
   if (candidateHomes.size === 0) {
-    return text;
+    return [];
   }
 
   const sortedHomes = Array.from(candidateHomes)
@@ -359,18 +358,29 @@ function redactHomeDir(text: string): string {
     )
     .sort((a, b) => b.length - a.length);
 
-  let result = text;
+  const patterns: RegExp[] = [];
   for (const home of sortedHomes) {
     const variants = new Set<string>([home, home.replace(/\\/g, '/')]);
     for (const variant of variants) {
       // Boundary-aware, case-insensitive replacement avoids prefix collisions
       // like /home/al matching inside /home/alice/repo and handles Windows/macOS casing.
-      const pattern = new RegExp(
-        `(?<![A-Za-z0-9_])${escapeRegExp(variant)}(?=$|[/\\\\\\s"'\`<>|:,;)\\]])`,
-        'gi',
+      patterns.push(
+        new RegExp(
+          `(?<![A-Za-z0-9_])${escapeRegExp(variant)}(?=$|[/\\\\\\s"'\`<>|:,;)\\]])`,
+          'gi',
+        ),
       );
-      result = result.replace(pattern, '~');
     }
+  }
+  return patterns;
+}
+
+function redactHomeDir(text: string, homePatterns: readonly RegExp[]): string {
+  if (!text || homePatterns.length === 0) return text;
+
+  let result = text;
+  for (const pattern of homePatterns) {
+    result = result.replace(pattern, '~');
   }
   return result;
 }
@@ -388,7 +398,9 @@ function sanitizeAndBoundText(
     working = working.slice(0, preLimit);
   }
 
-  const sanitized = sanitizeErrorMessage(redactHomeDir(working));
+  const sanitized = sanitizeErrorMessage(
+    redactHomeDir(working, tracker.homePatterns),
+  );
   if (sanitized.length <= maxLength && preOmitted === 0) {
     return sanitized;
   }
@@ -399,8 +411,12 @@ function sanitizeAndBoundText(
   return `${sanitized.slice(0, sliceLen)} ... [TRUNCATED: ${omitted} chars omitted]`;
 }
 
-function sanitizeInlineLabel(rawValue: string, maxLength: number): string {
-  const cleaned = sanitizeErrorMessage(redactHomeDir(rawValue))
+function sanitizeInlineLabel(
+  rawValue: string,
+  maxLength: number,
+  homePatterns: readonly RegExp[],
+): string {
+  const cleaned = sanitizeErrorMessage(redactHomeDir(rawValue, homePatterns))
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -546,7 +562,7 @@ function sanitizeAndBoundArgs(
 
 function partListToReadableString(
   content: PartListUnion | null | undefined,
-  tracker?: TruncationTracker,
+  tracker: TruncationTracker,
   omitContentReadingOutputs = true,
 ): string {
   if (content === null || content === undefined) {
@@ -590,8 +606,7 @@ function partListToReadableString(
           segments.push(outStr);
         } else {
           try {
-            const localTracker = tracker ?? { truncatedFields: 0 };
-            const sanitizedResp = sanitizeAndBoundValue(resp, localTracker, 0);
+            const sanitizedResp = sanitizeAndBoundValue(resp, tracker, 0);
             segments.push(JSON.stringify(sanitizedResp));
           } catch {
             segments.push('[unserializable functionResponse]');
@@ -687,6 +702,7 @@ function isSensitiveFilePath(filePath: string): boolean {
 
 function normalizeTouchedPath(
   candidate: string,
+  homePatterns: readonly RegExp[],
   projectRoot?: string,
 ): string | null {
   const trimmed = candidate.trim();
@@ -723,7 +739,7 @@ function normalizeTouchedPath(
     return null;
   }
 
-  normalized = redactHomeDir(normalized).replace(/\\/g, '/');
+  normalized = redactHomeDir(normalized, homePatterns).replace(/\\/g, '/');
   if (isSensitiveFilePath(normalized)) {
     return null;
   }
@@ -738,6 +754,7 @@ function normalizeTouchedPath(
 function collectTouchedPathsFromValue(
   value: unknown,
   paths: Set<string>,
+  homePatterns: readonly RegExp[],
   projectRoot?: string,
   keyHint?: string,
   depth = 0,
@@ -754,7 +771,7 @@ function collectTouchedPathsFromValue(
     if (!keyHint || !isPathLikeKey(keyHint)) {
       return;
     }
-    const normalized = normalizeTouchedPath(value, projectRoot);
+    const normalized = normalizeTouchedPath(value, homePatterns, projectRoot);
     if (normalized) {
       paths.add(normalized);
     }
@@ -775,6 +792,7 @@ function collectTouchedPathsFromValue(
         collectTouchedPathsFromValue(
           item,
           paths,
+          homePatterns,
           projectRoot,
           keyHint,
           depth + 1,
@@ -798,6 +816,7 @@ function collectTouchedPathsFromValue(
       collectTouchedPathsFromValue(
         nested,
         paths,
+        homePatterns,
         projectRoot,
         key,
         depth + 1,
@@ -838,6 +857,7 @@ function extractTextFromPart(part: unknown): string | undefined {
 
 function extractFirstUserQuery(
   messages: readonly MessageRecord[],
+  homePatterns: readonly RegExp[],
 ): string | undefined {
   const firstUser = messages.find((m) => m.type === 'user');
   if (!firstUser) return undefined;
@@ -845,6 +865,7 @@ function extractFirstUserQuery(
   if (typeof content === 'string') {
     return content.trim() || undefined;
   }
+  const localTracker: TruncationTracker = { truncatedFields: 0, homePatterns };
   if (Array.isArray(content)) {
     if (content.length === 0) {
       return undefined;
@@ -858,10 +879,10 @@ function extractFirstUserQuery(
     }
     return (
       extractTextFromPart(content[0]) ??
-      (partListToReadableString(content[0]).trim() || undefined)
+      (partListToReadableString(content[0], localTracker).trim() || undefined)
     );
   }
-  const fallback = partListToReadableString(content).trim();
+  const fallback = partListToReadableString(content, localTracker).trim();
   return fallback || undefined;
 }
 
@@ -994,7 +1015,7 @@ function buildTranscriptEntry(
   // so user instructions/memory are not leaked into the bug report.
   const rawContent =
     isFirstUserMessage && Array.isArray(msg.content) && msg.content.length > 1
-      ? (extractFirstUserQuery([msg]) ?? '')
+      ? (extractFirstUserQuery([msg], tracker.homePatterns) ?? '')
       : partListToReadableString(msg.content, tracker);
 
   const content =
@@ -1153,10 +1174,11 @@ function buildContextFromChildRecording(
   parentSessionId: string,
   record: ConversationRecord,
   parentLink: ParentSubagentLink | undefined,
+  homePatterns: readonly RegExp[],
   projectRoot?: string,
   getAgentKind?: (agentName: string) => 'local' | 'remote' | undefined,
 ): BugReportSubagentContext {
-  const tracker: TruncationTracker = { truncatedFields: 0 };
+  const tracker: TruncationTracker = { truncatedFields: 0, homePatterns };
   const meta: SubagentRecordingMetadata | undefined = record.subagentMetadata;
   const messages = record.messages ?? [];
 
@@ -1187,7 +1209,12 @@ function buildContextFromChildRecording(
   for (const tc of latestToolCalls.values()) {
     incrementCount(byStatusMap, tc.status);
     incrementCount(byNameMap, tc.name);
-    collectTouchedPathsFromValue(tc.args, touchedPathsSet, projectRoot);
+    collectTouchedPathsFromValue(
+      tc.args,
+      touchedPathsSet,
+      homePatterns,
+      projectRoot,
+    );
 
     if (FAILED_TOOL_STATUSES.has(tc.status)) {
       allFailedToolCalls.push(tc);
@@ -1241,7 +1268,9 @@ function buildContextFromChildRecording(
 
   const agentName = meta?.agentName ?? parentLink?.agentName ?? 'unknown';
   const rawObjective =
-    meta?.objective ?? parentLink?.objective ?? extractFirstUserQuery(messages);
+    meta?.objective ??
+    parentLink?.objective ??
+    extractFirstUserQuery(messages, homePatterns);
   const objective = rawObjective
     ? sanitizeAndBoundText(
         rawObjective,
@@ -1330,10 +1359,11 @@ function buildContextFromChildRecording(
 function buildContextFromParentOnlyLink(
   parentSessionId: string,
   link: ParentSubagentLink,
+  homePatterns: readonly RegExp[],
   projectRoot?: string,
   getAgentKind?: (agentName: string) => 'local' | 'remote' | undefined,
 ): BugReportSubagentContext {
-  const tracker: TruncationTracker = { truncatedFields: 0 };
+  const tracker: TruncationTracker = { truncatedFields: 0, homePatterns };
   const agentName = link.agentName ?? 'unknown';
   const activity: SubagentActivityItem[] = link.progress?.recentActivity ?? [];
 
@@ -1359,7 +1389,12 @@ function buildContextFromParentOnlyLink(
       } catch {
         parsedArgs = item.args;
       }
-      collectTouchedPathsFromValue(parsedArgs, touchedPathsSet, projectRoot);
+      collectTouchedPathsFromValue(
+        parsedArgs,
+        touchedPathsSet,
+        homePatterns,
+        projectRoot,
+      );
     }
 
     if (FAILED_TOOL_STATUSES.has(item.status)) {
@@ -1904,6 +1939,8 @@ export async function collectSubagentBugReportContext(
 
   // Load full messages only for the selected child recordings, one at a time,
   // so unbounded child JSONL transcripts are not held in memory simultaneously.
+  // Resolve and compile home-directory redaction patterns once per collection call.
+  const homePatterns = buildHomeDirPatterns();
   const contexts: BugReportSubagentContext[] = [];
   for (const candidate of selectedCandidates) {
     if (candidate.kind === 'child' && candidate.childEntry) {
@@ -1924,6 +1961,7 @@ export async function collectSubagentBugReportContext(
           candidate.childEntry.parentSessionId,
           recordToUse,
           candidate.parentLink,
+          homePatterns,
           options.projectRoot,
           options.getAgentKind,
         ),
@@ -1933,6 +1971,7 @@ export async function collectSubagentBugReportContext(
         buildContextFromParentOnlyLink(
           candidate.parentSessionId,
           candidate.parentLink,
+          homePatterns,
           options.projectRoot,
           options.getAgentKind,
         ),
@@ -1979,16 +2018,18 @@ export function formatSubagentSummaryForBugInfo(
     isNonGoalOrFailed,
   );
 
+  const homePatterns = buildHomeDirPatterns();
   for (const sub of shown) {
     const shortId = sub.agentId ? sub.agentId.slice(0, 8) : 'unlinked';
     const safeAgentName = sanitizeInlineLabel(
       sub.agentName,
       MAX_BUG_REPORT_AGENT_NAME_LENGTH,
+      homePatterns,
     );
     const details: string[] = [`id: ${shortId}`];
     if (sub.model) {
       details.push(
-        `model: ${sanitizeInlineLabel(sub.model, MAX_BUG_REPORT_MODEL_NAME_LENGTH)}`,
+        `model: ${sanitizeInlineLabel(sub.model, MAX_BUG_REPORT_MODEL_NAME_LENGTH, homePatterns)}`,
       );
     }
     if (sub.terminateReason) {
