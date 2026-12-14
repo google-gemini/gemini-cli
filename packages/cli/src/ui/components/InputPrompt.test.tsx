@@ -53,6 +53,7 @@ import {
   ApprovalMode,
   debugLogger,
   coreEvents,
+  escapePath,
   type Config,
 } from '@google/gemini-cli-core';
 import * as path from 'node:path';
@@ -905,6 +906,7 @@ describe('InputPrompt', () => {
       vi.mocked(clipboardUtils.saveClipboardImage).mockResolvedValue(
         '/test/.gemini-clipboard/clipboard-123.png',
       );
+      vi.mocked(clipboardy.read).mockResolvedValue('stale text');
 
       const { stdin, unmount } = await renderWithProviders(
         <TestInputPrompt {...props} />,
@@ -924,6 +926,44 @@ describe('InputPrompt', () => {
         );
         expect(mockBuffer.replaceRangeByOffset).toHaveBeenCalled();
       });
+      // Flush microtasks to verify no fallthrough text paste occurs
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(clipboardy.read).not.toHaveBeenCalled();
+      expect(mockBuffer.insert).not.toHaveBeenCalled();
+      unmount();
+    });
+
+    it('should not trigger OSC 52 paste when clipboard image paste succeeds', async () => {
+      vi.mocked(clipboardUtils.clipboardHasImage).mockResolvedValue(true);
+      vi.mocked(clipboardUtils.saveClipboardImage).mockResolvedValue(
+        '/test/.gemini-clipboard/clipboard-osc52.png',
+      );
+      vi.mocked(clipboardy.read).mockResolvedValue('stale text');
+      const settings = createMockSettings({
+        experimental: { useOSC52Paste: true },
+      });
+
+      const { stdout, stdin, unmount } = await renderWithProviders(
+        <TestInputPrompt {...props} />,
+        { settings },
+      );
+
+      const writeSpy = vi.spyOn(stdout, 'write');
+
+      await act(async () => {
+        stdin.write('\x16'); // Ctrl+V
+      });
+      await waitFor(() => {
+        expect(mockBuffer.replaceRangeByOffset).toHaveBeenCalled();
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(writeSpy).not.toHaveBeenCalledWith('\x1b]52;c;?\x07');
+      expect(clipboardy.read).not.toHaveBeenCalled();
+      expect(mockBuffer.insert).not.toHaveBeenCalled();
       unmount();
     });
 
@@ -963,6 +1003,30 @@ describe('InputPrompt', () => {
       unmount();
     });
 
+    it('should fall back to clipboard text paste when image save returns null', async () => {
+      vi.mocked(clipboardUtils.clipboardHasImage).mockResolvedValue(true);
+      vi.mocked(clipboardUtils.saveClipboardImage).mockResolvedValue(null);
+      vi.mocked(clipboardy.read).mockResolvedValue('fallback text');
+
+      const { stdin, unmount } = await renderWithProviders(
+        <TestInputPrompt {...props} />,
+      );
+
+      await act(async () => {
+        stdin.write('\x16'); // Ctrl+V
+      });
+      await waitFor(() => {
+        expect(clipboardUtils.saveClipboardImage).toHaveBeenCalled();
+        expect(clipboardy.read).toHaveBeenCalled();
+        expect(mockBuffer.insert).toHaveBeenCalledWith(
+          'fallback text',
+          expect.objectContaining({ paste: true }),
+        );
+      });
+      expect(mockBuffer.replaceRangeByOffset).not.toHaveBeenCalled();
+      unmount();
+    });
+
     it('should insert image path at cursor position with proper spacing', async () => {
       const imagePath = path.join(
         'test',
@@ -999,6 +1063,47 @@ describe('InputPrompt', () => {
       expect(actualCall[2]).toBe(
         ' @' + path.relative(path.join('test', 'project', 'src'), imagePath),
       );
+      unmount();
+    });
+
+    it('should escape image paths containing spaces when inserting @ reference', async () => {
+      const imagePath = path.join('test', 'my images', 'clipboard-789.png');
+      const relativePath = path.relative(
+        props.config.getTargetDir(),
+        imagePath,
+      );
+      const escapedRelativePath = escapePath(relativePath);
+      expect(escapedRelativePath).not.toBe(relativePath);
+
+      vi.mocked(clipboardUtils.clipboardHasImage).mockResolvedValue(true);
+      vi.mocked(clipboardUtils.saveClipboardImage).mockResolvedValue(imagePath);
+      vi.mocked(clipboardy.read).mockResolvedValue('stale text');
+
+      mockBuffer.text = '';
+      mockBuffer.cursor = [0, 0];
+      vi.mocked(mockBuffer.getOffset).mockReturnValue(0);
+      mockBuffer.lines = [''];
+      mockBuffer.replaceRangeByOffset = vi.fn();
+
+      const { stdin, unmount } = await renderWithProviders(
+        <TestInputPrompt {...props} />,
+      );
+
+      await act(async () => {
+        stdin.write('\x16'); // Ctrl+V
+      });
+      await waitFor(() => {
+        expect(mockBuffer.replaceRangeByOffset).toHaveBeenCalledWith(
+          0,
+          0,
+          `@${escapedRelativePath} `,
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(clipboardy.read).not.toHaveBeenCalled();
+      expect(mockBuffer.insert).not.toHaveBeenCalled();
       unmount();
     });
 
