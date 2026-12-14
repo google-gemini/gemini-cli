@@ -321,4 +321,90 @@ describe('MCP Discovery Mismatched Response ID & Timeouts (Issue #28355)', () =>
 
     await discoverPromise;
   });
+
+  it('updates status to DISCONNECTED and aborts active discovery when transport closes unexpectedly', async () => {
+    const emitter = new EventEmitter();
+    mockTransport = Object.assign(emitter, {
+      start: vi.fn().mockResolvedValue(undefined),
+      close: vi.fn().mockResolvedValue(undefined),
+      send: vi.fn().mockImplementation(async (message: JSONRPCMessage) => {
+        if (
+          'method' in message &&
+          'id' in message &&
+          message.method === 'initialize'
+        ) {
+          setTimeout(() => {
+            mockTransport.onmessage?.({
+              jsonrpc: '2.0',
+              id: message.id,
+              result: {
+                protocolVersion: '2024-11-05',
+                capabilities: { tools: {} },
+                serverInfo: { name: 'test-server', version: '1.0.0' },
+              },
+            });
+          }, 10);
+        }
+      }),
+    }) as unknown as Transport & EventEmitter;
+
+    vi.spyOn(SdkClientStdioLib, 'StdioClientTransport').mockReturnValue(
+      mockTransport as unknown as SdkClientStdioLib.StdioClientTransport,
+    );
+
+    const client = new McpClient(
+      'probe-server',
+      { command: 'dummy-command' },
+      workspaceContext,
+      mockContext,
+      false,
+      '1.0.0',
+    );
+
+    const connectPromise = client.connect();
+    await vi.advanceTimersByTimeAsync(20);
+    await connectPromise;
+    expect(client.getStatus()).toBe(MCPServerStatus.CONNECTED);
+
+    const mockedToolRegistry = {
+      registerTool: vi.fn(),
+      sortTools: vi.fn(),
+      getToolsByServer: vi.fn().mockReturnValue([]),
+      getMessageBus: vi.fn().mockReturnValue(undefined),
+    } as unknown as ToolRegistry;
+
+    const registries = {
+      toolRegistry: mockedToolRegistry,
+      promptRegistry: new PromptRegistry(),
+      resourceRegistry: new ResourceRegistry(),
+    };
+
+    let settled = false;
+    let error: Error | undefined;
+
+    const discoverPromise = client
+      .discoverInto(mockContext, registries)
+      .then(() => {
+        settled = true;
+      })
+      .catch((err) => {
+        settled = true;
+        error = err;
+      });
+
+    await vi.advanceTimersByTimeAsync(50);
+    expect(settled).toBe(false);
+
+    // Simulate unexpected transport close
+    mockTransport.onclose?.();
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(client.getStatus()).toBe(MCPServerStatus.DISCONNECTED);
+    expect(settled).toBe(true);
+    expect(error?.message).toContain(
+      "Connection to MCP server 'probe-server' closed",
+    );
+
+    await discoverPromise;
+  });
 });

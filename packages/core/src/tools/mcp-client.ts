@@ -239,6 +239,9 @@ export class McpClient implements McpProgressReporter {
       const originalOnClose = this.client.onclose;
       this.client.onclose = () => {
         if (originalOnClose) originalOnClose();
+        if (this.status === MCPServerStatus.CONNECTED) {
+          this.updateStatus(MCPServerStatus.DISCONNECTED);
+        }
         if (this.activeDiscoveryAbortController) {
           this.activeDiscoveryAbortController.abort(
             new Error(`Connection to MCP server '${this.serverName}' closed`),
