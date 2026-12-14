@@ -403,27 +403,33 @@ export class McpClient implements McpProgressReporter {
   }
 
   private async fetchPrompts(options?: {
+    timeout?: number;
     signal?: AbortSignal;
   }): Promise<DiscoveredMCPPrompt[]> {
     this.assertConnected();
-    return discoverPrompts(
-      this.serverName,
-      this.client!,
-      this.cliConfig,
-      options,
-    );
+    const timeout =
+      options?.timeout ??
+      this.serverConfig.timeout ??
+      MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC;
+    return discoverPrompts(this.serverName, this.client!, this.cliConfig, {
+      ...options,
+      timeout,
+    });
   }
 
   private async discoverResources(options?: {
+    timeout?: number;
     signal?: AbortSignal;
   }): Promise<Resource[]> {
     this.assertConnected();
-    return discoverResources(
-      this.serverName,
-      this.client!,
-      this.cliConfig,
-      options,
-    );
+    const timeout =
+      options?.timeout ??
+      this.serverConfig.timeout ??
+      MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC;
+    return discoverResources(this.serverName, this.client!, this.cliConfig, {
+      ...options,
+      timeout,
+    });
   }
 
   private updateResourceRegistry(
@@ -581,7 +587,9 @@ export class McpClient implements McpProgressReporter {
 
         let newResources;
         try {
-          newResources = await this.discoverResources();
+          newResources = await this.discoverResources({
+            signal: abortController.signal,
+          });
 
           for (const registries of this.registeredRegistries) {
             // Verification Retry: If no resources are found or resources didn't change,
@@ -602,7 +610,9 @@ export class McpClient implements McpProgressReporter {
               );
               const retryDelay = 500;
               await new Promise((resolve) => setTimeout(resolve, retryDelay));
-              newResources = await this.discoverResources();
+              newResources = await this.discoverResources({
+                signal: abortController.signal,
+              });
             }
 
             this.updateResourceRegistry(
@@ -1445,7 +1455,9 @@ export async function connectAndDiscover(
     };
 
     // Attempt to discover both prompts and tools
-    const prompts = await discoverPrompts(mcpServerName, mcpClient, cliConfig);
+    const prompts = await discoverPrompts(mcpServerName, mcpClient, cliConfig, {
+      timeout: mcpServerConfig.timeout ?? MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC,
+    });
     const tools = await discoverTools(
       mcpServerName,
       mcpServerConfig,
@@ -1718,7 +1730,7 @@ export async function discoverPrompts(
   mcpServerName: string,
   mcpClient: Client,
   cliConfig: McpContext,
-  options?: { signal?: AbortSignal },
+  options?: { timeout?: number; signal?: AbortSignal },
 ): Promise<DiscoveredMCPPrompt[]> {
   // Only request prompts if the server supports them.
   if (mcpClient.getServerCapabilities()?.prompts == null) return [];
@@ -1757,7 +1769,7 @@ export async function discoverResources(
   mcpServerName: string,
   mcpClient: Client,
   cliConfig: McpContext,
-  options?: { signal?: AbortSignal },
+  options?: { timeout?: number; signal?: AbortSignal },
 ): Promise<Resource[]> {
   if (mcpClient.getServerCapabilities()?.resources == null) {
     return [];
@@ -1776,7 +1788,7 @@ async function listResources(
   mcpServerName: string,
   mcpClient: Client,
   cliConfig: McpContext,
-  options?: { signal?: AbortSignal },
+  options?: { timeout?: number; signal?: AbortSignal },
 ): Promise<Resource[]> {
   const resources: Resource[] = [];
   let cursor: string | undefined;
