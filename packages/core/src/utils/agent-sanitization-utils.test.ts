@@ -166,6 +166,19 @@ describe('agent-sanitization-utils', () => {
       expect(
         sanitizeErrorMessage('{"payload":"{\\"api_key\\":\\"truncatedNested"'),
       ).toBe('{"payload":"{\\"api_key\\":[REDACTED]"');
+      expect(sanitizeErrorMessage('{"payload":"{\\"api_key\\":\\"\\"}"}')).toBe(
+        '{"payload":"{\\"api_key\\":[REDACTED]}"}',
+      );
+      expect(
+        sanitizeErrorMessage(
+          '{"payload":"{\\"api_key\\":\\"endsWithSlash\\\\\\\\\\",\\"ok\\":true}"}',
+        ),
+      ).toBe('{"payload":"{\\"api_key\\":[REDACTED],\\"ok\\":true}"}');
+      expect(
+        sanitizeErrorMessage(
+          '{"payload":"{\\"api_key\\":\\"' + '\\'.repeat(50000),
+        ),
+      ).toBe('{"payload":"{\\"api_key\\":[REDACTED]');
     });
 
     it('should not over-redact across newlines in multi-line prose', () => {

@@ -224,16 +224,89 @@ const URL_SAFE_KEY_PATTERN = SENSITIVE_KEY_PATTERNS.map((p) =>
 ).join('|');
 
 const KEY_IDENTIFIER_SEGMENT = '(?:[A-Za-z0-9_-]|%[0-9A-Fa-f]{2}){0,32}';
-const ESCAPED_DOUBLE_QUOTED_VALUE = String.raw`\\"(?:[^"\\\r\n]|\\(?:[^"\\\r\n]|\\(?:[^"\\\r\n]|\\[^\r\n])))*(?:\\"|\\{0,3}(?="|\r|\n|$))`;
 const DOUBLE_QUOTED_VALUE = String.raw`"(?:[^"\\\r\n]|\\[^\r\n])*(?:"|\\?(?=\r|\n|$))`;
 const SINGLE_QUOTED_VALUE = String.raw`'(?:[^'\\\r\n]|\\[^\r\n])*(?:'|\\?(?=\r|\n|$))`;
 const UNQUOTED_VALUE_PATTERN = `[^\\s"'<>\\r\\n]+(?:[ \\t]+(?![A-Za-z0-9_.-]+(?:=|:))[^\\s=:<>\\r\\n]+)*`;
-const VALUE_PATTERN = `(?:${ESCAPED_DOUBLE_QUOTED_VALUE}|${DOUBLE_QUOTED_VALUE}|${SINGLE_QUOTED_VALUE}|${UNQUOTED_VALUE_PATTERN})`;
+// Match the opening `\"` of nested JSON strings here and advance past the rest
+// with `findEscapedDoubleQuotedEnd` in strictly O(N) time without nested regexes.
+const VALUE_PATTERN = String.raw`(?:\\"|${DOUBLE_QUOTED_VALUE}|${SINGLE_QUOTED_VALUE}|${UNQUOTED_VALUE_PATTERN})`;
 
 const KEY_WITH_DELIMITER_REGEX = new RegExp(
   String.raw`(?<![A-Za-z0-9_%-])((?:--)?(\\"|["'])?${KEY_IDENTIFIER_SEGMENT}(?:${URL_SAFE_KEY_PATTERN})${KEY_IDENTIFIER_SEGMENT}\2[ \t]*(?:[:=]|%3A|%3D)[ \t]*)${VALUE_PATTERN}`,
   'gi',
 );
+
+/**
+ * Finds the exclusive end index of an escaped double-quoted nested JSON string
+ * starting at `start` (immediately after the opening `\"`), in strictly O(N) time.
+ */
+function findEscapedDoubleQuotedEnd(input: string, start: number): number {
+  let i = start;
+  while (i < input.length) {
+    const ch = input[i];
+    if (ch === '"' || ch === '\r' || ch === '\n') {
+      return i;
+    }
+    if (ch === '\\') {
+      let backslashes = 0;
+      while (
+        i + backslashes < input.length &&
+        input[i + backslashes] === '\\'
+      ) {
+        backslashes += 1;
+      }
+      const afterIdx = i + backslashes;
+      if (afterIdx >= input.length) {
+        return afterIdx;
+      }
+      if (input[afterIdx] === '"') {
+        // In double-encoded JSON, closing `\"` has 1, 5, 9, ... backslashes
+        // (`backslashes % 4 === 1`), while `\\\"` (`3, 7, ...`) is an escaped
+        // inner quote. Even counts precede an unescaped outer `"`, so stop before it.
+        if (backslashes % 4 === 1) {
+          return afterIdx + 1;
+        }
+        if (backslashes % 4 === 3) {
+          i = afterIdx + 1;
+          continue;
+        }
+        return afterIdx;
+      }
+      i = afterIdx;
+      continue;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+function redactKeyValueDelimiters(input: string): string {
+  KEY_WITH_DELIMITER_REGEX.lastIndex = 0;
+  let lastCopied = 0;
+  let chunks: string[] | null = null;
+  let match: RegExpExecArray | null;
+
+  while ((match = KEY_WITH_DELIMITER_REGEX.exec(input)) !== null) {
+    const prefix = match[1];
+    const valueStart = match.index + prefix.length;
+    let matchEnd = match.index + match[0].length;
+    if (input.startsWith('\\"', valueStart)) {
+      matchEnd = findEscapedDoubleQuotedEnd(input, valueStart + 2);
+      KEY_WITH_DELIMITER_REGEX.lastIndex = matchEnd;
+    }
+    if (!chunks) {
+      chunks = [];
+    }
+    chunks.push(input.slice(lastCopied, valueStart), '[REDACTED]');
+    lastCopied = matchEnd;
+  }
+
+  if (!chunks) {
+    return input;
+  }
+  chunks.push(input.slice(lastCopied));
+  return chunks.join('');
+}
 
 const TOKEN_VALUE_PATTERN = `[A-Za-z0-9._\\-/+=]{8,}`;
 const SPACE_KEYWORDS = [
@@ -347,7 +420,7 @@ export function sanitizeErrorMessage(message: string): string {
   sanitized = sanitized.replace(KNOWN_SECRET_TOKEN_REGEX, '[REDACTED]');
 
   // 4. Handle key-value pairs with delimiters (=, :, CLI-style --flag, suffixed keys)
-  sanitized = sanitized.replace(KEY_WITH_DELIMITER_REGEX, '$1[REDACTED]');
+  sanitized = redactKeyValueDelimiters(sanitized);
 
   // 5. Handle space-separated sensitive keywords (e.g. "password mypass", "--api-key secret")
   sanitized = sanitized.replace(SPACE_SEPARATED_REGEX, '$1[REDACTED]');
