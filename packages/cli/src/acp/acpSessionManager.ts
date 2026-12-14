@@ -357,8 +357,20 @@ export class AcpSessionManager {
       throw acp.RequestError.authRequired();
     }
 
+    // A loaded session runs in the workspace named by the request, which need
+    // not be the directory the adapter started in: build its config from that
+    // workspace's settings, the same way newSession does, instead of reusing
+    // the startup ones (#30815). Authentication stays keyed to the adapter's
+    // startup settings, as before.
+    const loadedSettings = loadSettings(cwd);
+
     // 1. Create config WITHOUT initializing it (no MCP servers started yet)
-    const config = await this.newSessionConfig(sessionId, cwd, mcpServers);
+    const config = await this.newSessionConfig(
+      sessionId,
+      cwd,
+      mcpServers,
+      loadedSettings,
+    );
 
     // 2. Authenticate BEFORE initializing configuration or starting MCP servers.
     // This satisfies the security requirement to verify the user before executing
