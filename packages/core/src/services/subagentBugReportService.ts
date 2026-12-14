@@ -1222,8 +1222,10 @@ function buildContextFromChildRecording(
   const touchedPathsSet = new Set<string>();
 
   for (const tc of latestToolCalls.values()) {
-    incrementCount(byStatusMap, tc.status);
-    incrementCount(byNameMap, tc.name);
+    const status = tc.status ?? CoreToolCallStatus.Error;
+    const name = tc.name?.trim() || 'generic_tool';
+    incrementCount(byStatusMap, status);
+    incrementCount(byNameMap, name);
     collectTouchedPathsFromValue(
       tc.args,
       touchedPathsSet,
@@ -1231,7 +1233,7 @@ function buildContextFromChildRecording(
       projectRoot,
     );
 
-    if (FAILED_TOOL_STATUSES.has(tc.status)) {
+    if (FAILED_TOOL_STATUSES.has(status)) {
       allFailedToolCalls.push(tc);
     }
   }
@@ -1249,7 +1251,7 @@ function buildContextFromChildRecording(
     const errorStr = extractToolCallError(tc, tracker);
     return {
       id: tc.id,
-      name: tc.name,
+      name: tc.name?.trim() || 'generic_tool',
       status: toBugReportToolStatus(tc.status),
       timestamp: tc.timestamp,
       args: sanitizeAndBoundArgs(tc.args, tracker),
@@ -1394,8 +1396,10 @@ function buildContextFromParentOnlyLink(
   for (const item of activity) {
     if (item.type !== 'tool_call') continue;
     totalToolCalls += 1;
-    incrementCount(byStatusMap, item.status);
-    incrementCount(byNameMap, item.content);
+    const status = item.status ?? SubagentState.ERROR;
+    const name = item.content?.trim() || 'generic_tool';
+    incrementCount(byStatusMap, status);
+    incrementCount(byNameMap, name);
 
     let parsedArgs: unknown;
     if (item.args) {
@@ -1412,7 +1416,7 @@ function buildContextFromParentOnlyLink(
       );
     }
 
-    if (FAILED_TOOL_STATUSES.has(item.status)) {
+    if (FAILED_TOOL_STATUSES.has(status)) {
       allFailedActivity.push({ item, parsedArgs });
     }
   }
@@ -1429,7 +1433,7 @@ function buildContextFromParentOnlyLink(
   const failed: BugReportFailedToolCall[] = keptFailedActivity.map(
     ({ item, parsedArgs }) => ({
       id: item.id,
-      name: item.content,
+      name: item.content?.trim() || 'generic_tool',
       status: toBugReportToolStatus(item.status),
       ...(parsedArgs !== undefined
         ? { args: sanitizeAndBoundArgs(parsedArgs, tracker) }
