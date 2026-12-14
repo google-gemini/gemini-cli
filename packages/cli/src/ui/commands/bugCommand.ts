@@ -176,15 +176,29 @@ export const bugCommand: SlashCommand = {
       }
     }
 
-    if (historyFilePath && subagentFilePath) {
-      historyFileMessage = `\n\n--------------------------------------------------------------------------------\n\n📄 **Chat History Exported**\nTo help us debug, we've exported your current chat history to:\n\`${historyFilePath}\`\n\n🤖 **Subagent Context Exported**\nWe've also exported bounded, best-effort redacted subagent context to:\n\`${subagentFilePath}\`\n\nPlease consider attaching these files to your GitHub issue if you feel comfortable doing so.\n\n**Privacy Disclaimer:** Please do not upload any logs containing sensitive or private information that you are not comfortable sharing publicly.`;
-      problemValue += `\n\n[ACTION REQUIRED] 📎 PLEASE ATTACH THE EXPORTED CHAT HISTORY AND SUBAGENT CONTEXT JSON FILES TO THIS ISSUE IF YOU FEEL COMFORTABLE SHARING THEM.`;
-    } else if (historyFilePath) {
-      historyFileMessage = `\n\n--------------------------------------------------------------------------------\n\n📄 **Chat History Exported**\nTo help us debug, we've exported your current chat history to:\n\`${historyFilePath}\`\n\nPlease consider attaching this file to your GitHub issue if you feel comfortable doing so.\n\n**Privacy Disclaimer:** Please do not upload any logs containing sensitive or private information that you are not comfortable sharing publicly.`;
-      problemValue += `\n\n[ACTION REQUIRED] 📎 PLEASE ATTACH THE EXPORTED CHAT HISTORY JSON FILE TO THIS ISSUE IF YOU FEEL COMFORTABLE SHARING IT.`;
-    } else if (subagentFilePath) {
-      historyFileMessage = `\n\n--------------------------------------------------------------------------------\n\n🤖 **Subagent Context Exported**\nTo help us debug, we've exported bounded, best-effort redacted subagent context to:\n\`${subagentFilePath}\`\n\nPlease consider attaching this file to your GitHub issue if you feel comfortable doing so.\n\n**Privacy Disclaimer:** Please do not upload any logs containing sensitive or private information that you are not comfortable sharing publicly.`;
-      problemValue += `\n\n[ACTION REQUIRED] 📎 PLEASE ATTACH THE EXPORTED SUBAGENT CONTEXT JSON FILE TO THIS ISSUE IF YOU FEEL COMFORTABLE SHARING IT.`;
+    const exportSections: string[] = [];
+    const exportLabels: string[] = [];
+    if (historyFilePath) {
+      exportSections.push(
+        `📄 **Chat History Exported**\nTo help us debug, we've exported your current chat history to:\n\`${historyFilePath}\``,
+      );
+      exportLabels.push('CHAT HISTORY');
+    }
+    if (subagentFilePath) {
+      const subagentIntro = historyFilePath
+        ? "We've also"
+        : "To help us debug, we've";
+      exportSections.push(
+        `🤖 **Subagent Context Exported**\n${subagentIntro} exported bounded, best-effort redacted subagent context to:\n\`${subagentFilePath}\``,
+      );
+      exportLabels.push('SUBAGENT CONTEXT');
+    }
+
+    if (exportSections.length > 0) {
+      const isMultiple = exportSections.length > 1;
+      const filePhrase = isMultiple ? 'these files' : 'this file';
+      historyFileMessage = `\n\n--------------------------------------------------------------------------------\n\n${exportSections.join('\n\n')}\n\nPlease consider attaching ${filePhrase} to your GitHub issue if you feel comfortable doing so.\n\n**Privacy Disclaimer:** Please do not upload any logs containing sensitive or private information that you are not comfortable sharing publicly.`;
+      problemValue += `\n\n[ACTION REQUIRED] 📎 PLEASE ATTACH THE EXPORTED ${exportLabels.join(' AND ')} JSON ${isMultiple ? 'FILES' : 'FILE'} TO THIS ISSUE IF YOU FEEL COMFORTABLE SHARING ${isMultiple ? 'THEM' : 'IT'}.`;
     }
 
     let bugReportUrl =
