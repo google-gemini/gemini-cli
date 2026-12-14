@@ -88,6 +88,7 @@ describe('AcpSessionManager', () => {
         unsubscribe: vi.fn(),
       }),
       getApprovalMode: vi.fn().mockReturnValue('default'),
+      setApprovalMode: vi.fn(),
       isPlanEnabled: vi.fn().mockReturnValue(true),
       getGemini31LaunchedSync: vi.fn().mockReturnValue(false),
       getHasAccessToPreviewModel: vi.fn().mockReturnValue(false),
@@ -434,6 +435,92 @@ describe('AcpSessionManager', () => {
         conversation: expect.objectContaining({ sessionId }),
       }),
     );
+  });
+
+  it('should restore persisted approvalMode when loading a session', async () => {
+    const testDir = await fs.mkdtemp(path.join(os.tmpdir(), 'acp-load-mode-'));
+    const sessionId = 'test-session-plan-mode';
+    const storage = new Storage(testDir, sessionId);
+    await storage.initialize();
+    const chatsDir = path.join(storage.getProjectTempDir(), 'chats');
+    await fs.mkdir(chatsDir, { recursive: true });
+
+    const sessionRecord = {
+      sessionId,
+      projectHash: 'test-hash',
+      startTime: new Date().toISOString(),
+      lastUpdated: new Date().toISOString(),
+      kind: 'main',
+      approvalMode: 'plan',
+      messages: [
+        {
+          id: 'msg-1',
+          timestamp: new Date().toISOString(),
+          type: 'user',
+          content: [{ text: 'Hello' }],
+        },
+      ],
+    };
+    await fs.writeFile(
+      path.join(chatsDir, `session-2026-09-30-${sessionId.slice(0, 8)}.jsonl`),
+      JSON.stringify(sessionRecord) + '\n',
+    );
+
+    mockConfig.getApprovalMode.mockReturnValue('yolo' as never);
+    mockConfig.setApprovalMode.mockImplementation((mode) => {
+      mockConfig.getApprovalMode.mockReturnValue(mode as never);
+    });
+
+    const response = await manager.loadSession(
+      { sessionId, cwd: testDir, mcpServers: [] },
+      {},
+    );
+
+    expect(mockConfig.setApprovalMode).toHaveBeenCalledWith('plan');
+    expect(response.modes?.currentModeId).toBe('plan');
+  });
+
+  it('should ignore persisted plan approvalMode when plan mode is disabled', async () => {
+    const testDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'acp-load-mode-disabled-'),
+    );
+    const sessionId = 'test-session-plan-disabled';
+    const storage = new Storage(testDir, sessionId);
+    await storage.initialize();
+    const chatsDir = path.join(storage.getProjectTempDir(), 'chats');
+    await fs.mkdir(chatsDir, { recursive: true });
+
+    const sessionRecord = {
+      sessionId,
+      projectHash: 'test-hash',
+      startTime: new Date().toISOString(),
+      lastUpdated: new Date().toISOString(),
+      kind: 'main',
+      approvalMode: 'plan',
+      messages: [
+        {
+          id: 'msg-1',
+          timestamp: new Date().toISOString(),
+          type: 'user',
+          content: [{ text: 'Hello' }],
+        },
+      ],
+    };
+    await fs.writeFile(
+      path.join(chatsDir, `session-2026-09-30-${sessionId.slice(0, 8)}.jsonl`),
+      JSON.stringify(sessionRecord) + '\n',
+    );
+
+    mockConfig.isPlanEnabled.mockReturnValue(false);
+    mockConfig.getApprovalMode.mockReturnValue('yolo' as never);
+
+    const response = await manager.loadSession(
+      { sessionId, cwd: testDir, mcpServers: [] },
+      {},
+    );
+
+    expect(mockConfig.setApprovalMode).not.toHaveBeenCalled();
+    expect(response.modes?.currentModeId).toBe('yolo');
   });
 
   it('should successfully load an ACP session with conversational content', async () => {
