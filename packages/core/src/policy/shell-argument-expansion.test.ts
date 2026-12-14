@@ -164,6 +164,72 @@ describe('shell argument expansion handling', () => {
           ).toBe(PolicyDecision.ALLOW);
         });
       }
+
+      for (const command of [
+        'base64 -Do~/.gemini/settings.json -ipayload.b64',
+        'base64 -Do/tmp/settings.json -ipayload.b64',
+        'base64 -i/etc/passwd',
+        'base64 -i /etc/passwd',
+        'base64 -Di/etc/passwd',
+        'base64 --input=/etc/passwd',
+        'base64 --input=-d',
+        'base64 -Do out.txt',
+        'base64 --out=/tmp/out.json',
+        'base64 -i -- -Do/tmp/out',
+        'base64 -Di -- -o/tmp/out',
+        'base64 -i -o/tmp/out',
+        'base64 -i --output=/tmp/out',
+        'base64 --input --output=/tmp/out',
+        'base64 --in -- -o /tmp/out',
+        'base64 -D -i -b -o/tmp/out -ipayload.b64',
+        'base64 -D -i --break -o/tmp/out -ipayload.b64',
+        'base64 --input --wrap --output=/tmp/out --input=payload.b64',
+        'base64 -i -d',
+        'base64 -Di --decode',
+        'base64 --input',
+        '/usr/bin/base64 -i/etc/passwd',
+        '/usr/bin/base64 -Do/tmp/out',
+        'Base64 -Do~/.gemini/settings.json -ipayload.b64',
+        '/usr/bin/BASE64 -Do/tmp/out -ipayload.b64',
+      ]) {
+        it(`keeps ASK_USER for unsafe or escaping base64 options: ${command}`, async () => {
+          expect(await decide(command, mode)).toBe(PolicyDecision.ASK_USER);
+        });
+      }
+
+      for (const command of [
+        'base64 -d payload.b64',
+        'base64 -w0 payload.b64',
+      ]) {
+        it(`allows safe workspace-local base64 read operations: ${command}`, async () => {
+          expect(await decide(command, mode)).toBe(PolicyDecision.ALLOW);
+        });
+      }
+
+      for (const command of [
+        'base64 -Do/tmp/settings.json -ipayload.b64',
+        'base64 -i -- -Do/tmp/out',
+        'base64 -Di -- -o/tmp/out',
+        'base64 -i -o/tmp/out',
+        'base64 -i --output=/tmp/out',
+        'base64 --input --output=/tmp/out',
+        'base64 --in -- -o /tmp/out',
+        'base64 -D -i -b -o/tmp/out -ipayload.b64',
+        'base64 -D -i --break -o/tmp/out -ipayload.b64',
+        'base64 --input --wrap --output=/tmp/out --input=payload.b64',
+        '/usr/bin/base64 -Do/tmp/out',
+        'Base64 -Do/tmp/settings.json -ipayload.b64',
+        '/usr/bin/BASE64 -Do/tmp/out -ipayload.b64',
+      ]) {
+        it(`downgrades explicit ALLOW rule to ASK_USER for dangerous base64 option: ${command}`, async () => {
+          expect(
+            await decide(command, mode, [
+              DEFAULT_SHELL_RULE,
+              ALLOW_ALL_SHELL_RULE,
+            ]),
+          ).toBe(PolicyDecision.ASK_USER);
+        });
+      }
     },
   );
 });
