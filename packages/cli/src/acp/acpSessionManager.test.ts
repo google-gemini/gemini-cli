@@ -37,6 +37,26 @@ vi.mock('../config/config.js', () => ({
   loadCliConfig: vi.fn(),
 }));
 
+const buildAvailableModelsCalls = vi.hoisted(
+  () => [] as Array<[unknown, unknown]>,
+);
+vi.mock('./acpUtils.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./acpUtils.js')>();
+  return {
+    ...actual,
+    // Record the settings each caller passes while keeping the real
+    // implementation, so tests that assert on its output or its failures are
+    // unaffected.
+    buildAvailableModels: (
+      config: Parameters<typeof actual.buildAvailableModels>[0],
+      settings: Parameters<typeof actual.buildAvailableModels>[1],
+    ) => {
+      buildAvailableModelsCalls.push([config, settings]);
+      return actual.buildAvailableModels(config, settings);
+    },
+  };
+});
+
 vi.mock('../config/settings.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../config/settings.js')>();
   return {
@@ -144,6 +164,7 @@ describe('AcpSessionManager', () => {
   });
 
   afterEach(() => {
+    buildAvailableModelsCalls.length = 0;
     vi.restoreAllMocks();
   });
 
@@ -489,6 +510,14 @@ describe('AcpSessionManager', () => {
       mockArgv,
       expect.objectContaining({ cwd: testDir }),
     );
+
+    // The advertised models must come from the workspace settings too, the
+    // same way newSession builds them, not from the startup ones.
+    const lastModelsCall =
+      buildAvailableModelsCalls[buildAvailableModelsCalls.length - 1];
+    expect(lastModelsCall?.[1]).toMatchObject({
+      merged: { mcpServers: { 'workspace-server': workspaceServer } },
+    });
   });
 
   it('should successfully load an ACP session with conversational content', async () => {
