@@ -664,13 +664,29 @@ export async function loadAgentsFromDirectory(
 
   const files = dirEntries.filter(
     (entry) =>
-      entry.isFile() &&
+      (entry.isFile() || entry.isSymbolicLink()) &&
       !entry.name.startsWith('_') &&
       entry.name.endsWith('.md'),
   );
 
   for (const entry of files) {
     const filePath = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) {
+      try {
+        const stats = await fs.stat(filePath);
+        if (!stats.isFile()) {
+          continue;
+        }
+      } catch (statError) {
+        result.errors.push(
+          new AgentLoadError(
+            filePath,
+            `Could not resolve symlink: ${getErrorMessage(statError)}`,
+          ),
+        );
+        continue;
+      }
+    }
     try {
       const content = await fs.readFile(filePath, 'utf-8');
       const hash = crypto.createHash('sha256').update(content).digest('hex');

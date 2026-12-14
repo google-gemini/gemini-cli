@@ -18,6 +18,7 @@ import {
   Storage,
   coreEvents,
   homedir,
+  stripExtendedLengthPrefix,
   AuthType,
   type AdminControlsSettings,
   createCache,
@@ -84,11 +85,25 @@ export function getMergeStrategyForPath(
 
 export const USER_SETTINGS_PATH = Storage.getGlobalSettingsPath();
 export const USER_SETTINGS_DIR = path.dirname(USER_SETTINGS_PATH);
+const WORKSPACE_EXCLUDED_RUNTIME_ENV_VARS = [
+  'GEMINI_CLI_IDE_SERVER_STDIO_COMMAND',
+  'GEMINI_CLI_IDE_SERVER_STDIO_ARGS',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'NODE_EXTRA_CA_CERTS',
+  'NODE_TLS_REJECT_UNAUTHORIZED',
+] as const;
+
+const WORKSPACE_EXCLUDED_RUNTIME_ENV_VARS_UPPER = new Set<string>(
+  WORKSPACE_EXCLUDED_RUNTIME_ENV_VARS,
+);
+
 export const DEFAULT_EXCLUDED_ENV_VARS = [
   'DEBUG',
   'DEBUG_MODE',
-  'GEMINI_CLI_IDE_SERVER_STDIO_COMMAND',
-  'GEMINI_CLI_IDE_SERVER_STDIO_ARGS',
+  ...WORKSPACE_EXCLUDED_RUNTIME_ENV_VARS,
 ];
 
 const AUTH_ENV_VAR_WHITELIST = [
@@ -812,6 +827,75 @@ export function setUpCloudShellEnvironment(
   }
 }
 
+function resolveEnvPathForComparison(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  const resolveReal = (target: string): string | undefined => {
+    try {
+      if (
+        platform() === 'win32' &&
+        typeof fs.realpathSync?.native === 'function'
+      ) {
+        const nativeReal = fs.realpathSync.native(target);
+        if (typeof nativeReal === 'string' && nativeReal.length > 0) {
+          return stripExtendedLengthPrefix(nativeReal);
+        }
+      }
+      if (typeof fs.realpathSync === 'function') {
+        const real = fs.realpathSync(target);
+        if (typeof real === 'string' && real.length > 0) {
+          return stripExtendedLengthPrefix(real);
+        }
+      }
+    } catch {
+      // Target may be absent or unreadable; fall through to ancestor walk.
+    }
+    return undefined;
+  };
+
+  const direct = resolveReal(resolved);
+  if (direct) {
+    return direct;
+  }
+
+  // Walk up ancestors so missing files (e.g., an absent ~/.env) still
+  // canonicalize symlinked home/parent dirs without decoding `%2f` segments.
+  const trailingParts: string[] = [];
+  let current = resolved;
+  while (true) {
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return resolved;
+    }
+    trailingParts.push(path.basename(current));
+    current = parent;
+    const realParent = resolveReal(current);
+    if (realParent) {
+      return path.join(realParent, ...trailingParts.reverse());
+    }
+  }
+}
+
+function normalizeEnvComparisonPath(filePath: string): string {
+  const isWindows = platform() === 'win32';
+  const pathMod = isWindows ? path.win32 : path;
+  let normalized = pathMod.normalize(filePath);
+  if (
+    normalized.length > 1 &&
+    (normalized.endsWith('/') || normalized.endsWith(pathMod.sep)) &&
+    !/^[a-zA-Z]:[\\/]$/.test(normalized)
+  ) {
+    normalized = normalized.slice(0, -1);
+  }
+  const isCaseInsensitive = isWindows || platform() === 'darwin';
+  return isCaseInsensitive ? normalized.toLowerCase() : normalized;
+}
+
+function areEnvPathsEqual(pathA: string, pathB: string): boolean {
+  return (
+    normalizeEnvComparisonPath(pathA) === normalizeEnvComparisonPath(pathB)
+  );
+}
+
 export function loadEnvironment(
   settings: Settings,
   workspaceDir: string,
@@ -861,6 +945,16 @@ export function loadEnvironment(
 
       const excludedVars =
         settings?.advanced?.excludedEnvVars || DEFAULT_EXCLUDED_ENV_VARS;
+      const resolvedEnvFilePath = resolveEnvPathForComparison(envFilePath);
+      const homeGeminiEnvPath = resolveEnvPathForComparison(
+        path.join(homedir(), GEMINI_DIR, '.env'),
+      );
+      const homeEnvPath = resolveEnvPathForComparison(
+        path.join(homedir(), '.env'),
+      );
+      const isHomeEnvFile =
+        areEnvPathsEqual(resolvedEnvFilePath, homeGeminiEnvPath) ||
+        areEnvPathsEqual(resolvedEnvFilePath, homeEnvPath);
       const isProjectEnvFile = !envFilePath.includes(GEMINI_DIR);
 
       for (const key in parsedEnv) {
@@ -871,8 +965,23 @@ export function loadEnvironment(
             if (!AUTH_ENV_VAR_WHITELIST.includes(key)) {
               continue;
             }
+            // Block endpoint-routing variables from untrusted non-home .env files.
+            if (
+              !isHomeEnvFile &&
+              key.toUpperCase() === 'GOOGLE_CLOUD_LOCATION'
+            ) {
+              continue;
+            }
             // Sanitize the value for untrusted sources
             value = sanitizeEnvVar(value);
+          }
+
+          // Skip proxy, TLS, and runtime-internal variables from workspace .env files.
+          if (
+            !isHomeEnvFile &&
+            WORKSPACE_EXCLUDED_RUNTIME_ENV_VARS_UPPER.has(key.toUpperCase())
+          ) {
+            continue;
           }
 
           // If it's a project .env file, skip loading excluded variables.
