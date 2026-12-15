@@ -1382,6 +1382,10 @@ export class ChatRecordingService {
     return this.conversationFile;
   }
 
+  getSessionId(): string {
+    return this.sessionId;
+  }
+
   /**
    * Deletes a session file by sessionId, filename, or basename.
    * Derives an 8-character shortId to find and delete all associated files
@@ -1425,6 +1429,40 @@ export class ChatRecordingService {
    * session with a real user prompt, model response, or tool activity.
    */
   async deleteCurrentSessionIfNotResumableAsync(): Promise<void> {
+    if (!(await this.isCurrentConversationAbandonedAsync())) {
+      return;
+    }
+    await this.deleteCurrentSessionAsync();
+  }
+
+  /**
+   * Deletes the current conversation file when it holds no resumable content,
+   * leaving the session-id-keyed artifacts (logs, tool outputs, the
+   * per-session temp directory) alone.
+   *
+   * Use this instead of {@link deleteCurrentSessionIfNotResumableAsync} when
+   * another live session — the one being resumed — shares this recorder's
+   * session id: those artifacts belong to that session, not to the abandoned
+   * startup chat this recorder was created for.
+   */
+  async deleteAbandonedConversationFileAsync(): Promise<void> {
+    if (!(await this.isCurrentConversationAbandonedAsync())) {
+      return;
+    }
+    if (!this.conversationFile) {
+      return;
+    }
+    await fs.promises.unlink(this.conversationFile).catch(() => {
+      // File may not exist; ignore.
+    });
+  }
+
+  /**
+   * Returns whether the current conversation is an abandoned startup-only
+   * session: not resumed, never carrying a real user prompt, model response
+   * or tool activity, in memory or on disk.
+   */
+  private async isCurrentConversationAbandonedAsync(): Promise<boolean> {
     if (this.initializationPromise) {
       try {
         await this.initializationPromise;
@@ -1434,11 +1472,11 @@ export class ChatRecordingService {
     }
 
     if (this.isResumedSession) {
-      return;
+      return false;
     }
 
     if (!this.conversationFile) {
-      return;
+      return false;
     }
 
     if (
@@ -1448,7 +1486,7 @@ export class ChatRecordingService {
         )) ||
       Array.from(this.messageMetaMap.values()).some((m) => m.isResumable)
     ) {
-      return;
+      return false;
     }
 
     // Check file content on disk in case in-memory cache was uninitialized or incomplete
@@ -1460,14 +1498,14 @@ export class ChatRecordingService {
           (fileRecord.hasResumableContent ||
             hasResumableConversationContent(fileRecord.messages ?? []))
         ) {
-          return;
+          return false;
         }
       } catch {
         // Ignore read errors and proceed
       }
     }
 
-    await this.deleteCurrentSessionAsync();
+    return true;
   }
 
   /**
