@@ -1,6 +1,6 @@
-# Preview release: v0.74.0-preview.0
+# Preview release: v0.74.0-preview.1
 
-Released: December 8, 2026
+Released: December 15, 2026
 
 Our preview release includes the latest, new, and experimental features. This
 release may not be as stable as our [latest weekly release](latest.md).
@@ -28,6 +28,10 @@ npm install -g @google/gemini-cli@preview
 
 ## What's Changed
 
+- fix(patch): cherry-pick 35ffa2f to release/v0.74.0-preview.0-pr-30711 to patch
+  version v0.74.0-preview.0 and create version 0.74.0-preview.1 by
+  @gemini-cli-robot in
+  [#30836](https://github.com/google-gemini/gemini-cli/pull/30836)
 - fix(core): add a time limit to web search and stop retries on abort by
   @sanvisasanapuri in
   [#30415](https://github.com/google-gemini/gemini-cli/pull/30415)
@@ -45,4 +49,4 @@ npm install -g @google/gemini-cli@preview
   [#30672](https://github.com/google-gemini/gemini-cli/pull/30672)
 
 **Full Changelog**:
-https://github.com/google-gemini/gemini-cli/compare/v0.73.0-preview.2...v0.74.0-preview.0
+https://github.com/google-gemini/gemini-cli/compare/v0.73.0-preview.2...v0.74.0-preview.1
