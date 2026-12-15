@@ -236,6 +236,13 @@ describe('LocalSubagentInvocation', () => {
       expect(display.state).toBe(SubagentState.COMPLETED);
       expect(display.result).toBe('Partial progress...');
       expect(display.terminateReason).toBe(AgentTerminateMode.TIMEOUT);
+      expect(result.llmContent).toEqual([
+        {
+          text: expect.stringContaining(
+            'Next steps: The subagent hit its time limit',
+          ),
+        },
+      ]);
     });
 
     it('should stream THOUGHT_CHUNK activities from the executor, replacing the last running thought', async () => {
@@ -456,9 +463,11 @@ describe('LocalSubagentInvocation', () => {
       });
 
       expect(result.error).toBeUndefined();
-      expect(result.llmContent).toBe(
-        `Subagent 'MockAgent' failed. Error: ${error.message}`,
+      expect(result.llmContent).toContain(
+        "Subagent 'MockAgent' was interrupted before completing its task.",
       );
+      expect(result.llmContent).toContain(`Details: ${error.message}`);
+      expect(result.llmContent).toContain('Next steps:');
       const display = result.returnDisplay as SubagentProgress;
       expect(display.isSubagentProgress).toBe(true);
       expect(display.recentActivity).toContainEqual(
@@ -468,6 +477,111 @@ describe('LocalSubagentInvocation', () => {
           status: SubagentState.ERROR,
         }),
       );
+    });
+
+    it('should parse raw Google API JSON errors and return structured actionable feedback to the main model', async () => {
+      const rawApiError = new Error(
+        `[{
+  "error": {
+    "code": 400,
+    "message": "Request contains an invalid argument.",
+    "errors": [
+      {
+        "message": "Request contains an invalid argument.",
+        "domain": "global",
+        "reason": "badRequest"
+      }
+    ],
+    "status": "INVALID_ARGUMENT"
+  }
+}]`,
+      );
+
+      mockExecutorInstance.run.mockImplementation(async () => {
+        const onActivity = MockLocalAgentExecutor.create.mock.calls[0][2];
+        if (onActivity) {
+          onActivity({
+            isSubagentActivityEvent: true,
+            agentName: 'MockAgent',
+            type: 'TOOL_CALL_START',
+            data: {
+              name: 'read_file',
+              args: { file_path: 'a.ts' },
+              callId: 'c1',
+            },
+          } as SubagentActivityEvent);
+          onActivity({
+            isSubagentActivityEvent: true,
+            agentName: 'MockAgent',
+            type: 'TOOL_CALL_END',
+            data: { name: 'read_file', id: 'c1', data: {} },
+          } as SubagentActivityEvent);
+        }
+        throw rawApiError;
+      });
+
+      const result = await invocation.execute({
+        abortSignal: signal,
+        updateOutput,
+      });
+
+      const llmText =
+        typeof result.llmContent === 'string'
+          ? result.llmContent
+          : Array.isArray(result.llmContent)
+            ? result.llmContent
+                .map((p) => (typeof p === 'string' ? p : (p.text ?? '')))
+                .join('\n')
+            : '';
+
+      // Must extract clean API error instead of dumping raw JSON payload
+      expect(llmText).toContain('Request contains an invalid argument.');
+      expect(llmText).toContain('400');
+      expect(llmText).not.toContain('"domain": "global"');
+      // Must include actionable guidance for the main orchestrator model
+      expect(llmText).toMatch(
+        /next step|guidance|direct tool|do not blindly retry/i,
+      );
+
+      const display = result.returnDisplay as SubagentProgress;
+      const errorThought = display.recentActivity.find(
+        (item) =>
+          item.status === SubagentState.ERROR && item.type === 'thought',
+      );
+      expect(errorThought?.content).toContain(
+        'Request contains an invalid argument.',
+      );
+      expect(errorThought?.content).not.toContain('"domain": "global"');
+      expect(llmText).toContain('Completed 1 tool call(s)');
+    });
+
+    it('should track completed tool calls and sanitize secrets even without updateOutput callback', async () => {
+      mockExecutorInstance.run.mockImplementation(async () => {
+        const onActivity = MockLocalAgentExecutor.create.mock.calls[0][2];
+        if (onActivity) {
+          onActivity({
+            isSubagentActivityEvent: true,
+            agentName: 'MockAgent',
+            type: 'TOOL_CALL_START',
+            data: { name: 'read_file', args: {}, callId: 'c1' },
+          } as SubagentActivityEvent);
+          onActivity({
+            isSubagentActivityEvent: true,
+            agentName: 'MockAgent',
+            type: 'TOOL_CALL_END',
+            data: { name: 'read_file', id: 'c1', data: {} },
+          } as SubagentActivityEvent);
+        }
+        throw new Error(
+          'Request failed with api_key=AIzaSyDummySecretKey1234567890',
+        );
+      });
+
+      const result = await invocation.execute({ abortSignal: signal });
+      expect(typeof result.llmContent).toBe('string');
+      expect(result.llmContent).toContain('Completed 1 tool call(s)');
+      expect(result.llmContent).not.toContain('AIzaSyDummySecretKey1234567890');
+      expect(result.llmContent).toContain('[REDACTED]');
     });
 
     it('should handle executor creation failure', async () => {

@@ -529,9 +529,11 @@ describe('LocalSessionInvocation', () => {
         updateOutput,
       });
 
-      expect(result.llmContent).toBe(
-        `Subagent 'MockAgent' failed. Error: ${error.message}`,
+      expect(result.llmContent).toContain(
+        "Subagent 'MockAgent' was interrupted before completing its task.",
       );
+      expect(result.llmContent).toContain(`Details: ${error.message}`);
+      expect(result.llmContent).toContain('Next steps:');
       const display = result.returnDisplay as SubagentProgress;
       expect(display.isSubagentProgress).toBe(true);
       expect(display.state).toBe('error');
@@ -542,6 +544,66 @@ describe('LocalSessionInvocation', () => {
           status: 'error',
         }),
       );
+    });
+
+    it('should parse raw Google API JSON errors and return structured actionable feedback to the main model', async () => {
+      const rawApiError = new Error(
+        `[{
+  "error": {
+    "code": 400,
+    "message": "Request contains an invalid argument.",
+    "errors": [
+      {
+        "message": "Request contains an invalid argument.",
+        "domain": "global",
+        "reason": "badRequest"
+      }
+    ],
+    "status": "INVALID_ARGUMENT"
+  }
+}]`,
+      );
+      setupMockSession({ error: rawApiError });
+      const params = { query: 'investigate codebase' };
+      const signal = new AbortController().signal;
+      const updateOutput = vi.fn();
+      const invocation = new LocalSessionInvocation(
+        testDefinition,
+        mockContext,
+        params,
+        mockMessageBus,
+      );
+
+      const result = await invocation.execute({
+        abortSignal: signal,
+        updateOutput,
+      });
+
+      const llmText =
+        typeof result.llmContent === 'string'
+          ? result.llmContent
+          : Array.isArray(result.llmContent)
+            ? result.llmContent
+                .map((p) => (typeof p === 'string' ? p : (p.text ?? '')))
+                .join('\n')
+            : '';
+
+      expect(llmText).toContain('Request contains an invalid argument.');
+      expect(llmText).toContain('400');
+      expect(llmText).not.toContain('"domain": "global"');
+      expect(llmText).toMatch(
+        /next step|guidance|direct tool|do not blindly retry/i,
+      );
+
+      const display = result.returnDisplay as SubagentProgress;
+      const errorThought = display.recentActivity.find(
+        (item) =>
+          item.status === SubagentState.ERROR && item.type === 'thought',
+      );
+      expect(errorThought?.content).toContain(
+        'Request contains an invalid argument.',
+      );
+      expect(errorThought?.content).not.toContain('"domain": "global"');
     });
 
     it('should handle abort', async () => {
