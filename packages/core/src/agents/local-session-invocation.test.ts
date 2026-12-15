@@ -606,6 +606,63 @@ describe('LocalSessionInvocation', () => {
       expect(errorThought?.content).not.toContain('"domain": "global"');
     });
 
+    it('should return structured error feedback when session initialization throws', async () => {
+      MockLocalSubagentSession.mockImplementationOnce(() => {
+        throw new Error('Failed to initialize subagent session.');
+      });
+      const signal = new AbortController().signal;
+      const updateOutput = vi.fn();
+      const invocation = new LocalSessionInvocation(
+        testDefinition,
+        mockContext,
+        { query: 'init failure' },
+        mockMessageBus,
+      );
+
+      const result = await invocation.execute({
+        abortSignal: signal,
+        updateOutput,
+      });
+
+      expect(result.llmContent).toContain(
+        "Subagent 'MockAgent' was interrupted before completing its task.",
+      );
+      expect(result.llmContent).toContain(
+        'Details: Failed to initialize subagent session.',
+      );
+      const display = result.returnDisplay as SubagentProgress;
+      expect(display.state).toBe(SubagentState.ERROR);
+    });
+
+    it('should unsubscribe parent listener in finally if abort listener registration fails', async () => {
+      const unsubscribe = vi.fn();
+      const mockSession = setupMockSession({});
+      mockSession.subscribe.mockReturnValue(unsubscribe);
+
+      const signal = new AbortController().signal;
+      vi.spyOn(signal, 'addEventListener').mockImplementationOnce(() => {
+        throw new Error('Failed to register abort listener.');
+      });
+
+      const invocation = new LocalSessionInvocation(
+        testDefinition,
+        mockContext,
+        { query: 'listener failure' },
+        mockMessageBus,
+        { onAgentEvent: vi.fn() },
+      );
+
+      const result = await invocation.execute({
+        abortSignal: signal,
+        updateOutput: vi.fn(),
+      });
+
+      expect(unsubscribe).toHaveBeenCalledTimes(1);
+      expect(result.llmContent).toContain(
+        'Details: Failed to register abort listener.',
+      );
+    });
+
     it('should handle abort', async () => {
       const mockOutput = {
         result: '',

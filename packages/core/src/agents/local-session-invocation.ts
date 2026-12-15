@@ -293,25 +293,29 @@ export class LocalSessionInvocation extends BaseToolInvocation<
       }
     };
 
-    // Create session with the raw activity callback for rich progress display
-    const session = new LocalSubagentSession(
-      this.definition,
-      this.context,
-      this.messageBus,
-      onActivity,
-    );
-
-    // Subscribe for parent session observability
+    let session: LocalSubagentSession | undefined;
     let unsubscribeParent: (() => void) | undefined;
-    if (this._onAgentEvent) {
-      unsubscribeParent = session.subscribe(this._onAgentEvent);
-    }
-
-    // Wire external abort signal to session abort
-    const abortListener = () => void session.abort();
-    signal.addEventListener('abort', abortListener, { once: true });
+    let abortListener: (() => void) | undefined;
 
     try {
+      // Create session with the raw activity callback for rich progress display
+      session = new LocalSubagentSession(
+        this.definition,
+        this.context,
+        this.messageBus,
+        onActivity,
+      );
+
+      // Subscribe for parent session observability
+      if (this._onAgentEvent) {
+        unsubscribeParent = session.subscribe(this._onAgentEvent);
+      }
+
+      // Wire external abort signal to session abort
+      const activeSession = session;
+      abortListener = () => void activeSession.abort();
+      signal.addEventListener('abort', abortListener, { once: true });
+
       if (updateOutput) {
         const initialProgress: SubagentProgress = {
           isSubagentProgress: true,
@@ -432,10 +436,12 @@ ${output.result}${earlyTerminationNote ? `\n\n${earlyTerminationNote}` : ''}`;
           attemptedToolCalls,
         }),
         returnDisplay: progress,
-        ...(session.agentId ? { data: { agentId: session.agentId } } : {}),
+        ...(session?.agentId ? { data: { agentId: session.agentId } } : {}),
       };
     } finally {
-      signal.removeEventListener('abort', abortListener);
+      if (abortListener) {
+        signal.removeEventListener('abort', abortListener);
+      }
       unsubscribeParent?.();
     }
   }
