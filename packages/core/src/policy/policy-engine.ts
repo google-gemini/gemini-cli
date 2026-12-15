@@ -120,7 +120,8 @@ function isWildcardPattern(name: string): boolean {
 
 /**
  * Checks if a tool call matches a wildcard pattern.
- * Supports global (*) and the explicit MCP (*mcp_serverName_**) format.
+ * Supports global (*), any MCP tool (mcp_*), server wildcards
+ * (mcp_serverName_*), and cross-server tool wildcards (mcp_*_toolName).
  */
 function matchesWildcard(
   pattern: string,
@@ -138,12 +139,37 @@ function matchesWildcard(
   if (pattern.startsWith(MCP_TOOL_PREFIX) && pattern.endsWith('_*')) {
     const expectedServerName = pattern.slice(MCP_TOOL_PREFIX.length, -2);
     // 1. Must be an MCP tool call (has serverName)
-    // 2. Server name must match
+    // 2. Server name must be concrete (non-empty, non-wildcard) and match
     // 3. Tool name must be properly qualified by that server
-    if (serverName === undefined || serverName !== expectedServerName) {
+    if (
+      !expectedServerName ||
+      expectedServerName.includes('*') ||
+      serverName === undefined ||
+      serverName !== expectedServerName
+    ) {
       return false;
     }
     return toolName.startsWith(`${MCP_TOOL_PREFIX}${expectedServerName}_`);
+  }
+
+  const mcpToolWildcardPrefix = `${MCP_TOOL_PREFIX}*_`;
+  if (pattern.startsWith(mcpToolWildcardPrefix)) {
+    const expectedToolName = pattern.slice(mcpToolWildcardPrefix.length);
+    // 1. Must be an MCP tool call with a concrete serverName
+    // 2. Must specify a concrete (non-empty, non-wildcard) tool name
+    // 3. Tool name must match the server-qualified FQN or unqualified short name
+    if (
+      !serverName ||
+      serverName === '*' ||
+      !expectedToolName ||
+      expectedToolName.includes('*')
+    ) {
+      return false;
+    }
+    return (
+      toolName === `${MCP_TOOL_PREFIX}${serverName}_${expectedToolName}` ||
+      (!isMcpToolName(toolName) && toolName === expectedToolName)
+    );
   }
 
   // Not a recognized wildcard pattern, fallback to exact match just in case
@@ -222,8 +248,12 @@ function ruleMatches(
       if (serverName && toolCall.name) {
         // Case 1: Rule uses short name + mcpName -> match FQN tool call
         if (rule.mcpName && !isMcpToolName(rule.toolName)) {
+          const expectedServerName =
+            rule.mcpName === '*' ? serverName : rule.mcpName;
           if (
-            toolCall.name === formatMcpToolName(rule.mcpName, rule.toolName)
+            expectedServerName !== '*' &&
+            toolCall.name ===
+              formatMcpToolName(expectedServerName, rule.toolName)
           ) {
             mcpMatch = true;
           }

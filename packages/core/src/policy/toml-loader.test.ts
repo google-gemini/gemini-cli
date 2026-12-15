@@ -155,6 +155,85 @@ priority = 10
       expect(result.errors).toHaveLength(0);
     });
 
+    it('should enforce mcp_*_<tool> rules loaded from TOML in PolicyEngine', async () => {
+      const result = await runLoadPoliciesFromToml(`
+[[rule]]
+toolName = "*"
+decision = "allow"
+priority = 1
+
+[[rule]]
+toolName = "mcp_*_canary_write"
+decision = "deny"
+priority = 500
+
+[[rule]]
+mcpName = "*"
+toolName = "delete_all"
+decision = "deny"
+priority = 500
+`);
+
+      expect(getErrors(result)).toHaveLength(0);
+      expect(getWarnings(result)).toHaveLength(0);
+
+      const engine = new PolicyEngine({ rules: result.rules });
+
+      // Direct FQN wildcard form: toolName = "mcp_*_canary_write"
+      expect(
+        (await engine.check({ name: 'mcp_canary_canary_write' }, 'canary'))
+          .decision,
+      ).toBe(PolicyDecision.DENY);
+      expect(
+        (await engine.check({ name: 'mcp_other_canary_write' }, 'other'))
+          .decision,
+      ).toBe(PolicyDecision.DENY);
+      // Suffix collision (server "canary", tool "write") must not match
+      expect(
+        (await engine.check({ name: 'mcp_canary_write' }, 'canary')).decision,
+      ).toBe(PolicyDecision.ALLOW);
+      // Built-in / non-MCP tool with same name must not match
+      expect(
+        (await engine.check({ name: 'canary_write' }, undefined)).decision,
+      ).toBe(PolicyDecision.ALLOW);
+
+      // TOML mcpName = "*" + toolName = "delete_all" round-trip
+      expect(
+        (await engine.check({ name: 'mcp_canary_delete_all' }, 'canary'))
+          .decision,
+      ).toBe(PolicyDecision.DENY);
+      expect(
+        (await engine.check({ name: 'mcp_other_delete_all' }, 'other'))
+          .decision,
+      ).toBe(PolicyDecision.DENY);
+      // Suffix collision (server "delete", tool "all") must not match
+      expect(
+        (await engine.check({ name: 'mcp_delete_all' }, 'delete')).decision,
+      ).toBe(PolicyDecision.ALLOW);
+
+      // Static exclusion via getExcludedTools matches both forms
+      const metadata = new Map<string, Record<string, unknown>>([
+        ['mcp_canary_canary_write', { _serverName: 'canary' }],
+        ['mcp_canary_write', { _serverName: 'canary' }],
+        ['mcp_canary_delete_all', { _serverName: 'canary' }],
+        ['mcp_delete_all', { _serverName: 'delete' }],
+      ]);
+      const excluded = engine.getExcludedTools(
+        metadata,
+        new Set([
+          'canary_write',
+          'mcp_canary_canary_write',
+          'mcp_canary_write',
+          'mcp_canary_delete_all',
+          'mcp_delete_all',
+        ]),
+      );
+      expect(Array.from(excluded).sort()).toEqual([
+        'mcp_canary_canary_write',
+        'mcp_canary_delete_all',
+      ]);
+    });
+
     it('should transform commandRegex to argsPattern', async () => {
       const result = await runLoadPoliciesFromToml(`
 [[rule]]
