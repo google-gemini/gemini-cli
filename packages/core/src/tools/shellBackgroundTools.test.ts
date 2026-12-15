@@ -445,28 +445,35 @@ describe('Background Tools', () => {
       fs.rmSync(logPath, { force: true });
     });
 
-    it('rejects immediately without reading the log if already aborted', async () => {
-      vi.useFakeTimers();
-      const openSpy = vi.spyOn(fs.promises, 'open');
-      const controller = new AbortController();
-      controller.abort();
+    it.each([
+      { name: 'omitted', delay_ms: undefined },
+      { name: 'zero', delay_ms: 0 },
+      { name: 'positive', delay_ms: 60_000 },
+    ])(
+      'rejects immediately without reading the log if already aborted (delay_ms $name)',
+      async ({ delay_ms }) => {
+        vi.useFakeTimers();
+        const openSpy = vi.spyOn(fs.promises, 'open');
+        const controller = new AbortController();
+        controller.abort();
 
-      const result = readTool
-        .build({ pid, delay_ms: 60_000 })
-        .execute({ abortSignal: controller.signal });
-      let outcome = 'pending';
-      result.then(
-        () => (outcome = 'resolved'),
-        (e: Error) => (outcome = e.name),
-      );
+        const result = readTool
+          .build({ pid, delay_ms })
+          .execute({ abortSignal: controller.signal });
+        let outcome = 'pending';
+        result.then(
+          () => (outcome = 'resolved'),
+          (e: Error) => (outcome = e.name),
+        );
 
-      // No timers are advanced, so only an immediate rejection settles it.
-      await vi.advanceTimersByTimeAsync(0);
-      expect(outcome).toBe('AbortError');
+        // No timers are advanced, so only an immediate rejection settles it.
+        await vi.advanceTimersByTimeAsync(0);
+        expect(outcome).toBe('AbortError');
 
-      await vi.advanceTimersByTimeAsync(60_000);
-      expect(openSpy).not.toHaveBeenCalled();
-    });
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(openSpy).not.toHaveBeenCalled();
+      },
+    );
 
     it('clears the timer and rejects promptly when aborted during the delay', async () => {
       vi.useFakeTimers();
