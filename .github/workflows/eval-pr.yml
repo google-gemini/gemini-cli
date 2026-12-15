@@ -96,14 +96,25 @@ jobs:
       MODEL_LIST: 'gemini-3-flash-preview'
 
     steps:
-      - name: 'Checkout'
+      # SECURITY: the PR head is UNTRUSTED code. It is checked out into an isolated
+      # subdirectory and never executed in a step that holds secrets (issue: code
+      # executed from the PR head ran with GEMINI_API_KEY/GITHUB_TOKEN in scope).
+      - name: 'Checkout untrusted PR head (isolated)'
         uses: 'actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955' # ratchet:actions/checkout@v5
         with:
-          # Check out the fork's PR code for the actual evaluation
-          # This only runs AFTER manual approval
           ref: '${{ github.event.pull_request.head.sha }}'
           fetch-depth: 0
           persist-credentials: false
+          path: 'pr-head'
+
+      # Trusted copy of the base repository: all scripts and builds run from here.
+      - name: 'Checkout trusted base'
+        uses: 'actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955' # ratchet:actions/checkout@v5
+        with:
+          ref: '${{ github.base_ref }}'
+          fetch-depth: 0
+          persist-credentials: false
+          path: 'trusted'
 
       - name: 'Remove Approval Notification'
         # Run even if other steps fail, to ensure we clean up the "Action Required" message
@@ -123,13 +134,16 @@ jobs:
       - name: 'Set up Node.js'
         uses: 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020' # ratchet:actions/setup-node@v4.4.0
         with:
-          node-version-file: '.nvmrc'
+          node-version-file: 'trusted/.nvmrc'
           cache: 'npm'
+          cache-dependency-path: 'trusted/package-lock.json'
 
-      - name: 'Install dependencies'
+      - name: 'Install dependencies (trusted tree)'
+        working-directory: 'trusted'
         run: 'npm ci'
 
-      - name: 'Build project'
+      - name: 'Build project (trusted tree)'
+        working-directory: 'trusted'
         run: 'npm run build'
 
       - name: 'Analyze PR Content (Guidance)'
@@ -139,7 +153,7 @@ jobs:
           GH_TOKEN: '${{ secrets.GITHUB_TOKEN }}'
         run: |
           # Check for behavioral eval changes
-          EVAL_CHANGES=$(git diff --name-only origin/${{ github.base_ref }}...HEAD | grep "^evals/" || true)
+          EVAL_CHANGES=$(git -C pr-head diff --name-only origin/${{ github.base_ref }}...HEAD | grep "^evals/" || true)
           if [ -z "$EVAL_CHANGES" ]; then
             echo "MISSING_EVALS=true" >> "$GITHUB_OUTPUT"
           fi
@@ -151,17 +165,19 @@ jobs:
           fi
 
       - name: 'Execute Regression Check'
+        working-directory: 'trusted'
         env:
           GEMINI_API_KEY: '${{ secrets.GEMINI_API_KEY }}'
           GH_TOKEN: '${{ secrets.GITHUB_TOKEN }}'
           MODEL_LIST: '${{ env.MODEL_LIST }}'
         run: |
-          # Run the regression check loop. The script saves the report to a file.
+          # Run the regression check loop from the TRUSTED tree only.
+          # Untrusted PR code under pr-head/ is never executed here.
           node scripts/run_eval_regression.js
 
           # Use the generated report file if it exists
           if [[ -f eval_regression_report.md ]]; then
-            echo "REPORT_FILE=eval_regression_report.md" >> "$GITHUB_ENV"
+            echo "REPORT_FILE=trusted/eval_regression_report.md" >> "$GITHUB_ENV"
           fi
 
       - name: 'Post or Update PR Comment'
@@ -171,8 +187,8 @@ jobs:
         run: |
           # 1. Build the full comment body
           {
-            if [[ -f eval_regression_report.md ]]; then
-              cat eval_regression_report.md
+            if [[ -f trusted/eval_regression_report.md ]]; then
+              cat trusted/eval_regression_report.md
               echo ""
             fi
 

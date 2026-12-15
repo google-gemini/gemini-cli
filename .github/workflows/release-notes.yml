@@ -43,9 +43,22 @@ jobs:
 
       - name: 'Get release information'
         id: 'release_info'
+        env:
+          VERSION_INPUT: '${{ github.event.inputs.version || github.event.release.tag_name }}'
+          TIME_INPUT: '${{ github.event.inputs.time || github.event.release.created_at }}'
+          GH_TOKEN: '${{ secrets.GEMINI_CLI_ROBOT_GITHUB_PAT }}'
+          BODY: '${{ github.event.inputs.body || github.event.release.body }}'
         run: |
-          VERSION="${{ github.event.inputs.version || github.event.release.tag_name }}"
-          TIME="${{ github.event.inputs.time || github.event.release.created_at }}"
+          # SECURITY: inputs are never interpolated inline (this step exports a PAT).
+          # They arrive via env and are strictly validated before use.
+          case "$VERSION_INPUT" in
+            *[!A-Za-z0-9._-]*) echo "Invalid version: $VERSION_INPUT"; exit 1 ;;
+          esac
+          case "$TIME_INPUT" in
+            *[!A-Za-z0-9:_.+-T]*) echo "Invalid time: $TIME_INPUT"; exit 1 ;;
+          esac
+          VERSION="$VERSION_INPUT"
+          TIME="$TIME_INPUT"
 
           echo "VERSION=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "TIME=${TIME}" >> "$GITHUB_OUTPUT"
@@ -54,14 +67,13 @@ jobs:
           echo 'RAW_CHANGELOG<<EOF' >> "$GITHUB_OUTPUT"
           printf "%s\n" "$BODY" >> "$GITHUB_OUTPUT"
           echo 'EOF' >> "$GITHUB_OUTPUT"
-        env:
-          GH_TOKEN: '${{ secrets.GEMINI_CLI_ROBOT_GITHUB_PAT }}'
-          BODY: '${{ github.event.inputs.body || github.event.release.body }}'
 
       - name: 'Validate version'
         id: 'validate_version'
+        env:
+          RELEASE_VERSION: '${{ steps.release_info.outputs.VERSION }}'
         run: |
-          if echo "${{ steps.release_info.outputs.VERSION }}" | grep -q "nightly"; then
+          if echo "$RELEASE_VERSION" | grep -q "nightly"; then
             echo "Nightly release detected. Stopping workflow."
             echo "CONTINUE=false" >> "$GITHUB_OUTPUT"
           else

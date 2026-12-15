@@ -68,6 +68,26 @@ jobs:
           name: 'repo_name'
           run-id: '${{ env.RUN_ID }}'
           path: '${{ runner.temp }}/artifacts'
+      # SECURITY: validate artifact provenance before trusting repo_name/head_sha.
+      # Only artifacts produced inside this repository are accepted (issue: an
+      # untrusted triggering event could inject an arbitrary repo/SHA that this
+      # privileged workflow_run later clones and executes with secrets).
+      - name: 'Validate artifact provenance'
+        if: "${{ github.event_name == 'workflow_run' }}"
+        env:
+          TRIGGER_EVENT: '${{ github.event.workflow_run.event }}'
+          HEAD_REPO: '${{ github.event.workflow_run.head_repository.full_name }}'
+        run: |
+          set -euo pipefail
+          case "$HEAD_REPO" in
+            google-gemini/gemini-cli) ;;
+            *) echo "Untrusted artifact source repository: $HEAD_REPO"; exit 1 ;;
+          esac
+          case "$TRIGGER_EVENT" in
+            pull_request|push|workflow_dispatch|schedule) ;;
+            *) echo "Unexpected triggering event: $TRIGGER_EVENT"; exit 1 ;;
+          esac
+
       - name: 'Output Repo Name and SHA'
         id: 'output-repo-name'
         uses: 'actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd' # ratchet:actions/github-script@v8
@@ -101,15 +121,23 @@ jobs:
         name: 'Set dynamic repository and SHA'
         env:
           REPO: '${{ needs.download_repo_name.outputs.repo_name || github.repository }}'
+          ALLOWED_ORG: '${{ github.repository_owner }}'
           SHA: '${{ needs.download_repo_name.outputs.head_sha || github.event.inputs.head_sha || github.event.workflow_run.head_sha || github.sha }}'
         shell: 'bash'
         run: |
+          set -euo pipefail
+          # Defense in depth: only this repository or its org may be targeted.
+          case "$REPO" in
+            "$ALLOWED_ORG"/*|"$ALLOWED_ORG") ;;
+            *) echo "Rejected out-of-org repository: $REPO"; exit 1 ;;
+          esac
           echo "REPO=$REPO" >> "$GITHUB_OUTPUT"
           echo "SHA=$SHA" >> "$GITHUB_OUTPUT"
 
   set_pending_status:
     runs-on: 'gemini-cli-ubuntu-16-core'
-    permissions: 'write-all'
+    permissions:
+      statuses: 'write'
     needs:
       - 'parse_run_context'
     if: "github.repository == 'google-gemini/gemini-cli' && always()"
@@ -388,7 +416,8 @@ jobs:
 
   set_workflow_status:
     runs-on: 'gemini-cli-ubuntu-16-core'
-    permissions: 'write-all'
+    permissions:
+      statuses: 'write'
     if: "github.repository == 'google-gemini/gemini-cli' && always()"
     needs:
       - 'parse_run_context'
