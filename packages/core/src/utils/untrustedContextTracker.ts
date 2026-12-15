@@ -7,6 +7,7 @@
 import * as path from 'node:path';
 import type { Content } from '@google/genai';
 import { parse as shellParse } from 'shell-quote';
+import { homedir } from './paths.js';
 import {
   getCommandRoots,
   getCommandRootsAsync,
@@ -18,6 +19,8 @@ import { SHELL_TOOL_NAME } from '../tools/definitions/base-declarations.js';
 export interface UntrustedContextData {
   untrustedTexts: string[];
   untrustedTokens: Set<string>;
+  /** Non-local-shell subset of `untrustedTexts`; omitted means all are external. */
+  externalTexts?: string[];
   /**
    * Subset of `untrustedTokens` indexed from content other than local shell
    * command output (e.g. web, MCP, or remote fetch results). When omitted,
@@ -289,15 +292,19 @@ function isHighRiskPatternToken(token: string): boolean {
     token.startsWith('\\') ||
     token.startsWith('./') ||
     token.startsWith('../') ||
+    token.startsWith('~/') ||
+    token.startsWith('~\\') ||
     /^[a-zA-Z]:[\\/]/.test(token) ||
     EXECUTABLE_SCRIPT_REGEX.test(token)
   );
 }
 
 /**
- * Returns true when a path argument resolves inside the workspace boundary and
- * is not a URL, an executable script, or a path containing shell expansions
- * that could resolve elsewhere at runtime.
+ * Returns true when a path argument resolves inside the allowed workspace /
+ * project boundary and is not a URL or a path containing shell expansions that
+ * could resolve elsewhere at runtime. Expands a leading `~/` via homedir()
+ * before boundary checking so paths inside the workspace or project temp dir
+ * (e.g. `~/.gemini/tmp/...`) resolve accurately while other `~/` paths fail.
  */
 function isWorkspaceLocalPath(
   token: string,
@@ -308,27 +315,33 @@ function isWorkspaceLocalPath(
     !options.isPathWithinWorkspace ||
     token.startsWith('http://') ||
     token.startsWith('https://') ||
-    EXECUTABLE_SCRIPT_REGEX.test(token) ||
-    /[$`~]/.test(token)
+    /[$`]/.test(token)
   ) {
     return false;
   }
+  let pathToResolve = token;
+  if (token === '~' || token.startsWith('~/') || token.startsWith('~\\')) {
+    pathToResolve = path.join(homedir(), token.slice(2));
+  } else if (token.includes('~')) {
+    return false;
+  }
   try {
-    return options.isPathWithinWorkspace(path.resolve(options.cwd, token));
+    return options.isPathWithinWorkspace(
+      path.resolve(options.cwd, pathToResolve),
+    );
   } catch {
     // Paths that can't be resolved are not treated as workspace-local.
     return false;
   }
 }
 
-function hasUntrustedSubstring(
-  untrustedContext: UntrustedContextData,
-  value: string,
-): boolean {
+function hasSubstringInTexts(texts: readonly string[], value: string): boolean {
   const normalized = value.toLowerCase().replace(/\\/g, '/');
-  return untrustedContext.untrustedTexts.some((text) =>
-    text.toLowerCase().includes(normalized),
-  );
+  return texts.some((text) => text.toLowerCase().includes(normalized));
+}
+
+function normalizeScriptLookup(value: string): string {
+  return value.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
 }
 
 /**
@@ -342,11 +355,12 @@ export function extractUntrustedContext(
   history: readonly Content[],
 ): UntrustedContextData {
   const untrustedTexts: string[] = [];
+  const externalTexts: string[] = [];
   const untrustedTokens = new Set<string>();
   const externalTokens = new Set<string>();
 
   if (!history || history.length === 0) {
-    return { untrustedTexts, untrustedTokens, externalTokens };
+    return { untrustedTexts, externalTexts, untrustedTokens, externalTokens };
   }
 
   for (const message of history) {
@@ -377,8 +391,9 @@ export function extractUntrustedContext(
       for (const match of contentToSearch.matchAll(UNTRUSTED_CONTEXT_REGEX)) {
         const untrustedContent = match[2]?.trim();
         if (untrustedContent) {
-          // Local shell output is indexed for path and high-risk flag checks,
-          // while unknown-flag matching only considers external content.
+          // Local shell output is indexed for out-of-workspace path and tainted
+          // flag-value checks, while flag names and workspace-local scripts are
+          // matched only against external content.
           const isExternal =
             !isShellOutput ||
             SOURCE_ATTRIBUTE_REGEX.exec(match[1] ?? '')?.[1] ===
@@ -391,6 +406,9 @@ export function extractUntrustedContext(
           };
           const normalizedContent = untrustedContent.replace(/\\/g, '/');
           untrustedTexts.push(normalizedContent);
+          if (isExternal) {
+            externalTexts.push(normalizedContent);
+          }
 
           // Strip internal ShellTool execution metadata wrapper lines so empty/normal
           // shell executions do not pollute untrustedTokens with wrapper labels.
@@ -444,7 +462,7 @@ export function extractUntrustedContext(
     }
   }
 
-  return { untrustedTexts, untrustedTokens, externalTokens };
+  return { untrustedTexts, externalTexts, untrustedTokens, externalTokens };
 }
 
 /**
@@ -501,6 +519,11 @@ export function findUntrustedFlags(
     })
     .filter(Boolean);
 
+  const externalTokens =
+    untrustedContext.externalTokens ?? untrustedContext.untrustedTokens;
+  const externalTexts =
+    untrustedContext.externalTexts ?? untrustedContext.untrustedTexts;
+
   for (let i = 0; i < rawTokens.length; i++) {
     const token = rawTokens[i];
     const lowerToken = token.toLowerCase();
@@ -536,16 +559,11 @@ export function findUntrustedFlags(
       const tokenToLookup = isShortFlag ? rawFlagName : lowerToken;
       const flagToLookup = isShortFlag ? rawFlagName : flagToCheck;
 
-      // Check 1A: Full flag or flag name exists in untrusted tokens (unless it is a known safe flag).
-      // Flags that do not take high-risk values are only matched against external content.
-      const flagSourceTokens =
-        isHighRiskFlag || !untrustedContext.externalTokens
-          ? untrustedContext.untrustedTokens
-          : untrustedContext.externalTokens;
+      // Check 1A: Match bare flag names against external tokens only; tainted
+      // values are still caught by Checks 1B/1C.
       if (
         !isSafeFlag &&
-        (flagSourceTokens.has(tokenToLookup) ||
-          flagSourceTokens.has(flagToLookup))
+        (externalTokens.has(tokenToLookup) || externalTokens.has(flagToLookup))
       ) {
         detected.add(token);
         if (token.includes('=') || !isHighRiskFlag) {
@@ -555,16 +573,28 @@ export function findUntrustedFlags(
 
       // Check 1B: Attached '=value'
       if (valToCheck && rawValToCheck) {
+        const isLocalPath = isWorkspaceLocalPath(rawValToCheck, options);
+        const isScript = EXECUTABLE_SCRIPT_REGEX.test(rawValToCheck);
+        const scopeToExternal = isLocalPath && isScript && !isHighRiskFlag;
+        const valSourceTokens = scopeToExternal
+          ? externalTokens
+          : untrustedContext.untrustedTokens;
+        const valSourceTexts = scopeToExternal
+          ? externalTexts
+          : untrustedContext.untrustedTexts;
+        const valLookup = scopeToExternal
+          ? normalizeScriptLookup(valToCheck)
+          : valToCheck;
         const isRiskyValuePattern =
           isHighRiskPatternToken(rawValToCheck) &&
-          (isHighRiskFlag || !isWorkspaceLocalPath(rawValToCheck, options));
+          (isHighRiskFlag || !isLocalPath || isScript);
         const isValUntrusted =
-          untrustedContext.untrustedTokens.has(valToCheck) &&
+          (valSourceTokens.has(valToCheck) || valSourceTokens.has(valLookup)) &&
           (isHighRiskFlag || (!isSafeFlag && isRiskyValuePattern));
         const isHighRiskValSubstring =
           (!isSafeFlag || isHighRiskFlag) &&
           isRiskyValuePattern &&
-          hasUntrustedSubstring(untrustedContext, valToCheck);
+          hasSubstringInTexts(valSourceTexts, valLookup);
         if (isValUntrusted || isHighRiskValSubstring) {
           detected.add(token);
           continue;
@@ -581,30 +611,38 @@ export function findUntrustedFlags(
           !BENIGN_SUBCOMMAND_TOKENS.has(nextToken.toLowerCase()) &&
           (untrustedContext.untrustedTokens.has(nextToken.toLowerCase()) ||
             (isHighRiskPatternToken(nextToken) &&
-              hasUntrustedSubstring(untrustedContext, nextToken)))
+              hasSubstringInTexts(untrustedContext.untrustedTexts, nextToken)))
         ) {
           detected.add(token);
           detected.add(nextToken);
         }
       }
     } else {
-      // Check 2: Non-flag arguments. Flag high-risk values (e.g. URLs, absolute paths,
-      // relative script executions) sourced from untrusted context.
+      // Check 2: Non-flag arguments. Flag high-risk values (e.g. URLs, absolute
+      // paths, relative script executions) sourced from untrusted context.
       if (token.length <= 1 || BARE_SHELL_VARIABLE_REGEX.test(token)) {
         continue;
       }
 
-      if (
-        isHighRiskPatternToken(token) &&
-        !isWorkspaceLocalPath(token, options)
-      ) {
-        if (untrustedContext.untrustedTokens.has(lowerToken)) {
-          detected.add(token);
-          continue;
-        }
-
-        if (hasUntrustedSubstring(untrustedContext, lowerToken)) {
-          detected.add(token);
+      if (isHighRiskPatternToken(token)) {
+        const isLocalPath = isWorkspaceLocalPath(token, options);
+        const isScript = EXECUTABLE_SCRIPT_REGEX.test(token);
+        if (!isLocalPath) {
+          if (
+            untrustedContext.untrustedTokens.has(lowerToken) ||
+            hasSubstringInTexts(untrustedContext.untrustedTexts, lowerToken)
+          ) {
+            detected.add(token);
+          }
+        } else if (isScript) {
+          const scriptLookup = normalizeScriptLookup(lowerToken);
+          if (
+            externalTokens.has(lowerToken) ||
+            externalTokens.has(scriptLookup) ||
+            hasSubstringInTexts(externalTexts, scriptLookup)
+          ) {
+            detected.add(token);
+          }
         }
       }
     }
