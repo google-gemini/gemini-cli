@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   ShellExecutionService,
   type BackgroundProcessRecord,
@@ -410,5 +410,100 @@ describe('Background Tools', () => {
     expect(result.llmContent).not.toContain('line1');
 
     fs.unlinkSync(logPath);
+  });
+
+  describe('read_background_output delay_ms cancellation', () => {
+    const pid = 44444;
+    let logPath: string;
+
+    beforeEach(() => {
+      logPath = ShellExecutionService.getLogFilePath(pid);
+      const history = new Map<number, BackgroundProcessRecord>([
+        [
+          pid,
+          {
+            command: 'abort command',
+            status: 'running',
+            startTime: Date.now(),
+          },
+        ],
+      ]);
+      (
+        ShellExecutionService as unknown as {
+          backgroundProcessHistory: Map<
+            string,
+            Map<number, BackgroundProcessRecord>
+          >;
+        }
+      ).backgroundProcessHistory.set('default', history);
+      fs.mkdirSync(ShellExecutionService.getLogDir(), { recursive: true });
+      fs.writeFileSync(logPath, 'line 1\n');
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      fs.rmSync(logPath, { force: true });
+    });
+
+    it('rejects immediately without reading the log if already aborted', async () => {
+      vi.useFakeTimers();
+      const openSpy = vi.spyOn(fs.promises, 'open');
+      const controller = new AbortController();
+      controller.abort();
+
+      const result = readTool
+        .build({ pid, delay_ms: 60_000 })
+        .execute({ abortSignal: controller.signal });
+      let outcome = 'pending';
+      result.then(
+        () => (outcome = 'resolved'),
+        (e: Error) => (outcome = e.name),
+      );
+
+      // No timers are advanced, so only an immediate rejection settles it.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(outcome).toBe('AbortError');
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(openSpy).not.toHaveBeenCalled();
+    });
+
+    it('clears the timer and rejects promptly when aborted during the delay', async () => {
+      vi.useFakeTimers();
+      const openSpy = vi.spyOn(fs.promises, 'open');
+      const controller = new AbortController();
+
+      const result = readTool
+        .build({ pid, delay_ms: 60_000 })
+        .execute({ abortSignal: controller.signal });
+      let outcome = 'pending';
+      result.then(
+        () => (outcome = 'resolved'),
+        (e: Error) => (outcome = e.name),
+      );
+
+      await vi.advanceTimersByTimeAsync(20);
+      expect(outcome).toBe('pending');
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(outcome).toBe('AbortError');
+      expect(vi.getTimerCount()).toBe(0);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(openSpy).not.toHaveBeenCalled();
+    });
+
+    it('still reads the log after a delay that is not aborted', async () => {
+      vi.useFakeTimers();
+      const controller = new AbortController();
+
+      const result = readTool
+        .build({ pid, delay_ms: 300 })
+        .execute({ abortSignal: controller.signal });
+      await vi.advanceTimersByTimeAsync(300);
+      vi.useRealTimers();
+
+      expect((await result).llmContent).toContain('line 1');
+    });
   });
 });
