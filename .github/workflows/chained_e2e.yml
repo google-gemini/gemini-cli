@@ -5,6 +5,10 @@ on:
     branches:
       - 'main'
   merge_group:
+  # zizmor: ignore[dangerous-triggers] — workflow_run is required to continue
+  # the E2E chain with base-repo secrets; artifact provenance (source repository
+  # and triggering event) is validated before anything is consumed, the target
+  # repository is restricted to this org, and all actions are SHA-pinned.
   workflow_run:
     workflows: ['Trigger E2E']
     types: ['completed']

@@ -1,6 +1,8 @@
 name: 'PR Size Labeler'
 
 on:
+  # zizmor: ignore[dangerous-triggers] — labels only; no code from the PR is
+  # checked out or executed and inputs are passed via env with numeric validation.
   pull_request_target:
     types: ['opened', 'synchronize', 'reopened']
   workflow_dispatch:

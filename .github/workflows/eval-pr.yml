@@ -18,13 +18,15 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  pull-requests: 'write'
   contents: 'read'
   actions: 'read'
 
 jobs:
   detect-changes:
     name: 'Detect Steering Changes'
+    permissions:
+      pull-requests: 'write'
+      contents: 'read'
     runs-on: 'gemini-cli-ubuntu-16-core'
     # Security: pull_request_target allows secrets, so we must gate carefully.
     # Detection should not run code from the fork.
@@ -86,6 +88,9 @@ jobs:
 
   pr-evaluation:
     name: 'Evaluate Steering & Regressions'
+    permissions:
+      pull-requests: 'write'
+      contents: 'read'
     needs: 'detect-changes'
     if: "needs.detect-changes.outputs.SHOULD_RUN == 'true'"
     # Manual approval gate via environment
