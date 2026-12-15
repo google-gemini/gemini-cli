@@ -3098,6 +3098,13 @@ Sandboxing is disabled by default, but you can enable it in a few ways:
 
 By default, it uses a pre-built `gemini-cli-sandbox` Docker image.
 
+<!-- prettier-ignore -->
+> [!NOTE]
+> The default container sandbox image includes Node.js 22 and the `gemini` CLI
+> without preinstalled global `npm` or `npx`. If your workflows or MCP servers
+> require `npm`/`npx` inside the container, see
+> [Using npm or npx inside the container sandbox](../cli/sandbox.md#using-npm-or-npx-inside-the-container-sandbox).
+
 For project-specific sandboxing needs, you can create a custom Dockerfile at
 `.gemini/sandbox.Dockerfile` in your project's root directory. This Dockerfile
 can be based on the base sandbox image:

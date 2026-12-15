@@ -1,6 +1,6 @@
-# Preview release: v0.70.0-preview.0
+# Preview release: v0.75.0-preview.0
 
-Released: November 19, 2026
+Released: December 15, 2026
 
 Our preview release includes the latest, new, and experimental features. This
 release may not be as stable as our [latest weekly release](latest.md).
@@ -13,94 +13,67 @@ npm install -g @google/gemini-cli@preview
 
 ## Highlights
 
-- **Security and Policy Safeguards**: Integrated linear-time regular expression
-  evaluation with `re2js` for policy argument patterns, required user consent
-  for shell commands with unresolved variable expansion, matched top-level
-  command arguments against prefix and regex rules, and skipped system MCP
-  servers with insecure command permissions.
-- **Session Continuity and Terminal Previews**: Preserved Unicode prompts and
-  stripped ANSI escape fragments in session previews, retained selected git
-  worktrees across authentication restarts, ensured workspace directories are
-  restored only after resuming chat succeeds, and preserved interrupted turn
-  placeholders during tool execution.
-- **Model Listing and Timeout Management**: Dynamically scaled HTTP body
-  timeouts when request timeouts exceed the default 300 seconds, reported
-  accurate output token limits in the models list, deduplicated options and
-  initialized authentication capabilities, and scoped foreground retry status to
-  the active main prompt and model policy.
-- **IDE Companion and Environment Detection**: Isolated IDE discovery files in
-  per-user directories with atomic port file writes, detected local git clones
-  from the CLI path rather than the current working directory, and honored
-  default values in `${VAR:-default}` expansions when variables are set but
-  empty.
+- **Subagent Diagnostics in Bug Reports**: Included bounded and sanitized
+  subagent execution context in `/bug` reports to enhance diagnostics and error
+  tracking for multi-agent workflows while safeguarding sensitive data.
+- **Command Safety and Shell Parsing Hardening**: Strengthened command safety
+  classifiers with deep base64 argument inspection, aligned shell comment and
+  line-continuation parsing with bash word boundaries, and hardened policy
+  checks for wrapped Git operations.
+- **Workspace Security and Environment Isolation**: Prevented workspace `.env`
+  files from overriding proxy and TLS environment variables, enforced HTTPS for
+  Google credential providers, validated Vertex AI region formatting, and
+  relocated error reports out of shared temporary directories.
+- **Agent and Turn Execution Reliability**: Added support for discovering
+  symlinked agent definition files, improved turn lifecycle management to
+  prevent invalid stream fall-through, and enhanced background process tracking
+  to surface termination signals and exit codes accurately.
 
 ## What's Changed
 
-- Changelog for v0.69.0-preview.0 by @gemini-cli-robot in
-  [#30222](https://github.com/google-gemini/gemini-cli/pull/30222)
-- Changelog for v0.68.0 by @gemini-cli-robot in
-  [#30224](https://github.com/google-gemini/gemini-cli/pull/30224)
-- chore(release): bump version to 0.70.0-nightly.20261110.g1603e9bab by
+- chore(release): bump version to 0.75.0-nightly.20261208.g47337ee16 by
   @gemini-cli-robot in
-  [#30223](https://github.com/google-gemini/gemini-cli/pull/30223)
-- test(cli): remove redundant lowercase restart test in
-  AdminSettingsChangedDialog by @luisfelipe-alt in
-  [#30221](https://github.com/google-gemini/gemini-cli/pull/30221)
-- fix(cli): preserve Unicode prompts and strip ANSI fragments in session
-  previews (#29915) by @urielefrenvirtusa in
-  [#30220](https://github.com/google-gemini/gemini-cli/pull/30220)
-- fix(cli): preserve selected worktree across authentication restarts (#30078)
-  by @duvanka-prasad in
-  [#30176](https://github.com/google-gemini/gemini-cli/pull/30176)
-- fix(core): preserve interrupted placeholder after empty model responses to
-  tool turns by @tadipavan in
-  [#30228](https://github.com/google-gemini/gemini-cli/pull/30228)
-- fix(cli): apply default in ${VAR:-default} when variable is set but empty by
-  @urielefrenvirtusa in
-  [#30250](https://github.com/google-gemini/gemini-cli/pull/30250)
-- fix(core): scale undici bodyTimeout when request timeout exceeds 300s default
-  by @tadipavan in
-  [#30258](https://github.com/google-gemini/gemini-cli/pull/30258)
-- fix(core,cli): report accurate output token limits in models list by
-  @tadipavan in [#30253](https://github.com/google-gemini/gemini-cli/pull/30253)
-- fix(cli): restore workspace directories only after resumeChat succeeds by
-  @urielefrenvirtusa in
-  [#30259](https://github.com/google-gemini/gemini-cli/pull/30259)
-- fix(core,cli): scope foreground retry status to active main prompt and current
-  model policy by @tadipavan in
-  [#30266](https://github.com/google-gemini/gemini-cli/pull/30266)
-- fix(cli): initialize auth capabilities and deduplicate options when listing
-  models by @tadipavan in
-  [#30271](https://github.com/google-gemini/gemini-cli/pull/30271)
-- fix(cli): skip system MCP servers with insecure command permissions by
-  @elberthc-byte in
-  [#30283](https://github.com/google-gemini/gemini-cli/pull/30283)
-- refactor(core): use re2js for linear-time policy argsPattern evaluation by
+  [#30695](https://github.com/google-gemini/gemini-cli/pull/30695)
+- Changelog for v0.74.0-preview.0 by @gemini-cli-robot in
+  [#30693](https://github.com/google-gemini/gemini-cli/pull/30693)
+- Changelog for v0.73.0 by @gemini-cli-robot in
+  [#30694](https://github.com/google-gemini/gemini-cli/pull/30694)
+- fix(cli): warn on unsupported SessionStart compact matcher in migrate by
   @diegogodinezr in
-  [#30282](https://github.com/google-gemini/gemini-cli/pull/30282)
-- chore(deps): update workspace dependencies and sandbox runtime packages by
+  [#30713](https://github.com/google-gemini/gemini-cli/pull/30713)
+- fix(core,cli): require HTTPS in GoogleCredentialProvider and exclude proxy/TLS
+  env vars from workspace .env loading by @DavidAPierce in
+  [#30711](https://github.com/google-gemini/gemini-cli/pull/30711)
+- fix(core): keep error reports out of the shared temp directory by @Neal006 in
+  [#30088](https://github.com/google-gemini/gemini-cli/pull/30088)
+- fix(core): preserve literal backslashes in POSIX paths during normalization by
   @DavidAPierce in
-  [#30321](https://github.com/google-gemini/gemini-cli/pull/30321)
-- fix(cli): disclose canonical link path and default consent prompt to no by
-  @jvargassanchez-dot in
-  [#30289](https://github.com/google-gemini/gemini-cli/pull/30289)
-- fix(cli): detect local git clone from CLI path instead of cwd by @tadipavan in
-  [#30315](https://github.com/google-gemini/gemini-cli/pull/30315)
-- fix(ide): use per-user discovery directory and atomic port file writes by
-  @villahernandez-coder in
-  [#30340](https://github.com/google-gemini/gemini-cli/pull/30340)
-- ci: pre-pull triage image and clear Docker login in dedup workflows by
+  [#30712](https://github.com/google-gemini/gemini-cli/pull/30712)
+- fix(core): harden wrapped Git policy checks and Git safety classifiers by
   @diegogodinezr in
-  [#30342](https://github.com/google-gemini/gemini-cli/pull/30342)
-- fix(core): keep ASK_USER for shell commands with unresolved expansion by
+  [#30737](https://github.com/google-gemini/gemini-cli/pull/30737)
+- fix(core): stop InvalidStream and hook-terminated turns from falling through
+  to checkNextSpeaker by @tadipavan in
+  [#30731](https://github.com/google-gemini/gemini-cli/pull/30731)
+- fix(core): recognize symlinked agent markdown files by @duvanka-prasad in
+  [#30722](https://github.com/google-gemini/gemini-cli/pull/30722)
+- fix(core): skip unrecognized non-numeric lines in background PID parsing by
   @luisfelipe-alt in
-  [#30338](https://github.com/google-gemini/gemini-cli/pull/30338)
-- fix(core): match commandPrefix and commandRegex rules against the top-level
-  command argument by @luisfelipe-alt in
-  [#30355](https://github.com/google-gemini/gemini-cli/pull/30355)
-- chore(deps): adjust workspace dependency pins and update simple-git by
-  @DavidAPierce in
-  [#30356](https://github.com/google-gemini/gemini-cli/pull/30356)
+  [#30750](https://github.com/google-gemini/gemini-cli/pull/30750)
+- fix(core,cli): validate Vertex region format and workspace .env loading by
+  @jvargassanchez-dot in
+  [#30760](https://github.com/google-gemini/gemini-cli/pull/30760)
+- fix(core): align shell comment and line-continuation parsing with bash word
+  boundaries by @luisfelipe-alt in
+  [#30748](https://github.com/google-gemini/gemini-cli/pull/30748)
+- fix(core): show either exit code or signal in list_background_processes by
+  @luisfelipe-alt in
+  [#30802](https://github.com/google-gemini/gemini-cli/pull/30802)
+- fix(core): validate base64 options and paths in command safety by
+  @jvargassanchez-dot in
+  [#30738](https://github.com/google-gemini/gemini-cli/pull/30738)
+- fix(core,cli): include bounded sanitized subagent context in /bug reports by
+  @ssabat94 in [#30736](https://github.com/google-gemini/gemini-cli/pull/30736)
 
 **Full Changelog**:
-https://github.com/google-gemini/gemini-cli/compare/v0.69.0-preview.0...v0.70.0-preview.0
+https://github.com/google-gemini/gemini-cli/compare/v0.74.0-preview.1...v0.75.0-preview.0

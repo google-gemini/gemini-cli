@@ -66,6 +66,7 @@ describe('LocalSubagentSession (protocol)', () => {
     mockExecutorInstance = {
       run: vi.fn().mockResolvedValue(GOAL_OUTPUT),
       definition: testDefinition,
+      agentId: 'test-subagent-id',
     } as unknown as Mocked<LocalAgentExecutor<z.ZodUnknown>>;
 
     // Use mockImplementation (not mockResolvedValue) so we can capture onActivity.
@@ -102,6 +103,7 @@ describe('LocalSubagentSession (protocol)', () => {
         message: { content: [{ type: 'text', text: 'query' }] },
       });
       await session.getResult();
+      expect(session.agentId).toBe('test-subagent-id');
 
       expect(events[0].type).toBe('agent_start');
       expect(events[events.length - 1].type).toBe('agent_end');
@@ -125,6 +127,7 @@ describe('LocalSubagentSession (protocol)', () => {
         message: { content: [{ type: 'text', text: 'query' }] },
       });
       await session.getResult();
+      expect(session.agentId).toBe('test-subagent-id');
 
       const startEvents = events.filter((e) => e.type === 'agent_start');
       expect(startEvents).toHaveLength(1);
@@ -165,6 +168,7 @@ describe('LocalSubagentSession (protocol)', () => {
         message: { content: [{ type: 'text', text: 'query' }] },
       });
       await session.getResult();
+      expect(session.agentId).toBe('test-subagent-id');
 
       const streamIds = new Set(events.map((e) => e.streamId));
       expect(streamIds.size).toBe(1);

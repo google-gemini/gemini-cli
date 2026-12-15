@@ -74,6 +74,7 @@ import type { PromptRegistry } from '../prompts/prompt-registry.js';
 import {
   getErrorMessage,
   isAuthenticationError,
+  isNodeError,
   UnauthorizedError,
 } from '../utils/errors.js';
 import type {
@@ -2365,9 +2366,54 @@ export async function connectToMcpServer(
     } else {
       // Handle other connection errors
       // Re-throw the original error to preserve its structure
-      throw error;
+      throw enhanceMissingSandboxNpmError(mcpServerConfig, error);
     }
   }
+}
+
+const CONTAINER_SANDBOX_NPM_DOCS_URL =
+  'https://geminicli.com/docs/cli/sandbox/#using-npm-or-npx-inside-the-container-sandbox';
+
+/**
+ * Enhances ENOENT spawn errors for npm/npx MCP servers running inside a
+ * container sandbox with guidance on how to enable npm/npx in a custom image.
+ */
+export function enhanceMissingSandboxNpmError(
+  mcpServerConfig: MCPServerConfig,
+  error: unknown,
+): unknown {
+  const sandboxEnv = process.env['SANDBOX']?.trim();
+  if (
+    !sandboxEnv ||
+    sandboxEnv === '0' ||
+    sandboxEnv === 'false' ||
+    sandboxEnv === 'sandbox-exec'
+  ) {
+    return error;
+  }
+
+  const command = mcpServerConfig.command
+    ? basename(mcpServerConfig.command).toLowerCase()
+    : '';
+  if (command !== 'npm' && command !== 'npx') {
+    return error;
+  }
+
+  const message = getErrorMessage(error);
+  const isEnoent =
+    (isNodeError(error) && error.code === 'ENOENT') ||
+    message.includes('ENOENT');
+  if (!isEnoent) {
+    return error;
+  }
+
+  const enhanced: NodeJS.ErrnoException = new Error(
+    `${message}. The default container sandbox image does not preinstall ${command}. ` +
+      `To use ${command} inside the container sandbox, see ${CONTAINER_SANDBOX_NPM_DOCS_URL}`,
+    { cause: error },
+  );
+  enhanced.code = 'ENOENT';
+  return enhanced;
 }
 
 /**
