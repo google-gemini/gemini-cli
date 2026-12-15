@@ -4,8 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type { Config } from '@google/gemini-cli-core';
+import type { Config, ToolResultEvent } from '@google/gemini-cli-core';
 import {
+  SHELL_TOOL_NAME,
+  ToolErrorType,
   OutputFormat,
   JsonFormatter,
   StreamJsonFormatter,
@@ -107,6 +109,26 @@ export function handleError(
   } else {
     throw error;
   }
+}
+
+// A shell command can exit unsuccessfully even when the tool ran successfully.
+export function getShellExitError(
+  name: string,
+  data?: Record<string, unknown>,
+): ToolResultEvent['error'] {
+  const exitCode = data?.['exitCode'];
+  if (
+    name === SHELL_TOOL_NAME &&
+    data?.['isError'] === true &&
+    typeof exitCode === 'number' &&
+    exitCode !== 0
+  ) {
+    return {
+      type: ToolErrorType.SHELL_EXECUTE_ERROR,
+      message: `Command exited with code ${exitCode}`,
+    };
+  }
+  return undefined;
 }
 
 /**

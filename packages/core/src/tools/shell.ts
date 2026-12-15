@@ -1396,6 +1396,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
         return {
           llmContent: wrapUntrusted(summary, outputSource),
           returnDisplay,
+          ...(data?.['isError'] === true ? { data } : {}),
           ...executionError,
         };
       }
