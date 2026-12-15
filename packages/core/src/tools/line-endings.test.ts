@@ -89,6 +89,7 @@ const mockConfigInternal = {
   storage: {
     getPlansDir: () => '/tmp/plans',
   },
+  getMemoryContextManager: vi.fn(() => undefined),
 };
 const mockConfig = mockConfigInternal as unknown as Config;
 
@@ -197,6 +198,37 @@ describe('Line Ending Preservation', () => {
       const writtenContent = fs.readFileSync(filePath, 'utf8');
       // Expect all newlines to be CRLF
       expect(writtenContent).toBe('line1\r\nline2\r\nline3\r\n');
+    });
+
+    it('records the CRLF content it wrote as newContent, so a rewind can match the file', async () => {
+      const filePath = path.join(rootDir, 'crlf_rewind_file.txt');
+      fs.writeFileSync(filePath, Buffer.from('line1\r\nline2\r\nline3\r\n'));
+
+      // Proposed content from LLM (usually LF)
+      const proposedContent = 'line1\nCHANGED\nline3\n';
+      mockEnsureCorrectFileContent.mockResolvedValue(proposedContent);
+
+      const params = { file_path: filePath, content: proposedContent };
+      const invocation = tool.build(params);
+
+      const confirmDetails = await invocation.shouldConfirmExecute(abortSignal);
+      if (
+        confirmDetails &&
+        typeof confirmDetails === 'object' &&
+        'onConfirm' in confirmDetails
+      ) {
+        await confirmDetails.onConfirm(ToolConfirmationOutcome.ProceedOnce);
+      }
+
+      const result = await invocation.execute({ abortSignal });
+
+      const onDisk = fs.readFileSync(filePath, 'utf8');
+      expect(onDisk).toBe('line1\r\nCHANGED\r\nline3\r\n');
+
+      // The recorded diff is what /rewind compares against the file on disk:
+      // both sides have to carry the written CRLF endings.
+      const display = result.returnDisplay as { newContent: string };
+      expect(display.newContent).toBe(onDisk);
     });
 
     it('should use OS EOL for new files', async () => {
