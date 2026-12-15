@@ -223,6 +223,10 @@ recommend using file-based output for local development.
 2.  Run Gemini CLI and send prompts.
 3.  View logs and metrics in `.gemini/telemetry.log`.
 
+When metric data points share a timestamp or histogram bucket boundaries, the
+file includes those values for each data point. Gemini CLI uses `"[Circular]"`
+only for references that form a cycle.
+
 For advanced local telemetry setups (such as Jaeger or Genkit), see the
 [Local development guide](../local-development.md#viewing-traces).
 

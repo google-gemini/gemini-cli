@@ -17,17 +17,22 @@ export function safeJsonStringify(
   obj: unknown,
   space?: string | number,
 ): string {
-  const seen = new WeakSet();
+  const ancestors: object[] = [];
   return JSON.stringify(
     obj,
-    (key, value) => {
+    function (this: object, _key, value: unknown) {
       if (typeof value === 'object' && value !== null) {
-        if (seen.has(value)) {
+        // JSON.stringify binds `this` to the parent. Discard completed branches
+        // so shared values are only circular on their own ancestor path.
+        while (ancestors.length > 0 && ancestors.at(-1) !== this) {
+          ancestors.pop();
+        }
+        if (ancestors.includes(value)) {
           return '[Circular]';
         }
-        seen.add(value);
+        ancestors.push(value);
       }
-      return value as unknown;
+      return value;
     },
     space,
   );
