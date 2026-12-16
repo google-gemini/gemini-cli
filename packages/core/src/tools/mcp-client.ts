@@ -211,6 +211,9 @@ export class McpClient implements McpProgressReporter {
         `Can only connect when the client is disconnected, current state is ${this.status}`,
       );
     }
+    if (this.client) {
+      await this.disconnect();
+    }
     this.updateStatus(MCPServerStatus.CONNECTING);
     try {
       this.client = await connectToMcpServer(

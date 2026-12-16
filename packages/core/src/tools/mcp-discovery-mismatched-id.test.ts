@@ -565,4 +565,40 @@ describe('MCP Discovery Mismatched Response ID & Timeouts (Issue #28355)', () =>
       removeMCPStatusChangeListener(statusListener);
     }
   });
+
+  it('disconnects and closes any existing client when connect() is called while disconnected', async () => {
+    mockTransport = createMockTransport();
+    vi.spyOn(SdkClientStdioLib, 'StdioClientTransport').mockReturnValue(
+      mockTransport as unknown as SdkClientStdioLib.StdioClientTransport,
+    );
+
+    const client = new McpClient(
+      'reconnecting-server',
+      { command: 'dummy-command' },
+      workspaceContext,
+      mockContext,
+      false,
+      '1.0.0',
+    );
+
+    const connectPromise1 = client.connect();
+    await vi.advanceTimersByTimeAsync(20);
+    await connectPromise1;
+    expect(client.getStatus()).toBe(MCPServerStatus.CONNECTED);
+
+    // Simulate unexpected close handler transitioning status to DISCONNECTED while client is still set
+    (client as unknown as { status: MCPServerStatus }).status =
+      MCPServerStatus.DISCONNECTED;
+
+    const disconnectSpy = vi.spyOn(client, 'disconnect');
+
+    const connectPromise2 = client.connect();
+    await vi.advanceTimersByTimeAsync(20);
+    await connectPromise2;
+
+    expect(disconnectSpy).toHaveBeenCalled();
+    expect(client.getStatus()).toBe(MCPServerStatus.CONNECTED);
+
+    await client.disconnect();
+  });
 });
