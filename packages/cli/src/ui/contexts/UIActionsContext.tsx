@@ -58,7 +58,7 @@ export interface UIActions {
   setIsPolicyUpdateDialogOpen: (value: boolean) => void;
   setConstrainHeight: (value: boolean) => void;
   onEscapePromptChange: (show: boolean) => void;
-  refreshStatic: () => void;
+  refreshStatic: (options?: { clearScrollback?: boolean }) => void;
   handleFinalSubmit: (value: string) => Promise<void>;
   handleClearScreen: () => void;
   handleProQuotaChoice: (

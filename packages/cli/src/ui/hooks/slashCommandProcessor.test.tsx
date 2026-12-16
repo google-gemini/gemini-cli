@@ -617,9 +617,12 @@ describe('useSlashCommandProcessor', () => {
         await result.current.handleSlashCommand('/load');
       });
 
-      // ui.clear() is called which calls refreshStatic()
+      // ui.clear() is called which calls refreshStatic({ clearScrollback: true })
       expect(mockClearItems).toHaveBeenCalledTimes(1);
       expect(mockRefreshStatic).toHaveBeenCalledTimes(1);
+      expect(mockRefreshStatic).toHaveBeenCalledWith({
+        clearScrollback: true,
+      });
       expect(mockAddItem).toHaveBeenCalledWith(
         { type: 'user', text: 'old prompt' },
         expect.any(Number),
