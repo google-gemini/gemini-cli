@@ -99,8 +99,8 @@ const shellcheckInstaller = isWindows
     `;
 
 const yamllintCheck = isWindows
-  ? `"${PYTHON_VENV_PATH}\\Scripts\\yamllint.exe" --version`
-  : `"${PYTHON_VENV_PATH}/bin/yamllint" --version`;
+  ? `if exist "${PYTHON_VENV_PATH}\\Scripts\\yamllint.exe" (exit 0) else (exit 1)`
+  : `test -x "${PYTHON_VENV_PATH}/bin/yamllint"`;
 
 const yamllintInstaller = isWindows
   ? `python -m venv "${PYTHON_VENV_PATH}" && ` +
@@ -193,9 +193,6 @@ export function setupLinters() {
     const { check, installer } = LINTERS[linter];
     if (!runCommand(check, 'ignore')) {
       console.log(`Installing ${linter}...`);
-      if (linter === 'yamllint' && existsSync(PYTHON_VENV_PATH)) {
-        rmSync(PYTHON_VENV_PATH, { recursive: true, force: true });
-      }
       if (!runCommand(installer)) {
         console.error(
           `Failed to install ${linter}. Please install it manually.`,
@@ -230,18 +227,6 @@ export function runShellcheck() {
 
 export function runYamllint() {
   console.log('\nRunning yamllint...');
-  if (!runCommand(LINTERS.yamllint.check, 'ignore')) {
-    console.log(
-      'yamllint is not functional or missing. Setting up yamllint...',
-    );
-    if (existsSync(PYTHON_VENV_PATH)) {
-      rmSync(PYTHON_VENV_PATH, { recursive: true, force: true });
-    }
-    if (!runCommand(LINTERS.yamllint.installer)) {
-      console.error('Failed to install yamllint. Please install it manually.');
-      process.exit(1);
-    }
-  }
   if (!runCommand(LINTERS.yamllint.run)) {
     process.exit(1);
   }
