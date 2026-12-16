@@ -8,11 +8,17 @@ import { z } from 'zod';
 import { type ExtensionInstallMetadata } from '../config.js';
 
 /**
+ * Pattern matching a lowercase 64-character hex SHA-256 content signature.
+ */
+export const CONTENT_SIGNATURE_REGEX = /^[0-9a-f]{64}$/;
+
+/**
  * Zod schema for a single extension's integrity data.
  */
 export const ExtensionIntegrityDataSchema = z.object({
   hash: z.string(),
   signature: z.string(),
+  contentSignature: z.string().regex(CONTENT_SIGNATURE_REGEX).optional(),
 });
 
 /**
@@ -62,18 +68,27 @@ export enum IntegrityDataStatus {
  */
 export interface IExtensionIntegrity {
   /**
-   * Verifies the integrity of an extension's installation metadata.
+   * Verifies the integrity of an extension's installation metadata and
+   * optional content signature.
    */
   verify(
     extensionName: string,
     metadata: ExtensionInstallMetadata | undefined,
+    contentSignature?: string,
   ): Promise<IntegrityDataStatus>;
 
   /**
-   * Signs and stores the extension's installation metadata.
+   * Signs and stores the extension's installation metadata and optional
+   * content signature.
    */
   store(
     extensionName: string,
     metadata: ExtensionInstallMetadata,
+    contentSignature?: string,
   ): Promise<void>;
+
+  /**
+   * Removes stored integrity data for an uninstalled or renamed extension.
+   */
+  remove?(extensionName: string): Promise<void>;
 }
