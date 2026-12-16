@@ -712,6 +712,10 @@ export async function loadCliConfig(
   const fileFiltering = {
     ...DEFAULT_FILE_FILTERING_OPTIONS,
     ...settings.context?.fileFiltering,
+    customIgnoreFilePaths: (
+      settings.context?.fileFiltering?.customIgnoreFilePaths ??
+      DEFAULT_FILE_FILTERING_OPTIONS.customIgnoreFilePaths
+    ).map(resolvePath),
   };
 
   //changes the includeDirectories to be absolute paths based on the cwd, and also include any additional directories specified via CLI args

@@ -11,6 +11,7 @@ import ignorePkg, { type Ignore } from 'ignore';
 const ignore = ((ignorePkg as unknown as { default?: () => Ignore }).default ??
   ignorePkg) as () => Ignore;
 import { debugLogger } from './debugLogger.js';
+import { homedir } from './paths.js';
 import {
   getNormalizedRelativePath,
   expandWildcardDirectoryPatterns,
@@ -25,7 +26,8 @@ export interface IgnoreFileFilter {
 }
 
 /**
- * An ignore file parser that reads the ignore files from the project root.
+ * An ignore file parser that reads ignore files resolved relative to the project root,
+ * or from explicit absolute and home-directory (`~`) paths.
  */
 export class IgnoreFileParser implements IgnoreFileFilter {
   private projectRoot: string;
@@ -62,8 +64,20 @@ export class IgnoreFileParser implements IgnoreFileFilter {
     this.ig.add(expandWildcardDirectoryPatterns(this.patterns));
   }
 
+  private resolveIgnoreFilePath(fileName: string): string {
+    let resolvedInput = fileName;
+    if (
+      fileName === '~' ||
+      fileName.startsWith('~/') ||
+      (process.platform === 'win32' && fileName.startsWith('~\\'))
+    ) {
+      resolvedInput = path.join(homedir(), fileName.slice(1));
+    }
+    return path.resolve(this.projectRoot, resolvedInput);
+  }
+
   private parseIgnoreFile(fileName: string): string[] {
-    const patternsFilePath = path.join(this.projectRoot, fileName);
+    const patternsFilePath = this.resolveIgnoreFilePath(fileName);
     let content: string;
     try {
       content = fs.readFileSync(patternsFilePath, 'utf-8');
@@ -111,7 +125,7 @@ export class IgnoreFileParser implements IgnoreFileFilter {
     return this.fileNames
       .slice()
       .reverse()
-      .map((fileName) => path.join(this.projectRoot, fileName))
+      .map((fileName) => this.resolveIgnoreFilePath(fileName))
       .filter(
         (filePath) =>
           fs.statSync(filePath, { throwIfNoEntry: false })?.isFile() ?? false,

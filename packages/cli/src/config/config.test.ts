@@ -1019,6 +1019,30 @@ describe('loadCliConfig', () => {
     expect(config.getApprovalMode()).toBe(ApprovalMode.DEFAULT);
   });
 
+  it('should expand tilde paths while preserving absolute and relative customIgnoreFilePaths', async () => {
+    const mockHome = path.resolve(path.sep, 'mock', 'home', 'user');
+    vi.stubEnv('GEMINI_CLI_HOME', mockHome);
+    process.argv = ['node', 'script.js'];
+    const argv = await parseArguments(createTestMergedSettings());
+    const settings = createTestMergedSettings({
+      context: {
+        fileFiltering: {
+          customIgnoreFilePaths: [
+            '~/.config/gemini-ignore',
+            '/etc/gemini/global.ignore',
+            '.local.ignore',
+          ],
+        },
+      },
+    });
+    const config = await loadCliConfig(settings, 'test-session', argv);
+    expect(config.getCustomIgnoreFilePaths()).toEqual([
+      path.join(mockHome, '.config', 'gemini-ignore'),
+      path.normalize('/etc/gemini/global.ignore'),
+      '.local.ignore',
+    ]);
+  });
+
   it('should be non-interactive when isCommand is set', async () => {
     process.argv = ['node', 'script.js', 'mcp', 'list'];
     const argv = await parseArguments(createTestMergedSettings());
