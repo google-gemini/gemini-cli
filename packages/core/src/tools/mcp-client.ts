@@ -351,7 +351,7 @@ export class McpClient implements McpProgressReporter {
 
     if (
       this.status === MCPServerStatus.DISCONNECTING ||
-      (this.status !== MCPServerStatus.CONNECTED &&
+      (this.status === MCPServerStatus.DISCONNECTED &&
         !this.client &&
         this.registeredRegistries.size === 0)
     ) {
@@ -386,7 +386,7 @@ export class McpClient implements McpProgressReporter {
         }
       }
     } finally {
-      if (wasConnected) {
+      if (this.status !== MCPServerStatus.DISCONNECTED) {
         this.updateStatus(MCPServerStatus.DISCONNECTED);
       }
     }
