@@ -13,6 +13,7 @@ import { type ExtensionInstallMetadata } from '../config.js';
 export const ExtensionIntegrityDataSchema = z.object({
   hash: z.string(),
   signature: z.string(),
+  contentSignature: z.string().optional(),
 });
 
 /**
@@ -62,18 +63,27 @@ export enum IntegrityDataStatus {
  */
 export interface IExtensionIntegrity {
   /**
-   * Verifies the integrity of an extension's installation metadata.
+   * Verifies the integrity of an extension's installation metadata and
+   * optional content signature.
    */
   verify(
     extensionName: string,
     metadata: ExtensionInstallMetadata | undefined,
+    contentSignature?: string,
   ): Promise<IntegrityDataStatus>;
 
   /**
-   * Signs and stores the extension's installation metadata.
+   * Signs and stores the extension's installation metadata and optional
+   * content signature.
    */
   store(
     extensionName: string,
     metadata: ExtensionInstallMetadata,
+    contentSignature?: string,
   ): Promise<void>;
+
+  /**
+   * Removes stored integrity data for an uninstalled or renamed extension.
+   */
+  remove?(extensionName: string): Promise<void>;
 }
