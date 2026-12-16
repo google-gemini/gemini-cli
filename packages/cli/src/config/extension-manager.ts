@@ -1505,7 +1505,7 @@ export async function copyExtension(
         if (rel === '') {
           return true;
         }
-        const segments = rel.split(path.sep);
+        const segments = rel.split(/[\\/]/);
         if (segments.length === 1 && isExcludedCliRootFile(segments[0])) {
           return false;
         }
