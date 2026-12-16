@@ -383,7 +383,9 @@ export class McpClient implements McpProgressReporter {
         }
       }
     } finally {
-      this.updateStatus(MCPServerStatus.DISCONNECTED);
+      if (wasConnected) {
+        this.updateStatus(MCPServerStatus.DISCONNECTED);
+      }
     }
   }
 

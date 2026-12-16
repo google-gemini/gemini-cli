@@ -15,6 +15,8 @@ import {
   MCPServerStatus,
   MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC,
   MCP_DEFAULT_TIMEOUT_MSEC,
+  addMCPStatusChangeListener,
+  removeMCPStatusChangeListener,
   type McpContext,
 } from './mcp-client.js';
 import type { ToolRegistry } from './tool-registry.js';
@@ -538,5 +540,29 @@ describe('MCP Discovery Mismatched Response ID & Timeouts (Issue #28355)', () =>
 
     expect(mockTransport.close).toHaveBeenCalled();
     expect(client.getStatus()).toBe(MCPServerStatus.DISCONNECTED);
+  });
+
+  it('does not emit redundant status updates when disconnect() is called on an already disconnected client', async () => {
+    const statusListener = vi.fn();
+    addMCPStatusChangeListener(statusListener);
+
+    try {
+      const client = new McpClient(
+        'already-disconnected-server',
+        { command: 'dummy-command' },
+        workspaceContext,
+        mockContext,
+        false,
+        '1.0.0',
+      );
+
+      expect(client.getStatus()).toBe(MCPServerStatus.DISCONNECTED);
+
+      await client.disconnect();
+
+      expect(statusListener).not.toHaveBeenCalled();
+    } finally {
+      removeMCPStatusChangeListener(statusListener);
+    }
   });
 });
