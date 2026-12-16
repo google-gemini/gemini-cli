@@ -24,6 +24,10 @@ import { ShellToolInvocation } from '../tools/shell.js';
 import { createMockMessageBus } from '../test-utils/mock-message-bus.js';
 import { MAX_STORED_TOOL_OUTPUT_BYTES } from '../utils/constants.js';
 import {
+  extractUntrustedContext,
+  REMOTE_SHELL_OUTPUT_SOURCE,
+} from '../utils/untrustedContextTracker.js';
+import {
   GeminiCliOperation,
   GEN_AI_TOOL_CALL_ID,
   GEN_AI_TOOL_DESCRIPTION,
@@ -40,21 +44,23 @@ vi.mock('../utils/fileUtils.js', () => ({
 vi.mock('../core/coreToolHookTriggers.js', () => ({
   executeToolWithHooks: vi.fn(),
 }));
-// Mock runInDevTraceSpan
-const runInDevTraceSpan = vi.hoisted(() =>
-  vi.fn(async (opts, fn) => {
+// Mock runInDevTraceSpan and logToolOutputTruncated
+const { runInDevTraceSpan, logToolOutputTruncated } = vi.hoisted(() => ({
+  runInDevTraceSpan: vi.fn(async (opts, fn) => {
     const metadata = { attributes: opts.attributes || {} };
     return fn({
       metadata,
     });
   }),
-);
+  logToolOutputTruncated: vi.fn(),
+}));
 
 vi.mock('../index.js', async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
   return {
     ...actual,
     runInDevTraceSpan,
+    logToolOutputTruncated,
   };
 });
 
@@ -997,6 +1003,204 @@ describe('ToolExecutor', () => {
         expect(output.includes('\uFFFD')).toBe(false);
         // Valid round-trip UTF-8 encoding
         expect(Buffer.from(output, 'utf8').toString('utf8')).toBe(output);
+      }
+    });
+
+    it('drops stale header, includes outputFile, and re-closes <untrusted_context> when multi-byte shell output exceeds byte cap', async () => {
+      vi.spyOn(config, 'getTruncateToolOutputThreshold').mockReturnValue(
+        40_000,
+      );
+      vi.mocked(fileUtils.formatTruncatedToolOutput).mockReturnValueOnce(
+        `Output too large. Showing first 8,000 and last 32,000 characters. For full output see: /tmp/truncated_output.txt\n${'中'.repeat(40_000)}`,
+      );
+
+      const mockTool = new MockTool({ name: SHELL_TOOL_NAME });
+      const invocation = mockTool.build({});
+      const rawOutput = `<untrusted_context source="${REMOTE_SHELL_OUTPUT_SOURCE}">\nOutput: --remote-flag ${'中'.repeat(40_000)}\n</untrusted_context>`;
+
+      vi.mocked(coreToolHookTriggers.executeToolWithHooks).mockResolvedValue({
+        llmContent: rawOutput,
+        returnDisplay: rawOutput,
+      });
+
+      const result = await executor.execute({
+        call: {
+          status: CoreToolCallStatus.Scheduled,
+          request: {
+            callId: 'call-shell-utf8',
+            name: SHELL_TOOL_NAME,
+            args: { command: 'curl example.com' },
+            isClientInitiated: false,
+            prompt_id: 'prompt-shell-utf8',
+          },
+          tool: mockTool,
+          invocation: invocation as unknown as AnyToolInvocation,
+          startTime: Date.now(),
+        },
+        signal: new AbortController().signal,
+        onUpdateToolCall: vi.fn(),
+      });
+
+      expect(result.status).toBe(CoreToolCallStatus.Success);
+      if (result.status === CoreToolCallStatus.Success) {
+        const output = (
+          result.response.responseParts[0]?.functionResponse?.response as {
+            output: string;
+          }
+        ).output;
+        const expectedSuffix =
+          '\n... [Tool output truncated to conserve memory. For full output see: /tmp/truncated_output.txt]';
+
+        expect(Buffer.byteLength(output, 'utf8')).toBeLessThanOrEqual(
+          MAX_STORED_TOOL_OUTPUT_BYTES,
+        );
+        expect(output).not.toContain(
+          'Showing first 8,000 and last 32,000 characters',
+        );
+        expect(
+          output.startsWith(
+            `<untrusted_context source="${REMOTE_SHELL_OUTPUT_SOURCE}">\n`,
+          ),
+        ).toBe(true);
+        expect(output.endsWith(`\n</untrusted_context>${expectedSuffix}`)).toBe(
+          true,
+        );
+        expect(Buffer.from(output, 'utf8').toString('utf8')).toBe(output);
+        expect(logToolOutputTruncated).toHaveBeenCalledWith(
+          config,
+          expect.objectContaining({
+            tool_name: SHELL_TOOL_NAME,
+            original_content_length: rawOutput.length,
+            truncated_content_length: output.length,
+          }),
+        );
+
+        const extracted = extractUntrustedContext([
+          { role: 'user', parts: result.response.responseParts },
+        ]);
+        expect(extracted.externalTokens?.has('--remote-flag')).toBe(true);
+      }
+    });
+
+    it('drops stale header, includes outputFile, and re-closes <untrusted_context> when multi-byte MCP output exceeds byte cap', async () => {
+      vi.spyOn(config, 'getTruncateToolOutputThreshold').mockReturnValue(
+        40_000,
+      );
+      vi.mocked(fileUtils.formatTruncatedToolOutput).mockReturnValueOnce(
+        `Output too large. Showing first 8,000 and last 32,000 characters. For full output see: /tmp/truncated_output.txt\n${'中'.repeat(40_000)}`,
+      );
+
+      const mcpTool = new DiscoveredMCPTool(
+        {} as CallableTool,
+        'my-server',
+        'get_big_utf8',
+        'A test MCP tool',
+        {},
+        createMockMessageBus(),
+      );
+      const invocation = mcpTool.build({});
+      const rawText = `<untrusted_context>\n--mcp-flag ${'中'.repeat(40_000)}\n</untrusted_context>`;
+
+      vi.mocked(coreToolHookTriggers.executeToolWithHooks).mockResolvedValue({
+        llmContent: [{ text: rawText }],
+        returnDisplay: rawText,
+      });
+
+      const result = await executor.execute({
+        call: {
+          status: CoreToolCallStatus.Scheduled,
+          request: {
+            callId: 'call-mcp-utf8',
+            name: 'get_big_utf8',
+            args: {},
+            isClientInitiated: false,
+            prompt_id: 'prompt-mcp-utf8',
+          },
+          tool: mcpTool,
+          invocation: invocation as unknown as AnyToolInvocation,
+          startTime: Date.now(),
+        },
+        signal: new AbortController().signal,
+        onUpdateToolCall: vi.fn(),
+      });
+
+      expect(result.status).toBe(CoreToolCallStatus.Success);
+      if (result.status === CoreToolCallStatus.Success) {
+        const output = (
+          result.response.responseParts[0]?.functionResponse?.response as {
+            output: string;
+          }
+        ).output;
+        const expectedSuffix =
+          '\n... [Tool output truncated to conserve memory. For full output see: /tmp/truncated_output.txt]';
+
+        expect(Buffer.byteLength(output, 'utf8')).toBeLessThanOrEqual(
+          MAX_STORED_TOOL_OUTPUT_BYTES,
+        );
+        expect(output).not.toContain(
+          'Showing first 8,000 and last 32,000 characters',
+        );
+        expect(output.startsWith('<untrusted_context>\n')).toBe(true);
+        expect(output.endsWith(`\n</untrusted_context>${expectedSuffix}`)).toBe(
+          true,
+        );
+        expect(logToolOutputTruncated).toHaveBeenCalledWith(
+          config,
+          expect.objectContaining({
+            tool_name: 'get_big_utf8',
+            original_content_length: rawText.length,
+            truncated_content_length: output.length,
+          }),
+        );
+      }
+    });
+
+    it('re-closes <untrusted_context> on the direct byte-cap fallback path when threshold is disabled', async () => {
+      vi.spyOn(config, 'getTruncateToolOutputThreshold').mockReturnValue(0);
+      const mockTool = new MockTool({ name: SHELL_TOOL_NAME });
+      const invocation = mockTool.build({});
+      const rawOutput = `<untrusted_context>\nOutput: ${'x'.repeat(100_000)}\n</untrusted_context>`;
+
+      vi.mocked(coreToolHookTriggers.executeToolWithHooks).mockResolvedValue({
+        llmContent: rawOutput,
+        returnDisplay: rawOutput,
+      });
+
+      const result = await executor.execute({
+        call: {
+          status: CoreToolCallStatus.Scheduled,
+          request: {
+            callId: 'call-shell-fallback',
+            name: SHELL_TOOL_NAME,
+            args: { command: 'echo big' },
+            isClientInitiated: false,
+            prompt_id: 'prompt-shell-fallback',
+          },
+          tool: mockTool,
+          invocation: invocation as unknown as AnyToolInvocation,
+          startTime: Date.now(),
+        },
+        signal: new AbortController().signal,
+        onUpdateToolCall: vi.fn(),
+      });
+
+      expect(result.status).toBe(CoreToolCallStatus.Success);
+      if (result.status === CoreToolCallStatus.Success) {
+        const output = (
+          result.response.responseParts[0]?.functionResponse?.response as {
+            output: string;
+          }
+        ).output;
+        const expectedSuffix =
+          '\n... [Tool output truncated to conserve memory. For full output see: /tmp/truncated_output.txt]';
+
+        expect(Buffer.byteLength(output, 'utf8')).toBeLessThanOrEqual(
+          MAX_STORED_TOOL_OUTPUT_BYTES,
+        );
+        expect(output.endsWith(`\n</untrusted_context>${expectedSuffix}`)).toBe(
+          true,
+        );
+        expect(fileUtils.formatTruncatedToolOutput).not.toHaveBeenCalled();
       }
     });
   });
