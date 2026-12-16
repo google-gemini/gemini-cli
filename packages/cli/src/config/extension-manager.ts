@@ -583,9 +583,6 @@ Would you like to attempt to install via "git clone" instead?`,
           installMetadata,
           installMetadata.type === 'link' ? undefined : destinationPath,
         );
-        if (isUpdate && newExtensionName !== previousName) {
-          await this.removeExtensionIntegrity(previousName);
-        }
 
         // TODO: Gracefully handle this call failing, we should back up the old
         // extension prior to overwriting it and then restore and restart it.
@@ -608,6 +605,7 @@ Would you like to attempt to install via "git clone" instead?`,
           );
 
           if (newExtensionName !== previousName) {
+            await this.removeExtensionIntegrity(previousName);
             if (wasEnabledGlobally) {
               await this.enableExtension(newExtensionName, SettingScope.User);
             }
@@ -1505,7 +1503,10 @@ export async function copyExtension(
         if (rel === '') {
           return true;
         }
-        const segments = rel.split(/[\\/]/);
+        const segments =
+          process.platform === 'win32'
+            ? rel.split(/[\\/]/)
+            : rel.split(path.sep);
         if (segments.length === 1 && isExcludedCliRootFile(segments[0])) {
           return false;
         }
