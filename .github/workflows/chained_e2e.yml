@@ -28,12 +28,13 @@ concurrency:
 
 permissions:
   contents: 'read'
-  statuses: 'write'
 
 jobs:
   merge_queue_skipper:
     name: 'Merge Queue Skipper'
-    permissions: 'read-all'
+    permissions:
+      contents: 'read'
+      statuses: 'write'
     runs-on: 'gemini-cli-ubuntu-16-core'
     if: "github.repository == 'google-gemini/gemini-cli'"
     outputs:
