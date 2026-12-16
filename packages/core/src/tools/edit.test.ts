@@ -636,6 +636,44 @@ function doIt() {
       const expectedContent = '  // some comment\n\n  function newFunc() {}';
       expect(result.newContent).toBe(expectedContent);
     });
+
+    it('should preserve relative dedent when lines are less indented than the first line of new_string', async () => {
+      const content = 'def f(a):\n    if a:\n        x = 1   \n    return x\n';
+      const result = await calculateReplacement(mockConfig, {
+        params: {
+          file_path: 'test.py',
+          instruction: 'test',
+          old_string: '        x = 1\n    return x',
+          new_string: '        x = 2\n    return x',
+        },
+        currentContent: content,
+        abortSignal,
+      });
+
+      expect(result.occurrences).toBe(1);
+      expect(result.newContent).toBe(
+        'def f(a):\n    if a:\n        x = 2\n    return x\n',
+      );
+    });
+
+    it('should preserve relative dedent when the file uses tabs and new_string uses spaces', async () => {
+      const content = 'function f(a) {\n\tif (a) {\n\t\tx = 1;   \n\t}\n}\n';
+      const result = await calculateReplacement(mockConfig, {
+        params: {
+          file_path: 'test.ts',
+          instruction: 'test',
+          old_string: '        x = 1;\n    }',
+          new_string: '        x = 2;\n    }',
+        },
+        currentContent: content,
+        abortSignal,
+      });
+
+      expect(result.occurrences).toBe(1);
+      expect(result.newContent).toBe(
+        'function f(a) {\n\tif (a) {\n\t\tx = 2;\n\t}\n}\n',
+      );
+    });
   });
 
   describe('validateToolParams', () => {

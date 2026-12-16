@@ -1390,6 +1390,94 @@ function stripWhitespace(str: string): string {
  * Applies the target indentation to the lines, while preserving relative indentation.
  * It identifies the common indentation of the provided lines and replaces it with the target indentation.
  */
+function gcd(a: number, b: number): number {
+  let x = Math.abs(a);
+  let y = Math.abs(b);
+  while (y !== 0) {
+    const t = y;
+    y = x % y;
+    x = t;
+  }
+  return x;
+}
+
+/**
+ * Infers the single-level space indentation width across lines (e.g. 2 or 4 spaces)
+ * so dedents expressed in spaces can map onto tab-indented files cleanly.
+ */
+function inferSpaceIndentUnit(lines: string[]): number {
+  let unit = 0;
+  for (const line of lines) {
+    if (line.trim() === '') continue;
+    const match = line.match(/^( +)/);
+    if (match) {
+      unit = unit === 0 ? match[1].length : gcd(unit, match[1].length);
+    }
+  }
+  return unit > 0 ? unit : 4;
+}
+
+/**
+ * Adjusts targetIndentation backward when a line is less indented than the reference line.
+ */
+function dedentIndentation(
+  targetIndentation: string,
+  refIndent: string,
+  lineIndent: string,
+  lines: string[],
+): string {
+  if (!refIndent.startsWith(lineIndent)) {
+    return targetIndentation;
+  }
+
+  const dedent = refIndent.slice(lineIndent.length);
+  if (dedent === '') {
+    return targetIndentation;
+  }
+
+  if (targetIndentation.endsWith(dedent)) {
+    return targetIndentation.slice(0, targetIndentation.length - dedent.length);
+  }
+
+  // Handle tab-indented files edited with space-indented snippets (and vice versa).
+  if (!dedent.includes('\t') && targetIndentation.endsWith('\t')) {
+    const spaceUnit = inferSpaceIndentUnit(lines);
+    let tabsToRemove = Math.max(1, Math.round(dedent.length / spaceUnit));
+    let end = targetIndentation.length;
+    while (end > 0 && tabsToRemove > 0 && targetIndentation[end - 1] === '\t') {
+      end--;
+      tabsToRemove--;
+    }
+    return targetIndentation.slice(0, end);
+  }
+
+  if (/^\t+$/.test(dedent) && targetIndentation.endsWith(' ')) {
+    const tabCount = refIndent.length;
+    const targetSpaceCount = targetIndentation.length;
+    const spacesPerTab =
+      /^\t+$/.test(refIndent) &&
+      /^ +$/.test(targetIndentation) &&
+      targetSpaceCount % tabCount === 0 &&
+      targetSpaceCount / tabCount >= 2 &&
+      targetSpaceCount / tabCount <= 8
+        ? targetSpaceCount / tabCount
+        : 4;
+    const spacesToRemove = Math.min(
+      targetSpaceCount,
+      dedent.length * spacesPerTab,
+    );
+    return targetIndentation.slice(0, targetSpaceCount - spacesToRemove);
+  }
+
+  // Same whitespace kind where dedent exceeds targetIndentation: clamp to column 0.
+  const dedentChar = dedent[0];
+  let end = targetIndentation.length;
+  while (end > 0 && targetIndentation[end - 1] === dedentChar) {
+    end--;
+  }
+  return targetIndentation.slice(0, end);
+}
+
 function applyIndentation(
   lines: string[],
   targetIndentation: string,
@@ -1409,7 +1497,15 @@ function applyIndentation(
     if (line.startsWith(refIndent)) {
       return targetIndentation + line.slice(refIndent.length);
     }
-    return targetIndentation + line.trimStart();
+    const lineIndentMatch = line.match(/^([ \t]*)/);
+    const lineIndent = lineIndentMatch ? lineIndentMatch[1] : '';
+    const adjustedIndent = dedentIndentation(
+      targetIndentation,
+      refIndent,
+      lineIndent,
+      lines,
+    );
+    return adjustedIndent + line.slice(lineIndent.length);
   });
 }
 
