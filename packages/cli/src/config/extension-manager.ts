@@ -1497,9 +1497,13 @@ export async function copyExtension(
   // absolute one that points back into `source`, so a link inside the
   // extension would leave the copy, and would break once a temporary source
   // is removed.
+  const normalizedSource = path.toNamespacedPath(path.resolve(source));
   const filter = options?.excludeCliFiles
     ? (src: string): boolean => {
-        const rel = path.relative(source, src);
+        const rel = path.relative(
+          normalizedSource,
+          path.toNamespacedPath(path.resolve(src)),
+        );
         if (rel === '') {
           return true;
         }
