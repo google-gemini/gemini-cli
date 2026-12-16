@@ -1975,7 +1975,11 @@ async function connectWithSSETransport(
       timeout: config.timeout ?? MCP_DEFAULT_CONNECT_TIMEOUT_MSEC,
     });
   } catch (error) {
-    await transport.close();
+    try {
+      await transport.close();
+    } catch (closeError) {
+      debugLogger.error('Error closing transport:', closeError);
+    }
     throw error;
   }
 }
@@ -2466,7 +2470,14 @@ export async function connectToMcpServer(
               // Connection successful with OAuth
               return mcpClient;
             } catch (error) {
-              await oauthTransport.close();
+              try {
+                await oauthTransport.close();
+              } catch (closeError) {
+                debugLogger.error(
+                  `Error closing OAuth transport for ${mcpServerName}:`,
+                  closeError,
+                );
+              }
               throw error;
             }
           } else {

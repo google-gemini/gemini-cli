@@ -858,6 +858,7 @@ describe('McpClientManager', () => {
       expect(manager.getLastError('failing-server')).toBe(
         "Error during discovery for MCP server 'failing-server': tools/list failed with mismatched id",
       );
+      expect(mockedMcpClient.disconnect).toHaveBeenCalledOnce();
     });
 
     it('should show previously deduplicated errors after interaction clears state', () => {
