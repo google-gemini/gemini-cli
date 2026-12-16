@@ -30,7 +30,10 @@ describe('MCP Discovery Mismatched Response ID & Timeouts (Issue #28355)', () =>
   let mockContext: McpContext;
 
   function createMockTransport(
-    onSend?: (message: JSONRPCMessage, transport: Transport & EventEmitter) => void,
+    onSend?: (
+      message: JSONRPCMessage,
+      transport: Transport & EventEmitter,
+    ) => void,
     capabilities: Record<string, unknown> = { tools: {} },
   ): Transport & EventEmitter {
     const emitter = new EventEmitter();
