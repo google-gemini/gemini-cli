@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import { lock } from 'proper-lockfile';
 import { getMissingSettings } from './extensionSettings.js';
+import { computeExtensionDirectorySignature } from './extensionContentSummary.js';
 import type { ExtensionConfig } from '../extension.js';
 import {
   debugLogger,
@@ -96,6 +97,17 @@ vi.mock('./consent.js', () => ({
   maybeRequestConsentOrFail: vi.fn().mockResolvedValue(undefined),
 }));
 
+vi.mock('./extensionContentSummary.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('./extensionContentSummary.js')>();
+  return {
+    ...actual,
+    computeExtensionDirectorySignature: vi
+      .fn()
+      .mockResolvedValue('a'.repeat(64)),
+  };
+});
+
 vi.mock('./extensionSettings.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('./extensionSettings.js')>();
@@ -160,6 +172,9 @@ describe('extensionUpdates', () => {
       source: 'file',
     });
     vi.mocked(getMissingSettings).mockResolvedValue([]);
+    vi.mocked(computeExtensionDirectorySignature).mockResolvedValue(
+      'a'.repeat(64),
+    );
 
     // Allow directories to exist by default to satisfy Config/WorkspaceContext checks
     vi.mocked(fs.existsSync).mockReturnValue(true);

@@ -844,13 +844,13 @@ const CLI_FILES_LOWER: ReadonlySet<string> = new Set(
   [...CLI_FILES].map((name) => name.toLowerCase()),
 );
 
-function isCliManagedRootFile(name: string): boolean {
+export function isCliManagedRootFile(name: string): boolean {
   return CASE_INSENSITIVE_GLOB
     ? CLI_FILES_LOWER.has(name.toLowerCase())
     : CLI_FILES.has(name);
 }
 
-function isGitSegment(name: string): boolean {
+export function isGitSegment(name: string): boolean {
   return CASE_INSENSITIVE_GLOB
     ? name.toLowerCase() === '.git'
     : name === '.git';

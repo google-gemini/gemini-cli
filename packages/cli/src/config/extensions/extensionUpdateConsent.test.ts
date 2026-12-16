@@ -1121,7 +1121,7 @@ describe('extension update consent', () => {
   });
 
   describe('integrity verification and excluded files during update', () => {
-    it('does not copy .env or nested .git files during a git update', async () => {
+    it('does not copy .env files during a git update', async () => {
       const gitConfig = path.join(tempHomeDir, 'empty.gitconfig');
       fs.writeFileSync(gitConfig, '');
       const repoDir = path.join(

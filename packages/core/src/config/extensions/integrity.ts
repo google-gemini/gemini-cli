@@ -25,6 +25,7 @@ import { debugLogger } from '../../utils/debugLogger.js';
 import { homedir, GEMINI_DIR } from '../../utils/paths.js';
 import stableStringify from 'json-stable-stringify';
 import {
+  CONTENT_SIGNATURE_REGEX,
   type IExtensionIntegrity,
   IntegrityDataStatus,
   type ExtensionIntegrityMap,
@@ -209,8 +210,11 @@ class ExtensionIntegrityStore {
     const actualBuffer = Buffer.from(actual, 'hex');
     const expectedBuffer = Buffer.from(expected, 'hex');
 
-    // timingSafeEqual requires buffers of the same length.
-    if (actualBuffer.length !== expectedBuffer.length) {
+    // timingSafeEqual requires non-empty buffers of the same length.
+    if (
+      actualBuffer.length === 0 ||
+      actualBuffer.length !== expectedBuffer.length
+    ) {
       return false;
     }
 
@@ -244,9 +248,21 @@ export class ExtensionIntegrityManager implements IExtensionIntegrity {
       return IntegrityDataStatus.MISSING;
     }
 
+    if (
+      contentSignature !== undefined &&
+      !CONTENT_SIGNATURE_REGEX.test(contentSignature)
+    ) {
+      debugLogger.warn(
+        `Integrity mismatch for "${extensionName}": Invalid content signature format.`,
+      );
+      return IntegrityDataStatus.INVALID;
+    }
+
     try {
       const storeMap = await this.integrityStore.load();
-      const extensionRecord = storeMap[extensionName];
+      const extensionRecord = Object.hasOwn(storeMap, extensionName)
+        ? storeMap[extensionName]
+        : undefined;
 
       if (!extensionRecord) {
         return IntegrityDataStatus.MISSING;
@@ -325,6 +341,15 @@ export class ExtensionIntegrityManager implements IExtensionIntegrity {
     metadata: ExtensionInstallMetadata,
     contentSignature?: string,
   ): Promise<void> {
+    if (
+      contentSignature !== undefined &&
+      !CONTENT_SIGNATURE_REGEX.test(contentSignature)
+    ) {
+      throw new Error(
+        `Invalid content signature format for extension "${extensionName}".`,
+      );
+    }
+
     const operation = (async () => {
       await this.writeLock;
 
@@ -359,7 +384,7 @@ export class ExtensionIntegrityManager implements IExtensionIntegrity {
       await this.writeLock;
 
       const storeMap = await this.integrityStore.load();
-      if (!(extensionName in storeMap)) {
+      if (!Object.hasOwn(storeMap, extensionName)) {
         return;
       }
       delete storeMap[extensionName];

@@ -8,12 +8,17 @@ import { z } from 'zod';
 import { type ExtensionInstallMetadata } from '../config.js';
 
 /**
+ * Pattern matching a lowercase 64-character hex SHA-256 content signature.
+ */
+export const CONTENT_SIGNATURE_REGEX = /^[0-9a-f]{64}$/;
+
+/**
  * Zod schema for a single extension's integrity data.
  */
 export const ExtensionIntegrityDataSchema = z.object({
   hash: z.string(),
   signature: z.string(),
-  contentSignature: z.string().optional(),
+  contentSignature: z.string().regex(CONTENT_SIGNATURE_REGEX).optional(),
 });
 
 /**

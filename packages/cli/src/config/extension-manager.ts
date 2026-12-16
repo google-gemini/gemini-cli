@@ -67,12 +67,13 @@ import { maybeRequestConsentOrFail } from './extensions/consent.js';
 import {
   buildExtensionContentSummary,
   computeExtensionDirectorySignature,
+  isCliManagedRootFile,
+  isGitSegment,
 } from './extensions/extensionContentSummary.js';
 import { resolveEnvVarsInObject } from '../utils/envVarResolver.js';
 import { ExtensionStorage } from './extensions/storage.js';
 import {
   EXTENSIONS_CONFIG_FILENAME,
-  EXTENSION_SETTINGS_FILENAME,
   INSTALL_METADATA_FILENAME,
   recursivelyHydrateStrings,
   type JsonObject,
@@ -174,12 +175,21 @@ export class ExtensionManager extends ExtensionLoader {
     metadata: ExtensionInstallMetadata | undefined,
     extensionDir?: string,
   ): Promise<IntegrityDataStatus> {
-    const contentSignature =
-      extensionDir && metadata && metadata.type !== 'link'
-        ? await computeExtensionDirectorySignature(extensionDir, {
-            skipTopLevelGit: metadata.type === 'git',
-          })
-        : undefined;
+    let contentSignature: string | undefined;
+    if (extensionDir && metadata && metadata.type !== 'link') {
+      contentSignature = await computeExtensionDirectorySignature(
+        extensionDir,
+        {
+          skipTopLevelGit: metadata.type === 'git',
+        },
+      );
+      if (contentSignature === undefined) {
+        debugLogger.warn(
+          `Failed to compute content signature for extension "${extensionName}" at ${extensionDir}.`,
+        );
+        return IntegrityDataStatus.INVALID;
+      }
+    }
     return this.integrityManager.verify(
       extensionName,
       metadata,
@@ -192,12 +202,20 @@ export class ExtensionManager extends ExtensionLoader {
     metadata: ExtensionInstallMetadata,
     extensionDir?: string,
   ): Promise<void> {
-    const contentSignature =
-      extensionDir && metadata.type !== 'link'
-        ? await computeExtensionDirectorySignature(extensionDir, {
-            skipTopLevelGit: metadata.type === 'git',
-          })
-        : undefined;
+    let contentSignature: string | undefined;
+    if (extensionDir && metadata.type !== 'link') {
+      contentSignature = await computeExtensionDirectorySignature(
+        extensionDir,
+        {
+          skipTopLevelGit: metadata.type === 'git',
+        },
+      );
+      if (contentSignature === undefined) {
+        throw new Error(
+          `Failed to compute content signature for extension "${extensionName}" at ${extensionDir}.`,
+        );
+      }
+    }
     return this.integrityManager.store(
       extensionName,
       metadata,
@@ -586,9 +604,16 @@ Would you like to attempt to install via "git clone" instead?`,
 
         // TODO: Gracefully handle this call failing, we should back up the old
         // extension prior to overwriting it and then restore and restart it.
-        extension = await this.loadExtension(destinationPath);
-        if (!extension) {
-          throw new Error(`Extension not found`);
+        try {
+          extension = await this.loadExtension(destinationPath);
+          if (!extension) {
+            throw new Error(`Extension not found`);
+          }
+        } catch (loadError) {
+          if (!isUpdate || newExtensionName !== previousName) {
+            await this.removeExtensionIntegrity(newExtensionConfig.name);
+          }
+          throw loadError;
         }
         if (isUpdate) {
           await logExtensionUpdateEvent(
@@ -712,6 +737,39 @@ Would you like to attempt to install via "git clone" instead?`,
           extensionIdentifier.toLowerCase(),
     );
     if (!extension) {
+      if (!isUpdate) {
+        const loadedDirNames = new Set(
+          installedExtensions.map((installed) =>
+            (installed.installMetadata?.type === 'link'
+              ? installed.name
+              : path.basename(installed.path)
+            ).toLowerCase(),
+          ),
+        );
+        const unloaded = await this.findUnloadedExtension(
+          extensionIdentifier,
+          loadedDirNames,
+        );
+        if (unloaded) {
+          await removeDirectoryWithRetry(unloaded.extensionDir);
+          this.extensionEnablementManager.remove(unloaded.name);
+          await this.removeExtensionIntegrity(unloaded.name);
+          if (unloaded.dirName !== unloaded.name) {
+            this.extensionEnablementManager.remove(unloaded.dirName);
+            await this.removeExtensionIntegrity(unloaded.dirName);
+          }
+          await logExtensionUninstall(
+            this.telemetryConfig,
+            new ExtensionUninstallEvent(
+              unloaded.name,
+              hashValue(unloaded.name),
+              unloaded.id,
+              CoreToolCallStatus.Success,
+            ),
+          );
+          return;
+        }
+      }
       throw new Error(`Extension not found.`);
     }
     await this.unloadExtension(extension);
@@ -739,6 +797,78 @@ Would you like to attempt to install via "git clone" instead?`,
         CoreToolCallStatus.Success,
       ),
     );
+  }
+
+  /**
+   * Finds an extension directory on disk that was not loaded (for example,
+   * because its integrity check did not pass) so uninstall can remove it.
+   */
+  private async findUnloadedExtension(
+    extensionIdentifier: string,
+    loadedDirNames: ReadonlySet<string>,
+  ): Promise<{
+    extensionDir: string;
+    dirName: string;
+    name: string;
+    id: string;
+  } | null> {
+    const extensionsDir = ExtensionStorage.getUserExtensionsDir();
+    if (!fs.existsSync(extensionsDir)) {
+      return null;
+    }
+
+    const target = extensionIdentifier.toLowerCase();
+    const subdirs = await fs.promises.readdir(extensionsDir);
+    for (const subdir of subdirs) {
+      if (
+        subdir.endsWith(INSTALL_LOCK_SUFFIX) ||
+        loadedDirNames.has(subdir.toLowerCase())
+      ) {
+        continue;
+      }
+      const extensionDir = path.join(extensionsDir, subdir);
+      try {
+        const stats = await fs.promises.stat(extensionDir);
+        if (!stats.isDirectory()) {
+          continue;
+        }
+      } catch {
+        continue;
+      }
+
+      const installMetadata = loadInstallMetadata(extensionDir);
+      const effectiveExtensionPath =
+        installMetadata?.type === 'link' &&
+        typeof installMetadata.source === 'string'
+          ? installMetadata.source
+          : extensionDir;
+      let config: ExtensionConfig | null = null;
+      try {
+        config = await this.loadExtensionConfig(effectiveExtensionPath);
+      } catch {
+        // Directory may have a missing or invalid manifest; fall back to
+        // matching by directory name or install metadata source.
+      }
+
+      const matchesSubdir = subdir.toLowerCase() === target;
+      const matchesConfigName = config?.name.toLowerCase() === target;
+      const matchesSource =
+        typeof installMetadata?.source === 'string' &&
+        installMetadata.source.toLowerCase() === target;
+      if (matchesSubdir || matchesConfigName || matchesSource) {
+        const name = config?.name ?? subdir;
+        const id = config
+          ? getExtensionId(config, installMetadata)
+          : hashValue(
+              typeof installMetadata?.source === 'string'
+                ? installMetadata.source
+                : subdir,
+            );
+        return { extensionDir, dirName: subdir, name, id };
+      }
+    }
+
+    return null;
   }
 
   protected override async startExtension(extension: GeminiCLIExtension) {
@@ -939,7 +1069,7 @@ Would you like to attempt to install via "git clone" instead?`,
           integrityStatus === IntegrityDataStatus.INVALID
             ? 'its integrity verification failed (files or install metadata may have been modified)'
             : 'it has no verified installation integrity record';
-        const message = `Skipping extension "${config.name}" at ${extensionDir} because ${reason}. Reinstall it using "gemini extensions install" to register and enable it.`;
+        const message = `Skipping extension "${config.name}" at ${extensionDir} because ${reason}. Run "gemini extensions uninstall ${config.name}" and reinstall it using "gemini extensions install" to register and enable it.`;
         coreEvents.emitFeedback('warning', message);
         return null;
       }
@@ -1468,26 +1598,6 @@ export interface CopyExtensionOptions {
   preserveTopLevelGit?: boolean;
 }
 
-const CASE_INSENSITIVE_FS =
-  process.platform === 'darwin' || process.platform === 'win32';
-const COPY_EXCLUDED_CLI_FILES: ReadonlySet<string> = new Set([
-  INSTALL_METADATA_FILENAME,
-  EXTENSION_SETTINGS_FILENAME,
-]);
-const COPY_EXCLUDED_CLI_FILES_LOWER: ReadonlySet<string> = new Set(
-  [...COPY_EXCLUDED_CLI_FILES].map((name) => name.toLowerCase()),
-);
-
-function isExcludedCliRootFile(name: string): boolean {
-  return CASE_INSENSITIVE_FS
-    ? COPY_EXCLUDED_CLI_FILES_LOWER.has(name.toLowerCase())
-    : COPY_EXCLUDED_CLI_FILES.has(name);
-}
-
-function isGitPathSegment(name: string): boolean {
-  return CASE_INSENSITIVE_FS ? name.toLowerCase() === '.git' : name === '.git';
-}
-
 export async function copyExtension(
   source: string,
   destination: string,
@@ -1511,14 +1621,14 @@ export async function copyExtension(
           process.platform === 'win32'
             ? rel.split(/[\\/]/)
             : rel.split(path.sep);
-        if (segments.length === 1 && isExcludedCliRootFile(segments[0])) {
+        if (segments.length === 1 && isCliManagedRootFile(segments[0])) {
           return false;
         }
-        if (segments.some(isGitPathSegment)) {
+        if (segments.some(isGitSegment)) {
           if (
             options.preserveTopLevelGit &&
-            isGitPathSegment(segments[0]) &&
-            !segments.slice(1).some(isGitPathSegment)
+            isGitSegment(segments[0]) &&
+            !segments.slice(1).some(isGitSegment)
           ) {
             return true;
           }

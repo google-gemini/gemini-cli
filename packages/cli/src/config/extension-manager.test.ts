@@ -715,6 +715,12 @@ describe('ExtensionManager', () => {
         'warning',
         expect.stringContaining('no verified installation integrity record'),
       );
+      expect(feedbackSpy).toHaveBeenCalledWith(
+        'warning',
+        expect.stringContaining(
+          'Run "gemini extensions uninstall unregistered-ext"',
+        ),
+      );
       feedbackSpy.mockRestore();
     });
 
@@ -812,6 +818,138 @@ describe('ExtensionManager', () => {
         fs.existsSync(path.join(dstWithGit, INSTALL_METADATA_FILENAME)),
       ).toBe(false);
       expect(fs.existsSync(path.join(dstWithGit, 'sub', '.git'))).toBe(false);
+    });
+
+    it('should return INVALID when verifyExtensionIntegrity cannot compute a content signature for a non-link extension', async () => {
+      const warnSpy = vi.spyOn(debugLogger, 'warn');
+      const emptyDir = path.join(userExtensionsDir, 'empty-ext');
+      fs.mkdirSync(emptyDir, { recursive: true });
+
+      const emptyStatus = await extensionManager.verifyExtensionIntegrity(
+        'empty-ext',
+        { source: emptyDir, type: 'local' },
+        emptyDir,
+      );
+      expect(emptyStatus).toBe(IntegrityDataStatus.INVALID);
+      expect(mockIntegrityManager.verify).not.toHaveBeenCalled();
+
+      const missingDir = path.join(userExtensionsDir, 'missing-dir-ext');
+      const missingStatus = await extensionManager.verifyExtensionIntegrity(
+        'missing-dir-ext',
+        { source: missingDir, type: 'git' },
+        missingDir,
+      );
+      expect(missingStatus).toBe(IntegrityDataStatus.INVALID);
+      expect(mockIntegrityManager.verify).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('Failed to compute content signature'),
+      );
+      warnSpy.mockRestore();
+    });
+
+    it('should throw when storeExtensionIntegrity cannot compute a content signature for a non-link extension', async () => {
+      const emptyDir = path.join(userExtensionsDir, 'empty-store-ext');
+      fs.mkdirSync(emptyDir, { recursive: true });
+
+      await expect(
+        extensionManager.storeExtensionIntegrity(
+          'empty-store-ext',
+          { source: emptyDir, type: 'local' },
+          emptyDir,
+        ),
+      ).rejects.toThrow('Failed to compute content signature');
+      expect(mockIntegrityManager.store).not.toHaveBeenCalled();
+    });
+
+    it('should uninstall an unloaded skipped extension and allow reinstalling it', async () => {
+      const extDir = createExtension({
+        extensionsDir: userExtensionsDir,
+        name: 'recoverable-ext',
+        version: '1.0.0',
+      });
+      mockIntegrityManager.verify.mockResolvedValueOnce(
+        IntegrityDataStatus.MISSING,
+      );
+
+      const loaded = await extensionManager.loadExtensions();
+      expect(loaded).toEqual([]);
+      expect(fs.existsSync(extDir)).toBe(true);
+
+      await extensionManager.uninstallExtension('recoverable-ext', false);
+      expect(fs.existsSync(extDir)).toBe(false);
+      expect(mockIntegrityManager.remove).toHaveBeenCalledWith(
+        'recoverable-ext',
+      );
+
+      // Reinstalling from a source directory now succeeds.
+      const sourceDir = fs.mkdtempSync(
+        path.join(tempHomeDir, 'recoverable-src-'),
+      );
+      fs.writeFileSync(
+        path.join(sourceDir, 'gemini-extension.json'),
+        JSON.stringify({ name: 'recoverable-ext', version: '1.0.0' }),
+      );
+      const reinstalled = await extensionManager.installOrUpdateExtension({
+        source: sourceDir,
+        type: 'local',
+      });
+      expect(reinstalled.name).toBe('recoverable-ext');
+    });
+
+    it('should uninstall an unloaded extension with an invalid manifest by directory name and skip lock artifacts', async () => {
+      const brokenDir = path.join(userExtensionsDir, 'broken-manifest-ext');
+      fs.mkdirSync(brokenDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(brokenDir, 'gemini-extension.json'),
+        'not valid json',
+      );
+      const lockDir = path.join(userExtensionsDir, 'in-progress.lock');
+      fs.mkdirSync(lockDir, { recursive: true });
+
+      await extensionManager.loadExtensions();
+
+      await expect(
+        extensionManager.uninstallExtension('in-progress.lock', false),
+      ).rejects.toThrow('Extension not found.');
+      expect(fs.existsSync(lockDir)).toBe(true);
+
+      await extensionManager.uninstallExtension('broken-manifest-ext', false);
+      expect(fs.existsSync(brokenDir)).toBe(false);
+      expect(mockIntegrityManager.remove).toHaveBeenCalledWith(
+        'broken-manifest-ext',
+      );
+    });
+
+    it('should remove newly stored integrity record when loadExtension fails during fresh install', async () => {
+      const sourceDir = fs.mkdtempSync(
+        path.join(tempHomeDir, 'failed-load-src-'),
+      );
+      fs.writeFileSync(
+        path.join(sourceDir, 'gemini-extension.json'),
+        JSON.stringify({ name: 'failed-load-ext', version: '1.0.0' }),
+      );
+
+      await extensionManager.loadExtensions();
+      const loadSpy = vi
+        .spyOn(extensionManager, 'loadExtension')
+        .mockResolvedValueOnce(null);
+
+      await expect(
+        extensionManager.installOrUpdateExtension({
+          source: sourceDir,
+          type: 'local',
+        }),
+      ).rejects.toThrow('Extension not found');
+
+      expect(mockIntegrityManager.store).toHaveBeenCalledWith(
+        'failed-load-ext',
+        expect.objectContaining({ type: 'local' }),
+        expect.stringMatching(/^[0-9a-f]{64}$/),
+      );
+      expect(mockIntegrityManager.remove).toHaveBeenCalledWith(
+        'failed-load-ext',
+      );
+      loadSpy.mockRestore();
     });
   });
 
