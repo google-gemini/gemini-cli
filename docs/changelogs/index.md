@@ -18,6 +18,25 @@ on GitHub.
 | [Preview](preview.md) | Experimental features ready for early feedback. |
 | [Stable](latest.md)   | Stable, recommended for general use.            |
 
+## Announcements: v0.74.0 - 2026-12-15
+
+- **Web Search Timeout & Abort Handling:** Added a strict time limit to web
+  search requests and prevented retries upon abort or cancellation to avoid
+  stalled operations
+  ([#30415](https://github.com/google-gemini/gemini-cli/pull/30415) by
+  @sanvisasanapuri).
+- **Container Sandbox Modernization:** Shipped the bundled CLI on a clean
+  multi-stage Node 22 runtime and streamlined default sandbox container images
+  with opt-in support for global package managers
+  ([#30601](https://github.com/google-gemini/gemini-cli/pull/30601) by
+  @DavidAPierce,
+  [#30672](https://github.com/google-gemini/gemini-cli/pull/30672) by
+  @DavidAPierce).
+- **Workspace Environment & MCP Security:** Required HTTPS for Google credential
+  providers and excluded sensitive proxy and TLS variables from workspace `.env`
+  loading ([#30836](https://github.com/google-gemini/gemini-cli/pull/30836) by
+  @gemini-cli-robot).
+
 ## Announcements: v0.73.0 - 2026-12-08
 
 - **Extension Consent & Safety:** Covered all extension content, signatures, and

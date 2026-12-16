@@ -1,6 +1,6 @@
-# Preview release: v0.74.0-preview.0
+# Preview release: v0.75.0-preview.0
 
-Released: December 8, 2026
+Released: December 15, 2026
 
 Our preview release includes the latest, new, and experimental features. This
 release may not be as stable as our [latest weekly release](latest.md).
@@ -13,36 +13,67 @@ npm install -g @google/gemini-cli@preview
 
 ## Highlights
 
-- **Web Search Timeouts and Abort Handling**: Added execution time limits to web
-  search operations and stopped retry attempts when requests are aborted or
-  cancelled.
-- **Container Runtime Modernization**: Updated Docker sandbox images to deploy
-  the bundled CLI on a clean multi-stage Node 22 runtime for leaner containers
-  and improved build efficiency.
-- **Sandbox Container Hardening**: Omitted global npm and npx binaries from the
-  default sandbox container image to reduce the attack surface, with documented
-  opt-in configuration for workflows that require them.
-- **Sandbox Image Lifecycle Management**: Added lifecycle tagging for superseded
-  sandbox container images in Google Cloud Artifact Registry to notify and track
-  available updates.
+- **Subagent Diagnostics in Bug Reports**: Included bounded and sanitized
+  subagent execution context in `/bug` reports to enhance diagnostics and error
+  tracking for multi-agent workflows while safeguarding sensitive data.
+- **Command Safety and Shell Parsing Hardening**: Strengthened command safety
+  classifiers with deep base64 argument inspection, aligned shell comment and
+  line-continuation parsing with bash word boundaries, and hardened policy
+  checks for wrapped Git operations.
+- **Workspace Security and Environment Isolation**: Prevented workspace `.env`
+  files from overriding proxy and TLS environment variables, enforced HTTPS for
+  Google credential providers, validated Vertex AI region formatting, and
+  relocated error reports out of shared temporary directories.
+- **Agent and Turn Execution Reliability**: Added support for discovering
+  symlinked agent definition files, improved turn lifecycle management to
+  prevent invalid stream fall-through, and enhanced background process tracking
+  to surface termination signals and exit codes accurately.
 
 ## What's Changed
 
-- fix(core): add a time limit to web search and stop retries on abort by
-  @sanvisasanapuri in
-  [#30415](https://github.com/google-gemini/gemini-cli/pull/30415)
-- refactor(docker): ship bundled CLI on clean multi-stage Node 22 runtime by
+- chore(release): bump version to 0.75.0-nightly.20261208.g47337ee16 by
+  @gemini-cli-robot in
+  [#30695](https://github.com/google-gemini/gemini-cli/pull/30695)
+- Changelog for v0.74.0-preview.0 by @gemini-cli-robot in
+  [#30693](https://github.com/google-gemini/gemini-cli/pull/30693)
+- Changelog for v0.73.0 by @gemini-cli-robot in
+  [#30694](https://github.com/google-gemini/gemini-cli/pull/30694)
+- fix(cli): warn on unsupported SessionStart compact matcher in migrate by
+  @diegogodinezr in
+  [#30713](https://github.com/google-gemini/gemini-cli/pull/30713)
+- fix(core,cli): require HTTPS in GoogleCredentialProvider and exclude proxy/TLS
+  env vars from workspace .env loading by @DavidAPierce in
+  [#30711](https://github.com/google-gemini/gemini-cli/pull/30711)
+- fix(core): keep error reports out of the shared temp directory by @Neal006 in
+  [#30088](https://github.com/google-gemini/gemini-cli/pull/30088)
+- fix(core): preserve literal backslashes in POSIX paths during normalization by
   @DavidAPierce in
-  [#30601](https://github.com/google-gemini/gemini-cli/pull/30601)
-- chore(deps): update workspace dependencies and sandbox runtime pins by
-  @DavidAPierce in
-  [#30594](https://github.com/google-gemini/gemini-cli/pull/30594)
-- chore(gcp): tag superseded sandbox images with update-available lifecycle tags
-  by @DavidAPierce in
-  [#30629](https://github.com/google-gemini/gemini-cli/pull/30629)
-- chore(docker): omit global npm/npx from default sandbox image and document
-  opt-in by @DavidAPierce in
-  [#30672](https://github.com/google-gemini/gemini-cli/pull/30672)
+  [#30712](https://github.com/google-gemini/gemini-cli/pull/30712)
+- fix(core): harden wrapped Git policy checks and Git safety classifiers by
+  @diegogodinezr in
+  [#30737](https://github.com/google-gemini/gemini-cli/pull/30737)
+- fix(core): stop InvalidStream and hook-terminated turns from falling through
+  to checkNextSpeaker by @tadipavan in
+  [#30731](https://github.com/google-gemini/gemini-cli/pull/30731)
+- fix(core): recognize symlinked agent markdown files by @duvanka-prasad in
+  [#30722](https://github.com/google-gemini/gemini-cli/pull/30722)
+- fix(core): skip unrecognized non-numeric lines in background PID parsing by
+  @luisfelipe-alt in
+  [#30750](https://github.com/google-gemini/gemini-cli/pull/30750)
+- fix(core,cli): validate Vertex region format and workspace .env loading by
+  @jvargassanchez-dot in
+  [#30760](https://github.com/google-gemini/gemini-cli/pull/30760)
+- fix(core): align shell comment and line-continuation parsing with bash word
+  boundaries by @luisfelipe-alt in
+  [#30748](https://github.com/google-gemini/gemini-cli/pull/30748)
+- fix(core): show either exit code or signal in list_background_processes by
+  @luisfelipe-alt in
+  [#30802](https://github.com/google-gemini/gemini-cli/pull/30802)
+- fix(core): validate base64 options and paths in command safety by
+  @jvargassanchez-dot in
+  [#30738](https://github.com/google-gemini/gemini-cli/pull/30738)
+- fix(core,cli): include bounded sanitized subagent context in /bug reports by
+  @ssabat94 in [#30736](https://github.com/google-gemini/gemini-cli/pull/30736)
 
 **Full Changelog**:
-https://github.com/google-gemini/gemini-cli/compare/v0.73.0-preview.2...v0.74.0-preview.0
+https://github.com/google-gemini/gemini-cli/compare/v0.74.0-preview.1...v0.75.0-preview.0

@@ -7,6 +7,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   ChatCompressionService,
+  calculateHistoryByteSize,
   findCompressSplitPoint,
   modelStringToModelConfigAlias,
   collapseOlderFunctionResponses,
@@ -942,6 +943,258 @@ describe('ChatCompressionService', () => {
       }
       return turns;
     };
+
+    const olderTurn = (
+      output: string,
+      parts: NonNullable<Content['parts']> = [],
+    ): Content => ({
+      role: 'user',
+      parts: [
+        { functionResponse: { name: 'shell', response: { output } } },
+        ...parts,
+      ],
+    });
+
+    const marker = (bytes: number) =>
+      `\n... [Tool output collapsed from previous turn: ${bytes} bytes omitted to conserve memory] ...`;
+    const outputOf = (turn: Content) =>
+      String(turn.parts?.[0]?.functionResponse?.response?.['output']);
+
+    it.each([
+      ['default budget', 'a'.repeat(10826), undefined],
+      ['custom budget', 'a'.repeat(10000), 512],
+      ['UTF-8 emoji', '🔥'.repeat(3000), 512],
+      [
+        'large output ending in marker text',
+        'a'.repeat(10240) + marker(123),
+        undefined,
+      ],
+    ] as const)(
+      'issue #30537 keeps collapsed output stable for %s',
+      (_label, output, budget) => {
+        const history = [olderTurn(output), ...createRecentToolTurns()];
+        const h1 = collapseOlderFunctionResponses(history, budget);
+        const h2 = collapseOlderFunctionResponses(h1, budget);
+        expect(h1).not.toBe(history);
+        expect(h2).toBe(h1);
+        expect(Buffer.byteLength(outputOf(h1[0]), 'utf8')).toBeLessThanOrEqual(
+          budget ?? 2048,
+        );
+      },
+    );
+
+    it('issue #30537 preserves an existing legacy preview', () => {
+      const history = [
+        olderTurn('a'.repeat(2048) + marker(8778)),
+        ...createRecentToolTurns(),
+      ];
+      const result = collapseOlderFunctionResponses(history);
+      expect(result).toBe(history);
+    });
+
+    it('issue #30537 collapses a near-budget output ending with a zero-byte marker', () => {
+      const history = [
+        olderTurn('a'.repeat(2048) + marker(0)),
+        ...createRecentToolTurns(),
+      ];
+      const h1 = collapseOlderFunctionResponses(history);
+      const h2 = collapseOlderFunctionResponses(h1);
+      expect(h1).not.toBe(history);
+      expect(h2).toBe(h1);
+      expect(Buffer.byteLength(outputOf(h1[0]), 'utf8')).toBeLessThanOrEqual(
+        2048,
+      );
+    });
+
+    it.each([0, 32])(
+      'issue #30537 keeps marker-only collapse stable and avoids growing short outputs at budget %i',
+      (budget) => {
+        const longHistory = [
+          olderTurn('a'.repeat(10000)),
+          ...createRecentToolTurns(),
+        ];
+        const h1 = collapseOlderFunctionResponses(longHistory, budget);
+        expect(outputOf(h1[0])).toBe(marker(10000));
+        expect(collapseOlderFunctionResponses(h1, budget)).toBe(h1);
+
+        const shortHistory = [
+          olderTurn('a'.repeat(40)),
+          ...createRecentToolTurns(),
+        ];
+        expect(collapseOlderFunctionResponses(shortHistory, budget)).toBe(
+          shortHistory,
+        );
+      },
+    );
+
+    const batchOptions = { minReclaimableBytes: 128 * 1024 };
+
+    it('issue #30537 batches eligible turns once enough bytes can be reclaimed', () => {
+      const small = olderTurn('a'.repeat(4096));
+      const recent = createRecentToolTurns();
+      const below = [small, ...recent];
+      const unchanged = collapseOlderFunctionResponses(below, batchOptions);
+      expect(unchanged).toBe(below);
+
+      const large = olderTurn(
+        'b'.repeat(batchOptions.minReclaimableBytes + 2048),
+      );
+      const waiting = olderTurn('c'.repeat(4096));
+      const history = [small, large, waiting, ...createRecentToolTurns(2)];
+      const batch = collapseOlderFunctionResponses(history, batchOptions);
+      expect(batch).not.toBe(history);
+      expect(batch[0]).not.toBe(small);
+      expect(batch[1]).not.toBe(large);
+      expect(batch[2]).toBe(waiting);
+
+      const next = [...batch, ...createRecentToolTurns(1)];
+      const stable = collapseOlderFunctionResponses(next, batchOptions);
+      expect(stable).toBe(next);
+    });
+
+    const omittedBinaryBytes = Buffer.byteLength(
+      '[Binary content omitted from previous turn to conserve memory]',
+      'utf8',
+    );
+
+    it.each([
+      { location: 'sibling', expectedReclaimed: 4096 - omittedBinaryBytes },
+      { location: 'nested', expectedReclaimed: 4096 },
+      { location: 'exempt nested', expectedReclaimed: 4096 },
+    ] as const)(
+      'issue #30537 counts $location binary data toward the batch',
+      ({ location, expectedReclaimed }) => {
+        const inlineData = { mimeType: 'image/png', data: 'A'.repeat(4096) };
+        const turn =
+          location === 'sibling'
+            ? olderTurn('small', [{ inlineData }])
+            : {
+                role: 'user',
+                parts: [
+                  {
+                    functionResponse: {
+                      name:
+                        location === 'exempt nested' ? 'read_file' : 'shell',
+                      response: { output: 'small' },
+                      parts: [{ inlineData }],
+                    },
+                  },
+                ],
+              };
+        const history = [turn, ...createRecentToolTurns()];
+        expect(
+          collapseOlderFunctionResponses(history, {
+            minReclaimableBytes: expectedReclaimed + 1,
+          }),
+        ).toBe(history);
+
+        const batch = collapseOlderFunctionResponses(history, {
+          minReclaimableBytes: expectedReclaimed,
+        });
+        expect(batch).not.toBe(history);
+        expect(batch[0].parts?.[1]?.inlineData).toBeUndefined();
+        expect(batch[0].parts?.[0]?.functionResponse?.parts).toBeUndefined();
+        expect(outputOf(batch[0])).toBe('small');
+      },
+    );
+
+    it('issue #30537 accounts for net signed delta when a tiny inlineData grows on replacement', () => {
+      const history = [
+        olderTurn('small', [
+          { inlineData: { mimeType: 'image/png', data: 'A' } },
+        ]),
+        {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                name: 'shell',
+                response: { output: 'small' },
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'image/png',
+                      data: 'B'.repeat(4096),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        ...createRecentToolTurns(),
+      ];
+      // 4096 reclaimed from nested parts - (omittedBinaryBytes - 1) bytes growth from 1-byte sibling
+      const expectedNet = 4096 - (omittedBinaryBytes - 1);
+      expect(
+        collapseOlderFunctionResponses(history, {
+          minReclaimableBytes: expectedNet + 1,
+        }),
+      ).toBe(history);
+      expect(
+        collapseOlderFunctionResponses(history, {
+          minReclaimableBytes: expectedNet,
+        }),
+      ).not.toBe(history);
+    });
+
+    it.each(['read_file', 'shell'])(
+      'issue #30537 strips and counts nested parts for %s even when functionResponse.response is absent',
+      (toolName) => {
+        const history: Content[] = [
+          {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: toolName,
+                  parts: [
+                    {
+                      inlineData: {
+                        mimeType: 'image/png',
+                        data: 'C'.repeat(4096),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+          ...createRecentToolTurns(),
+        ];
+        expect(
+          collapseOlderFunctionResponses(history, {
+            minReclaimableBytes: 4097,
+          }),
+        ).toBe(history);
+        const collapsed = collapseOlderFunctionResponses(history, {
+          minReclaimableBytes: 4096,
+        });
+        expect(collapsed).not.toBe(history);
+        expect(
+          collapsed[0].parts?.[0]?.functionResponse?.parts,
+        ).toBeUndefined();
+      },
+    );
+
+    it('issue #30537 gates string-only batches by exact calculateHistoryByteSize delta', () => {
+      const quoted = '"line"\n'.repeat(1000);
+      const history = [olderTurn(quoted), ...createRecentToolTurns()];
+      const collapsedImmediate = collapseOlderFunctionResponses(history);
+      const exactDelta =
+        calculateHistoryByteSize(history) -
+        calculateHistoryByteSize(collapsedImmediate);
+      expect(
+        collapseOlderFunctionResponses(history, {
+          minReclaimableBytes: exactDelta + 1,
+        }),
+      ).toBe(history);
+      expect(
+        collapseOlderFunctionResponses(history, {
+          minReclaimableBytes: exactDelta,
+        }),
+      ).not.toBe(history);
+    });
 
     it('truncates older responses on valid grapheme boundaries with multi-byte characters and emojis', () => {
       // 🔥 is a 4-byte emoji (\uD83D\uDD25)
