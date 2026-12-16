@@ -693,6 +693,57 @@ describe('LocalSessionInvocation', () => {
       expect(hasCancelledState).toBe(true);
     });
 
+    it('should fail fast with AbortError without creating session when signal is already aborted', async () => {
+      const controller = new AbortController();
+      controller.abort();
+      const updateOutput = vi.fn();
+      const invocation = new LocalSessionInvocation(
+        testDefinition,
+        mockContext,
+        { query: 'pre-aborted' },
+        mockMessageBus,
+      );
+
+      await expect(
+        invocation.execute({ abortSignal: controller.signal, updateOutput }),
+      ).rejects.toMatchObject({
+        name: 'AbortError',
+        message: 'Operation cancelled by user',
+      });
+
+      expect(MockLocalSubagentSession).not.toHaveBeenCalled();
+      expect(updateOutput).not.toHaveBeenCalled();
+    });
+
+    it('should abort session and clean up subscriber if signal aborts during subscribe', async () => {
+      const controller = new AbortController();
+      const unsubscribe = vi.fn();
+      const mockSession = setupMockSession({});
+      mockSession.subscribe.mockImplementationOnce(() => {
+        controller.abort();
+        return unsubscribe;
+      });
+      const updateOutput = vi.fn();
+      const invocation = new LocalSessionInvocation(
+        testDefinition,
+        mockContext,
+        { query: 'abort during subscribe' },
+        mockMessageBus,
+        { onAgentEvent: vi.fn() },
+      );
+
+      await expect(
+        invocation.execute({ abortSignal: controller.signal, updateOutput }),
+      ).rejects.toMatchObject({
+        name: 'AbortError',
+        message: 'Operation cancelled by user',
+      });
+
+      expect(mockSession.abort).toHaveBeenCalledTimes(1);
+      expect(mockSession.send).not.toHaveBeenCalled();
+      expect(unsubscribe).toHaveBeenCalledTimes(1);
+    });
+
     it('should wire abort signal to session.abort', async () => {
       const mockSession = setupMockSession({});
       const params = { query: 'abort wire' };

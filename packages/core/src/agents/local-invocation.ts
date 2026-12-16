@@ -106,6 +106,11 @@ export class LocalSubagentInvocation extends BaseToolInvocation<
    */
   async execute(options: ExecuteOptions): Promise<ToolResult> {
     const { abortSignal: signal, updateOutput } = options;
+    if (signal.aborted) {
+      const cancelError = new Error('Operation cancelled by user');
+      cancelError.name = 'AbortError';
+      throw cancelError;
+    }
     const recentActivity: SubagentActivityItem[] = [];
     let attemptedToolCalls = 0;
     let completedToolCalls = 0;

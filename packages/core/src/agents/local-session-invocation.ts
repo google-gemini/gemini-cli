@@ -115,6 +115,11 @@ export class LocalSessionInvocation extends BaseToolInvocation<
    */
   async execute(options: ExecuteOptions): Promise<ToolResult> {
     const { abortSignal: signal, updateOutput } = options;
+    if (signal.aborted) {
+      const cancelError = new Error('Operation cancelled by user');
+      cancelError.name = 'AbortError';
+      throw cancelError;
+    }
     let recentActivity: SubagentActivityItem[] = [];
     let attemptedToolCalls = 0;
     let completedToolCalls = 0;
@@ -313,6 +318,12 @@ export class LocalSessionInvocation extends BaseToolInvocation<
 
       // Wire external abort signal to session abort
       const activeSession = session;
+      if (signal.aborted) {
+        void activeSession.abort();
+        const cancelError = new Error('Operation cancelled by user');
+        cancelError.name = 'AbortError';
+        throw cancelError;
+      }
       abortListener = () => void activeSession.abort();
       signal.addEventListener('abort', abortListener, { once: true });
 

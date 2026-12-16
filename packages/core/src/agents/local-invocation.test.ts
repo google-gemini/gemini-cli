@@ -625,6 +625,22 @@ describe('LocalSubagentInvocation', () => {
       );
     });
 
+    it('should fail fast with AbortError without creating executor when signal is already aborted', async () => {
+      const controller = new AbortController();
+      controller.abort();
+
+      await expect(
+        invocation.execute({ abortSignal: controller.signal, updateOutput }),
+      ).rejects.toMatchObject({
+        name: 'AbortError',
+        message: 'Operation cancelled by user',
+      });
+
+      expect(MockLocalAgentExecutor.create).not.toHaveBeenCalled();
+      expect(mockExecutorInstance.run).not.toHaveBeenCalled();
+      expect(updateOutput).not.toHaveBeenCalled();
+    });
+
     it('should throw an error and bubble cancellation when execution returns ABORTED', async () => {
       const mockOutput = {
         result: 'Cancelled by user',
