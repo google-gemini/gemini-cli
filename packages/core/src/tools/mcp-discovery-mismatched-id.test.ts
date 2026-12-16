@@ -510,7 +510,7 @@ describe('MCP Discovery Mismatched Response ID & Timeouts (Issue #28355)', () =>
     await client.disconnect();
   });
 
-  it('transitions status to DISCONNECTED even if transport.close() throws or rejects during disconnect', async () => {
+  it('transitions status to DISCONNECTED even if client.close() throws or rejects during disconnect', async () => {
     mockTransport = createMockTransport();
     mockTransport.close = vi
       .fn()

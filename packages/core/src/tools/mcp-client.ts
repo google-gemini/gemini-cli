@@ -164,7 +164,6 @@ export interface RegistrySet {
  */
 export class McpClient implements McpProgressReporter {
   private client: Client | undefined;
-  private transport: Transport | undefined;
   private status: MCPServerStatus = MCPServerStatus.DISCONNECTED;
   private isRefreshingTools: boolean = false;
   private pendingToolRefresh: boolean = false;
@@ -351,7 +350,6 @@ export class McpClient implements McpProgressReporter {
       this.status === MCPServerStatus.DISCONNECTING ||
       (this.status !== MCPServerStatus.CONNECTED &&
         !this.client &&
-        !this.transport &&
         this.registeredRegistries.size === 0)
     ) {
       return;
@@ -371,21 +369,9 @@ export class McpClient implements McpProgressReporter {
     }
 
     const client = this.client;
-    const transport = this.transport;
     this.client = undefined;
-    this.transport = undefined;
 
     try {
-      if (transport) {
-        try {
-          await transport.close();
-        } catch (err) {
-          debugLogger.error(
-            `Error closing transport for ${this.serverName}:`,
-            err,
-          );
-        }
-      }
       if (client) {
         try {
           await client.close();
@@ -1984,9 +1970,14 @@ async function connectWithSSETransport(
   accessToken?: string | null,
 ): Promise<void> {
   const transport = createSSETransportWithAuth(config, accessToken);
-  await client.connect(transport, {
-    timeout: config.timeout ?? MCP_DEFAULT_CONNECT_TIMEOUT_MSEC,
-  });
+  try {
+    await client.connect(transport, {
+      timeout: config.timeout ?? MCP_DEFAULT_CONNECT_TIMEOUT_MSEC,
+    });
+  } catch (error) {
+    await transport.close();
+    throw error;
+  }
 }
 
 /**
@@ -2467,12 +2458,17 @@ export async function connectToMcpServer(
               );
             }
 
-            await mcpClient.connect(oauthTransport, {
-              timeout:
-                mcpServerConfig.timeout ?? MCP_DEFAULT_CONNECT_TIMEOUT_MSEC,
-            });
-            // Connection successful with OAuth
-            return mcpClient;
+            try {
+              await mcpClient.connect(oauthTransport, {
+                timeout:
+                  mcpServerConfig.timeout ?? MCP_DEFAULT_CONNECT_TIMEOUT_MSEC,
+              });
+              // Connection successful with OAuth
+              return mcpClient;
+            } catch (error) {
+              await oauthTransport.close();
+              throw error;
+            }
           } else {
             throw new Error(
               `OAuth configuration failed for '${mcpServerName}'. Please authenticate manually with /mcp auth ${mcpServerName}`,
