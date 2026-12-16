@@ -319,12 +319,14 @@ export class LocalSessionInvocation extends BaseToolInvocation<
       // Wire external abort signal to session abort
       const activeSession = session;
       if (signal.aborted) {
-        void activeSession.abort();
+        void Promise.resolve(activeSession.abort()).catch(() => {});
         const cancelError = new Error('Operation cancelled by user');
         cancelError.name = 'AbortError';
         throw cancelError;
       }
-      abortListener = () => void activeSession.abort();
+      abortListener = () => {
+        void Promise.resolve(activeSession.abort()).catch(() => {});
+      };
       signal.addEventListener('abort', abortListener, { once: true });
 
       if (updateOutput) {

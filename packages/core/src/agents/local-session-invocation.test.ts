@@ -744,6 +744,38 @@ describe('LocalSessionInvocation', () => {
       expect(unsubscribe).toHaveBeenCalledTimes(1);
     });
 
+    it('should swallow rejected session.abort() promises without unhandled rejection', async () => {
+      const controller = new AbortController();
+      const mockSession = setupMockSession({});
+      mockSession.abort.mockRejectedValueOnce(new Error('abort failed'));
+      mockSession.subscribe.mockImplementationOnce(() => {
+        controller.abort();
+        return vi.fn();
+      });
+
+      const invocation = new LocalSessionInvocation(
+        testDefinition,
+        mockContext,
+        { query: 'abort rejection' },
+        mockMessageBus,
+        { onAgentEvent: vi.fn() },
+      );
+
+      await expect(
+        invocation.execute({
+          abortSignal: controller.signal,
+          updateOutput: vi.fn(),
+        }),
+      ).rejects.toMatchObject({
+        name: 'AbortError',
+        message: 'Operation cancelled by user',
+      });
+
+      // Flush microtasks to verify no unhandled rejection escapes
+      await Promise.resolve();
+      expect(mockSession.abort).toHaveBeenCalledTimes(1);
+    });
+
     it('should wire abort signal to session.abort', async () => {
       const mockSession = setupMockSession({});
       const params = { query: 'abort wire' };
