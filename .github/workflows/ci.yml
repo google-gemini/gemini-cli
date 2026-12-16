@@ -68,11 +68,17 @@ jobs:
           node-version-file: '.nvmrc'
           cache: 'npm'
 
+      - name: 'Detect linter runtime'
+        id: 'linter-runtime'
+        run: |
+          py_ver="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+          echo "key=${ImageOS:-linux}-py${py_ver}" >> "$GITHUB_OUTPUT"
+
       - name: 'Cache Linters'
         uses: 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830' # ratchet:actions/cache@v4
         with:
           path: '${{ env.GEMINI_LINT_TEMP_DIR }}'
-          key: "${{ runner.os }}-${{ runner.arch }}-linters-${{ hashFiles('scripts/lint.js') }}"
+          key: "${{ runner.os }}-${{ runner.arch }}-${{ steps.linter-runtime.outputs.key }}-linters-${{ hashFiles('scripts/lint.js') }}"
 
       - name: 'Install dependencies'
         run: 'npm ci'
