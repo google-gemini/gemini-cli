@@ -1,10 +1,10 @@
 name: 'Evals: PR Evaluation & Regression'
 
-# zizmor: ignore[dangerous-triggers] — pull_request_target is required here to
-# read PR metadata with secrets; untrusted PR code is never executed in this
-# workflow (trusted scripts only, eval-gate environment gate, PR head isolated
-# in pr-head/ while secrets live only in the trusted/ tree).
 on:
+  # zizmor: ignore[dangerous-triggers] — pull_request_target is required here to
+  # read PR metadata with secrets; untrusted PR code is never executed in this
+  # workflow (trusted scripts only, eval-gate environment gate, PR head isolated
+  # in pr-head/ while secrets live only in the trusted/ tree).
   pull_request_target:
     types: ['opened', 'synchronize', 'reopened', 'ready_for_review']
     paths:
