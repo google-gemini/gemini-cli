@@ -164,6 +164,20 @@ export function doesToolInvocationMatch(
 }
 
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+const UNTRUSTED_CONTEXT_OPEN_TAG_REGEX = /<untrusted_context[^>]*>/gi;
+const UNTRUSTED_CONTEXT_CLOSE_TAG_REGEX = /<\/untrusted_context>/i;
+const UNTRUSTED_CONTEXT_CLOSE_SUFFIX = '\n</untrusted_context>';
+
+function hasUnclosedUntrustedContext(text: string): boolean {
+  let lastOpenEnd = -1;
+  for (const match of text.matchAll(UNTRUSTED_CONTEXT_OPEN_TAG_REGEX)) {
+    lastOpenEnd = match.index + match[0].length;
+  }
+  if (lastOpenEnd === -1) {
+    return false;
+  }
+  return !UNTRUSTED_CONTEXT_CLOSE_TAG_REGEX.test(text.slice(lastOpenEnd));
+}
 
 /**
  * Truncates large tool execution output to stay within a maximum byte cap using
@@ -188,9 +202,14 @@ export function truncateToolOutput(
     ? `\n... [Tool output truncated to conserve memory. For full output see: ${savedFilePath}]`
     : '\n... [Tool output truncated to conserve memory]';
   const targetBytes = Math.max(0, maxBytes - Buffer.byteLength(suffix, 'utf8'));
+  const closedTargetBytes = Math.max(
+    0,
+    targetBytes - Buffer.byteLength(UNTRUSTED_CONTEXT_CLOSE_SUFFIX, 'utf8'),
+  );
 
   let accumulatedBytes = 0;
   let truncatedText = '';
+  let closeRoomEnd = 0;
 
   for (const { segment } of segmenter.segment(text)) {
     const segmentBytes = Buffer.byteLength(segment, 'utf8');
@@ -199,6 +218,18 @@ export function truncateToolOutput(
     }
     accumulatedBytes += segmentBytes;
     truncatedText += segment;
+    if (accumulatedBytes <= closedTargetBytes) {
+      closeRoomEnd = truncatedText.length;
+    }
+  }
+
+  if (hasUnclosedUntrustedContext(truncatedText)) {
+    const body = truncatedText.slice(0, closeRoomEnd);
+    return (
+      (hasUnclosedUntrustedContext(body)
+        ? body + UNTRUSTED_CONTEXT_CLOSE_SUFFIX
+        : body) + suffix
+    );
   }
 
   return truncatedText + suffix;

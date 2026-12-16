@@ -202,6 +202,132 @@ describe('truncateToolOutput', () => {
     expect(resultLarge.includes('\uFFFD')).toBe(false);
     expect(Buffer.from(resultLarge, 'utf8').toString('utf8')).toBe(resultLarge);
   });
+
+  it('re-closes unclosed <untrusted_context> before the truncation suffix while respecting maxBytes', () => {
+    const suffix = '\n... [Tool output truncated to conserve memory]';
+    const input = `<untrusted_context source="shell_remote">\n${'a'.repeat(500)}\n</untrusted_context>`;
+    const maxBytes = 200;
+
+    const result = truncateToolOutput(input, maxBytes);
+    expect(Buffer.byteLength(result, 'utf8')).toBeLessThanOrEqual(maxBytes);
+    expect(
+      result.startsWith('<untrusted_context source="shell_remote">\n'),
+    ).toBe(true);
+    expect(result.endsWith(`\n</untrusted_context>${suffix}`)).toBe(true);
+
+    const savedPath = '/tmp/tool-output.txt';
+    const suffixWithPath = `\n... [Tool output truncated to conserve memory. For full output see: ${savedPath}]`;
+    const resultWithPath = truncateToolOutput(input, 260, savedPath);
+    expect(Buffer.byteLength(resultWithPath, 'utf8')).toBeLessThanOrEqual(260);
+    expect(
+      resultWithPath.endsWith(`\n</untrusted_context>${suffixWithPath}`),
+    ).toBe(true);
+  });
+
+  it('re-closes when slicing mid-closing-tag and does not duplicate already-closed tags', () => {
+    const suffix = '\n... [Tool output truncated to conserve memory]';
+    const suffixBytes = Buffer.byteLength(suffix, 'utf8');
+    const wrapped = '<untrusted_context>secret</untrusted_context>';
+    const input = `${wrapped} ${'z'.repeat(200)}`;
+
+    // Exact boundary keeping the closing tag intact: no duplicate close tag.
+    const exactClosed = truncateToolOutput(input, suffixBytes + wrapped.length);
+    expect(exactClosed).toBe(`${wrapped}${suffix}`);
+
+    // One byte shorter cuts the final '>': must re-close within maxBytes.
+    const cutMidClose = truncateToolOutput(
+      input,
+      suffixBytes + wrapped.length - 1,
+    );
+    expect(Buffer.byteLength(cutMidClose, 'utf8')).toBeLessThanOrEqual(
+      suffixBytes + wrapped.length - 1,
+    );
+    expect(cutMidClose.endsWith(`\n</untrusted_context>${suffix}`)).toBe(true);
+    expect(cutMidClose.match(/<\/untrusted_context>/g)).toHaveLength(1);
+  });
+
+  it('handles tight byte budgets where the closing tag cannot fit alongside the opening tag', () => {
+    const suffix = '\n... [Tool output truncated to conserve memory]';
+    const suffixBytes = Buffer.byteLength(suffix, 'utf8');
+    const closeSuffixBytes = Buffer.byteLength(
+      '\n</untrusted_context>',
+      'utf8',
+    );
+    const input = `<untrusted_context>\n${'x'.repeat(200)}\n</untrusted_context>`;
+
+    // Enough room for `<untrusted_context>` (19) + `x` (1), not enough to also close (+21).
+    const tooTight = truncateToolOutput(input, suffixBytes + 20);
+    expect(Buffer.byteLength(tooTight, 'utf8')).toBeLessThanOrEqual(
+      suffixBytes + 20,
+    );
+    expect(tooTight).toBe(suffix);
+    expect(tooTight).not.toContain('<untrusted_context>');
+
+    // Exact room for `<untrusted_context>` (19) + `\n</untrusted_context>` (21) + suffix.
+    const exactRoom = suffixBytes + 19 + closeSuffixBytes;
+    const exactResult = truncateToolOutput(input, exactRoom);
+    expect(Buffer.byteLength(exactResult, 'utf8')).toBe(exactRoom);
+    expect(exactResult).toBe(
+      `<untrusted_context>\n</untrusted_context>${suffix}`,
+    );
+  });
+
+  it('handles multiple blocks and preserves grapheme safety when re-closing', () => {
+    const suffix = '\n... [Tool output truncated to conserve memory]';
+    const suffixBytes = Buffer.byteLength(suffix, 'utf8');
+    const first = '<untrusted_context>ok</untrusted_context>';
+    const input = `${first} mid <untrusted_context>${'y'.repeat(100)}</untrusted_context>`;
+
+    // Truncating after the second opening tag with room to back up before it closes cleanly with 1 closing tag.
+    const secondOpenOnly = `${first} mid <untrusted_context>y`;
+    const backedUp = truncateToolOutput(
+      input,
+      suffixBytes + secondOpenOnly.length,
+    );
+    expect(Buffer.byteLength(backedUp, 'utf8')).toBeLessThanOrEqual(
+      suffixBytes + secondOpenOnly.length,
+    );
+    expect(backedUp.match(/<untrusted_context>/g)).toHaveLength(1);
+    expect(backedUp.match(/<\/untrusted_context>/g)).toHaveLength(1);
+
+    // Truncating well into the second block re-closes it.
+    const intoSecond = truncateToolOutput(input, suffixBytes + 110);
+    expect(Buffer.byteLength(intoSecond, 'utf8')).toBeLessThanOrEqual(
+      suffixBytes + 110,
+    );
+    expect(intoSecond.match(/<untrusted_context>/g)).toHaveLength(2);
+    expect(intoSecond.match(/<\/untrusted_context>/g)).toHaveLength(2);
+    expect(intoSecond.endsWith(`\n</untrusted_context>${suffix}`)).toBe(true);
+
+    // Multi-byte CJK wrapped output remains valid UTF-8 with closing tag preserved.
+    const cjkInput = `<untrusted_context>\n${'中'.repeat(40_000)}\n</untrusted_context>`;
+    const cjkResult = truncateToolOutput(
+      cjkInput,
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+    expect(Buffer.byteLength(cjkResult, 'utf8')).toBeLessThanOrEqual(
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+    expect(cjkResult.endsWith(`\n</untrusted_context>${suffix}`)).toBe(true);
+    expect(cjkResult.includes('\uFFFD')).toBe(false);
+    expect(Buffer.from(cjkResult, 'utf8').toString('utf8')).toBe(cjkResult);
+  });
+
+  it('handles uppercase tags and characters whose lowercase expands in UTF-16 length', () => {
+    const suffix = '\n... [Tool output truncated to conserve memory]';
+    // U+0130 ('İ') lowercases to 'i\u0307' (2 UTF-16 code units).
+    const input = `<UNTRUSTED_CONTEXT>${'İ'.repeat(100)}</UNTRUSTED_CONTEXT>`;
+    const result = truncateToolOutput(input, 140);
+    expect(Buffer.byteLength(result, 'utf8')).toBeLessThanOrEqual(140);
+    expect(result.endsWith(`\n</untrusted_context>${suffix}`)).toBe(true);
+    expect(Buffer.from(result, 'utf8').toString('utf8')).toBe(result);
+
+    const alreadyClosed = `<UNTRUSTED_CONTEXT>ok</UNTRUSTED_CONTEXT>${'İ'.repeat(100)}`;
+    const closedResult = truncateToolOutput(alreadyClosed, 140);
+    expect(Buffer.byteLength(closedResult, 'utf8')).toBeLessThanOrEqual(140);
+    expect(closedResult.match(/<\/untrusted_context>/gi)).toHaveLength(1);
+    expect(closedResult.endsWith(suffix)).toBe(true);
+  });
 });
 
 describe('truncateFunctionResponsePart', () => {
@@ -367,6 +493,29 @@ describe('truncateFunctionResponsePart', () => {
     expect(Buffer.byteLength(strRes, 'utf8')).toBeLessThanOrEqual(
       MAX_STORED_TOOL_OUTPUT_BYTES,
     );
+  });
+
+  it('re-closes <untrusted_context> when truncating oversized response string fields', () => {
+    const suffix = '\n... [Tool output truncated to conserve memory]';
+    const part: Part = {
+      functionResponse: {
+        name: 'web_fetch',
+        response: {
+          output: `<untrusted_context>\n${'x'.repeat(100_000)}\n</untrusted_context>`,
+        },
+      },
+    };
+
+    const truncated = truncateFunctionResponsePart(
+      part,
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+    const output = (truncated.functionResponse?.response as { output: string })
+      .output;
+    expect(Buffer.byteLength(output, 'utf8')).toBeLessThanOrEqual(
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+    expect(output.endsWith(`\n</untrusted_context>${suffix}`)).toBe(true);
   });
 });
 
