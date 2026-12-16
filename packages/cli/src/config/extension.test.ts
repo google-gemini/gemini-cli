@@ -171,6 +171,8 @@ describe('extension tests', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockIntegrityManager.verify.mockResolvedValue('verified');
+    mockIntegrityManager.store.mockResolvedValue(undefined);
     resetSettingsCacheForTesting();
     keychainData = {};
     mockKeychainStorage = {
