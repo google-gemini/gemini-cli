@@ -20,6 +20,7 @@ import {
   generateValidName,
   formatMcpToolName,
 } from './mcp-tool.js'; // Added getStringifiedResultForDisplay
+import { isValidToolName } from './tool-names.js';
 import { ToolConfirmationOutcome, type ToolResult } from './tools.js';
 import type { CallableTool, Part } from '@google/genai';
 import { ToolErrorType } from './tool-error.js';
@@ -62,10 +63,10 @@ describe('generateValidName', () => {
     );
   });
 
-  it('should truncate long names', () => {
-    expect(generateValidName('x'.repeat(80))).toBe(
-      'mcp_xxxxxxxxxxxxxxxxxxxxxxxxxx...xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
-    );
+  it('should truncate long names with a deterministic hash digest', () => {
+    const result = generateValidName('x'.repeat(80));
+    expect(result).toHaveLength(63);
+    expect(result).toMatch(/^mcp_x{23}_[0-9a-f]{8}_x{26}$/);
   });
 
   it('should handle names with only invalid characters', () => {
@@ -82,6 +83,45 @@ describe('generateValidName', () => {
       expect(generateValidName('a'.repeat(length)).length).toBe(expected);
     },
   );
+
+  it('should keep truncated names unique when only the middle differs (#28970)', () => {
+    const createName =
+      'atlassian-rovo-mcp-server-cloud_createConfluencePageWithAttachmentsAndPermissions';
+    const deleteName =
+      'atlassian-rovo-mcp-server-cloud_deleteConfluencePageWithAttachmentsAndPermissions';
+
+    const validCreate = generateValidName(createName);
+    const validDelete = generateValidName(deleteName);
+
+    expect(validCreate).toHaveLength(63);
+    expect(validDelete).toHaveLength(63);
+    expect(validCreate).not.toBe(validDelete);
+    expect(validCreate).toMatch(/^[a-zA-Z_][a-zA-Z0-9_\-.:]{0,63}$/);
+    expect(validDelete).toMatch(/^[a-zA-Z_][a-zA-Z0-9_\-.:]{0,63}$/);
+    expect(isValidToolName(validCreate)).toBe(true);
+    expect(isValidToolName(validDelete)).toBe(true);
+  });
+
+  it('should remain deterministic and prefix-idempotent when truncating', () => {
+    const baseName =
+      'atlassian-rovo-mcp-server-cloud_createConfluencePageWithAttachmentsAndPermissions';
+    expect(generateValidName(baseName)).toBe(generateValidName(baseName));
+    expect(generateValidName(baseName)).toBe(
+      generateValidName(`mcp_${baseName}`),
+    );
+  });
+
+  it('should preserve uniqueness when truncated names differ only by sanitized characters', () => {
+    const dollarName = `${'a'.repeat(35)}$${'b'.repeat(35)}`;
+    const bangName = `${'a'.repeat(35)}!${'b'.repeat(35)}`;
+
+    const validDollar = generateValidName(dollarName);
+    const validBang = generateValidName(bangName);
+
+    expect(validDollar).toHaveLength(63);
+    expect(validBang).toHaveLength(63);
+    expect(validDollar).not.toBe(validBang);
+  });
 });
 
 describe('formatMcpToolName', () => {
@@ -1162,7 +1202,7 @@ describe('MCP Tool Naming Regression Fixes', () => {
       const longName = 'a'.repeat(40) + '__' + 'b'.repeat(40);
       const result = generateValidName(longName);
       expect(result.length).toBeLessThanOrEqual(63);
-      expect(result).toMatch(/^mcp_a{26}\.\.\.b{30}$/);
+      expect(result).toMatch(/^mcp_a{23}_[0-9a-f]{8}_b{26}$/);
     });
 
     it('should handle very long names starting with a digit', () => {
@@ -1202,7 +1242,7 @@ describe('MCP Tool Naming Regression Fixes', () => {
 
       const qn = tool.getFullyQualifiedName();
       expect(qn.length).toBeLessThanOrEqual(63);
-      expect(qn).toContain('...');
+      expect(qn).toMatch(/^mcp_a{23}_[0-9a-f]{8}_b{26}$/);
     });
 
     it('should handle server names starting with digits', () => {

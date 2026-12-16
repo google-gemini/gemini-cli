@@ -673,8 +673,8 @@ Upon successful connection:
    requirements:
    - Characters other than letters, numbers, underscore (`_`), hyphen (`-`), dot
      (`.`), and colon (`:`) are replaced with underscores
-   - Names longer than 63 characters are truncated with middle replacement
-     (`...`)
+   - Names longer than 63 characters are truncated by replacing the middle with
+     a short deterministic hash (`_<8-char hash>_`) to preserve uniqueness
 
 ### 3. Tool naming and namespaces
 
