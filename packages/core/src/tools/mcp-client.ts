@@ -104,8 +104,8 @@ import {
 } from '../services/shellExecutionService.js';
 
 export const MCP_DEFAULT_TIMEOUT_MSEC = 10 * 60 * 1000; // default to 10 minutes
-export const MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC = 10 * 1000; // default to 10 seconds for discovery/connect
-export const MCP_DISCOVERY_TIMEOUT_MSEC = MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC;
+export const MCP_DEFAULT_CONNECT_TIMEOUT_MSEC = 60 * 1000; // default to 60 seconds for server handshake/connect
+export const MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC = 10 * 1000; // default to 10 seconds for discovery RPCs
 
 export type DiscoveredMCPPrompt = Prompt & {
   serverName: string;
@@ -174,7 +174,14 @@ export class McpClient implements McpProgressReporter {
   private pendingPromptRefresh: boolean = false;
 
   private readonly registeredRegistries = new Set<RegistrySet>();
-  private activeDiscoveryAbortController?: AbortController;
+  private readonly activeDiscoveryAbortControllers = new Set<AbortController>();
+
+  private abortActiveDiscoveries(reason?: unknown): void {
+    for (const controller of this.activeDiscoveryAbortControllers) {
+      controller.abort(reason);
+    }
+    this.activeDiscoveryAbortControllers.clear();
+  }
 
   /**
    * Map of progress tokens to tool call IDs.
@@ -231,9 +238,7 @@ export class McpClient implements McpProgressReporter {
           this.serverName,
         );
         this.updateStatus(MCPServerStatus.DISCONNECTED);
-        if (this.activeDiscoveryAbortController) {
-          this.activeDiscoveryAbortController.abort(error);
-        }
+        this.abortActiveDiscoveries(error);
       };
 
       const originalOnClose = this.client.onclose;
@@ -242,11 +247,12 @@ export class McpClient implements McpProgressReporter {
         if (this.status === MCPServerStatus.CONNECTED) {
           this.updateStatus(MCPServerStatus.DISCONNECTED);
         }
-        if (this.activeDiscoveryAbortController) {
-          this.activeDiscoveryAbortController.abort(
-            new Error(`Connection to MCP server '${this.serverName}' closed`),
-          );
-        }
+        this.abortActiveDiscoveries(
+          new McpError(
+            ErrorCode.ConnectionClosed,
+            `Connection to MCP server '${this.serverName}' closed`,
+          ),
+        );
       };
 
       this.updateStatus(MCPServerStatus.CONNECTED);
@@ -267,7 +273,7 @@ export class McpClient implements McpProgressReporter {
     this.registeredRegistries.add(registries);
 
     const abortController = new AbortController();
-    this.activeDiscoveryAbortController = abortController;
+    this.activeDiscoveryAbortControllers.add(abortController);
 
     try {
       const prompts = await this.fetchPrompts({
@@ -318,9 +324,7 @@ export class McpClient implements McpProgressReporter {
         // Validation is best-effort; skip silently if unavailable.
       }
     } finally {
-      if (this.activeDiscoveryAbortController === abortController) {
-        this.activeDiscoveryAbortController = undefined;
-      }
+      this.activeDiscoveryAbortControllers.delete(abortController);
     }
   }
 
@@ -336,28 +340,48 @@ export class McpClient implements McpProgressReporter {
    * Disconnects from the MCP server.
    */
   async disconnect(): Promise<void> {
-    if (this.activeDiscoveryAbortController) {
-      this.activeDiscoveryAbortController.abort(
-        new Error(`Client '${this.serverName}' is disconnecting`),
-      );
-    }
-    if (this.status !== MCPServerStatus.CONNECTED) {
+    this.abortActiveDiscoveries(
+      new McpError(
+        ErrorCode.ConnectionClosed,
+        `Client '${this.serverName}' is disconnecting`,
+      ),
+    );
+
+    if (
+      this.status === MCPServerStatus.DISCONNECTING ||
+      (this.status !== MCPServerStatus.CONNECTED &&
+        !this.client &&
+        !this.transport &&
+        this.registeredRegistries.size === 0)
+    ) {
       return;
     }
-    for (const registries of this.registeredRegistries) {
+
+    const registriesToClean = Array.from(this.registeredRegistries);
+    this.registeredRegistries.clear();
+    for (const registries of registriesToClean) {
       registries.toolRegistry.removeMcpToolsByServer(this.serverName);
       registries.promptRegistry.removePromptsByServer(this.serverName);
       registries.resourceRegistry.removeResourcesByServer(this.serverName);
     }
-    this.updateStatus(MCPServerStatus.DISCONNECTING);
+
+    const wasConnected = this.status === MCPServerStatus.CONNECTED;
+    if (wasConnected) {
+      this.updateStatus(MCPServerStatus.DISCONNECTING);
+    }
+
     const client = this.client;
+    const transport = this.transport;
     this.client = undefined;
-    if (this.transport) {
-      await this.transport.close();
+    this.transport = undefined;
+
+    if (transport) {
+      await transport.close();
     }
     if (client) {
       await client.close();
     }
+
     this.updateStatus(MCPServerStatus.DISCONNECTED);
   }
 
@@ -1945,7 +1969,7 @@ async function connectWithSSETransport(
 ): Promise<void> {
   const transport = createSSETransportWithAuth(config, accessToken);
   await client.connect(transport, {
-    timeout: config.timeout ?? MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC,
+    timeout: config.timeout ?? MCP_DEFAULT_CONNECT_TIMEOUT_MSEC,
   });
 }
 
@@ -2022,7 +2046,7 @@ async function retryWithOAuth(
 
   try {
     await client.connect(httpTransport, {
-      timeout: config.timeout ?? MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC,
+      timeout: config.timeout ?? MCP_DEFAULT_CONNECT_TIMEOUT_MSEC,
     });
     debugLogger.log(
       `Successfully connected to '${serverName}' using HTTP with OAuth.`,
@@ -2159,7 +2183,7 @@ export async function connectToMcpServer(
     );
     try {
       await mcpClient.connect(transport, {
-        timeout: mcpServerConfig.timeout ?? MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC,
+        timeout: mcpServerConfig.timeout ?? MCP_DEFAULT_CONNECT_TIMEOUT_MSEC,
       });
       return mcpClient;
     } catch (error) {
@@ -2429,7 +2453,7 @@ export async function connectToMcpServer(
 
             await mcpClient.connect(oauthTransport, {
               timeout:
-                mcpServerConfig.timeout ?? MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC,
+                mcpServerConfig.timeout ?? MCP_DEFAULT_CONNECT_TIMEOUT_MSEC,
             });
             // Connection successful with OAuth
             return mcpClient;

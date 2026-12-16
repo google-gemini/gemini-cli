@@ -14,12 +14,13 @@ import {
   McpClient,
   MCPServerStatus,
   MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC,
+  MCP_DEFAULT_TIMEOUT_MSEC,
+  type McpContext,
 } from './mcp-client.js';
 import type { ToolRegistry } from './tool-registry.js';
-import { PromptRegistry } from '../prompts/prompt-registry.js';
-import { ResourceRegistry } from '../resources/resource-registry.js';
+import type { PromptRegistry } from '../prompts/prompt-registry.js';
+import type { ResourceRegistry } from '../resources/resource-registry.js';
 import { WorkspaceContext } from '../utils/workspaceContext.js';
-import type { McpContext } from './mcp-client.js';
 
 vi.mock('@modelcontextprotocol/sdk/client/stdio.js');
 
@@ -27,6 +28,58 @@ describe('MCP Discovery Mismatched Response ID & Timeouts (Issue #28355)', () =>
   let mockTransport: Transport & EventEmitter;
   let workspaceContext: WorkspaceContext;
   let mockContext: McpContext;
+
+  function createMockTransport(
+    onSend?: (message: JSONRPCMessage, transport: Transport & EventEmitter) => void,
+    capabilities: Record<string, unknown> = { tools: {} },
+  ): Transport & EventEmitter {
+    const emitter = new EventEmitter();
+    const transport = Object.assign(emitter, {
+      start: vi.fn().mockResolvedValue(undefined),
+      close: vi.fn().mockResolvedValue(undefined),
+      send: vi.fn().mockImplementation(async (message: JSONRPCMessage) => {
+        if (
+          'method' in message &&
+          'id' in message &&
+          message.method === 'initialize'
+        ) {
+          setTimeout(() => {
+            transport.onmessage?.({
+              jsonrpc: '2.0',
+              id: message.id,
+              result: {
+                protocolVersion: '2024-11-05',
+                capabilities,
+                serverInfo: { name: 'test-server', version: '1.0.0' },
+              },
+            });
+          }, 10);
+        }
+        onSend?.(message, transport);
+      }),
+    }) as unknown as Transport & EventEmitter;
+    return transport;
+  }
+
+  function createMockRegistries() {
+    return {
+      toolRegistry: {
+        registerTool: vi.fn(),
+        sortTools: vi.fn(),
+        getToolsByServer: vi.fn().mockReturnValue([]),
+        getMessageBus: vi.fn().mockReturnValue(undefined),
+        removeMcpToolsByServer: vi.fn(),
+      } as unknown as ToolRegistry,
+      promptRegistry: {
+        registerPrompt: vi.fn(),
+        removePromptsByServer: vi.fn(),
+      } as unknown as PromptRegistry,
+      resourceRegistry: {
+        setResourcesForServer: vi.fn(),
+        removeResourcesByServer: vi.fn(),
+      } as unknown as ResourceRegistry,
+    };
+  }
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -50,49 +103,30 @@ describe('MCP Discovery Mismatched Response ID & Timeouts (Issue #28355)', () =>
     vi.restoreAllMocks();
   });
 
-  it('fails fast immediately when server returns mismatched response ID', async () => {
-    const emitter = new EventEmitter();
-    mockTransport = Object.assign(emitter, {
-      start: vi.fn().mockResolvedValue(undefined),
-      close: vi.fn().mockResolvedValue(undefined),
-      send: vi.fn().mockImplementation(async (message: JSONRPCMessage) => {
-        if (
-          'method' in message &&
-          'id' in message &&
-          message.method === 'initialize'
-        ) {
-          setTimeout(() => {
-            mockTransport.onmessage?.({
-              jsonrpc: '2.0',
-              id: message.id,
-              result: {
-                protocolVersion: '2024-11-05',
-                capabilities: { tools: {} },
-                serverInfo: { name: 'test-server', version: '1.0.0' },
-              },
-            });
-          }, 10);
-        }
-
-        if ('method' in message && message.method === 'tools/list') {
-          setTimeout(() => {
-            mockTransport.onmessage?.({
-              jsonrpc: '2.0',
-              id: 9999, // Mismatched ID!
-              result: {
-                tools: [
-                  {
-                    name: 'dummy_tool',
-                    description: 'A tool',
-                    inputSchema: { type: 'object' },
-                  },
-                ],
-              },
-            });
-          }, 10);
-        }
-      }),
-    }) as unknown as Transport & EventEmitter;
+  it('fails fast immediately when server returns mismatched response ID and closes transport on disconnect', async () => {
+    mockTransport = createMockTransport((message, transport) => {
+      if (
+        'method' in message &&
+        'id' in message &&
+        message.method === 'tools/list'
+      ) {
+        setTimeout(() => {
+          transport.onmessage?.({
+            jsonrpc: '2.0',
+            id: 9999, // Mismatched ID!
+            result: {
+              tools: [
+                {
+                  name: 'dummy_tool',
+                  description: 'A tool',
+                  inputSchema: { type: 'object' },
+                },
+              ],
+            },
+          });
+        }, 10);
+      }
+    });
 
     vi.spyOn(SdkClientStdioLib, 'StdioClientTransport').mockReturnValue(
       mockTransport as unknown as SdkClientStdioLib.StdioClientTransport,
@@ -112,19 +146,7 @@ describe('MCP Discovery Mismatched Response ID & Timeouts (Issue #28355)', () =>
     await connectPromise;
     expect(client.getStatus()).toBe(MCPServerStatus.CONNECTED);
 
-    const mockedToolRegistry = {
-      registerTool: vi.fn(),
-      sortTools: vi.fn(),
-      getToolsByServer: vi.fn().mockReturnValue([]),
-      getMessageBus: vi.fn().mockReturnValue(undefined),
-    } as unknown as ToolRegistry;
-
-    const registries = {
-      toolRegistry: mockedToolRegistry,
-      promptRegistry: new PromptRegistry(),
-      resourceRegistry: new ResourceRegistry(),
-    };
-
+    const registries = createMockRegistries();
     let settled = false;
     let error: Error | undefined;
 
@@ -144,38 +166,19 @@ describe('MCP Discovery Mismatched Response ID & Timeouts (Issue #28355)', () =>
     // Protocol error triggers client.onerror, which aborts active discovery immediately
     expect(client.getStatus()).toBe(MCPServerStatus.DISCONNECTED);
     expect(settled).toBe(true);
-    expect(error).toBeDefined();
+    expect(error?.message).toContain(
+      'Received a response for an unknown message ID',
+    );
 
     await discoverPromise;
+
+    // Confirm that disconnect() still closes remaining client/transport even after DISCONNECTED
+    await client.disconnect();
+    expect(mockTransport.close).toHaveBeenCalled();
   });
 
   it('times out after default discovery timeout (10s) instead of 10 minutes when server hangs silently', async () => {
-    const emitter = new EventEmitter();
-    mockTransport = Object.assign(emitter, {
-      start: vi.fn().mockResolvedValue(undefined),
-      close: vi.fn().mockResolvedValue(undefined),
-      send: vi.fn().mockImplementation(async (message: JSONRPCMessage) => {
-        if (
-          'method' in message &&
-          'id' in message &&
-          message.method === 'initialize'
-        ) {
-          setTimeout(() => {
-            mockTransport.onmessage?.({
-              jsonrpc: '2.0',
-              id: message.id,
-              result: {
-                protocolVersion: '2024-11-05',
-                capabilities: { tools: {} },
-                serverInfo: { name: 'test-server', version: '1.0.0' },
-              },
-            });
-          }, 10);
-        }
-        // tools/list: server hangs silently without responding
-      }),
-    }) as unknown as Transport & EventEmitter;
-
+    mockTransport = createMockTransport(); // Hangs silently on discovery
     vi.spyOn(SdkClientStdioLib, 'StdioClientTransport').mockReturnValue(
       mockTransport as unknown as SdkClientStdioLib.StdioClientTransport,
     );
@@ -193,19 +196,7 @@ describe('MCP Discovery Mismatched Response ID & Timeouts (Issue #28355)', () =>
     await vi.advanceTimersByTimeAsync(20);
     await connectPromise;
 
-    const mockedToolRegistry = {
-      registerTool: vi.fn(),
-      sortTools: vi.fn(),
-      getToolsByServer: vi.fn().mockReturnValue([]),
-      getMessageBus: vi.fn().mockReturnValue(undefined),
-    } as unknown as ToolRegistry;
-
-    const registries = {
-      toolRegistry: mockedToolRegistry,
-      promptRegistry: new PromptRegistry(),
-      resourceRegistry: new ResourceRegistry(),
-    };
-
+    const registries = createMockRegistries();
     let settled = false;
     let error: Error | undefined;
 
@@ -236,33 +227,8 @@ describe('MCP Discovery Mismatched Response ID & Timeouts (Issue #28355)', () =>
     await discoverPromise;
   });
 
-  it('respects explicitly configured serverConfig.timeout if provided', async () => {
-    const emitter = new EventEmitter();
-    mockTransport = Object.assign(emitter, {
-      start: vi.fn().mockResolvedValue(undefined),
-      close: vi.fn().mockResolvedValue(undefined),
-      send: vi.fn().mockImplementation(async (message: JSONRPCMessage) => {
-        if (
-          'method' in message &&
-          'id' in message &&
-          message.method === 'initialize'
-        ) {
-          setTimeout(() => {
-            mockTransport.onmessage?.({
-              jsonrpc: '2.0',
-              id: message.id,
-              result: {
-                protocolVersion: '2024-11-05',
-                capabilities: { tools: {} },
-                serverInfo: { name: 'test-server', version: '1.0.0' },
-              },
-            });
-          }, 10);
-        }
-        // tools/list: server hangs silently without responding
-      }),
-    }) as unknown as Transport & EventEmitter;
-
+  it('respects explicitly configured serverConfig.timeout smaller than default', async () => {
+    mockTransport = createMockTransport();
     vi.spyOn(SdkClientStdioLib, 'StdioClientTransport').mockReturnValue(
       mockTransport as unknown as SdkClientStdioLib.StdioClientTransport,
     );
@@ -281,19 +247,7 @@ describe('MCP Discovery Mismatched Response ID & Timeouts (Issue #28355)', () =>
     await vi.advanceTimersByTimeAsync(20);
     await connectPromise;
 
-    const mockedToolRegistry = {
-      registerTool: vi.fn(),
-      sortTools: vi.fn(),
-      getToolsByServer: vi.fn().mockReturnValue([]),
-      getMessageBus: vi.fn().mockReturnValue(undefined),
-    } as unknown as ToolRegistry;
-
-    const registries = {
-      toolRegistry: mockedToolRegistry,
-      promptRegistry: new PromptRegistry(),
-      resourceRegistry: new ResourceRegistry(),
-    };
-
+    const registries = createMockRegistries();
     let settled = false;
     let error: Error | undefined;
 
@@ -322,32 +276,56 @@ describe('MCP Discovery Mismatched Response ID & Timeouts (Issue #28355)', () =>
     await discoverPromise;
   });
 
-  it('updates status to DISCONNECTED and aborts active discovery when transport closes unexpectedly', async () => {
-    const emitter = new EventEmitter();
-    mockTransport = Object.assign(emitter, {
-      start: vi.fn().mockResolvedValue(undefined),
-      close: vi.fn().mockResolvedValue(undefined),
-      send: vi.fn().mockImplementation(async (message: JSONRPCMessage) => {
-        if (
-          'method' in message &&
-          'id' in message &&
-          message.method === 'initialize'
-        ) {
-          setTimeout(() => {
-            mockTransport.onmessage?.({
-              jsonrpc: '2.0',
-              id: message.id,
-              result: {
-                protocolVersion: '2024-11-05',
-                capabilities: { tools: {} },
-                serverInfo: { name: 'test-server', version: '1.0.0' },
-              },
-            });
-          }, 10);
-        }
-      }),
-    }) as unknown as Transport & EventEmitter;
+  it('respects explicitly configured serverConfig.timeout larger than default without capping', async () => {
+    mockTransport = createMockTransport();
+    vi.spyOn(SdkClientStdioLib, 'StdioClientTransport').mockReturnValue(
+      mockTransport as unknown as SdkClientStdioLib.StdioClientTransport,
+    );
 
+    const largeTimeout = 20_000; // 20 seconds
+    const client = new McpClient(
+      'probe-server',
+      { command: 'dummy-command', timeout: largeTimeout },
+      workspaceContext,
+      mockContext,
+      false,
+      '1.0.0',
+    );
+
+    const connectPromise = client.connect();
+    await vi.advanceTimersByTimeAsync(20);
+    await connectPromise;
+
+    const registries = createMockRegistries();
+    let settled = false;
+    let error: Error | undefined;
+
+    const discoverPromise = client
+      .discoverInto(mockContext, registries)
+      .then(() => {
+        settled = true;
+      })
+      .catch((err) => {
+        settled = true;
+        error = err;
+      });
+
+    await vi.advanceTimersByTimeAsync(50);
+
+    // At 10 seconds (default discovery timeout): should NOT have timed out
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(settled).toBe(false);
+
+    // At 20 seconds: custom large timeout expires
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(settled).toBe(true);
+    expect(error?.message).toContain('Request timed out');
+
+    await discoverPromise;
+  });
+
+  it('updates status to DISCONNECTED and aborts active discovery when transport closes unexpectedly', async () => {
+    mockTransport = createMockTransport();
     vi.spyOn(SdkClientStdioLib, 'StdioClientTransport').mockReturnValue(
       mockTransport as unknown as SdkClientStdioLib.StdioClientTransport,
     );
@@ -366,19 +344,7 @@ describe('MCP Discovery Mismatched Response ID & Timeouts (Issue #28355)', () =>
     await connectPromise;
     expect(client.getStatus()).toBe(MCPServerStatus.CONNECTED);
 
-    const mockedToolRegistry = {
-      registerTool: vi.fn(),
-      sortTools: vi.fn(),
-      getToolsByServer: vi.fn().mockReturnValue([]),
-      getMessageBus: vi.fn().mockReturnValue(undefined),
-    } as unknown as ToolRegistry;
-
-    const registries = {
-      toolRegistry: mockedToolRegistry,
-      promptRegistry: new PromptRegistry(),
-      resourceRegistry: new ResourceRegistry(),
-    };
-
+    const registries = createMockRegistries();
     let settled = false;
     let error: Error | undefined;
 
@@ -406,5 +372,138 @@ describe('MCP Discovery Mismatched Response ID & Timeouts (Issue #28355)', () =>
     );
 
     await discoverPromise;
+  });
+
+  it('disconnect() cleans up registries after onclose sets DISCONNECTED', async () => {
+    mockTransport = createMockTransport((message, transport) => {
+      if (
+        'method' in message &&
+        'id' in message &&
+        message.method === 'tools/list'
+      ) {
+        setTimeout(() => {
+          transport.onmessage?.({
+            jsonrpc: '2.0',
+            id: message.id,
+            result: {
+              tools: [
+                {
+                  name: 'calculator',
+                  description: 'Performs math',
+                  inputSchema: { type: 'object' },
+                },
+              ],
+            },
+          });
+        }, 10);
+      }
+    });
+
+    vi.spyOn(SdkClientStdioLib, 'StdioClientTransport').mockReturnValue(
+      mockTransport as unknown as SdkClientStdioLib.StdioClientTransport,
+    );
+
+    const client = new McpClient(
+      'probe-server',
+      { command: 'dummy-command' },
+      workspaceContext,
+      mockContext,
+      false,
+      '1.0.0',
+    );
+
+    const connectPromise = client.connect();
+    await vi.advanceTimersByTimeAsync(20);
+    await connectPromise;
+
+    const registries = createMockRegistries();
+    const discoverPromise = client.discoverInto(mockContext, registries);
+    await vi.advanceTimersByTimeAsync(50);
+    await discoverPromise;
+
+    expect(registries.toolRegistry.registerTool).toHaveBeenCalled();
+
+    // Trigger unexpected close -> status becomes DISCONNECTED
+    mockTransport.onclose?.();
+    expect(client.getStatus()).toBe(MCPServerStatus.DISCONNECTED);
+
+    // Call disconnect() after unexpected close
+    await client.disconnect();
+
+    // Verify registries were cleaned up even though status was already DISCONNECTED
+    expect(registries.toolRegistry.removeMcpToolsByServer).toHaveBeenCalledWith(
+      'probe-server',
+    );
+    expect(
+      registries.promptRegistry.removePromptsByServer,
+    ).toHaveBeenCalledWith('probe-server');
+    expect(
+      registries.resourceRegistry.removeResourcesByServer,
+    ).toHaveBeenCalledWith('probe-server');
+  });
+
+  it('preserves MCP_DEFAULT_TIMEOUT_MSEC (10m) for McpCallableTool when serverConfig.timeout is unset', async () => {
+    mockTransport = createMockTransport((message, transport) => {
+      if (
+        'method' in message &&
+        'id' in message &&
+        message.method === 'tools/list'
+      ) {
+        setTimeout(() => {
+          transport.onmessage?.({
+            jsonrpc: '2.0',
+            id: message.id,
+            result: {
+              tools: [
+                {
+                  name: 'long_running_tool',
+                  description: 'A tool that takes time',
+                  inputSchema: { type: 'object' },
+                },
+              ],
+            },
+          });
+        }, 10);
+      }
+    });
+
+    vi.spyOn(SdkClientStdioLib, 'StdioClientTransport').mockReturnValue(
+      mockTransport as unknown as SdkClientStdioLib.StdioClientTransport,
+    );
+
+    const client = new McpClient(
+      'probe-server',
+      { command: 'dummy-command' }, // No timeout specified
+      workspaceContext,
+      mockContext,
+      false,
+      '1.0.0',
+    );
+
+    const connectPromise = client.connect();
+    await vi.advanceTimersByTimeAsync(20);
+    await connectPromise;
+
+    const registeredTools: Array<{ mcpTool?: { timeout?: number } }> = [];
+    const registries = {
+      ...createMockRegistries(),
+      toolRegistry: {
+        registerTool: vi.fn((tool) => registeredTools.push(tool)),
+        sortTools: vi.fn(),
+        getToolsByServer: vi.fn().mockReturnValue([]),
+        getMessageBus: vi.fn().mockReturnValue(undefined),
+        removeMcpToolsByServer: vi.fn(),
+      } as unknown as ToolRegistry,
+    };
+
+    const discoverPromise = client.discoverInto(mockContext, registries);
+    await vi.advanceTimersByTimeAsync(50);
+    await discoverPromise;
+
+    expect(registeredTools.length).toBe(1);
+    expect(registeredTools[0].mcpTool?.timeout).toBe(MCP_DEFAULT_TIMEOUT_MSEC);
+    expect(registeredTools[0].mcpTool?.timeout).toBe(600_000);
+
+    await client.disconnect();
   });
 });
