@@ -880,6 +880,8 @@ export async function computeExtensionDirectorySignature(
     if (options.skipTopLevelGit && isGitSegment(name)) {
       continue;
     }
+    // Non-root .git directories are excluded by copyExtension() during
+    // install/update, so any nested .git entries on disk are hashed here.
     for (const entry of (await collectContentEntries(rootDir, name)) ?? []) {
       files.push(entry);
     }
