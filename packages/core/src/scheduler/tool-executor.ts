@@ -244,6 +244,18 @@ export class ToolExecutor {
           threshold,
         );
 
+        if (
+          typeof truncatedContent === 'string' &&
+          Buffer.byteLength(truncatedContent, 'utf8') >
+            MAX_STORED_TOOL_OUTPUT_BYTES
+        ) {
+          truncatedContent = truncateToolOutput(
+            content,
+            MAX_STORED_TOOL_OUTPUT_BYTES,
+            outputFile,
+          );
+        }
+
         logToolOutputTruncated(
           this.config,
           new ToolOutputTruncatedEvent(call.request.prompt_id, {
@@ -253,17 +265,6 @@ export class ToolExecutor {
             threshold,
           }),
         );
-
-        if (
-          typeof truncatedContent === 'string' &&
-          Buffer.byteLength(truncatedContent, 'utf8') >
-            MAX_STORED_TOOL_OUTPUT_BYTES
-        ) {
-          truncatedContent = truncateToolOutput(
-            truncatedContent,
-            MAX_STORED_TOOL_OUTPUT_BYTES,
-          );
-        }
 
         return { truncatedContent, outputFile };
       }
@@ -300,8 +301,9 @@ export class ToolExecutor {
               MAX_STORED_TOOL_OUTPUT_BYTES
           ) {
             truncatedText = truncateToolOutput(
-              truncatedText,
+              textContent,
               MAX_STORED_TOOL_OUTPUT_BYTES,
+              outputFile,
             );
           }
 
