@@ -175,9 +175,9 @@ export class ExtensionManager extends ExtensionLoader {
     extensionDir?: string,
   ): Promise<IntegrityDataStatus> {
     const contentSignature =
-      extensionDir && metadata?.type !== 'link'
+      extensionDir && metadata && metadata.type !== 'link'
         ? await computeExtensionDirectorySignature(extensionDir, {
-            skipTopLevelGit: metadata?.type === 'git',
+            skipTopLevelGit: metadata.type === 'git',
           })
         : undefined;
     return this.integrityManager.verify(
