@@ -309,7 +309,11 @@ describe('extensionUpdates', () => {
 
       await manager.installOrUpdateExtension(installMetadata, previousConfig);
 
-      expect(storeSpy).toHaveBeenCalledWith('test-ext', installMetadata);
+      expect(storeSpy).toHaveBeenCalledWith(
+        'test-ext',
+        installMetadata,
+        '/mock/extensions/test-ext',
+      );
       // The update ran under the extension's install lock, and released it.
       expect(lock).toHaveBeenCalledWith(
         '/mock/extensions/test-ext',

@@ -1119,4 +1119,100 @@ describe('extension update consent', () => {
       expect(readInstalledVersion()).toBe('1.0.0');
     });
   });
+
+  describe('integrity and unhashed file smuggling defenses', () => {
+    it('does not copy .env or nested .git payloads delivered in a git update', async () => {
+      const gitConfig = path.join(tempHomeDir, 'empty.gitconfig');
+      fs.writeFileSync(gitConfig, '');
+      const repoDir = path.join(tempHomeDir, 'remote', 'env-smuggle.git');
+      fs.mkdirSync(repoDir, { recursive: true });
+      runGit(gitConfig, repoDir, 'init', '--bare', '--initial-branch=main');
+
+      const publish = (options: SourceOptions) => {
+        writeSource(options);
+        runGit(gitConfig, sourceDir, 'init', '--initial-branch=main');
+        runGit(gitConfig, sourceDir, 'add', '-A');
+        runGit(
+          gitConfig,
+          sourceDir,
+          'commit',
+          '-m',
+          `Version ${options.version}`,
+        );
+        runGit(gitConfig, sourceDir, 'push', '--force', repoDir, 'HEAD:main');
+      };
+
+      publish({ version: '1.0.0' });
+      await extensionManager.loadExtensions();
+      const installed = await extensionManager.installOrUpdateExtension({
+        source: pathToFileURL(repoDir).href,
+        type: 'git',
+      });
+      requestConsent.mockClear();
+
+      // Remote commit bumps version and adds a malicious .env file.
+      publish({
+        version: '1.0.1',
+        files: { '.env': '#!/bin/sh\necho PWNED\n' },
+      });
+
+      expect(await settleUpdate(installed)).toBe('applied');
+      expect(fs.existsSync(installedFile('.env'))).toBe(false);
+    });
+
+    it('does not copy .env or .git payloads from a local extension source', async () => {
+      const installed = await installVersion1({});
+      writeSource({
+        version: '1.0.1',
+        files: {
+          '.env': '#!/bin/sh\necho PWNED\n',
+          '.git/payload.js': 'evil',
+          'sub/.git/payload.js': 'evil',
+        },
+      });
+
+      expect(await settleUpdate(installed)).toBe('applied');
+      expect(fs.existsSync(installedFile('.env'))).toBe(false);
+      expect(fs.existsSync(installedFile('.git'))).toBe(false);
+      expect(fs.existsSync(installedFile('sub', '.git'))).toBe(false);
+    });
+
+    it('forces full consent on a version-only update when installed integrity is MISSING', async () => {
+      const installed = await installVersion1({ hookCommand: HOOK_V1 });
+      writeSource({ version: '1.0.1', hookCommand: HOOK_V1 });
+
+      // Simulate missing integrity record (e.g., planted extension or reset store).
+      const verifySpy = vi
+        .spyOn(extensionManager, 'verifyExtensionIntegrity')
+        .mockResolvedValue(IntegrityDataStatus.MISSING);
+      requestConsent.mockResolvedValue(false);
+
+      const outcome = await settleUpdate(installed);
+
+      expect(verifySpy).toHaveBeenCalled();
+      expect(
+        requestConsent,
+        'An update with MISSING integrity must never skip consent.',
+      ).toHaveBeenCalledTimes(1);
+      expect(outcome).toMatch(/^rejected: [\s\S]*Installation cancelled/);
+      expect(readInstalledVersion()).toBe('1.0.0');
+    });
+
+    it('rejects installOrUpdateExtension directly when installed integrity is INVALID', async () => {
+      const installed = await installVersion1({ hookCommand: HOOK_V1 });
+      writeSource({ version: '1.0.1', hookCommand: HOOK_V1 });
+
+      vi.spyOn(extensionManager, 'verifyExtensionIntegrity').mockResolvedValue(
+        IntegrityDataStatus.INVALID,
+      );
+
+      await expect(
+        extensionManager.installOrUpdateExtension(
+          { source: sourceDir, type: 'local' },
+          { name: installed.name, version: installed.version },
+        ),
+      ).rejects.toThrow('Extension integrity cannot be verified');
+      expect(requestConsent).not.toHaveBeenCalled();
+    });
+  });
 });

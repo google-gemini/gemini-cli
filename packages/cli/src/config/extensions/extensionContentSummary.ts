@@ -830,6 +830,64 @@ function canonicalJson(value: unknown): string {
 }
 
 /**
+ * Options for {@link computeExtensionDirectorySignature}.
+ */
+export interface DirectorySignatureOptions {
+  /**
+   * Skip the top-level `.git` folder (for `git`-installed extensions whose
+   * `.git` metadata is managed by git). Nested `.git` folders are still hashed.
+   */
+  skipTopLevelGit?: boolean;
+}
+
+const CLI_FILES_LOWER: ReadonlySet<string> = new Set(
+  [...CLI_FILES].map((name) => name.toLowerCase()),
+);
+
+function isCliManagedRootFile(name: string): boolean {
+  return CASE_INSENSITIVE_GLOB
+    ? CLI_FILES_LOWER.has(name.toLowerCase())
+    : CLI_FILES.has(name);
+}
+
+function isGitSegment(name: string): boolean {
+  return CASE_INSENSITIVE_GLOB
+    ? name.toLowerCase() === '.git'
+    : name === '.git';
+}
+
+/**
+ * Computes a deterministic SHA-256 content signature over every file in an
+ * installed extension directory (including `gemini-extension.json` verbatim),
+ * skipping only CLI-managed root files (`.gemini-extension-install.json`,
+ * `.env`) and optionally the top-level `.git` directory for `git` installs.
+ */
+export async function computeExtensionDirectorySignature(
+  rootDir: string,
+  options: DirectorySignatureOptions = {},
+): Promise<string | undefined> {
+  let names: string[];
+  try {
+    names = (await fs.readdir(rootDir)).sort(compareCodeUnits);
+  } catch {
+    return undefined;
+  }
+  const files: ContentEntry[] = [];
+  for (const name of names) {
+    if (isCliManagedRootFile(name)) {
+      continue;
+    }
+    if (options.skipTopLevelGit && isGitSegment(name)) {
+      continue;
+    }
+    for (const entry of (await collectContentEntries(rootDir, name)) ?? []) {
+      files.push(entry);
+    }
+  }
+  return files.length > 0 ? computeContentSignature(files) : undefined;
+}
+
+/**
  * Summarizes every file in the extension folder, so an update that changes a
  * file asks again even when nothing declares it, for example a module that a
  * hook script imports. `.git` folders, `.gemini-extension-install.json`, and
@@ -850,11 +908,11 @@ async function summarizeExtensionFiles(
   }
   const files: ContentEntry[] = [];
   for (const name of names) {
-    if (name === '.git' || CLI_FILES.has(name)) {
+    if (isGitSegment(name) || isCliManagedRootFile(name)) {
       continue;
     }
     for (const entry of (await collectContentEntries(rootDir, name)) ?? []) {
-      if (entry.path.split('/').includes('.git')) {
+      if (entry.path.split('/').some(isGitSegment)) {
         continue;
       }
       if (

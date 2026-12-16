@@ -232,11 +232,13 @@ export class ExtensionIntegrityManager implements IExtensionIntegrity {
   }
 
   /**
-   * Verifies the provided metadata against the recorded integrity data.
+   * Verifies the provided metadata (and optional content signature) against
+   * the recorded integrity data.
    */
   async verify(
     extensionName: string,
     metadata: ExtensionInstallMetadata | undefined,
+    contentSignature?: string,
   ): Promise<IntegrityDataStatus> {
     if (!metadata) {
       return IntegrityDataStatus.MISSING;
@@ -264,9 +266,35 @@ export class ExtensionIntegrityManager implements IExtensionIntegrity {
         return IntegrityDataStatus.INVALID;
       }
 
+      // Verify the extension directory content signature when recorded or
+      // expected.
+      if (extensionRecord.contentSignature !== undefined) {
+        if (
+          contentSignature === undefined ||
+          !this.integrityStore.verifyConstantTime(
+            contentSignature,
+            extensionRecord.contentSignature,
+          )
+        ) {
+          debugLogger.warn(
+            `Integrity mismatch for "${extensionName}": Content signature mismatch.`,
+          );
+          return IntegrityDataStatus.INVALID;
+        }
+      } else if (contentSignature !== undefined) {
+        debugLogger.warn(
+          `Integrity record for "${extensionName}" is missing a content signature.`,
+        );
+        return IntegrityDataStatus.MISSING;
+      }
+
       // Verify the signature (authenticity) using the master secret key.
+      const signaturePayload =
+        extensionRecord.contentSignature !== undefined
+          ? `${actualHash}:${extensionRecord.contentSignature}`
+          : actualHash;
       const actualSignature =
-        await this.integrityStore.generateSignature(actualHash);
+        await this.integrityStore.generateSignature(signaturePayload);
       const isSignatureValid = this.integrityStore.verifyConstantTime(
         actualSignature,
         extensionRecord.signature,
@@ -295,21 +323,49 @@ export class ExtensionIntegrityManager implements IExtensionIntegrity {
   async store(
     extensionName: string,
     metadata: ExtensionInstallMetadata,
+    contentSignature?: string,
   ): Promise<void> {
     const operation = (async () => {
       await this.writeLock;
 
-      // Generate integrity data for the new metadata.
+      // Generate integrity data for the new metadata and optional content signature.
       const hash = this.integrityStore.generateHash(metadata);
-      const signature = await this.integrityStore.generateSignature(hash);
+      const signaturePayload =
+        contentSignature !== undefined ? `${hash}:${contentSignature}` : hash;
+      const signature =
+        await this.integrityStore.generateSignature(signaturePayload);
 
       // Update the store map and persist to disk.
       const storeMap = await this.integrityStore.load();
-      storeMap[extensionName] = { hash, signature };
+      storeMap[extensionName] = {
+        hash,
+        signature,
+        ...(contentSignature !== undefined ? { contentSignature } : {}),
+      };
       await this.integrityStore.save(storeMap);
     })();
 
     // Update the lock to point to the latest operation, ensuring they are serialized.
+    this.writeLock = operation.catch(() => {});
+    return operation;
+  }
+
+  /**
+   * Removes recorded integrity data for an extension.
+   * Uses the same promise chain to serialize concurrent store modifications.
+   */
+  async remove(extensionName: string): Promise<void> {
+    const operation = (async () => {
+      await this.writeLock;
+
+      const storeMap = await this.integrityStore.load();
+      if (!(extensionName in storeMap)) {
+        return;
+      }
+      delete storeMap[extensionName];
+      await this.integrityStore.save(storeMap);
+    })();
+
     this.writeLock = operation.catch(() => {});
     return operation;
   }

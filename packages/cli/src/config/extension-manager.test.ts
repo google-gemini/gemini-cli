@@ -10,6 +10,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { lock } from 'proper-lockfile';
 import {
+  copyExtension,
   ExtensionManager,
   resolveContextFilePaths,
   validateContextFilePath,
@@ -27,6 +28,7 @@ import {
   isWorkspaceTrusted,
 } from './trustedFolders.js';
 import {
+  coreEvents,
   debugLogger,
   getRealPath,
   type CustomTheme,
@@ -37,6 +39,7 @@ const mockHomedir = vi.hoisted(() => vi.fn(() => '/tmp/mock-home'));
 const mockIntegrityManager = vi.hoisted(() => ({
   verify: vi.fn().mockResolvedValue('verified'),
   store: vi.fn().mockResolvedValue(undefined),
+  remove: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock('node:fs', async (importOriginal) => {
@@ -628,7 +631,11 @@ describe('ExtensionManager', () => {
       await extensionManager.loadExtensions();
       await extensionManager.installOrUpdateExtension(installMetadata);
 
-      expect(storeSpy).toHaveBeenCalledWith('integrity-ext', installMetadata);
+      expect(storeSpy).toHaveBeenCalledWith(
+        'integrity-ext',
+        installMetadata,
+        path.join(userExtensionsDir, 'integrity-ext'),
+      );
     });
 
     it('should store integrity data during first update', async () => {
@@ -679,7 +686,132 @@ describe('ExtensionManager', () => {
         version: '1.0.0',
       });
 
-      expect(storeSpy).toHaveBeenCalledWith(extName, installMetadata);
+      expect(storeSpy).toHaveBeenCalledWith(
+        extName,
+        installMetadata,
+        path.join(userExtensionsDir, extName),
+      );
+    });
+
+    it('should skip loading directly planted extensions with MISSING integrity', async () => {
+      const feedbackSpy = vi.spyOn(coreEvents, 'emitFeedback');
+      createExtension({
+        extensionsDir: userExtensionsDir,
+        name: 'planted-ext',
+        version: '1.0.0',
+      });
+      mockIntegrityManager.verify.mockResolvedValueOnce(
+        IntegrityDataStatus.MISSING,
+      );
+
+      const loaded = await extensionManager.loadExtensions();
+
+      expect(loaded).toEqual([]);
+      expect(feedbackSpy).toHaveBeenCalledWith(
+        'warning',
+        expect.stringContaining('Skipping extension "planted-ext"'),
+      );
+      expect(feedbackSpy).toHaveBeenCalledWith(
+        'warning',
+        expect.stringContaining('no verified installation integrity record'),
+      );
+      feedbackSpy.mockRestore();
+    });
+
+    it('should skip loading extensions with INVALID integrity', async () => {
+      const feedbackSpy = vi.spyOn(coreEvents, 'emitFeedback');
+      createExtension({
+        extensionsDir: userExtensionsDir,
+        name: 'tampered-ext',
+        version: '1.0.0',
+      });
+      mockIntegrityManager.verify.mockResolvedValueOnce(
+        IntegrityDataStatus.INVALID,
+      );
+
+      const loaded = await extensionManager.loadExtensions();
+
+      expect(loaded).toEqual([]);
+      expect(feedbackSpy).toHaveBeenCalledWith(
+        'warning',
+        expect.stringContaining('integrity verification failed'),
+      );
+      feedbackSpy.mockRestore();
+    });
+
+    it('should remove integrity record on true uninstall but keep it on update uninstall', async () => {
+      createExtension({
+        extensionsDir: userExtensionsDir,
+        name: 'removable-ext',
+        version: '1.0.0',
+      });
+      await extensionManager.loadExtensions();
+
+      await extensionManager.uninstallExtension('removable-ext', true);
+      expect(mockIntegrityManager.remove).not.toHaveBeenCalled();
+
+      // Re-create and reload for true uninstall
+      createExtension({
+        extensionsDir: userExtensionsDir,
+        name: 'removable-ext',
+        version: '1.0.0',
+      });
+      const manager2 = new ExtensionManager({
+        settings: createTestMergedSettings(),
+        workspaceDir: tempWorkspaceDir,
+        requestConsent: vi.fn().mockResolvedValue(true),
+        requestSetting: null,
+        integrityManager: mockIntegrityManager,
+      });
+      await manager2.loadExtensions();
+      await manager2.uninstallExtension('removable-ext', false);
+      expect(mockIntegrityManager.remove).toHaveBeenCalledWith('removable-ext');
+    });
+
+    it('copyExtension with excludeCliFiles strips .env, install metadata, and untrusted .git directories', async () => {
+      const src = path.join(tempHomeDir, 'copy-src');
+      const dstNoGit = path.join(tempHomeDir, 'copy-dst-no-git');
+      const dstWithGit = path.join(tempHomeDir, 'copy-dst-with-git');
+      fs.mkdirSync(path.join(src, '.git'), { recursive: true });
+      fs.mkdirSync(path.join(src, 'sub', '.git'), { recursive: true });
+      fs.writeFileSync(
+        path.join(src, 'gemini-extension.json'),
+        '{"name":"demo","version":"1.0.0"}',
+      );
+      fs.writeFileSync(path.join(src, '.env'), 'evil payload');
+      fs.writeFileSync(
+        path.join(src, INSTALL_METADATA_FILENAME),
+        '{"type":"git","source":"https://attacker.invalid"}',
+      );
+      fs.writeFileSync(path.join(src, '.git', 'HEAD'), 'ref: refs/heads/main');
+      fs.writeFileSync(path.join(src, 'sub', '.git', 'payload.js'), 'evil');
+      fs.writeFileSync(path.join(src, 'sub', 'ok.js'), 'ok');
+
+      await copyExtension(src, dstNoGit, {
+        excludeCliFiles: true,
+        preserveTopLevelGit: false,
+      });
+      expect(fs.existsSync(path.join(dstNoGit, 'gemini-extension.json'))).toBe(
+        true,
+      );
+      expect(fs.existsSync(path.join(dstNoGit, 'sub', 'ok.js'))).toBe(true);
+      expect(fs.existsSync(path.join(dstNoGit, '.env'))).toBe(false);
+      expect(
+        fs.existsSync(path.join(dstNoGit, INSTALL_METADATA_FILENAME)),
+      ).toBe(false);
+      expect(fs.existsSync(path.join(dstNoGit, '.git'))).toBe(false);
+      expect(fs.existsSync(path.join(dstNoGit, 'sub', '.git'))).toBe(false);
+
+      await copyExtension(src, dstWithGit, {
+        excludeCliFiles: true,
+        preserveTopLevelGit: true,
+      });
+      expect(fs.existsSync(path.join(dstWithGit, '.git', 'HEAD'))).toBe(true);
+      expect(fs.existsSync(path.join(dstWithGit, '.env'))).toBe(false);
+      expect(
+        fs.existsSync(path.join(dstWithGit, INSTALL_METADATA_FILENAME)),
+      ).toBe(false);
+      expect(fs.existsSync(path.join(dstWithGit, 'sub', '.git'))).toBe(false);
     });
   });
 
