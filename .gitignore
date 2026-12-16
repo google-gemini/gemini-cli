@@ -49,6 +49,7 @@ packages/core/src/generated/
 packages/devtools/src/_client-assets.ts
 .integration-tests/
 .perf-tests/
+.gemini-linters/
 packages/vscode-ide-companion/*.vsix
 packages/cli/download-ripgrep*/
 
