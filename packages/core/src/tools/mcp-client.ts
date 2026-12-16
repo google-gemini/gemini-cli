@@ -375,14 +375,30 @@ export class McpClient implements McpProgressReporter {
     this.client = undefined;
     this.transport = undefined;
 
-    if (transport) {
-      await transport.close();
+    try {
+      if (transport) {
+        try {
+          await transport.close();
+        } catch (err) {
+          debugLogger.error(
+            `Error closing transport for ${this.serverName}:`,
+            err,
+          );
+        }
+      }
+      if (client) {
+        try {
+          await client.close();
+        } catch (err) {
+          debugLogger.error(
+            `Error closing client for ${this.serverName}:`,
+            err,
+          );
+        }
+      }
+    } finally {
+      this.updateStatus(MCPServerStatus.DISCONNECTED);
     }
-    if (client) {
-      await client.close();
-    }
-
-    this.updateStatus(MCPServerStatus.DISCONNECTED);
   }
 
   /**

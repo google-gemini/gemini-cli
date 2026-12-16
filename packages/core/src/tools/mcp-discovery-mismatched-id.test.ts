@@ -509,4 +509,34 @@ describe('MCP Discovery Mismatched Response ID & Timeouts (Issue #28355)', () =>
 
     await client.disconnect();
   });
+
+  it('transitions status to DISCONNECTED even if transport.close() throws or rejects during disconnect', async () => {
+    mockTransport = createMockTransport();
+    mockTransport.close = vi
+      .fn()
+      .mockRejectedValue(new Error('Transport close failed'));
+
+    vi.spyOn(SdkClientStdioLib, 'StdioClientTransport').mockReturnValue(
+      mockTransport as unknown as SdkClientStdioLib.StdioClientTransport,
+    );
+
+    const client = new McpClient(
+      'probe-server',
+      { command: 'dummy-command' },
+      workspaceContext,
+      mockContext,
+      false,
+      '1.0.0',
+    );
+
+    const connectPromise = client.connect();
+    await vi.advanceTimersByTimeAsync(20);
+    await connectPromise;
+    expect(client.getStatus()).toBe(MCPServerStatus.CONNECTED);
+
+    await client.disconnect();
+
+    expect(mockTransport.close).toHaveBeenCalled();
+    expect(client.getStatus()).toBe(MCPServerStatus.DISCONNECTED);
+  });
 });
