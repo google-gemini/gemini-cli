@@ -1152,6 +1152,7 @@ export async function maybeRequestConsentOrFail(
     current: ExtensionContentSummary;
     previous?: ExtensionContentSummary;
   },
+  requireConsent: boolean = false,
 ) {
   const extensionConsent = await extensionConsentString(
     extensionConfig,
@@ -1176,7 +1177,7 @@ export async function maybeRequestConsentOrFail(
       previousLinkedSourcePath,
       previousContentSummary,
     );
-    if (previousExtensionConsent === extensionConsent) {
+    if (!requireConsent && previousExtensionConsent === extensionConsent) {
       return;
     }
     if (contentSummaries && previousContentSummary) {

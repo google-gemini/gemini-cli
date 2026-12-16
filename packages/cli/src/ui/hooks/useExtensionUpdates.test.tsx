@@ -16,8 +16,10 @@ import {
 } from './useExtensionUpdates.js';
 import {
   GEMINI_DIR,
+  IntegrityDataStatus,
   loadAgentsFromDirectory,
   loadSkillsFromDir,
+  type IExtensionIntegrity,
 } from '@google/gemini-cli-core';
 import { render, renderHook } from '../../test-utils/render.js';
 import { waitFor } from '../../test-utils/async.js';
@@ -85,11 +87,17 @@ describe('useExtensionUpdates', () => {
     fs.mkdirSync(userExtensionsDir, { recursive: true });
     vi.mocked(checkForAllExtensionUpdates).mockReset();
     vi.mocked(updateExtension).mockReset();
+    const integrityManager: IExtensionIntegrity = {
+      verify: vi.fn().mockResolvedValue(IntegrityDataStatus.VERIFIED),
+      store: vi.fn().mockResolvedValue(undefined),
+      remove: vi.fn().mockResolvedValue(undefined),
+    };
     extensionManager = new ExtensionManager({
       workspaceDir: tempHomeDir,
       requestConsent: vi.fn(),
       requestSetting: vi.fn(),
       settings: loadSettings().merged,
+      integrityManager,
     });
   });
 
