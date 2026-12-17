@@ -640,7 +640,9 @@ export class AgentRegistry {
         return definition.promptConfig;
       },
       get toolConfig() {
-        return definition.toolConfig;
+        return overrides.tools
+          ? { tools: overrides.tools }
+          : definition.toolConfig;
       },
       get processOutput() {
         return definition.processOutput;
@@ -682,12 +684,6 @@ export class AgentRegistry {
           : definition.modelConfig;
       },
     };
-
-    if (overrides.tools) {
-      merged.toolConfig = {
-        tools: overrides.tools,
-      };
-    }
 
     return merged;
   }

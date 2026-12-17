@@ -1680,6 +1680,29 @@ describe('AgentRegistry', () => {
       expect(registeredDef.workspaceDirectories).toEqual(['/extra/dir']);
       expect(registeredDef.includeExtensionContext).toBe(false);
     });
+
+    it('should apply tools overrides via getter without failing in strict mode', async () => {
+      const config = makeMockedConfig({
+        agents: {
+          overrides: {
+            MockAgent: {
+              tools: ['read_file', 'grep_search'],
+            },
+          },
+        },
+      });
+      const registry = new TestableAgentRegistry(config);
+
+      await registry.testRegisterAgent(MOCK_AGENT_V1);
+
+      const registeredDef = registry.getDefinition(
+        'MockAgent',
+      ) as LocalAgentDefinition;
+
+      expect(registeredDef.toolConfig).toEqual({
+        tools: ['read_file', 'grep_search'],
+      });
+    });
   });
 
   describe('browser agent sandbox registration', () => {
