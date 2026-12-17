@@ -237,4 +237,60 @@ describe('customDeepMerge', () => {
     const result = customDeepMerge(getMergeStrategy, target, source);
     expect(result).toEqual({ a: 1 });
   });
+
+  // Mutating the merged result must not reach back into the sources (#30887):
+  // the merge itself never wrote to them, but the arrays and the objects
+  // inside them were shared with the result.
+  it('decouples array elements from the sources after the merge', () => {
+    const source = { items: [{ name: 'keep' }] };
+    const result = customDeepMerge(() => undefined, source);
+    (result['items'] as Array<{ name: string }>)[0]!.name = 'changed';
+    expect((source['items'] as Array<{ name: string }>)[0]!.name).toBe('keep');
+  });
+
+  it('decouples concat strategy elements from the sources after the merge', () => {
+    const target = { items: [{ name: 't' }] };
+    const source = { items: [{ name: 's' }] };
+    const result = customDeepMerge(
+      () => MergeStrategy.CONCAT,
+      target,
+      source,
+    );
+    (result['items'] as Array<{ name: string }>)[1]!.name = 'changed';
+    expect((source['items'] as Array<{ name: string }>)[0]!.name).toBe('s');
+    expect((target['items'] as Array<{ name: string }>)[0]!.name).toBe('t');
+  });
+
+  it('decouples union strategy elements from the sources after the merge', () => {
+    const target = { items: [{ name: 't' }] };
+    const source = { items: [{ name: 's' }] };
+    const result = customDeepMerge(
+      () => MergeStrategy.UNION,
+      target,
+      source,
+    );
+    const first = result['items'] as Array<{ name: string }>;
+    first[0]!.name = 'changed';
+    expect((source['items'] as Array<{ name: string }>)[0]!.name).toBe('s');
+    expect((target['items'] as Array<{ name: string }>)[0]!.name).toBe('t');
+  });
+
+  it('decouples shallow-merged object fields from the sources after the merge', () => {
+    const target = { nested: { deep: { flag: false } } };
+    const source = { nested: { deep: { flag: true, extra: 1 } } };
+    const result = customDeepMerge(
+      () => MergeStrategy.SHALLOW_MERGE,
+      target,
+      source,
+    );
+    const resultDeep = (result['nested'] as { deep: Record<string, unknown> })[
+      'deep'
+    ]!;
+    resultDeep['extra'] = 2;
+    const srcDeep = (source['nested'] as {
+      deep: { flag: boolean; extra: number };
+    })['deep'];
+    expect(srcDeep['extra']).toBe(1);
+    expect(srcDeep['flag']).toBe(true);
+  });
 });
