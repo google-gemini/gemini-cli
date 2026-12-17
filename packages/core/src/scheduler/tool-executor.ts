@@ -28,8 +28,10 @@ import {
 } from '../utils/fileUtils.js';
 import { convertToFunctionResponse } from '../utils/generateContentResponseUtilities.js';
 import {
+  exceedsJsonByteLimit,
+  jsonEscapedByteLength,
   truncateFunctionResponsePart,
-  truncateToolOutput,
+  truncateToolOutputForJson,
 } from '../utils/tool-utils.js';
 import { MAX_STORED_TOOL_OUTPUT_BYTES } from '../utils/constants.js';
 import {
@@ -246,10 +248,9 @@ export class ToolExecutor {
 
         if (
           typeof truncatedContent === 'string' &&
-          Buffer.byteLength(truncatedContent, 'utf8') >
-            MAX_STORED_TOOL_OUTPUT_BYTES
+          exceedsJsonByteLimit(truncatedContent, MAX_STORED_TOOL_OUTPUT_BYTES)
         ) {
-          truncatedContent = truncateToolOutput(
+          truncatedContent = truncateToolOutputForJson(
             content,
             MAX_STORED_TOOL_OUTPUT_BYTES,
             outputFile,
@@ -297,10 +298,9 @@ export class ToolExecutor {
 
           if (
             typeof truncatedText === 'string' &&
-            Buffer.byteLength(truncatedText, 'utf8') >
-              MAX_STORED_TOOL_OUTPUT_BYTES
+            exceedsJsonByteLimit(truncatedText, MAX_STORED_TOOL_OUTPUT_BYTES)
           ) {
-            truncatedText = truncateToolOutput(
+            truncatedText = truncateToolOutputForJson(
               textContent,
               MAX_STORED_TOOL_OUTPUT_BYTES,
               outputFile,
@@ -350,11 +350,9 @@ export class ToolExecutor {
 
     let finalContent: PartListUnion = content;
     if (typeof finalContent === 'string') {
-      if (
-        Buffer.byteLength(finalContent, 'utf8') > MAX_STORED_TOOL_OUTPUT_BYTES
-      ) {
+      if (exceedsJsonByteLimit(finalContent, MAX_STORED_TOOL_OUTPUT_BYTES)) {
         const savedPath = await ensureOutputFile(finalContent);
-        finalContent = truncateToolOutput(
+        finalContent = truncateToolOutputForJson(
           finalContent,
           MAX_STORED_TOOL_OUTPUT_BYTES,
           savedPath,
@@ -363,6 +361,7 @@ export class ToolExecutor {
     } else if (Array.isArray(finalContent)) {
       const textParts: string[] = [];
       let totalBytes = 0;
+      let totalExceeded = false;
       for (const part of finalContent) {
         const text =
           typeof part === 'string'
@@ -374,14 +373,21 @@ export class ToolExecutor {
               ? part.text
               : undefined;
         if (text !== undefined) {
-          if (textParts.length > 0) {
-            totalBytes += 1;
-          }
+          // convertToFunctionResponse joins text parts with '\n' (2 JSON-escaped bytes).
+          const separatorBytes = textParts.length > 0 ? 2 : 0;
           textParts.push(text);
-          totalBytes += Buffer.byteLength(text, 'utf8');
+          if (!totalExceeded) {
+            const budgetLeft =
+              MAX_STORED_TOOL_OUTPUT_BYTES - totalBytes - separatorBytes;
+            if (exceedsJsonByteLimit(text, budgetLeft)) {
+              totalExceeded = true;
+            } else {
+              totalBytes += separatorBytes + jsonEscapedByteLength(text);
+            }
+          }
         }
       }
-      if (totalBytes > MAX_STORED_TOOL_OUTPUT_BYTES) {
+      if (totalExceeded) {
         await ensureOutputFile(textParts.join('\n'));
       }
 
@@ -394,17 +400,19 @@ export class ToolExecutor {
           if (budgetExhausted) {
             continue;
           }
-          const partBytes = Buffer.byteLength(part, 'utf8');
-          if (partBytes > remainingBytes) {
+          if (exceedsJsonByteLimit(part, remainingBytes)) {
             const savedPath = await ensureOutputFile(part);
             processedParts.push(
-              truncateToolOutput(part, remainingBytes, savedPath),
+              truncateToolOutputForJson(part, remainingBytes, savedPath),
             );
             budgetExhausted = true;
             remainingBytes = 0;
           } else {
             processedParts.push(part);
-            remainingBytes = Math.max(0, remainingBytes - partBytes - 1);
+            remainingBytes = Math.max(
+              0,
+              remainingBytes - jsonEscapedByteLength(part) - 2,
+            );
           }
         } else if (
           typeof part === 'object' &&
@@ -415,18 +423,24 @@ export class ToolExecutor {
           if (budgetExhausted) {
             continue;
           }
-          const partBytes = Buffer.byteLength(part.text, 'utf8');
-          if (partBytes > remainingBytes) {
+          if (exceedsJsonByteLimit(part.text, remainingBytes)) {
             const savedPath = await ensureOutputFile(part.text);
             processedParts.push({
               ...part,
-              text: truncateToolOutput(part.text, remainingBytes, savedPath),
+              text: truncateToolOutputForJson(
+                part.text,
+                remainingBytes,
+                savedPath,
+              ),
             });
             budgetExhausted = true;
             remainingBytes = 0;
           } else {
             processedParts.push(part);
-            remainingBytes = Math.max(0, remainingBytes - partBytes - 1);
+            remainingBytes = Math.max(
+              0,
+              remainingBytes - jsonEscapedByteLength(part.text) - 2,
+            );
           }
         } else {
           processedParts.push(part);
@@ -438,13 +452,12 @@ export class ToolExecutor {
       finalContent !== null &&
       'text' in finalContent &&
       typeof finalContent.text === 'string' &&
-      Buffer.byteLength(finalContent.text, 'utf8') >
-        MAX_STORED_TOOL_OUTPUT_BYTES
+      exceedsJsonByteLimit(finalContent.text, MAX_STORED_TOOL_OUTPUT_BYTES)
     ) {
       const savedPath = await ensureOutputFile(finalContent.text);
       finalContent = {
         ...finalContent,
-        text: truncateToolOutput(
+        text: truncateToolOutputForJson(
           finalContent.text,
           MAX_STORED_TOOL_OUTPUT_BYTES,
           savedPath,
