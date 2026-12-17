@@ -57,7 +57,7 @@ jobs:
           GITHUB_TOKEN: '${{ secrets.GITHUB_TOKEN }}'
           ISSUE_NUMBER: '${{ github.event.issue.number || github.event.inputs.issue_number }}'
         run: |
-          REF="${{ github.ref }}"
+          REF="${GITHUB_REF}"
           if [ -n "$ISSUE_NUMBER" ]; then
             PR_HEAD=$(gh pr view "$ISSUE_NUMBER" --repo "${{ github.repository }}" --json headRefName --jq .headRefName 2>/dev/null || echo "")
             if [ -n "$PR_HEAD" ]; then
@@ -88,14 +88,15 @@ jobs:
       - name: 'Download Previous State'
         env:
           GITHUB_TOKEN: '${{ secrets.GITHUB_TOKEN }}'
+          CLEAR_MEMORY: '${{ github.event.inputs.clear_memory }}'
         run: |
-          if [ "${{ github.event.inputs.clear_memory }}" = "true" ]; then
+          if [ "${CLEAR_MEMORY}" = "true" ]; then
             echo "Memory clear requested. Skipping previous state download."
             exit 0
           fi
 
           # Find the last successful run of this workflow
-          LAST_RUN_ID=$(gh run list --workflow "${{ github.workflow }}" --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          LAST_RUN_ID=$(gh run list --workflow "${GITHUB_WORKFLOW}" --status success --limit 1 --json databaseId --jq '.[0].databaseId')
 
           if [ -n "$LAST_RUN_ID" ]; then
             echo "Found previous successful run: $LAST_RUN_ID"
@@ -127,9 +128,10 @@ jobs:
           ENABLE_PRS: "${{ github.event.inputs.enable_prs || 'false' }}"
           TRIGGER_ISSUE_NUMBER: '${{ github.event.issue.number || github.event.inputs.issue_number }}'
           TRIGGER_COMMENT_ID: '${{ github.event.comment.id || github.event.inputs.comment_id }}'
+          RUN_INTERACTIVE: '${{ github.event.inputs.run_interactive }}'
         run: |
           PROMPT_PATH="tools/gemini-cli-bot/brain/scheduled.md"
-          if [ "${{ github.event_name }}" = "issue_comment" ] || [ "${{ github.event.inputs.run_interactive }}" = "true" ]; then
+          if [ "${GITHUB_EVENT_NAME}" = "issue_comment" ] || [ "${RUN_INTERACTIVE}" = "true" ]; then
             PROMPT_PATH="tools/gemini-cli-bot/brain/interactive.md"
             export ENABLE_PRS="true"
           fi
