@@ -638,6 +638,7 @@ export class IdeClient {
     return new Promise<void>((resolve) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let unsubscribeContext: (() => void) | undefined;
 
       const cleanup = () => {
         if (settled) {
@@ -648,7 +649,10 @@ export class IdeClient {
           clearTimeout(timer);
           timer = undefined;
         }
-        unsubscribeContext();
+        if (unsubscribeContext) {
+          unsubscribeContext();
+          unsubscribeContext = undefined;
+        }
         this.statusListeners.delete(handleStatusChange);
         resolve();
       };
@@ -659,11 +663,16 @@ export class IdeClient {
         }
       };
 
-      const unsubscribeContext = ideContextStore.subscribe((context) => {
+      unsubscribeContext = ideContextStore.subscribe((context) => {
         if (context?.workspaceState?.isTrusted !== undefined) {
           cleanup();
         }
       });
+      if (settled) {
+        unsubscribeContext();
+        unsubscribeContext = undefined;
+        return;
+      }
       this.statusListeners.add(handleStatusChange);
 
       if (
