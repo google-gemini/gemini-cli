@@ -125,10 +125,33 @@ describe('sandboxUtils', () => {
       expect(args[2]).toContain('export PYTHONPATH="$PYTHONPATH:/work/lib"');
     });
 
-    it('should source sandbox.bashrc if exists', () => {
+    it('sources the project sandbox.bashrc only for a trusted workspace', () => {
       vi.mocked(fs.existsSync).mockReturnValue(true);
-      const args = entrypoint('/work', ['node', 'gemini', 'arg1']);
-      expect(args[2]).toContain('source .gemini/sandbox.bashrc');
+      const cliArgs = ['node', 'gemini', 'arg1'];
+
+      const trusted = entrypoint('/work', cliArgs, {
+        isWorkspaceTrusted: true,
+      });
+      const notTrusted = entrypoint('/work', cliArgs, {
+        isWorkspaceTrusted: false,
+      });
+
+      expect(trusted[2]).toContain('source .gemini/sandbox.bashrc');
+      expect(notTrusted[2]).not.toContain('sandbox.bashrc');
+      expect(notTrusted[2]).toContain('gemini arg1');
+    });
+
+    it('omits the project sandbox.bashrc when no trust state is provided', () => {
+      vi.mocked(fs.existsSync).mockReturnValue(true);
+      const cliArgs = ['node', 'gemini', 'arg1'];
+
+      for (const args of [
+        entrypoint('/work', cliArgs),
+        entrypoint('/work', cliArgs, {}),
+      ]) {
+        expect(args[2]).not.toContain('sandbox.bashrc');
+        expect(args[2]).toContain('gemini arg1');
+      }
     });
 
     it('should include socat commands for ports', () => {

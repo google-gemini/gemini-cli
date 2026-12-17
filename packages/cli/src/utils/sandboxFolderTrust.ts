@@ -54,16 +54,16 @@ export interface ResolveFolderTrustForSandboxOptions {
 }
 
 /**
- * Resolves folder trust before relaunching into the macOS Seatbelt sandbox and
- * passes the decision to the sandboxed process through
- * `GEMINI_CLI_TRUST_WORKSPACE`.
+ * Resolves folder trust before relaunching into a sandbox and passes the
+ * decision to the sandboxed process through `GEMINI_CLI_TRUST_WORKSPACE`.
  *
- * The Seatbelt profiles deny the sandboxed process access to
+ * The sandboxed process can't read or update the host
  * `~/.gemini/trustedFolders.json`, so inside the sandbox the folder trust
- * dialog can neither read existing trust decisions nor save new ones. This
- * runs in the parent process, which is not sandboxed: it reads the existing
- * decision, or prompts once if the folder has none, and saves it before the
- * sandbox starts.
+ * dialog can neither read existing trust decisions nor save new ones. The
+ * launcher also needs the decision to choose which project sandbox files to
+ * apply. This runs in the parent process, which is not sandboxed: it reads the
+ * existing decision, or prompts once if the folder has none, and saves it
+ * before the sandbox starts.
  */
 export async function resolveFolderTrustForSandbox({
   sandboxCommand,
@@ -72,7 +72,7 @@ export async function resolveFolderTrustForSandbox({
   workspaceDir = process.cwd(),
   promptForTrustLevel = promptForFolderTrustLevel,
 }: ResolveFolderTrustForSandboxOptions): Promise<void> {
-  if (sandboxCommand !== 'sandbox-exec') {
+  if (!sandboxCommand) {
     return;
   }
   if (!isFolderTrustEnabled(settings.merged)) {
@@ -175,7 +175,7 @@ export function formatFolderTrustPrompt(
     `  2. Trust parent folder (${parentFolderName})`,
     "  3. Don't trust",
     '',
-    'This choice is saved before Gemini CLI starts in the macOS Seatbelt sandbox.',
+    'This choice is saved before Gemini CLI starts the sandbox.',
     '',
   );
   return lines.join('\n');

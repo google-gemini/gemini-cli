@@ -179,17 +179,25 @@ describe('resolveFolderTrustForSandbox', () => {
     expect(promptForTrustLevel).not.toHaveBeenCalled();
   });
 
-  it('does nothing for other sandbox commands', async () => {
-    const isWorkspaceTrustedSpy = vi.spyOn(
-      trustedFolders,
-      'isWorkspaceTrusted',
-    );
+  it.each(['docker', 'podman', 'runsc', 'lxc'] as const)(
+    'resolves folder trust for every sandbox command (%s)',
+    async (sandboxCommand) => {
+      vi.spyOn(trustedFolders, 'isWorkspaceTrusted').mockReturnValue({
+        isTrusted: undefined,
+        source: undefined,
+      });
+      promptForTrustLevel.mockResolvedValue(TrustLevel.TRUST_FOLDER);
 
-    await resolveTrust({ sandboxCommand: 'docker' });
+      await resolveTrust({ sandboxCommand });
 
-    expect(isWorkspaceTrustedSpy).not.toHaveBeenCalled();
-    expect(process.env[TRUST_ENV]).toBe('');
-  });
+      expect(promptForTrustLevel).toHaveBeenCalledWith(WORKSPACE_DIR);
+      expect(setValue).toHaveBeenCalledWith(
+        WORKSPACE_DIR,
+        TrustLevel.TRUST_FOLDER,
+      );
+      expect(process.env[TRUST_ENV]).toBe('true');
+    },
+  );
 
   it('does nothing when folder trust is disabled', async () => {
     const isWorkspaceTrustedSpy = vi.spyOn(

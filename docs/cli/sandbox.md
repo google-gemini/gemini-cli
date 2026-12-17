@@ -78,6 +78,23 @@ Enable sandboxing using one of the following methods (in order of precedence):
 3. **Settings file**: `"sandbox": true` in the `tools` object of your
    `settings.json` file (for example, `{"tools": {"sandbox": true}}`).
 
+### Project sandbox files and folder trust
+
+A project can customize its sandbox with files in its `.gemini/` directory.
+Gemini CLI applies these files only when the folder is
+[trusted](./trusted-folders.md):
+
+- **`.gemini/sandbox.bashrc`:** Container sandboxes (Docker, Podman, gVisor, and
+  LXC) source this script before Gemini CLI starts. In a folder that isn't
+  trusted, Gemini CLI skips the script and prints a notice.
+- **`.gemini/sandbox-macos-<profile>.sb`:** The macOS Seatbelt sandbox uses this
+  custom profile when you set `SEATBELT_PROFILE=<profile>` and
+  `~/.gemini/sandbox-macos-<profile>.sb` doesn't exist. In a folder that isn't
+  trusted, Gemini CLI stops with an error instead.
+
+Gemini CLI resolves folder trust before it starts any sandbox. For details, see
+[Trust prompt before a sandbox starts](./trusted-folders.md#trust-prompt-before-a-sandbox-starts).
+
 ## Sandboxing methods
 
 Your ideal method of sandboxing may differ depending on your platform and your

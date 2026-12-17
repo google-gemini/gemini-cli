@@ -372,7 +372,16 @@ export function ports(): string[] {
     .map((p) => p.trim());
 }
 
-export function entrypoint(workdir: string, cliArgs: string[]): string[] {
+export interface EntrypointOptions {
+  /** Whether the workspace is trusted. Defaults to `false`. */
+  isWorkspaceTrusted?: boolean;
+}
+
+export function entrypoint(
+  workdir: string,
+  cliArgs: string[],
+  options: EntrypointOptions = {},
+): string[] {
   const isWindows = os.platform() === 'win32';
   const containerWorkdir = getContainerPath(workdir);
   const shellCmds = [];
@@ -410,8 +419,12 @@ export function entrypoint(workdir: string, cliArgs: string[]): string[] {
     shellCmds.push(`export PYTHONPATH="$PYTHONPATH${pythonPathSuffix}";`);
   }
 
+  // Project sandbox configuration applies only to trusted workspaces.
   const projectSandboxBashrc = `${GEMINI_DIR}/sandbox.bashrc`;
-  if (fs.existsSync(projectSandboxBashrc)) {
+  if (
+    options.isWorkspaceTrusted === true &&
+    fs.existsSync(projectSandboxBashrc)
+  ) {
     shellCmds.push(`source ${getContainerPath(projectSandboxBashrc)};`);
   }
 
