@@ -342,6 +342,59 @@ describe('GrepTool', () => {
       );
     });
 
+    it.each([undefined, '*.txt'])(
+      'should exclude matching directories before Git searches: include=%s',
+      async (includePattern) => {
+        const { execFileSync } =
+          await vi.importActual<typeof import('node:child_process')>(
+            'node:child_process',
+          );
+        execFileSync('git', ['init', '--quiet'], { cwd: tempRootDir });
+        await fs.mkdir(path.join(tempRootDir, 'sub', 'fixtures'));
+        await fs.writeFile(
+          path.join(tempRootDir, 'sub', 'fixtures', 'ignored.txt'),
+          'world in excluded directory',
+        );
+        execFileSync('git', ['add', '--', 'sub/fixtures/ignored.txt'], {
+          cwd: tempRootDir,
+        });
+        const fileExclusions = mockConfig.getFileExclusions();
+        vi.spyOn(fileExclusions, 'getGlobExcludes').mockReturnValue([
+          '**/fixtures/**',
+        ]);
+        vi.spyOn(mockConfig, 'getFileExclusions').mockReturnValue(
+          fileExclusions,
+        );
+        grepTool = new GrepTool(mockConfig, createMockMessageBus());
+        const invocation = grepTool.build({
+          pattern: 'world',
+          dir_path: 'sub',
+          include_pattern: includePattern,
+        }) as unknown as {
+          isCommandAvailable: (command: string) => Promise<boolean>;
+          execute: (options: ExecuteOptions) => Promise<ToolResult>;
+        };
+        invocation.isCommandAvailable = vi.fn(
+          async (command: string) => command === 'git',
+        );
+        vi.mocked(execStreaming).mockImplementationOnce((command, args, opts) =>
+          createLineGenerator(
+            execFileSync(command, args, { cwd: opts?.cwd, encoding: 'utf8' })
+              .trimEnd()
+              .split(/\r?\n/),
+          ),
+        );
+
+        const result = await invocation.execute({ abortSignal });
+
+        expect(result.llmContent).toContain('File: fileC.txt');
+        expect(result.llmContent).not.toContain('world in excluded directory');
+        expect((result.returnDisplay as GrepResult)?.summary).toBe(
+          'Found 1 match',
+        );
+      },
+    );
+
     it('should throw an error if params are invalid', async () => {
       const params = { dir_path: '.' } as unknown as GrepToolParams; // Invalid: pattern missing
       expect(() => grepTool.build(params)).toThrow(

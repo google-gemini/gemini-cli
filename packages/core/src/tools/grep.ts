@@ -452,8 +452,14 @@ class GrepToolInvocation extends BaseToolInvocation<
         if (max_matches_per_file) {
           gitArgs.push('--max-count', max_matches_per_file.toString());
         }
+        const pathspecs = this.fileExclusions
+          .getGlobExcludes()
+          .map((glob) => `:(exclude,glob)${glob}`);
         if (include_pattern) {
-          gitArgs.push('--', include_pattern);
+          pathspecs.unshift(include_pattern);
+        }
+        if (pathspecs.length > 0) {
+          gitArgs.push('--', ...pathspecs);
         }
 
         try {
