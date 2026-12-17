@@ -871,6 +871,29 @@ describe('WriteFileTool', () => {
       );
     });
 
+    it('should report the CRLF-normalized content as newContent for an existing CRLF file', async () => {
+      const filePath = path.join(rootDir, 'execute_crlf_file.txt');
+      const initialContent = 'line1\r\nline2\r\nline3\r\n';
+      const proposedContent = 'line1\nCHANGED\nline3\n';
+      fs.writeFileSync(filePath, initialContent, 'utf8');
+      mockEnsureCorrectFileContent.mockResolvedValue(proposedContent);
+
+      const invocation = tool.build({
+        file_path: filePath,
+        content: proposedContent,
+      });
+      await confirmExecution(invocation);
+      const result = await invocation.execute({ abortSignal });
+
+      const display = result.returnDisplay as FileDiff;
+      expect(fs.readFileSync(filePath, 'utf8')).toBe(
+        'line1\r\nCHANGED\r\nline3\r\n',
+      );
+      // newContent must match what was actually written (CRLF-converted), so
+      // /rewind's exact-match revert check works for CRLF files.
+      expect(display.newContent).toBe('line1\r\nCHANGED\r\nline3\r\n');
+    });
+
     // Root bypasses mode bits, so it never reaches the PERMISSION_DENIED branch.
     it.skipIf(process.getuid?.() === 0)(
       'should return PERMISSION_DENIED without modifying a read-only file',

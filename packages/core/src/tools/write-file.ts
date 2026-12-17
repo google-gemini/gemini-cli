@@ -549,7 +549,7 @@ class WriteFileToolInvocation extends BaseToolInvocation<
         fileName,
         filePath: this.resolvedPath,
         originalContent: correctedContentResult.originalContent,
-        newContent: correctedContentResult.correctedContent,
+        newContent: finalContent,
         diffStat,
         isNewFile,
         isBuildFile: isBuildFile(this.resolvedPath),
