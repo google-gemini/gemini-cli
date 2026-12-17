@@ -638,6 +638,55 @@ describe('sandbox', () => {
       );
     });
 
+    it('should derive the container name from the image name and tag when the registry has a port', async () => {
+      const config: SandboxConfig = createMockSandboxConfig({
+        command: 'docker',
+        image: 'localhost:5000/my-image:v1',
+      });
+
+      interface MockProcessWithStdout extends EventEmitter {
+        stdout: EventEmitter;
+      }
+      const mockImageCheckProcess = new EventEmitter() as MockProcessWithStdout;
+      mockImageCheckProcess.stdout = new EventEmitter();
+      vi.mocked(spawn).mockImplementationOnce(() => {
+        setTimeout(() => {
+          mockImageCheckProcess.stdout.emit('data', Buffer.from('image-id'));
+          mockImageCheckProcess.emit('close', 0);
+        }, 1);
+        return mockImageCheckProcess as unknown as ReturnType<typeof spawn>;
+      });
+
+      const mockSpawnProcess = new EventEmitter() as unknown as ReturnType<
+        typeof spawn
+      >;
+      mockSpawnProcess.on = vi.fn().mockImplementation((event, cb) => {
+        if (event === 'close') {
+          setTimeout(() => cb(0), 10);
+        }
+        return mockSpawnProcess;
+      });
+      vi.mocked(spawn).mockImplementationOnce(() => mockSpawnProcess);
+
+      await expect(
+        start_sandbox(config, [], undefined, ['arg1']),
+      ).resolves.toBe(0);
+
+      const containerName = 'my-image-v1-a1b2c3d4e5f6';
+      expect(spawn).toHaveBeenNthCalledWith(
+        2,
+        'docker',
+        expect.arrayContaining([
+          '--name',
+          containerName,
+          '--hostname',
+          containerName,
+          'localhost:5000/my-image:v1',
+        ]),
+        expect.objectContaining({ stdio: 'inherit' }),
+      );
+    });
+
     it('should not attempt to create a temporary settings directory when homedir is empty', async () => {
       mockedHomedir.mockReturnValue('');
       vi.mocked(os.tmpdir).mockReturnValue('/mock/tmp');
