@@ -5,7 +5,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { getDiffStat } from './diffOptions.js';
+import { getDiffStat, getDiffStatFromPatch } from './diffOptions.js';
 
 describe('getDiffStat', () => {
   const fileName = 'test.txt';
