@@ -12,9 +12,17 @@ import { ExtensionManager } from './extension-manager.js';
 import { createTestMergedSettings } from './settings.js';
 import { cleanupTmpDir } from '@google/gemini-cli-test-utils';
 import {
+  IntegrityDataStatus,
   loadAgentsFromDirectory,
   loadSkillsFromDir,
+  type IExtensionIntegrity,
 } from '@google/gemini-cli-core';
+
+const mockIntegrityManager: IExtensionIntegrity = {
+  verify: vi.fn().mockResolvedValue(IntegrityDataStatus.VERIFIED),
+  store: vi.fn().mockResolvedValue(undefined),
+  remove: vi.fn().mockResolvedValue(undefined),
+};
 
 let currentTempHome = '';
 
@@ -112,6 +120,7 @@ describe('ExtensionManager Settings Scope', () => {
         experimental: { extensionConfig: true },
         security: { folderTrust: { enabled: false } },
       }),
+      integrityManager: mockIntegrityManager,
     });
 
     const extensions = await extensionManager.loadExtensions();
@@ -151,6 +160,7 @@ describe('ExtensionManager Settings Scope', () => {
         experimental: { extensionConfig: true },
         security: { folderTrust: { enabled: false } },
       }),
+      integrityManager: mockIntegrityManager,
     });
 
     const extensions = await extensionManager.loadExtensions();
@@ -188,6 +198,7 @@ describe('ExtensionManager Settings Scope', () => {
         experimental: { extensionConfig: true },
         security: { folderTrust: { enabled: false } },
       }),
+      integrityManager: mockIntegrityManager,
     });
 
     const extensions = await extensionManager.loadExtensions();
