@@ -199,5 +199,100 @@ describe('ExtensionIntegrityManager', () => {
         'Failed to parse extension integrity store',
       );
     });
+
+    it('should store and verify contentSignature alongside metadata', async () => {
+      const contentSig = 'a'.repeat(64);
+      await manager.store('ext-name', metadata, contentSig);
+      expect(await manager.verify('ext-name', metadata, contentSig)).toBe(
+        IntegrityDataStatus.VERIFIED,
+      );
+    });
+
+    it('should return INVALID if contentSignature changes', async () => {
+      await manager.store('ext-name', metadata, 'a'.repeat(64));
+      expect(await manager.verify('ext-name', metadata, 'b'.repeat(64))).toBe(
+        IntegrityDataStatus.INVALID,
+      );
+    });
+
+    it('should return INVALID if contentSignature is omitted for a record that has one', async () => {
+      await manager.store('ext-name', metadata, 'a'.repeat(64));
+      expect(await manager.verify('ext-name', metadata)).toBe(
+        IntegrityDataStatus.INVALID,
+      );
+    });
+
+    it('should return MISSING when a legacy record lacks a contentSignature but one is expected', async () => {
+      await manager.store('ext-name', metadata);
+      expect(await manager.verify('ext-name', metadata, 'a'.repeat(64))).toBe(
+        IntegrityDataStatus.MISSING,
+      );
+    });
+
+    it('should remove stored integrity record on remove()', async () => {
+      const contentSig = 'a'.repeat(64);
+      await manager.store('ext-name', metadata, contentSig);
+      expect(await manager.verify('ext-name', metadata, contentSig)).toBe(
+        IntegrityDataStatus.VERIFIED,
+      );
+
+      await manager.remove('ext-name');
+      expect(await manager.verify('ext-name', metadata, contentSig)).toBe(
+        IntegrityDataStatus.MISSING,
+      );
+    });
+
+    it('should treat remove() of a non-existent extension as a no-op', async () => {
+      await expect(manager.remove('does-not-exist')).resolves.toBeUndefined();
+    });
+
+    it('should ignore Object.prototype property names in verify() and remove()', async () => {
+      await manager.store('ext-name', metadata, 'a'.repeat(64));
+
+      expect(await manager.verify('toString', metadata)).toBe(
+        IntegrityDataStatus.MISSING,
+      );
+      expect(await manager.verify('constructor', metadata)).toBe(
+        IntegrityDataStatus.MISSING,
+      );
+
+      vi.mocked(fs.promises.writeFile).mockClear();
+      await manager.remove('toString');
+      await manager.remove('constructor');
+      expect(fs.promises.writeFile).not.toHaveBeenCalled();
+    });
+
+    it('should reject malformed contentSignature values in store()', async () => {
+      for (const badSig of ['', 'not-hex', 'a'.repeat(63), 'A'.repeat(64)]) {
+        await expect(
+          manager.store('ext-name', metadata, badSig),
+        ).rejects.toThrow('Invalid content signature format');
+      }
+    });
+
+    it('should return INVALID for malformed contentSignature values in verify()', async () => {
+      await manager.store('ext-name', metadata, 'a'.repeat(64));
+
+      for (const badSig of ['', 'not-hex', 'a'.repeat(63), 'A'.repeat(64)]) {
+        expect(await manager.verify('ext-name', metadata, badSig)).toBe(
+          IntegrityDataStatus.INVALID,
+        );
+      }
+    });
+
+    it('should reject loading a store file with an invalid contentSignature format', async () => {
+      await manager.store('ext-name', metadata, 'a'.repeat(64));
+
+      const data = JSON.parse(storedContent);
+      data.store['ext-name'].contentSignature = 'not-a-valid-hex-digest';
+      storedContent = JSON.stringify(data);
+
+      expect(await manager.verify('ext-name', metadata, 'a'.repeat(64))).toBe(
+        IntegrityDataStatus.INVALID,
+      );
+      await expect(manager.store('other-ext', metadata)).rejects.toThrow(
+        'Failed to parse extension integrity store',
+      );
+    });
   });
 });
