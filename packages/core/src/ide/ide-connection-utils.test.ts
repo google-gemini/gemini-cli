@@ -740,6 +740,144 @@ describe('ide-connection-utils', () => {
         );
       },
     );
+
+    it.runIf(process.getuid !== undefined)(
+      'should prefer a workspace-matching config in legacy /tmp/gemini/ide when primary directory only has mismatched files',
+      async () => {
+        const legacyDir = path.join('/tmp', 'gemini', 'ide');
+        const currentUid = process.getuid ? process.getuid() : 1000;
+        const stalePrimaryConfig = {
+          port: '9999',
+          workspacePath: '/some/other/workspace',
+        };
+        const liveLegacyConfig = {
+          port: '7777',
+          workspacePath: '/test/workspace',
+        };
+
+        vi.mocked(fs.promises.lstat).mockImplementation((targetPath) => {
+          if (String(targetPath) === expectedIdeDir) {
+            return Promise.resolve({
+              uid: currentUid,
+              mode: 0o40700,
+              isSymbolicLink: () => false,
+              isDirectory: () => true,
+            } as unknown as fs.Stats);
+          }
+          if (String(targetPath) === legacyDir) {
+            return Promise.resolve({
+              uid: currentUid,
+              mode: 0o40755,
+              isSymbolicLink: () => false,
+              isDirectory: () => true,
+            } as unknown as fs.Stats);
+          }
+          return Promise.reject(
+            Object.assign(new Error('ENOENT'), { code: 'ENOENT' }),
+          );
+        });
+        (
+          vi.mocked(fs.promises.readdir) as Mock<
+            (p: fs.PathLike) => Promise<string[]>
+          >
+        ).mockImplementation(async (dirPath) => {
+          if (String(dirPath) === expectedIdeDir) {
+            return ['gemini-ide-server-12345-9999.json'];
+          }
+          if (String(dirPath) === legacyDir) {
+            return ['gemini-ide-server-12345-7777.json'];
+          }
+          return [];
+        });
+        vi.mocked(fs.promises.readFile).mockImplementation(async (filePath) => {
+          if (
+            String(filePath) ===
+            path.join(expectedIdeDir, 'gemini-ide-server-12345-9999.json')
+          ) {
+            return JSON.stringify(stalePrimaryConfig);
+          }
+          if (
+            String(filePath) ===
+            path.join(legacyDir, 'gemini-ide-server-12345-7777.json')
+          ) {
+            return JSON.stringify(liveLegacyConfig);
+          }
+          throw new Error('not found');
+        });
+
+        const result = await getConnectionConfigFromFile(12345);
+        expect(result).toEqual(liveLegacyConfig);
+      },
+    );
+
+    it.runIf(process.getuid !== undefined)(
+      'should return primary mismatched config when neither primary nor legacy directory matches cwd',
+      async () => {
+        const legacyDir = path.join('/tmp', 'gemini', 'ide');
+        const currentUid = process.getuid ? process.getuid() : 1000;
+        const primaryMismatched = {
+          port: '9999',
+          workspacePath: '/other/primary',
+        };
+        const legacyMismatched = {
+          port: '7777',
+          workspacePath: '/other/legacy',
+        };
+
+        vi.mocked(fs.promises.lstat).mockImplementation((targetPath) => {
+          if (String(targetPath) === expectedIdeDir) {
+            return Promise.resolve({
+              uid: currentUid,
+              mode: 0o40700,
+              isSymbolicLink: () => false,
+              isDirectory: () => true,
+            } as unknown as fs.Stats);
+          }
+          if (String(targetPath) === legacyDir) {
+            return Promise.resolve({
+              uid: currentUid,
+              mode: 0o40755,
+              isSymbolicLink: () => false,
+              isDirectory: () => true,
+            } as unknown as fs.Stats);
+          }
+          return Promise.reject(
+            Object.assign(new Error('ENOENT'), { code: 'ENOENT' }),
+          );
+        });
+        (
+          vi.mocked(fs.promises.readdir) as Mock<
+            (p: fs.PathLike) => Promise<string[]>
+          >
+        ).mockImplementation(async (dirPath) => {
+          if (String(dirPath) === expectedIdeDir) {
+            return ['gemini-ide-server-12345-9999.json'];
+          }
+          if (String(dirPath) === legacyDir) {
+            return ['gemini-ide-server-12345-7777.json'];
+          }
+          return [];
+        });
+        vi.mocked(fs.promises.readFile).mockImplementation(async (filePath) => {
+          if (
+            String(filePath) ===
+            path.join(expectedIdeDir, 'gemini-ide-server-12345-9999.json')
+          ) {
+            return JSON.stringify(primaryMismatched);
+          }
+          if (
+            String(filePath) ===
+            path.join(legacyDir, 'gemini-ide-server-12345-7777.json')
+          ) {
+            return JSON.stringify(legacyMismatched);
+          }
+          throw new Error('not found');
+        });
+
+        const result = await getConnectionConfigFromFile(12345);
+        expect(result).toEqual(primaryMismatched);
+      },
+    );
   });
 
   describe('validateWorkspacePath', () => {

@@ -2255,10 +2255,15 @@ describe('Settings Loading and Merging', () => {
 
       const settings = loadSettings(MOCK_WORKSPACE_DIR);
       expect(settings.workspace.readOnly).toBe(true);
+      expect(settings.getSnapshot().isTrusted).toBe(false);
 
       settings.setTrusted(true);
       expect(settings.workspace.readOnly).toBe(false);
       expect(settings.workspace.settings).toEqual(workspaceSettingsContent);
+      expect(settings.getSnapshot().isTrusted).toBe(true);
+      expect(settings.getSnapshot().workspace.settings).toEqual(
+        workspaceSettingsContent,
+      );
 
       settings.setValue(SettingScope.Workspace, 'mcpServers', {
         ...workspaceSettingsContent.mcpServers,
