@@ -32,6 +32,7 @@ import type { AuthenticationHandler } from '@a2a-js/sdk/client';
 import { debugLogger } from '../utils/debugLogger.js';
 import { A2AAuthProviderFactory } from './auth-provider/factory.js';
 import { A2AAgentError } from './a2a-errors.js';
+import { RemoteConversationStateStore } from './remote-conversation-state.js';
 
 /**
  * A tool invocation that proxies to a remote A2A agent.
@@ -43,11 +44,9 @@ export class RemoteAgentInvocation extends BaseToolInvocation<
   RemoteAgentInputs,
   ToolResult
 > {
-  // Persist state across ephemeral invocation instances.
-  private static readonly sessionState = new Map<
-    string,
-    { contextId?: string; taskId?: string }
-  >();
+  // Persist state across ephemeral invocation instances, scoped by parent
+  // Config, parent session ID, agent name, and target endpoint.
+  private static readonly sessionState = new RemoteConversationStateStore();
   // State for the ongoing conversation with the remote agent
   private contextId: string | undefined;
   private taskId: string | undefined;
@@ -134,6 +133,14 @@ export class RemoteAgentInvocation extends BaseToolInvocation<
     // or we rely on ADC.
     const reassembler = new A2AResultReassembler();
     const agentName = this.definition.displayName ?? this.definition.name;
+    const priorState = RemoteAgentInvocation.sessionState.get(
+      this.context,
+      this.definition,
+    );
+    if (priorState) {
+      this.contextId = priorState.contextId;
+      this.taskId = priorState.taskId;
+    }
     try {
       if (updateOutput) {
         updateOutput({
@@ -149,14 +156,6 @@ export class RemoteAgentInvocation extends BaseToolInvocation<
             },
           ],
         });
-      }
-
-      const priorState = RemoteAgentInvocation.sessionState.get(
-        this.definition.name,
-      );
-      if (priorState) {
-        this.contextId = priorState.contextId;
-        this.taskId = priorState.taskId;
       }
 
       const authHandler = await this.getAuthHandler();
@@ -265,7 +264,7 @@ export class RemoteAgentInvocation extends BaseToolInvocation<
       };
     } finally {
       // Persist state even on partial failures or aborts to maintain conversational continuity.
-      RemoteAgentInvocation.sessionState.set(this.definition.name, {
+      RemoteAgentInvocation.sessionState.set(this.context, this.definition, {
         contextId: this.contextId,
         taskId: this.taskId,
       });
