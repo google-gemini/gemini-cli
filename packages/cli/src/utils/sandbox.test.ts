@@ -521,6 +521,35 @@ describe('sandbox', () => {
       );
     });
 
+    it('sets npm_config_cache to a sandbox-owned directory under Seatbelt', async () => {
+      vi.mocked(os.platform).mockReturnValue('darwin');
+      vi.stubEnv('npm_config_cache', path.join('/home/user', '.npm'));
+      vi.stubEnv('NPM_CONFIG_CACHE', path.join('/home/user', '.npm'));
+      const config: SandboxConfig = createMockSandboxConfig({
+        command: 'sandbox-exec',
+        image: 'some-image',
+      });
+      const mockSpawnProcess = new EventEmitter();
+      vi.mocked(spawn).mockReturnValue(
+        mockSpawnProcess as unknown as ReturnType<typeof spawn>,
+      );
+
+      const promise = start_sandbox(config, [], undefined, ['arg1']);
+      setTimeout(() => mockSpawnProcess.emit('close', 0), 10);
+      await expect(promise).resolves.toBe(0);
+
+      const npmCacheDir = path.join('/home/user', '.cache', '.gemini', 'npm');
+      expect(fs.mkdirSync).toHaveBeenCalledWith(npmCacheDir, {
+        recursive: true,
+      });
+      const seatbeltCall = vi
+        .mocked(spawn)
+        .mock.calls.find(([cmd]) => cmd === 'sandbox-exec');
+      const { env } = seatbeltCall?.[2] as { env: NodeJS.ProcessEnv };
+      expect(env['npm_config_cache']).toBe(npmCacheDir);
+      expect(env['NPM_CONFIG_CACHE']).toBe(npmCacheDir);
+    });
+
     it('should throw FatalSandboxError if seatbelt profile is missing', async () => {
       vi.mocked(os.platform).mockReturnValue('darwin');
       vi.mocked(fs.existsSync).mockReturnValue(false);

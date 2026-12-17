@@ -13,6 +13,17 @@ import { BUILTIN_SEATBELT_PROFILE_CONTENTS } from './sandboxBuiltinProfiles.js';
 const utilsDir = path.dirname(fileURLToPath(import.meta.url));
 
 /**
+ * Returns the `(allow file-write* ...)` blocks of a profile, without SBPL
+ * comments.
+ */
+function getAllowWriteBlocks(profile: string): string {
+  const rules = profile.replace(/;.*$/gm, '');
+  const blocks = rules.match(/\(allow file-write\*[\s\S]*?\n\)/g) ?? [];
+  expect(blocks.length).toBeGreaterThan(0);
+  return blocks.join('\n');
+}
+
+/**
  * Strip SBPL comments (`; ...` to end of line) so assertions run against the
  * actual sandbox rules rather than any keywords that happen to appear in the
  * explanatory comments.
@@ -138,6 +149,14 @@ describe('macOS Seatbelt Gemini configuration isolation', () => {
       expect(allowWriteMatch![0]).not.toContain(
         '(subpath (string-append (param "HOME_DIR") "/.gemini"))',
       );
+    });
+
+    it('does not allow writes to HOME_DIR/.npm', () => {
+      expect(getAllowWriteBlocks(rules)).not.toContain('"/.npm"');
+    });
+
+    it('does not allow writes to HOME_DIR/.gitconfig', () => {
+      expect(getAllowWriteBlocks(rules)).not.toContain('"/.gitconfig"');
     });
 
     it('denies writing to Gemini configuration directory and sensitive files', () => {
@@ -274,6 +293,20 @@ describe('BUILTIN_SEATBELT_PROFILE_CONTENTS consistency', () => {
         );
         expect(embeddedContent).toContain(
           '(literal (string-append (param "HOME_DIR") "/.gemini/policy_integrity.json"))',
+        );
+      });
+
+      it('does not allow writes to HOME_DIR/.npm', () => {
+        const embeddedContent = BUILTIN_SEATBELT_PROFILE_CONTENTS[key];
+        expect(embeddedContent).toBeDefined();
+        expect(getAllowWriteBlocks(embeddedContent)).not.toContain('"/.npm"');
+      });
+
+      it('does not allow writes to HOME_DIR/.gitconfig', () => {
+        const embeddedContent = BUILTIN_SEATBELT_PROFILE_CONTENTS[key];
+        expect(embeddedContent).toBeDefined();
+        expect(getAllowWriteBlocks(embeddedContent)).not.toContain(
+          '"/.gitconfig"',
         );
       });
 

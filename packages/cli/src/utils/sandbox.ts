@@ -299,10 +299,15 @@ export async function start_sandbox(
         sandboxTmpDir = resolvedTmpDir;
 
         const userHome = homedir();
+        const npmCacheDir = userHome
+          ? path.join(userHome, '.cache', GEMINI_DIR, 'npm')
+          : '';
         if (userHome) {
           const seatbeltCacheDir = path.join(userHome, '.cache', GEMINI_DIR);
           try {
             fs.mkdirSync(seatbeltCacheDir, { recursive: true });
+            // Keep the npm cache in a directory owned by the sandbox.
+            fs.mkdirSync(npmCacheDir, { recursive: true });
           } catch {
             // Silently ignore directory creation failures
           }
@@ -414,6 +419,10 @@ export async function start_sandbox(
         sandboxEnv['TMPDIR'] = resolvedTmpDir;
         sandboxEnv['TMP'] = resolvedTmpDir;
         sandboxEnv['TEMP'] = resolvedTmpDir;
+        if (npmCacheDir) {
+          sandboxEnv['npm_config_cache'] = npmCacheDir;
+          sandboxEnv['NPM_CONFIG_CACHE'] = npmCacheDir;
+        }
         if (proxyCommand) {
           const proxy =
             process.env['HTTPS_PROXY'] ||

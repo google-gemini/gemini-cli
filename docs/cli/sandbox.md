@@ -117,6 +117,10 @@ Built-in profiles (set via `SEATBELT_PROFILE` env var):
 - `strict-open`: Read and write restrictions, network allowed
 - `strict-proxied`: Read and write restrictions, network via proxy
 
+Under Seatbelt, Gemini CLI sets the npm cache to `~/.cache/.gemini/npm`, and the
+profiles don't allow writes to `~/.npm`. The first `npm` or `npx` command that
+you run in the sandbox fills this new cache, so it can take longer than usual.
+
 ### 2. Container-based (Docker/Podman)
 
 Cross-platform sandboxing with complete process isolation using container
