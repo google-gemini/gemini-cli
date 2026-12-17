@@ -1647,6 +1647,39 @@ describe('AgentRegistry', () => {
       expect(registeredDef.toolConfig?.tools).toEqual(['lazy-tool']);
       expect(getterCalled).toBe(true); // Getter should have been called now
     });
+
+    it('should preserve onBeforeTurn and optional fields when applying overrides', async () => {
+      const onBeforeTurn = vi.fn();
+      const agentWithHooks: LocalAgentDefinition = {
+        ...MOCK_AGENT_V1,
+        name: 'HookedAgent',
+        onBeforeTurn,
+        workspaceDirectories: ['/extra/dir'],
+        includeExtensionContext: false,
+      };
+
+      const config = makeMockedConfig({
+        agents: {
+          overrides: {
+            HookedAgent: {
+              runConfig: { maxTurns: 0 },
+            },
+          },
+        },
+      });
+      const registry = new TestableAgentRegistry(config);
+
+      await registry.testRegisterAgent(agentWithHooks);
+
+      const registeredDef = registry.getDefinition(
+        'HookedAgent',
+      ) as LocalAgentDefinition;
+
+      expect(registeredDef.runConfig.maxTurns).toBe(0);
+      expect(registeredDef.onBeforeTurn).toBe(onBeforeTurn);
+      expect(registeredDef.workspaceDirectories).toEqual(['/extra/dir']);
+      expect(registeredDef.includeExtensionContext).toBe(false);
+    });
   });
 
   describe('browser agent sandbox registration', () => {

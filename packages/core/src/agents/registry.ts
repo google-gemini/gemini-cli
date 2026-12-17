@@ -645,6 +645,29 @@ export class AgentRegistry {
       get processOutput() {
         return definition.processOutput;
       },
+      get onBeforeTurn() {
+        return definition.onBeforeTurn;
+      },
+      get workspaceDirectories() {
+        return definition.workspaceDirectories;
+      },
+      get memoryInboxAccess() {
+        return definition.memoryInboxAccess;
+      },
+      get autoMemoryExtractionWriteAccess() {
+        return definition.autoMemoryExtractionWriteAccess;
+      },
+      get includeExtensionContext() {
+        return definition.includeExtensionContext;
+      },
+      get mcpServers() {
+        return overrides.mcpServers
+          ? {
+              ...definition.mcpServers,
+              ...overrides.mcpServers,
+            }
+          : definition.mcpServers;
+      },
       get runConfig() {
         return overrides.runConfig
           ? { ...definition.runConfig, ...overrides.runConfig }
@@ -663,13 +686,6 @@ export class AgentRegistry {
     if (overrides.tools) {
       merged.toolConfig = {
         tools: overrides.tools,
-      };
-    }
-
-    if (overrides.mcpServers) {
-      merged.mcpServers = {
-        ...definition.mcpServers,
-        ...overrides.mcpServers,
       };
     }
 
