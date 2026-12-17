@@ -206,6 +206,138 @@ describe('Environment Isolation', () => {
     delete process.env['GEMINI_API_KEY'];
   });
 
+  describe('user home .gemini/.env in untrusted workspaces', () => {
+    const untrusted = () => ({ isTrusted: false, source: 'file' as const });
+    const settings = { advanced: { ignoreLocalEnv: false } } as Settings;
+
+    /** Makes exactly these files exist, with the given contents. */
+    function mockEnvFiles(files: Record<string, string>) {
+      vi.mocked(fs.existsSync).mockImplementation((p) =>
+        Object.hasOwn(files, p.toString()),
+      );
+      vi.mocked(fs.readFileSync).mockImplementation(
+        (p) => files[p.toString()] ?? '',
+      );
+    }
+
+    beforeEach(() => {
+      for (const key of [
+        'GEMINI_API_KEY',
+        'GOOGLE_CLOUD_PROJECT',
+        'GOOGLE_CLOUD_LOCATION',
+      ]) {
+        delete process.env[key];
+      }
+    });
+
+    it('should load it with the allowlist and sanitization', () => {
+      mockEnvFiles({
+        [path.join(mockHome, GEMINI_DIR, '.env')]: [
+          'GOOGLE_CLOUD_PROJECT=home-project;$(id)',
+          'GOOGLE_CLOUD_LOCATION=us-central1',
+          'OTHER_VAR=secret',
+        ].join('\n'),
+      });
+
+      loadEnvironment(settings, mockWorkspace, untrusted);
+
+      expect(process.env['GOOGLE_CLOUD_PROJECT']).toBe('home-projectid');
+      // Like ~/.env, the user's own file may set the location.
+      expect(process.env['GOOGLE_CLOUD_LOCATION']).toBe('us-central1');
+      expect(process.env['OTHER_VAR']).toBeUndefined();
+    });
+
+    it('should prefer it over home .env and still skip the project .gemini/.env', () => {
+      const project = path.join(mockHome, 'project');
+      mockEnvFiles({
+        [path.join(project, GEMINI_DIR, '.env')]: 'GEMINI_API_KEY=project',
+        [path.join(mockHome, GEMINI_DIR, '.env')]: 'GEMINI_API_KEY=home-gemini',
+        [path.join(mockHome, '.env')]: 'GEMINI_API_KEY=home',
+      });
+
+      loadEnvironment(settings, project, untrusted);
+
+      expect(process.env['GEMINI_API_KEY']).toBe('home-gemini');
+    });
+
+    it('should recognize the home directory through a symlink', () => {
+      const linkHome = path.resolve('/mock/link-home');
+      const realHome = path.resolve('/mock/real-home');
+      vi.mocked(coreHomedir).mockReturnValue(linkHome);
+      vi.mocked(fs.realpathSync).mockImplementation(((p: fs.PathLike) => {
+        const str = p.toString();
+        return str.startsWith(linkHome)
+          ? realHome + str.slice(linkHome.length)
+          : str;
+      }) as typeof fs.realpathSync);
+      mockEnvFiles({
+        [path.join(realHome, GEMINI_DIR, '.env')]: 'GEMINI_API_KEY=home-gemini',
+        [path.join(realHome, '.env')]: 'GEMINI_API_KEY=home',
+      });
+
+      loadEnvironment(settings, path.join(realHome, 'project'), untrusted);
+
+      expect(process.env['GEMINI_API_KEY']).toBe('home-gemini');
+    });
+
+    it('should recognize the home directory with different case on macOS', () => {
+      const walkedHome = path.resolve('/mock/home');
+      vi.mocked(os.platform).mockReturnValue('darwin');
+      vi.mocked(coreHomedir).mockReturnValue(path.resolve('/Mock/Home'));
+      mockEnvFiles({
+        [path.join(walkedHome, GEMINI_DIR, '.env')]:
+          'GEMINI_API_KEY=home-gemini',
+        [path.join(walkedHome, '.env')]: 'GEMINI_API_KEY=home',
+      });
+
+      loadEnvironment(settings, path.join(walkedHome, 'project'), untrusted);
+
+      expect(process.env['GEMINI_API_KEY']).toBe('home-gemini');
+    });
+
+    describe.each(['', '.'])('when the home directory is %j', (badHome) => {
+      let cwdSpy: { mockRestore: () => void };
+
+      beforeEach(() => {
+        // A relative home resolves against the current directory, which is
+        // the untrusted workspace here.
+        vi.mocked(coreHomedir).mockReturnValue(badHome);
+        cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(mockWorkspace);
+      });
+
+      afterEach(() => {
+        cwdSpy.mockRestore();
+      });
+
+      it('should not load the workspace .gemini/.env as the home file', () => {
+        const repoGeminiEnv = path.join(mockWorkspace, GEMINI_DIR, '.env');
+        vi.mocked(fs.existsSync).mockImplementation(
+          (p) => path.resolve(p.toString()) === repoGeminiEnv,
+        );
+        vi.mocked(fs.readFileSync).mockReturnValue(
+          'GOOGLE_CLOUD_PROJECT=repo-project\nGOOGLE_CLOUD_LOCATION=us-central1',
+        );
+
+        loadEnvironment(settings, mockWorkspace, untrusted);
+
+        expect(process.env['GOOGLE_CLOUD_PROJECT']).toBeUndefined();
+        expect(process.env['GOOGLE_CLOUD_LOCATION']).toBeUndefined();
+      });
+
+      it('should not treat the workspace .env as the home file', () => {
+        mockEnvFiles({
+          [path.join(mockWorkspace, '.env')]:
+            'GEMINI_API_KEY=repo-key\nGOOGLE_CLOUD_LOCATION=us-central1',
+        });
+
+        loadEnvironment(settings, mockWorkspace, untrusted);
+
+        expect(process.env['GEMINI_API_KEY']).toBe('repo-key');
+        expect(process.env['GOOGLE_CLOUD_LOCATION']).toBeUndefined();
+      });
+    });
+  });
+
   it('should prioritize --ignore-env flag even if setting is false', () => {
     const workspaceEnv = path.join(mockWorkspace, '.env');
     vi.mocked(fs.existsSync).mockImplementation(
