@@ -509,6 +509,14 @@ export class McpClientManager {
             }
             this.eventEmitter?.emit('mcp-client-update', this.clients);
           } catch (error) {
+            try {
+              await client.disconnect();
+            } catch (err) {
+              debugLogger.error(
+                `Error disconnecting client ${name} after failed discovery:`,
+                err,
+              );
+            }
             this.eventEmitter?.emit('mcp-client-update', this.clients);
             // Check if this is a 401/auth error - if so, don't show as red error
             // (the info message was already shown in mcp-client.ts)
@@ -519,6 +527,7 @@ export class McpClientManager {
                 'error',
                 `Error during discovery for MCP server '${name}': ${errorMessage}`,
                 error,
+                name,
               );
             }
           }
@@ -528,6 +537,7 @@ export class McpClientManager {
             'error',
             `Fatal error ensuring MCP server '${name}' is connected: ${errorMessage}`,
             error,
+            name,
           );
         } finally {
           resolve();
