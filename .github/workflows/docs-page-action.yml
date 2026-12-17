@@ -28,7 +28,7 @@ jobs:
           persist-credentials: false
 
       - name: 'Setup Pages'
-        uses: 'actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b' # ratchet:actions/configure-pages@v5
+        uses: 'actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d' # ratchet:actions/configure-pages@v6
 
       - name: 'Build with Jekyll'
         uses: 'actions/jekyll-build-pages@44a6e6beabd48582f863aeeb6cb2151cc1716697' # ratchet:actions/jekyll-build-pages@v1
@@ -37,7 +37,10 @@ jobs:
           destination: './_site'
 
       - name: 'Upload artifact'
-        uses: 'actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa' # ratchet:actions/upload-pages-artifact@v3
+        uses: 'actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf' # ratchet:actions/upload-pages-artifact@v5
+        with:
+          # v4+ skips dotfiles by default; keep the v3 behaviour.
+          include-hidden-files: true
 
   deploy:
     if: "github.repository == 'google-gemini/gemini-cli'"
@@ -49,4 +52,4 @@ jobs:
     steps:
       - name: 'Deploy to GitHub Pages'
         id: 'deployment'
-        uses: 'actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e' # ratchet:actions/deploy-pages@v4
+        uses: 'actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346' # ratchet:actions/deploy-pages@v5

@@ -34,7 +34,7 @@ jobs:
       STEERING_DETECTED: '${{ steps.detect.outputs.STEERING_DETECTED }}'
     steps:
       - name: 'Checkout'
-        uses: 'actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955' # ratchet:actions/checkout@v5
+        uses: 'actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8' # ratchet:actions/checkout@v5
         with:
           # Check out the trusted code from main for detection
           fetch-depth: 0
@@ -97,7 +97,7 @@ jobs:
 
     steps:
       - name: 'Checkout'
-        uses: 'actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955' # ratchet:actions/checkout@v5
+        uses: 'actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8' # ratchet:actions/checkout@v5
         with:
           # Check out the fork's PR code for the actual evaluation
           # This only runs AFTER manual approval
@@ -121,7 +121,7 @@ jobs:
           fi
 
       - name: 'Set up Node.js'
-        uses: 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020' # ratchet:actions/setup-node@v4.4.0
+        uses: 'actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444' # ratchet:actions/setup-node@v5
         with:
           node-version-file: '.nvmrc'
           cache: 'npm'
