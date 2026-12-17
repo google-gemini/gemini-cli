@@ -194,11 +194,13 @@ export function formatSubagentErrorForModel(
 export function formatSubagentEarlyTerminationGuidance(
   reason: AgentTerminateMode,
 ): string | undefined {
+  const limitGuidanceSuffix =
+    ', so any findings above may be incomplete. Use what was gathered and continue directly with your own tools, or re-delegate a narrower subtask.';
   switch (reason) {
     case AgentTerminateMode.TIMEOUT:
-      return 'Next steps: The subagent hit its time limit, so any findings above may be incomplete. Use what was gathered and continue directly with your own tools, or re-delegate a narrower subtask.';
+      return `Next steps: The subagent hit its time limit${limitGuidanceSuffix}`;
     case AgentTerminateMode.MAX_TURNS:
-      return 'Next steps: The subagent hit its turn limit, so any findings above may be incomplete. Use what was gathered and continue directly with your own tools, or re-delegate a narrower subtask.';
+      return `Next steps: The subagent hit its turn limit${limitGuidanceSuffix}`;
     case AgentTerminateMode.ERROR_NO_COMPLETE_TASK_CALL:
       return 'Next steps: The subagent stopped without finalizing its output. Continue directly with your own tools or re-invoke with a more focused prompt.';
     case AgentTerminateMode.ERROR:
