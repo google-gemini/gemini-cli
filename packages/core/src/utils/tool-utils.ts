@@ -8,7 +8,7 @@ import {
   isTool,
   type AnyDeclarativeTool,
   type AnyToolInvocation,
-} from '../index.js';
+} from '../tools/tools.js';
 import { SHELL_TOOL_NAMES } from './shell-utils.js';
 import {
   UPDATE_TOPIC_TOOL_NAME,

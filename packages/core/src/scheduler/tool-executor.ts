@@ -4,19 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {
-  ToolErrorType,
-  ToolOutputTruncatedEvent,
-  logToolOutputTruncated,
-  runInDevTraceSpan,
-  type ToolCallRequestInfo,
-  type ToolCallResponseInfo,
-  type ToolResult,
-  type ToolDisplay,
-  type Config,
-  type AgentLoopContext,
-  type ToolLiveOutput,
-} from '../index.js';
+import { ToolErrorType } from '../tools/tool-error.js';
+import { ToolOutputTruncatedEvent } from '../telemetry/types.js';
+import { logToolOutputTruncated } from '../telemetry/loggers.js';
+import { runInDevTraceSpan } from '../telemetry/trace.js';
+import type { ToolResult, ToolLiveOutput } from '../tools/tools.js';
+import type { ToolDisplay } from '../agent/types.js';
+import type { Config } from '../config/config.js';
+import type { AgentLoopContext } from '../config/agent-loop-context.js';
 import { isAbortError } from '../utils/errors.js';
 import { SHELL_TOOL_NAME } from '../tools/tool-names.js';
 import { DiscoveredMCPTool } from '../tools/mcp-tool.js';
@@ -40,6 +35,8 @@ import {
   type ErroredToolCall,
   type SuccessfulToolCall,
   type CancelledToolCall,
+  type ToolCallRequestInfo,
+  type ToolCallResponseInfo,
 } from './types.js';
 import type { PartListUnion, Part, PartUnion } from '@google/genai';
 import {
