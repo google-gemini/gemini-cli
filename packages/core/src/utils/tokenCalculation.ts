@@ -45,10 +45,13 @@ function estimateTextTokens(text: string, charsPerToken: number): number {
     return text.length / charsPerToken;
   }
 
-  // Fast path for pure-ASCII text: in UTF-8, byteLength === UTF-16 length iff
-  // every code unit is <= 127, avoiding per-character scans and float drift.
+  // Fast path for pure-ASCII text in Node runtimes: in UTF-8, byteLength ===
+  // UTF-16 length iff every code unit is <= 127, avoiding per-character scans
+  // and float drift. Non-Node runtimes fall through to the portable scan below.
   if (
     text.charCodeAt(0) <= 127 &&
+    typeof Buffer !== 'undefined' &&
+    typeof Buffer.byteLength === 'function' &&
     Buffer.byteLength(text, 'utf8') === text.length
   ) {
     return text.length / charsPerToken;

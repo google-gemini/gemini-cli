@@ -325,5 +325,35 @@ describe('tokenCalculation', () => {
       // Mixed ASCII prefix + CJK tail (non-ASCII after ASCII start)
       expect(estimateTokenCountSync([{ text: 'abcdefgh你好' }], 0, 4)).toBe(5);
     });
+
+    it('should match Buffer results when Buffer is unavailable in non-Node runtimes', () => {
+      const cases: Array<[string, number]> = [
+        ['abcdef', 3],
+        ['a'.repeat(300), 3],
+        ['\x00\x1f\x7f!', 4],
+        ['abc\u0080', 4],
+        ['abcdefgh你好', 4],
+        ['🚀', 4],
+        ['hello 🚀 world', 4],
+        ['abc\uD800', 4],
+        ['\uDC00xyz', 4],
+        ['abc\uD800def\uDC00', 3],
+      ];
+
+      const expected = cases.map(([text, charsPerToken]) =>
+        estimateTokenCountSync([{ text }], 0, charsPerToken),
+      );
+
+      vi.stubGlobal('Buffer', undefined);
+      try {
+        cases.forEach(([text, charsPerToken], index) => {
+          expect(estimateTokenCountSync([{ text }], 0, charsPerToken)).toBe(
+            expected[index],
+          );
+        });
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
   });
 });
