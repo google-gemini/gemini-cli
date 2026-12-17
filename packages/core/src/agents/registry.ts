@@ -621,8 +621,8 @@ export class AgentRegistry {
     }
 
     // Copy own property descriptors to preserve all fields (including
-    // mcpServers and any future fields) as well as lazy getters without
-    // invoking them or mutating getter-only properties.
+    // mcpServers, onBeforeTurn, and any future fields) as well as lazy getters
+    // without invoking them or mutating getter-only properties.
     const descriptors: PropertyDescriptorMap =
       Object.getOwnPropertyDescriptors(definition);
 

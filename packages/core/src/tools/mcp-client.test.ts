@@ -37,6 +37,7 @@ import {
   hasNetworkTransport,
   isEnabled,
   McpClient,
+  MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC,
   populateMcpServerCommand,
   discoverPrompts,
   type McpContext,
@@ -212,7 +213,10 @@ describe('mcp-client', () => {
       });
       expect(mockedClient.listTools).toHaveBeenCalledWith(
         {},
-        expect.objectContaining({ timeout: 600000, progressReporter: client }),
+        expect.objectContaining({
+          timeout: MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC,
+          progressReporter: client,
+        }),
       );
     });
 
@@ -2818,7 +2822,7 @@ describe('mcp-client', () => {
         const transport = await createTransport(
           'test-server',
           {
-            httpUrl: 'http://test.googleapis.com',
+            httpUrl: 'https://test.googleapis.com',
             authProviderType: AuthProviderType.GOOGLE_CREDENTIALS,
             oauth: {
               scopes: ['scope1'],
@@ -2854,7 +2858,7 @@ describe('mcp-client', () => {
         const transport = await createTransport(
           'test-server',
           {
-            httpUrl: 'http://test.googleapis.com',
+            httpUrl: 'https://test.googleapis.com',
             authProviderType: AuthProviderType.GOOGLE_CREDENTIALS,
             oauth: {
               scopes: ['scope1'],
@@ -2885,7 +2889,7 @@ describe('mcp-client', () => {
         const transport = await createTransport(
           'test-server',
           {
-            httpUrl: 'http://test.googleapis.com',
+            httpUrl: 'https://test.googleapis.com',
             authProviderType: AuthProviderType.GOOGLE_CREDENTIALS,
             oauth: {
               scopes: ['scope1'],
@@ -2910,7 +2914,7 @@ describe('mcp-client', () => {
         const transport = await createTransport(
           'test-server',
           {
-            url: 'http://test.googleapis.com',
+            url: 'https://test.googleapis.com',
             type: 'sse',
             authProviderType: AuthProviderType.GOOGLE_CREDENTIALS,
             oauth: {
@@ -2927,6 +2931,25 @@ describe('mcp-client', () => {
         ) as unknown as TestableTransport;
         const authProvider = testableTransport._authProvider;
         expect(authProvider).toBeInstanceOf(GoogleCredentialProvider);
+      });
+
+      it('should reject non-HTTPS URLs with GoogleCredentialProvider', async () => {
+        await expect(
+          createTransport(
+            'test-server',
+            {
+              httpUrl: 'http://test.googleapis.com',
+              authProviderType: AuthProviderType.GOOGLE_CREDENTIALS,
+              oauth: {
+                scopes: ['scope1'],
+              },
+            },
+            false,
+            MOCK_CONTEXT,
+          ),
+        ).rejects.toThrow(
+          'Protocol "http:" is not supported. Google Credential provider requires HTTPS.',
+        );
       });
 
       it('should throw an error if no URL is provided with GoogleCredentialProvider', async () => {

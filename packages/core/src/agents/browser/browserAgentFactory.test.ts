@@ -17,6 +17,7 @@ import type { Config } from '../../config/config.js';
 import type { MessageBus } from '../../confirmation-bus/message-bus.js';
 import type { PolicyEngine } from '../../policy/policy-engine.js';
 import type { BrowserManager } from './browserManager.js';
+import { AgentRegistry } from '../registry.js';
 import {
   recordBrowserAgentToolDiscovery,
   recordBrowserAgentVisionStatus,
@@ -203,6 +204,85 @@ describe('browserAgentFactory', () => {
       expect(definition.inputConfig).toBeDefined();
       expect(definition.outputConfig).toBeDefined();
       expect(definition.promptConfig).toBeDefined();
+    });
+
+    it('should preserve settings.json overrides from AgentRegistry (including maxTurns: 0)', async () => {
+      const configWithOverrides = makeFakeConfig({
+        agents: {
+          overrides: {
+            browser_agent: {
+              enabled: true,
+              runConfig: {
+                maxTurns: 0,
+                maxTimeMinutes: 0.5,
+              },
+              modelConfig: {
+                model: 'gemini-2.5-pro',
+                generateContentConfig: {
+                  temperature: 0.4,
+                },
+              },
+            },
+          },
+          browser: {
+            headless: true,
+            visualModel: 'gemini-2.5-flash-preview',
+          },
+        },
+      });
+      const registry = new AgentRegistry(configWithOverrides);
+      await registry.initialize();
+      vi.spyOn(configWithOverrides, 'getAgentRegistry').mockReturnValue(
+        registry,
+      );
+
+      const { definition } = await createBrowserAgentDefinition(
+        configWithOverrides,
+        mockMessageBus,
+      );
+
+      expect(definition.runConfig.maxTurns).toBe(0);
+      expect(definition.runConfig.maxTimeMinutes).toBe(0.5);
+      expect(definition.modelConfig.model).toBe('gemini-2.5-pro');
+      expect(definition.modelConfig.generateContentConfig?.temperature).toBe(
+        0.4,
+      );
+      expect(definition.onBeforeTurn).toBeDefined();
+      // Runtime vision prompt and dynamically discovered tools are still applied
+      expect(definition.promptConfig?.systemPrompt).toContain(
+        'VISUAL IDENTIFICATION',
+      );
+      expect(definition.toolConfig?.tools).toHaveLength(7);
+    });
+
+    it('should preserve a custom systemPrompt from AgentRegistry while keeping overrides', async () => {
+      const customPrompt = 'Custom browser agent system prompt';
+      const onBeforeTurn = vi.fn();
+      vi.spyOn(mockConfig, 'getAgentRegistry').mockReturnValue({
+        getDefinition: vi.fn().mockReturnValue({
+          kind: 'local',
+          name: BROWSER_AGENT_NAME,
+          description: 'Custom browser agent',
+          inputConfig: { inputSchema: { type: 'object' } },
+          modelConfig: { model: 'custom-model' },
+          runConfig: { maxTurns: 3, maxTimeMinutes: 2 },
+          promptConfig: {
+            query: 'Custom query',
+            systemPrompt: customPrompt,
+          },
+          onBeforeTurn,
+        }),
+      } as unknown as AgentRegistry);
+
+      const { definition } = await createBrowserAgentDefinition(
+        mockConfig,
+        mockMessageBus,
+      );
+
+      expect(definition.runConfig).toEqual({ maxTurns: 3, maxTimeMinutes: 2 });
+      expect(definition.modelConfig.model).toBe('custom-model');
+      expect(definition.promptConfig.systemPrompt).toBe(customPrompt);
+      expect(definition.onBeforeTurn).toBe(onBeforeTurn);
     });
 
     it('should exclude visual prompt section when visualModel is not configured', async () => {

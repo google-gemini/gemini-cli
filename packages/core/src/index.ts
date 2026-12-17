@@ -122,6 +122,7 @@ export * from './utils/promptIdContext.js';
 export * from './utils/thoughtUtils.js';
 export * from './utils/secure-browser-launcher.js';
 export * from './utils/debugLogger.js';
+export { getErrorReportsDir } from './utils/errorReporting.js';
 export * from './utils/events.js';
 export * from './utils/extensionLoader.js';
 export * from './utils/package.js';
@@ -140,6 +141,20 @@ export * from './services/fileDiscoveryService.js';
 export * from './services/gitService.js';
 export * from './services/FolderTrustDiscoveryService.js';
 export * from './services/chatRecordingService.js';
+export {
+  BUG_REPORT_SUBAGENT_SCHEMA_VERSION,
+  collectSubagentBugReportContext,
+  formatSubagentSummaryForBugInfo,
+  writeSubagentBugReportFile,
+  type BugReportFailedToolCall,
+  type BugReportSubagentArtifact,
+  type BugReportSubagentContext,
+  type BugReportSubagentRedaction,
+  type BugReportToolStatus,
+  type BugReportTranscriptEntry,
+  type BugReportTranscriptToolCall,
+  type CollectSubagentBugReportOptions,
+} from './services/subagentBugReportService.js';
 export * from './services/usageAggregator.js';
 export * from './services/fileSystemService.js';
 export * from './services/sandboxedFileSystemService.js';

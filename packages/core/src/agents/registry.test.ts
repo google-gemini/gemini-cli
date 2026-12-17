@@ -1649,6 +1649,62 @@ describe('AgentRegistry', () => {
       expect(getterCalled).toBe(true); // Getter should have been called now
     });
 
+    it('should preserve onBeforeTurn and optional fields when applying overrides', async () => {
+      const onBeforeTurn = vi.fn();
+      const agentWithHooks: LocalAgentDefinition = {
+        ...MOCK_AGENT_V1,
+        name: 'HookedAgent',
+        onBeforeTurn,
+        workspaceDirectories: ['/extra/dir'],
+        includeExtensionContext: false,
+      };
+
+      const config = makeMockedConfig({
+        agents: {
+          overrides: {
+            HookedAgent: {
+              runConfig: { maxTurns: 0 },
+            },
+          },
+        },
+      });
+      const registry = new TestableAgentRegistry(config);
+
+      await registry.testRegisterAgent(agentWithHooks);
+
+      const registeredDef = registry.getDefinition(
+        'HookedAgent',
+      ) as LocalAgentDefinition;
+
+      expect(registeredDef.runConfig.maxTurns).toBe(0);
+      expect(registeredDef.onBeforeTurn).toBe(onBeforeTurn);
+      expect(registeredDef.workspaceDirectories).toEqual(['/extra/dir']);
+      expect(registeredDef.includeExtensionContext).toBe(false);
+    });
+
+    it('should apply tools overrides via getter without failing in strict mode', async () => {
+      const config = makeMockedConfig({
+        agents: {
+          overrides: {
+            MockAgent: {
+              tools: ['read_file', 'grep_search'],
+            },
+          },
+        },
+      });
+      const registry = new TestableAgentRegistry(config);
+
+      await registry.testRegisterAgent(MOCK_AGENT_V1);
+
+      const registeredDef = registry.getDefinition(
+        'MockAgent',
+      ) as LocalAgentDefinition;
+
+      expect(registeredDef.toolConfig).toEqual({
+        tools: ['read_file', 'grep_search'],
+      });
+    });
+
     it('should preserve mcpServers and other optional fields when applying runConfig overrides', async () => {
       const markerServer = new MCPServerConfig('node', ['marker.js']);
       const onBeforeTurn = vi.fn();

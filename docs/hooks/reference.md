@@ -257,6 +257,13 @@ Used for loading initial context.
 - **Advisory only**: `continue` and `decision` fields are **ignored**. Startup
   is never blocked.
 
+<!-- prettier-ignore -->
+> [!NOTE]
+> Gemini CLI doesn't fire `SessionStart` on context compression
+> (`source: "compact"` isn't supported). Use [`PreCompress`](#precompress) for
+> pre-compression actions such as logging or saving state; it fires before
+> compression begins and doesn't support `additionalContext` injection.
+
 ### `SessionEnd`
 
 Fires when the CLI exits or a session is cleared. Used for cleanup or final
