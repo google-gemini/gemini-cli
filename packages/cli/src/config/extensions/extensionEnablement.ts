@@ -5,10 +5,14 @@
  */
 
 import fs from 'node:fs';
+import * as os from 'node:os';
 import path from 'node:path';
 import { coreEvents, type GeminiCLIExtension } from '@google/gemini-cli-core';
 import { ExtensionStorage } from './storage.js';
 import { z } from 'zod';
+
+const extensionEnablementSchema = z.object({ overrides: z.array(z.string()) });
+const reservedKeys = new Set(['__proto__', 'constructor', 'prototype']);
 
 export interface ExtensionEnablementConfig {
   overrides: string[];
@@ -112,9 +116,13 @@ export class ExtensionEnablementManager {
   private configDir: string;
   // If non-empty, this overrides all other extension configuration and enables
   // only the ones in this list.
-  private enabledExtensionNamesOverride: string[];
+  private readonly enabledExtensionNamesOverride: string[];
+  private readonly disabledExtensionNames: string[];
 
-  constructor(enabledExtensionNames?: string[]) {
+  constructor(
+    enabledExtensionNames?: string[],
+    disabledExtensionNames?: string[],
+  ) {
     this.configDir = ExtensionStorage.getUserExtensionsDir();
     this.configFilePath = path.join(
       this.configDir,
@@ -122,6 +130,8 @@ export class ExtensionEnablementManager {
     );
     this.enabledExtensionNamesOverride =
       enabledExtensionNames?.map((name) => name.toLowerCase()) ?? [];
+    this.disabledExtensionNames =
+      disabledExtensionNames?.map((name) => name.toLowerCase()) ?? [];
   }
 
   validateExtensionOverrides(extensions: GeminiCLIExtension[]) {
@@ -135,15 +145,8 @@ export class ExtensionEnablementManager {
     }
   }
 
-  /**
-   * Determines if an extension is enabled based on its name and the current
-   * path. The last matching rule in the overrides list wins.
-   *
-   * @param extensionName The name of the extension.
-   * @param currentPath The absolute path of the current working directory.
-   * @returns True if the extension is enabled, false otherwise.
-   */
-  isEnabled(extensionName: string, currentPath: string): boolean {
+  /** Returns the CLI or settings decision, if either overrides the saved rules. */
+  getEnablementOverride(extensionName: string): boolean | undefined {
     // If we have a single override called 'none', this disables all extensions.
     // Typically, this comes from the user passing `-e none`.
     if (
@@ -153,24 +156,40 @@ export class ExtensionEnablementManager {
       return false;
     }
 
-    // If we have explicit overrides, only enable those extensions.
+    const name = extensionName.toLocaleLowerCase();
     if (this.enabledExtensionNamesOverride.length > 0) {
-      // When checking against overrides ONLY, we use a case insensitive match.
-      // The override names are already lowercased in the constructor.
-      return this.enabledExtensionNamesOverride.includes(
-        extensionName.toLocaleLowerCase(),
-      );
+      return this.enabledExtensionNamesOverride.includes(name);
     }
+    if (this.disabledExtensionNames.includes(name)) {
+      return false;
+    }
+    return undefined;
+  }
 
-    // Otherwise, we use the configuration settings
-    const config = this.readConfig();
-    const extensionConfig = config[extensionName];
-    // Extensions are enabled by default.
+  /** Extensions default to enabled. The last matching path rule wins. */
+  isEnabled(extensionName: string, currentPath: string): boolean {
+    const explicit = this.getEnablementOverride(extensionName);
+    if (explicit !== undefined) return explicit;
+
+    const rules = this.readConfig()[extensionName]?.overrides ?? [];
+    if (rules.length === 0) return true;
+
+    const parsedOverrides = rules.map(Override.fromFileRule);
+    const hasRootRule = parsedOverrides.some(
+      (o) => o.baseRule === '/' && o.includeSubdirs,
+    );
+    const normalizedHome = ensureLeadingAndTrailingSlash(os.homedir());
+    const normalizedCurrentPath = ensureLeadingAndTrailingSlash(currentPath);
     let enabled = true;
-    const allOverrides = extensionConfig?.overrides ?? [];
-    for (const rule of allOverrides) {
-      const override = Override.fromFileRule(rule);
-      if (override.matchesPath(ensureLeadingAndTrailingSlash(currentPath))) {
+    for (const override of parsedOverrides) {
+      // Older versions wrote user rules under HOME. With an explicit root
+      // rule, a HOME override applies only to workspaces under HOME.
+      const legacyUserRule =
+        !hasRootRule &&
+        override.includeSubdirs &&
+        normalizedHome !== '/' &&
+        override.baseRule === normalizedHome;
+      if (legacyUserRule || override.matchesPath(normalizedCurrentPath)) {
         enabled = !override.isDisable;
       }
     }
@@ -181,11 +200,29 @@ export class ExtensionEnablementManager {
     try {
       const content = fs.readFileSync(this.configFilePath, 'utf-8');
       const parsed: unknown = JSON.parse(content);
-      const schema = z.record(
-        z.string(),
-        z.object({ overrides: z.array(z.string()) }),
-      );
-      return schema.parse(parsed);
+      if (
+        parsed === null ||
+        typeof parsed !== 'object' ||
+        Array.isArray(parsed)
+      ) {
+        throw new Error('Expected an object keyed by extension name.');
+      }
+
+      const config: AllExtensionsEnablementConfig = {};
+      for (const [name, value] of Object.entries(parsed)) {
+        if (reservedKeys.has(name)) continue;
+        const entry = extensionEnablementSchema.safeParse(value);
+        if (!entry.success) {
+          coreEvents.emitFeedback(
+            'error',
+            `Invalid enablement config for extension "${name}".`,
+            entry.error,
+          );
+          continue;
+        }
+        config[name] = entry.data;
+      }
+      return config;
     } catch (error) {
       if (
         error instanceof Error &&

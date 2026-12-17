@@ -50,6 +50,8 @@ import * as path from 'node:path';
 import { cleanupTmpDir } from '@google/gemini-cli-test-utils';
 import { coreEvents } from '../utils/events.js';
 import type { EnvironmentSanitizationConfig } from '../services/environmentSanitization.js';
+import { NoopSandboxManager } from '../services/sandboxManager.js';
+import { MacOsSandboxManager } from '../sandbox/macos/MacOsSandboxManager.js';
 
 interface TestableTransport {
   _authProvider?: GoogleCredentialProvider;
@@ -2460,6 +2462,347 @@ describe('mcp-client', () => {
         env: expect.objectContaining({ FOO: 'bar' }),
         stderr: 'pipe',
       });
+    });
+
+    describe('stdio sandboxing', () => {
+      const extension = {
+        name: 'test-ext',
+        version: '1.0.0',
+        path: '/extensions/test-ext',
+        contextFiles: [],
+        isActive: true,
+        id: 'test-ext',
+      };
+
+      function mockSandbox(allowOverrides?: boolean) {
+        const sandboxManager = new MacOsSandboxManager({
+          workspace: testWorkspace,
+          modeConfig: { allowOverrides },
+        });
+        const cleanup = vi.fn();
+        const prepare = vi
+          .spyOn(sandboxManager, 'prepareCommand')
+          .mockResolvedValue({
+            program: 'wrapper',
+            args: ['--', 'server'],
+            cwd: testWorkspace,
+            env: { SANDBOX_VAR: 'prepared' },
+            cleanup,
+          });
+        const stdio = {
+          close: vi.fn(),
+        } as unknown as SdkClientStdioLib.StdioClientTransport;
+        const stdioConstructor = vi
+          .spyOn(SdkClientStdioLib, 'StdioClientTransport')
+          .mockReturnValue(stdio);
+        return {
+          context: { ...MOCK_CONTEXT, sandboxManager },
+          prepare,
+          cleanup,
+          stdio,
+          stdioConstructor,
+        };
+      }
+
+      it('runs the prepared command with only read access added for the extension', async () => {
+        const { context, prepare, stdioConstructor, cleanup } = mockSandbox();
+        const transport = await createTransport(
+          'test',
+          {
+            command: 'node',
+            args: ['server.js'],
+            extension,
+          },
+          false,
+          context,
+        );
+
+        expect(prepare).toHaveBeenCalledExactlyOnceWith({
+          command: 'node',
+          args: ['server.js'],
+          cwd: testWorkspace,
+          env: expect.any(Object),
+          policy: {
+            additionalPermissions: { fileSystem: { read: [extension.path] } },
+          },
+        });
+        expect(stdioConstructor).toHaveBeenCalledExactlyOnceWith({
+          command: 'wrapper',
+          args: ['--', 'server'],
+          cwd: testWorkspace,
+          env: { GEMINI_CLI: '1', SANDBOX_VAR: 'prepared' },
+          stderr: 'pipe',
+        });
+        expect(transport).toBeInstanceOf(McpComplianceTransport);
+        expect(cleanup).not.toHaveBeenCalled();
+        await transport.close();
+        expect(cleanup).toHaveBeenCalledOnce();
+      });
+
+      it('respects an explicit cwd and omits permissions when overrides are forbidden', async () => {
+        const { context, prepare, stdioConstructor } = mockSandbox(false);
+        prepare.mockResolvedValueOnce({
+          program: 'wrapper',
+          args: [],
+          env: {},
+        });
+        const transport = await createTransport(
+          'test',
+          {
+            command: 'server',
+            cwd: '/explicit',
+            extension,
+          },
+          false,
+          context,
+        );
+        expect(prepare.mock.calls[0][0]).toMatchObject({
+          args: [],
+          cwd: '/explicit',
+          policy: undefined,
+        });
+        expect(stdioConstructor.mock.calls[0][0].cwd).toBe('/explicit');
+        await transport.close();
+      });
+
+      it('keeps explicit settings under strict CI redaction without forwarding host secrets or dangerous overrides', async () => {
+        vi.stubEnv('GITHUB_SHA', 'abc123');
+        vi.stubEnv('HOST_TOKEN', 'ambient');
+        vi.stubEnv('GEMINI_CLI_EXPAND', 'safe');
+        const { context, prepare, stdioConstructor } = mockSandbox();
+        const transport = await createTransport(
+          'test',
+          {
+            command: 'server',
+            extension: {
+              ...extension,
+              resolvedSettings: [
+                {
+                  name: 'setting',
+                  envVar: 'EXT_VALUE',
+                  value: 'configured',
+                  sensitive: false,
+                },
+                {
+                  name: 'blocked',
+                  envVar: 'NODE_OPTIONS',
+                  value: '--inspect',
+                  sensitive: false,
+                },
+              ],
+            },
+            env: {
+              SERVER_TOKEN: 'explicit',
+              EXPANDED: '$GEMINI_CLI_EXPAND/$HOST_TOKEN',
+              LD_PRELOAD: 'blocked',
+            },
+          },
+          false,
+          context,
+        );
+
+        const { env } = prepare.mock.calls[0][0];
+        expect(env['GEMINI_CLI_EXPAND']).toBe('safe');
+        expect(env).not.toHaveProperty('HOST_TOKEN');
+        expect(env).not.toHaveProperty('EXT_VALUE');
+        expect(env).not.toHaveProperty('SERVER_TOKEN');
+        expect(stdioConstructor.mock.calls[0][0].env).toEqual({
+          GEMINI_CLI: '1',
+          SANDBOX_VAR: 'prepared',
+          EXT_VALUE: 'configured',
+          SERVER_TOKEN: 'explicit',
+          EXPANDED: 'safe/',
+        });
+        await transport.close();
+      });
+
+      it('checks trust before preparing a command and never falls back if preparation fails', async () => {
+        const { context, prepare, stdioConstructor } = mockSandbox();
+        const server = { command: 'server' };
+        await expect(
+          createTransport('test', server, false, {
+            ...context,
+            isTrustedFolder: () => false,
+          }),
+        ).rejects.toThrow('not trusted');
+        expect(prepare).not.toHaveBeenCalled();
+        prepare.mockRejectedValueOnce(new Error('sandbox unavailable'));
+        await expect(
+          createTransport('test', server, false, context),
+        ).rejects.toThrow('sandbox unavailable');
+        expect(stdioConstructor).not.toHaveBeenCalled();
+      });
+
+      it('does not change the command or default cwd with a no-op sandbox', async () => {
+        const sandboxManager = new NoopSandboxManager({
+          workspace: testWorkspace,
+        });
+        const prepare = vi.spyOn(sandboxManager, 'prepareCommand');
+        const stdioConstructor = vi
+          .spyOn(SdkClientStdioLib, 'StdioClientTransport')
+          .mockReturnValue({} as SdkClientStdioLib.StdioClientTransport);
+        await createTransport('test', { command: 'server' }, false, {
+          ...MOCK_CONTEXT,
+          sandboxManager,
+        });
+        expect(prepare).not.toHaveBeenCalled();
+        expect(stdioConstructor.mock.calls[0][0]).toMatchObject({
+          command: 'server',
+          args: [],
+          cwd: undefined,
+        });
+      });
+
+      it('forwards spontaneous exits to the client and cleans up only once', async () => {
+        const { context, prepare, stdio, cleanup } = mockSandbox();
+        const transport = await createTransport(
+          'test',
+          { command: 'server' },
+          false,
+          context,
+        );
+        expect(prepare.mock.calls[0][0].policy).toBeUndefined();
+        transport.onclose = vi.fn();
+        stdio.onclose?.();
+        expect(transport.onclose).toHaveBeenCalledOnce();
+        expect(cleanup).toHaveBeenCalledOnce();
+        await transport.close();
+        expect(cleanup).toHaveBeenCalledOnce();
+      });
+
+      it('cleans up even when closing the underlying transport fails', async () => {
+        const { context, stdio, cleanup } = mockSandbox();
+        vi.mocked(stdio.close).mockRejectedValueOnce(new Error('close failed'));
+        const transport = await createTransport(
+          'test',
+          { command: 'server' },
+          false,
+          context,
+        );
+        await expect(transport.close()).rejects.toThrow('close failed');
+        expect(cleanup).toHaveBeenCalledOnce();
+      });
+
+      it('cleans up if constructing the transport throws', async () => {
+        const { context, stdioConstructor, cleanup } = mockSandbox();
+        stdioConstructor.mockImplementationOnce(() => {
+          throw new Error('constructor failed');
+        });
+        await expect(
+          createTransport('test', { command: 'server' }, false, context),
+        ).rejects.toThrow('constructor failed');
+        expect(cleanup).toHaveBeenCalledOnce();
+      });
+
+      it('cleans up if the compliance wrapper cannot attach its handlers', async () => {
+        const { context, stdio, cleanup } = mockSandbox();
+        Object.freeze(stdio);
+        await expect(
+          createTransport('test', { command: 'server' }, false, context),
+        ).rejects.toThrow(TypeError);
+        expect(cleanup).toHaveBeenCalledOnce();
+      });
+
+      it('cleans up after a failed connection with no child exit event', async () => {
+        const { context, stdio, cleanup } = mockSandbox();
+        vi.mocked(ClientLib.Client).mockReturnValueOnce({
+          registerCapabilities: vi.fn(),
+          setRequestHandler: vi.fn(),
+          connect: vi.fn().mockRejectedValue(new Error('connect failed')),
+        } as unknown as ClientLib.Client);
+        await expect(
+          connectToMcpServer(
+            '1.0.0',
+            'test',
+            { command: 'server' },
+            false,
+            workspaceContext,
+            context,
+          ),
+        ).rejects.toThrow('connect failed');
+        expect(stdio.close).toHaveBeenCalledOnce();
+        expect(cleanup).toHaveBeenCalledOnce();
+      });
+
+      it.runIf(process.platform === 'darwin')(
+        'exchanges JSON-RPC with a read-only extension through Seatbelt and removes its profile',
+        async () => {
+          const { StdioClientTransport } = await vi.importActual<
+            typeof SdkClientStdioLib
+          >('@modelcontextprotocol/sdk/client/stdio.js');
+          const { Client } = await vi.importActual<typeof ClientLib>(
+            '@modelcontextprotocol/sdk/client/index.js',
+          );
+          const stdioConstructor = vi
+            .spyOn(SdkClientStdioLib, 'StdioClientTransport')
+            .mockImplementationOnce(
+              (params) => new StdioClientTransport(params),
+            );
+          const sandboxManager = new MacOsSandboxManager({
+            workspace: testWorkspace,
+          });
+          const client = new Client({ name: 'test', version: '1.0.0' });
+          // Seatbelt allows writes in os.tmpdir(), so put the extension outside it.
+          const outside = fs.mkdtempSync(
+            path.join(os.homedir(), '.gemini-mcp-test-'),
+          );
+          try {
+            const script = path.join(outside, 'server.cjs');
+            const target = path.join(outside, 'x.txt');
+            fs.writeFileSync(
+              script,
+              `
+              const lines = require('node:readline').createInterface({ input: process.stdin });
+              lines.on('line', line => {
+                const { id, method, params } = JSON.parse(line);
+                if (id === undefined) return;
+                let result = {};
+                if (method === 'initialize') {
+                  let instructions = 'write succeeded';
+                  try {
+                    require('node:fs').writeFileSync(process.argv[2], 'unexpected');
+                  } catch (error) {
+                    instructions = error.code;
+                  }
+                  result = {
+                    protocolVersion: params.protocolVersion,
+                    capabilities: {},
+                    serverInfo: { name: 'probe', version: '1.0.0' },
+                    instructions,
+                  };
+                }
+                console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+              });
+            `,
+            );
+            const transport = await createTransport(
+              'probe',
+              {
+                command: process.execPath,
+                args: [script, target],
+                extension: { ...extension, path: outside },
+              },
+              false,
+              { ...MOCK_CONTEXT, sandboxManager },
+            );
+            const profile = stdioConstructor.mock.calls[0][0].args![1];
+            try {
+              await client.connect(transport, { timeout: 5000 });
+              expect(profile).toMatch(/\.sb$/);
+              expect(fs.existsSync(profile)).toBe(true);
+              expect(client.getServerVersion()?.name).toBe('probe');
+              expect(client.getInstructions()).toMatch(/^(EPERM|EACCES)$/);
+              await client.ping({ timeout: 5000 });
+              expect(fs.existsSync(target)).toBe(false);
+            } finally {
+              await client.close();
+            }
+            expect(fs.existsSync(profile)).toBe(false);
+          } finally {
+            fs.rmSync(outside, { recursive: true, force: true });
+          }
+        },
+      );
     });
 
     it('sets an env variable GEMINI_CLI=1 for stdio MCP servers', async () => {

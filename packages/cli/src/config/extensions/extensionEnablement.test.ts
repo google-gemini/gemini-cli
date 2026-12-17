@@ -21,8 +21,8 @@ import {
 } from '@google/gemini-cli-core';
 
 vi.mock('node:os', () => ({
-  homedir: vi.fn().mockReturnValue('/virtual-home'),
-  tmpdir: vi.fn().mockReturnValue('/virtual-tmp'),
+  homedir: () => '/virtual-home',
+  tmpdir: () => '/virtual-tmp',
 }));
 
 const inMemoryFs: { [key: string]: string } = {};
@@ -103,6 +103,55 @@ describe('ExtensionEnablementManager', () => {
   });
 
   describe('isEnabled', () => {
+    it('honors extensions.disabled before saved enables, but after -e', () => {
+      const disabled = ['EXT-Test'];
+      manager.enable('ext-test', true, '/work');
+      const fromSettings = new ExtensionEnablementManager([], disabled);
+      expect(fromSettings.isEnabled('ext-test', '/work')).toBe(false);
+      expect(fromSettings.isEnabled('Ext-Test', '/elsewhere')).toBe(false);
+      expect(fromSettings.isEnabled('other', '/work')).toBe(true);
+
+      const fromCli = new ExtensionEnablementManager(['ext-test'], disabled);
+      expect(fromCli.isEnabled('EXT-TEST', '/work')).toBe(true);
+      expect(fromCli.isEnabled('other', '/work')).toBe(false);
+      const none = new ExtensionEnablementManager(['none'], disabled);
+      expect(none.isEnabled('other', '/work')).toBe(false);
+    });
+
+    it('applies legacy home disables globally, in file order', () => {
+      manager.writeConfig({
+        ext: { overrides: ['!/virtual-home/*', '/work/allowed/*'] },
+      });
+      expect(manager.isEnabled('ext', '/')).toBe(false);
+      expect(manager.isEnabled('ext', '/work/project')).toBe(false);
+      expect(manager.isEnabled('ext', 'D:\\projects\\test')).toBe(false);
+      expect(manager.isEnabled('ext', '/work/allowed/project')).toBe(true);
+    });
+
+    it('applies a later legacy home enable outside the home directory', () => {
+      manager.writeConfig({
+        ext: { overrides: ['!/work/*', '/virtual-home/*'] },
+      });
+      expect(manager.isEnabled('ext', '/work/project')).toBe(true);
+    });
+
+    it('keeps home rules local when there is an explicit root rule', () => {
+      manager.writeConfig({
+        ext: { overrides: ['!/*', '/virtual-home/*'] },
+        other: { overrides: ['/*', '!/virtual-home/*'] },
+      });
+      expect(manager.isEnabled('ext', '/virtual-home/project')).toBe(true);
+      expect(manager.isEnabled('ext', '/work/project')).toBe(false);
+      expect(manager.isEnabled('other', '/work/project')).toBe(true);
+      expect(manager.isEnabled('other', '/virtual-home/project')).toBe(false);
+    });
+
+    it('does not broaden a non-recursive home rule', () => {
+      manager.disable('ext', false, '/virtual-home');
+      expect(manager.isEnabled('ext', '/virtual-home')).toBe(false);
+      expect(manager.isEnabled('ext', '/work')).toBe(true);
+    });
+
     it('should return true if extension is not configured', () => {
       expect(manager.isEnabled('ext-test', '/any/path')).toBe(true);
     });
@@ -175,16 +224,66 @@ describe('ExtensionEnablementManager', () => {
   });
 
   describe('readConfig', () => {
-    it('should return an empty object if the config file is corrupted', () => {
+    it.each(['not a json', 'null', '[]', '42', '"string"'])(
+      'reports invalid config %s and returns an empty object',
+      (content) => {
+        const feedback = vi.spyOn(coreEvents, 'emitFeedback');
+        fs.writeFileSync(
+          path.join(testDir.path, GEMINI_DIR, 'extension-enablement.json'),
+          content,
+        );
+        expect(manager.readConfig()).toEqual({});
+        expect(feedback).toHaveBeenCalledWith(
+          'error',
+          'Failed to read extension enablement config.',
+          expect.any(Error),
+        );
+      },
+    );
+
+    it('keeps valid disables on either side of a malformed entry', () => {
+      const feedback = vi.spyOn(coreEvents, 'emitFeedback');
+      fs.writeFileSync(
+        path.join(testDir.path, GEMINI_DIR, 'extension-enablement.json'),
+        JSON.stringify({
+          first: { overrides: ['!/*'] },
+          broken: { overrides: ['/*', 1] },
+          last: { overrides: ['!/work/*'] },
+        }),
+      );
+      expect(manager.readConfig()).toEqual({
+        first: { overrides: ['!/*'] },
+        last: { overrides: ['!/work/*'] },
+      });
+      expect(feedback).toHaveBeenCalledExactlyOnceWith(
+        'error',
+        expect.stringContaining('broken'),
+        expect.any(Error),
+      );
+      expect(manager.isEnabled('first', '/work')).toBe(false);
+      expect(manager.isEnabled('last', '/work/project')).toBe(false);
+      expect(manager.isEnabled('broken', '/work')).toBe(true);
+    });
+
+    it('skips prototype keys without changing other extensions', () => {
       const configPath = path.join(
         testDir.path,
         GEMINI_DIR,
         'extension-enablement.json',
       );
-      fs.mkdirSync(path.dirname(configPath), { recursive: true });
-      fs.writeFileSync(configPath, 'not a json');
+      fs.writeFileSync(
+        configPath,
+        `{
+        "__proto__": {"overrides": ["!/*"]},
+        "prototype": {"overrides": ["!/*"]},
+        "constructor": {"overrides": ["!/*"]},
+        "ext": {"overrides": ["!/*"]}
+      }`,
+      );
       const config = manager.readConfig();
-      expect(config).toEqual({});
+      expect(Object.keys(config)).toEqual(['ext']);
+      expect(config['overrides']).toBeUndefined();
+      expect(manager.isEnabled('ext', '/work')).toBe(false);
     });
 
     it('should return an empty object on generic read error', () => {
@@ -257,6 +356,19 @@ describe('ExtensionEnablementManager', () => {
   });
 
   describe('pruning child rules', () => {
+    it('prunes legacy home and workspace rules on a new user enable or disable', () => {
+      manager.writeConfig({
+        ext: { overrides: ['!/virtual-home/*', '/work/*'] },
+        other: { overrides: ['/virtual-home/*', '!/work/*'] },
+      });
+      manager.enable('ext', true, '/');
+      manager.disable('other', true, '/');
+      expect(manager.readConfig()).toEqual({
+        ext: { overrides: ['/*'] },
+        other: { overrides: ['!/*'] },
+      });
+    });
+
     it('should remove child rules when enabling a parent with subdirs', () => {
       // Pre-existing rules for children
       manager.enable('ext-test', false, '/path/to/dir/subdir1');
