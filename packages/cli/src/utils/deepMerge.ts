@@ -78,25 +78,24 @@ function mergeRecursively(
     if (Array.isArray(objValue)) {
       const srcArray = Array.isArray(srcValue) ? srcValue : [srcValue];
       if (mergeStrategy === MergeStrategy.CONCAT) {
-        target[key] = deepCloneValue([...objValue, ...srcArray]);
+        target[key] = deepCloneValue(objValue.concat(srcArray));
         continue;
       }
       if (mergeStrategy === MergeStrategy.UNION) {
-        target[key] = deepCloneValue([...new Set(objValue.concat(srcArray))]);
+        target[key] = deepCloneValue(
+          Array.from(new Set(objValue.concat(srcArray))),
+        );
         continue;
       }
-      // The default replaces the target array, and the source array must not
-      // end up shared with the result.
-      target[key] = deepCloneValue(srcArray);
-      continue;
+      // The default falls through: a non-array source value keeps replacing
+      // the array, and an array source value is cloned on the way out below.
     }
 
     if (isPlainObject(objValue) && isPlainObject(srcValue)) {
       mergeRecursively(objValue, srcValue, getMergeStrategyForPath, newPath);
     } else if (Array.isArray(srcValue)) {
-      // Unreachable through the Array.isArray(objValue) branch above only
-      // when the target had no array here; the source array still must not
-      // be shared.
+      // The target had no array here (or nothing at all); the source array
+      // must not end up shared with the result.
       target[key] = deepCloneValue(srcValue);
     } else if (isPlainObject(srcValue)) {
       target[key] = {};

@@ -248,6 +248,18 @@ describe('customDeepMerge', () => {
     expect((source['items'] as Array<{ name: string }>)[0]!.name).toBe('keep');
   });
 
+  // A non-array source value must keep replacing an array, as it did before
+  // the array clone was added (#30887 review).
+  it('keeps the scalar-over-array and object-over-array behavior', () => {
+    const getMergeStrategy = () => undefined;
+    expect(customDeepMerge(getMergeStrategy, { a: [1, 2] }, { a: 3 })).toEqual({
+      a: 3,
+    });
+    expect(
+      customDeepMerge(getMergeStrategy, { a: [1, 2] }, { a: { b: 2 } }),
+    ).toEqual({ a: { b: 2 } });
+  });
+
   it('decouples concat strategy elements from the sources after the merge', () => {
     const target = { items: [{ name: 't' }] };
     const source = { items: [{ name: 's' }] };
