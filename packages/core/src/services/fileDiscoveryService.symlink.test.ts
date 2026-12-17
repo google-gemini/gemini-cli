@@ -60,6 +60,7 @@ describe('FileDiscoveryService - Symlink Ignore Handling', () => {
         ctx.skip(
           'Symlink creation requires elevated privileges or Developer Mode on Windows',
         );
+        return;
       }
       throw error;
     } finally {
