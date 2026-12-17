@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   isSensitiveKey,
   sanitizeErrorMessage,
@@ -304,6 +304,36 @@ describe('agent-sanitization-utils', () => {
         'api_key=[REDACTED] token=[REDACTED]',
       );
     });
+
+    it('should remain re-entrant during key-value delimiter redaction', () => {
+      const outerInput = 'api_key=firstSecret token=secondSecret';
+      const originalSlice = String.prototype.slice;
+      let triggered = false;
+      const sliceSpy = vi
+        .spyOn(String.prototype, 'slice')
+        .mockImplementation(function (
+          this: string,
+          start?: number,
+          end?: number,
+        ) {
+          if (!triggered && this === outerInput) {
+            triggered = true;
+            expect(sanitizeErrorMessage('password=nestedSecret')).toBe(
+              'password=[REDACTED]',
+            );
+          }
+          return originalSlice.call(this, start, end);
+        });
+
+      try {
+        expect(sanitizeErrorMessage(outerInput)).toBe(
+          'api_key=[REDACTED] token=[REDACTED]',
+        );
+        expect(triggered).toBe(true);
+      } finally {
+        sliceSpy.mockRestore();
+      }
+    });
   });
 
   describe('isSensitiveKey', () => {
@@ -369,6 +399,43 @@ describe('agent-sanitization-utils', () => {
         cursor = (cursor as Record<string, unknown>)['child'];
       }
       expect(cursor).toBe('[TRUNCATED: max depth reached]');
+    });
+
+    it('should handle re-entrant sanitization from getters and Proxies', () => {
+      const withGetter = {
+        first: 'api_key=outerFirst token=outerSecond',
+        get dynamic() {
+          const nested = sanitizeToolArgs({
+            secret: 'innerSecret',
+            note: 'password=fromGetter',
+          }) as Record<string, unknown>;
+          return `${sanitizeErrorMessage('token=nestedVal')} ${String(nested['note'])}`;
+        },
+      };
+
+      const proxied = new Proxy(
+        { payload: 'api_key=proxySecret token=proxySecond' },
+        {
+          get(target, prop, receiver) {
+            if (prop === 'payload') {
+              expect(sanitizeErrorMessage('password=trapSecret')).toBe(
+                'password=[REDACTED]',
+              );
+            }
+            return Reflect.get(target, prop, receiver);
+          },
+        },
+      );
+
+      expect(sanitizeToolArgs({ withGetter, proxied })).toEqual({
+        withGetter: {
+          first: 'api_key=[REDACTED] token=[REDACTED]',
+          dynamic: 'token=[REDACTED] password=[REDACTED]',
+        },
+        proxied: {
+          payload: 'api_key=[REDACTED] token=[REDACTED]',
+        },
+      });
     });
   });
 

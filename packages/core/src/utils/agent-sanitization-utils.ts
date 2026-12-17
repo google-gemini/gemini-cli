@@ -296,28 +296,24 @@ function redactKeyValueDelimiters(input: string): string {
     return input;
   }
 
+  const regex = new RegExp(KEY_WITH_DELIMITER_REGEX);
   let lastCopied = 0;
   let chunks: string[] | null = null;
   let match: RegExpExecArray | null;
 
-  KEY_WITH_DELIMITER_REGEX.lastIndex = 0;
-  try {
-    while ((match = KEY_WITH_DELIMITER_REGEX.exec(input)) !== null) {
-      const prefix = match[1];
-      const valueStart = match.index + prefix.length;
-      let matchEnd = match.index + match[0].length;
-      if (input.startsWith('\\"', valueStart)) {
-        matchEnd = findEscapedDoubleQuotedEnd(input, valueStart + 2);
-        KEY_WITH_DELIMITER_REGEX.lastIndex = matchEnd;
-      }
-      if (!chunks) {
-        chunks = [];
-      }
-      chunks.push(input.slice(lastCopied, valueStart), '[REDACTED]');
-      lastCopied = matchEnd;
+  while ((match = regex.exec(input)) !== null) {
+    const prefix = match[1];
+    const valueStart = match.index + prefix.length;
+    let matchEnd = match.index + match[0].length;
+    if (input.startsWith('\\"', valueStart)) {
+      matchEnd = findEscapedDoubleQuotedEnd(input, valueStart + 2);
+      regex.lastIndex = matchEnd;
     }
-  } finally {
-    KEY_WITH_DELIMITER_REGEX.lastIndex = 0;
+    if (!chunks) {
+      chunks = [];
+    }
+    chunks.push(input.slice(lastCopied, valueStart), '[REDACTED]');
+    lastCopied = matchEnd;
   }
 
   if (!chunks) {
