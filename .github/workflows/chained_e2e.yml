@@ -109,7 +109,8 @@ jobs:
 
   set_pending_status:
     runs-on: 'gemini-cli-ubuntu-16-core'
-    permissions: 'write-all'
+    permissions:
+      statuses: 'write'
     needs:
       - 'parse_run_context'
     if: "github.repository == 'google-gemini/gemini-cli' && always()"
@@ -388,7 +389,8 @@ jobs:
 
   set_workflow_status:
     runs-on: 'gemini-cli-ubuntu-16-core'
-    permissions: 'write-all'
+    permissions:
+      statuses: 'write'
     if: "github.repository == 'google-gemini/gemini-cli' && always()"
     needs:
       - 'parse_run_context'

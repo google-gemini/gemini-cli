@@ -8,7 +8,6 @@ on:
   workflow_dispatch:
 
 permissions:
-  issues: 'write'
   contents: 'read'
 
 jobs:
@@ -16,6 +15,9 @@ jobs:
   labeler:
     if: "github.repository == 'google-gemini/gemini-cli' && github.event_name == 'issues'"
     runs-on: 'ubuntu-latest'
+    permissions:
+      contents: 'read'
+      issues: 'write'
     steps:
       - name: 'Checkout'
         uses: 'actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8' # ratchet:actions/checkout@v5
@@ -40,6 +42,9 @@ jobs:
   sync-maintainer-labels:
     if: "github.repository == 'google-gemini/gemini-cli' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"
     runs-on: 'ubuntu-latest'
+    permissions:
+      contents: 'read'
+      issues: 'write'
     steps:
       - name: 'Checkout'
         uses: 'actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8' # ratchet:actions/checkout@v5
