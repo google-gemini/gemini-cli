@@ -15,6 +15,11 @@ import {
 import type { Part } from '@google/genai';
 import { MAX_STORED_TOOL_OUTPUT_BYTES } from './constants.js';
 import {
+  BINARY_INJECTION_KEY,
+  convertToFunctionResponse,
+} from './generateContentResponseUtilities.js';
+import { DEFAULT_GEMINI_MODEL } from '../config/models.js';
+import {
   ReadFileTool,
   UPDATE_TOPIC_TOOL_NAME,
   type AnyToolInvocation,
@@ -516,6 +521,37 @@ describe('truncateFunctionResponsePart', () => {
       MAX_STORED_TOOL_OUTPUT_BYTES,
     );
     expect(output.endsWith(`\n</untrusted_context>${suffix}`)).toBe(true);
+  });
+
+  it('leaves injected binary content intact while truncating other fields', () => {
+    const suffix = '\n... [Tool output truncated to conserve memory]';
+    const audioData = Buffer.alloc(96_000, 7).toString('base64');
+    const [part] = convertToFunctionResponse(
+      'read_file',
+      'call-1',
+      [
+        { text: 'T'.repeat(100_000) },
+        { inlineData: { mimeType: 'audio/wav', data: audioData } },
+      ],
+      DEFAULT_GEMINI_MODEL,
+    );
+
+    const truncated = truncateFunctionResponsePart(
+      part,
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+    const res = truncated.functionResponse?.response as {
+      output: string;
+      [BINARY_INJECTION_KEY]: Part[];
+    };
+
+    expect(res[BINARY_INJECTION_KEY]).toEqual([
+      { inlineData: { mimeType: 'audio/wav', data: audioData } },
+    ]);
+    expect(res.output.endsWith(suffix)).toBe(true);
+    expect(Buffer.byteLength(res.output, 'utf8')).toBeLessThanOrEqual(
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
   });
 });
 
