@@ -342,10 +342,17 @@ describe('GrepTool', () => {
       );
     });
 
-    it.each([undefined, '*.txt'])(
+    it.each([
+      undefined,
+      '*.txt',
+      ':(top,glob)sub/*.txt',
+      ...(process.platform === 'win32'
+        ? [String.raw`:(top,glob)sub\*.txt`]
+        : []),
+    ])(
       'should exclude matching directories before Git searches: include=%s',
       async (includePattern) => {
-        const { execFileSync } =
+        const { execFileSync, spawnSync } =
           await vi.importActual<typeof import('node:child_process')>(
             'node:child_process',
           );
@@ -353,7 +360,7 @@ describe('GrepTool', () => {
         await fs.mkdir(path.join(tempRootDir, 'sub', 'fixtures'));
         await fs.writeFile(
           path.join(tempRootDir, 'sub', 'fixtures', 'ignored.txt'),
-          'world in excluded directory',
+          'another world in excluded directory',
         );
         execFileSync('git', ['add', '--', 'sub/fixtures/ignored.txt'], {
           cwd: tempRootDir,
@@ -367,7 +374,7 @@ describe('GrepTool', () => {
         );
         grepTool = new GrepTool(mockConfig, createMockMessageBus());
         const invocation = grepTool.build({
-          pattern: 'world',
+          pattern: 'another world',
           dir_path: 'sub',
           include_pattern: includePattern,
         }) as unknown as {
@@ -377,12 +384,17 @@ describe('GrepTool', () => {
         invocation.isCommandAvailable = vi.fn(
           async (command: string) => command === 'git',
         );
-        vi.mocked(execStreaming).mockImplementationOnce((command, args, opts) =>
-          createLineGenerator(
-            execFileSync(command, args, { cwd: opts?.cwd, encoding: 'utf8' })
-              .trimEnd()
-              .split(/\r?\n/),
-          ),
+        vi.mocked(execStreaming).mockImplementationOnce(
+          (command, args, opts) => {
+            const { status, stdout, stderr, error } = spawnSync(command, args, {
+              cwd: opts?.cwd,
+              encoding: 'utf8',
+            });
+            if (error || (status !== 0 && status !== 1)) {
+              throw error ?? new Error(stderr);
+            }
+            return createLineGenerator(stdout.trimEnd().split(/\r?\n/));
+          },
         );
 
         const result = await invocation.execute({ abortSignal });
