@@ -674,6 +674,25 @@ function doIt() {
         'function f(a) {\n\tif (a) {\n\t\tx = 2;\n\t}\n}\n',
       );
     });
+
+    it('should preserve leading tabs when targetIndentation has mixed tabs and trailing spaces', async () => {
+      const content = 'function f(a) {\n\tif (a) {\n\t  x = 1;   \n\t}\n}\n';
+      const result = await calculateReplacement(mockConfig, {
+        params: {
+          file_path: 'test.ts',
+          instruction: 'test',
+          old_string: '\t\tx = 1;\n\t}',
+          new_string: '\t\tx = 2;\n\t}',
+        },
+        currentContent: content,
+        abortSignal,
+      });
+
+      expect(result.occurrences).toBe(1);
+      expect(result.newContent).toBe(
+        'function f(a) {\n\tif (a) {\n\t  x = 2;\n\t}\n}\n',
+      );
+    });
   });
 
   describe('validateToolParams', () => {

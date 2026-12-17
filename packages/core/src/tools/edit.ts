@@ -1453,20 +1453,26 @@ function dedentIndentation(
 
   if (/^\t+$/.test(dedent) && targetIndentation.endsWith(' ')) {
     const tabCount = refIndent.length;
-    const targetSpaceCount = targetIndentation.length;
+    const trailingSpacesMatch = targetIndentation.match(/ +$/);
+    const trailingSpacesCount = trailingSpacesMatch
+      ? trailingSpacesMatch[0].length
+      : 0;
     const spacesPerTab =
       /^\t+$/.test(refIndent) &&
       /^ +$/.test(targetIndentation) &&
-      targetSpaceCount % tabCount === 0 &&
-      targetSpaceCount / tabCount >= 2 &&
-      targetSpaceCount / tabCount <= 8
-        ? targetSpaceCount / tabCount
+      trailingSpacesCount % tabCount === 0 &&
+      trailingSpacesCount / tabCount >= 2 &&
+      trailingSpacesCount / tabCount <= 8
+        ? trailingSpacesCount / tabCount
         : 4;
     const spacesToRemove = Math.min(
-      targetSpaceCount,
+      trailingSpacesCount,
       dedent.length * spacesPerTab,
     );
-    return targetIndentation.slice(0, targetSpaceCount - spacesToRemove);
+    return targetIndentation.slice(
+      0,
+      targetIndentation.length - spacesToRemove,
+    );
   }
 
   // Same whitespace kind where dedent exceeds targetIndentation: clamp to column 0.
