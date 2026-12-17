@@ -6,6 +6,7 @@
 
 import { describe, it, expect } from 'vitest';
 import {
+  isSensitiveKey,
   sanitizeErrorMessage,
   sanitizeToolArgs,
   sanitizeThoughtContent,
@@ -239,6 +240,81 @@ describe('agent-sanitization-utils', () => {
       expect(sanitizeErrorMessage(longAlpha)).toBe(longAlpha);
       const longAlphaWithSep = 'A'.repeat(50000) + '://host:8080/path';
       expect(sanitizeErrorMessage(longAlphaWithSep)).toBe(longAlphaWithSep);
+    });
+
+    it('should preserve benign text and non-sensitive paths on fast paths', () => {
+      const benignCases = [
+        'Inspecting packages/core/src/utils/tool-utils.ts line 42.',
+        'Error: ENOENT open "/tmp/example.keychain" (code=404)',
+        'Loaded /etc/ssl/server.pem/metadata and docs/.key notes.',
+        'Checking file.pemfile, archive.p12.bak, and helper.pfx2.',
+      ];
+      for (const input of benignCases) {
+        expect(sanitizeErrorMessage(input)).toBe(input);
+      }
+    });
+
+    it('should redact URL-encoded delimiters, tab-separated secrets, and delimited key/cert paths', () => {
+      // URL-encoded delimiters without literal ':' or '='
+      expect(sanitizeErrorMessage('api%5fkey%3dsuperSecret123')).toBe(
+        'api%5fkey%3d[REDACTED]',
+      );
+      expect(sanitizeErrorMessage('private%2Dkey%3AtopSecret999')).toBe(
+        'private%2Dkey%3A[REDACTED]',
+      );
+      expect(sanitizeErrorMessage('session%5Fid%3dabc123def')).toBe(
+        'session%5Fid%3d[REDACTED]',
+      );
+
+      // Tab-separated keyword/value pairs without literal spaces
+      expect(sanitizeErrorMessage('bearer\tabcdefgh12345678')).toBe(
+        'bearer\t[REDACTED]',
+      );
+      expect(sanitizeErrorMessage('password\tmySecretPass123')).toBe(
+        'password\t[REDACTED]',
+      );
+
+      // Mixed-case key/cert extensions across token boundary delimiters
+      expect(sanitizeErrorMessage('(certs/server.KEY)')).toBe(
+        '(/path/to/[REDACTED].key)',
+      );
+      expect(sanitizeErrorMessage('[certs/server.Pem];next')).toBe(
+        '[/path/to/[REDACTED].key];next',
+      );
+      expect(sanitizeErrorMessage('"certs/client.P12",next')).toBe(
+        '"/path/to/[REDACTED].key",next',
+      );
+      expect(sanitizeErrorMessage('`certs/client.PfX`?!')).toBe(
+        '`/path/to/[REDACTED].key`?!',
+      );
+      expect(sanitizeErrorMessage('Failed reading C:\\keys\\prod.PFX...')).toBe(
+        'Failed reading /path/to/[REDACTED].key...',
+      );
+    });
+
+    it('should keep key-value redaction stateless across repeated and nested JSON calls', () => {
+      const nested = '{"payload":"{\\"api_key\\":\\"sec1\\\\\\"inner\\"}"}';
+      expect(sanitizeErrorMessage(nested)).toBe(
+        '{"payload":"{\\"api_key\\":[REDACTED]}"}',
+      );
+      expect(sanitizeErrorMessage('api_key=sec2 token=sec3')).toBe(
+        'api_key=[REDACTED] token=[REDACTED]',
+      );
+      expect(sanitizeErrorMessage('api_key=sec2 token=sec3')).toBe(
+        'api_key=[REDACTED] token=[REDACTED]',
+      );
+    });
+  });
+
+  describe('isSensitiveKey', () => {
+    it('should detect plain and URL-encoded sensitive keys and tolerate malformed escapes', () => {
+      expect(isSensitiveKey('api_key')).toBe(true);
+      expect(isSensitiveKey('API-KEY')).toBe(true);
+      expect(isSensitiveKey('api%5fkey')).toBe(true);
+      expect(isSensitiveKey('private%2Dkey')).toBe(true);
+      expect(isSensitiveKey('token%E0%A4%A')).toBe(true);
+      expect(isSensitiveKey('username')).toBe(false);
+      expect(isSensitiveKey('file%20path')).toBe(false);
     });
   });
 
