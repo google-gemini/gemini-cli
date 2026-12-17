@@ -148,6 +148,15 @@ describe('formatSubagentErrorSummary', () => {
       'HTTP 503 service unavailable',
     );
   });
+
+  it('should still prefix HTTP status when digits appear inside a larger number', () => {
+    const err = Object.assign(new Error('Input exceeds 1400000 tokens'), {
+      status: 400,
+    });
+    expect(formatSubagentErrorSummary(err)).toBe(
+      'HTTP 400: Input exceeds 1400000 tokens',
+    );
+  });
 });
 
 describe('formatSubagentErrorForModel', () => {
@@ -173,6 +182,33 @@ describe('formatSubagentErrorForModel', () => {
     expect(result).toContain('rather than a mistake in your delegation prompt');
     expect(result).toContain('Do not blindly retry');
     expect(result).not.toContain('"INVALID_ARGUMENT"');
+  });
+
+  it('should label non-INVALID_ARGUMENT HTTP 400 errors without mislabeling as invalid argument', () => {
+    const preconditionErr = Object.assign(
+      new Error('Precondition check failed.'),
+      { status: 400, code: 'FAILED_PRECONDITION' },
+    );
+    const preconditionResult = formatSubagentErrorForModel(
+      'codebase_investigator',
+      preconditionErr,
+    );
+    expect(preconditionResult).toContain(
+      'Category: API request error (HTTP 400)\n',
+    );
+    expect(preconditionResult).not.toContain('invalid argument');
+
+    const explicitInvalidArgErr = Object.assign(
+      new Error('Malformed tool schema'),
+      { status: 400, code: 'INVALID_ARGUMENT' },
+    );
+    const explicitResult = formatSubagentErrorForModel(
+      'codebase_investigator',
+      explicitInvalidArgErr,
+    );
+    expect(explicitResult).toContain(
+      'Category: API request error (HTTP 400 / invalid argument)',
+    );
   });
 
   it('should classify HTTP 401/403 authentication errors', () => {

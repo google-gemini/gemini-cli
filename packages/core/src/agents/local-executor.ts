@@ -502,7 +502,10 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     errorDetail?: string,
   ): Promise<string | null> {
     this.emitActivity('THOUGHT_CHUNK', {
-      text: `Execution limit reached (${reason}). Attempting one final recovery turn with a grace period.`,
+      text:
+        reason === AgentTerminateMode.ERROR
+          ? 'Recoverable stream error encountered. Attempting one final recovery turn with a grace period.'
+          : `Execution limit reached (${reason}). Attempting one final recovery turn with a grace period.`,
     });
 
     const recoveryStartTime = Date.now();
@@ -561,7 +564,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     } catch (error) {
       // This catch block will likely catch the 'Grace period timed out' error.
       this.emitActivity('ERROR', {
-        error: `Graceful recovery attempt failed: ${String(error)}`,
+        error: `Graceful recovery attempt failed: ${formatSubagentErrorSummary(error)}`,
         context: 'recovery_turn',
         errorType: SubagentActivityErrorType.GENERIC,
       });
@@ -950,6 +953,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       if (
         error instanceof InvalidStreamError &&
         RECOVERABLE_STREAM_ERRORS.has(error.type) &&
+        turnCounter > 1 &&
         !combinedSignal.aborted &&
         chat &&
         tools
@@ -983,6 +987,13 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
             turn_count: turnCounter,
             duration_ms: Date.now() - startTime,
           };
+        }
+
+        if (signal.aborted) {
+          terminateReason = AgentTerminateMode.ABORTED;
+          const abortError = new Error('Operation cancelled by user');
+          abortError.name = 'AbortError';
+          throw abortError;
         }
       }
 
@@ -1179,6 +1190,8 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       role,
     );
 
+    const shouldDeduplicateFunctionCalls =
+      this.context.config.isContextManagementEnabled?.() ?? false;
     const functionCalls: FunctionCall[] = [];
     const functionCallIndexById = new Map<string, number>();
     let textResponse = '';
@@ -1207,11 +1220,13 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
           this.emitActivity('THOUGHT_CHUNK', { text: subject });
         }
 
-        // Collect any function calls requested by the model, deduplicating by
-        // call ID when streamed across multiple chunks.
+        // Collect any function calls requested by the model. When context
+        // management is enabled, GeminiChat deduplicates calls by ID via
+        // finalFunctionCallsMap, so mirror that here; in legacy mode,
+        // GeminiChat retains all streamed calls without deduplication.
         if (chunk.functionCalls) {
           for (const fc of chunk.functionCalls) {
-            if (fc.id) {
+            if (shouldDeduplicateFunctionCalls && fc.id) {
               const existingIndex = functionCallIndexById.get(fc.id);
               if (existingIndex !== undefined) {
                 functionCalls[existingIndex] = fc;

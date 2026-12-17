@@ -44,7 +44,7 @@ function formatNormalizedErrorSummary(normalized: NormalizedErrorInfo): string {
     numericStatus !== undefined &&
     numericStatus >= 400 &&
     numericStatus < 600 &&
-    !sanitizedMessage.includes(String(numericStatus))
+    !new RegExp(`\\b${numericStatus}\\b`).test(sanitizedMessage)
   ) {
     return `HTTP ${numericStatus}: ${sanitizedMessage}`;
   }
@@ -88,7 +88,12 @@ export function formatSubagentErrorForModel(
   let nextSteps: string[];
 
   if (numericStatus === 400 || errorName === 'BadRequestError') {
-    category = 'API request error (HTTP 400 / invalid argument)';
+    const isInvalidArgument =
+      stringCode === 'INVALID_ARGUMENT' ||
+      lowerMessage.includes('invalid argument');
+    category = isInvalidArgument
+      ? 'API request error (HTTP 400 / invalid argument)'
+      : 'API request error (HTTP 400)';
     explanation =
       'The model API rejected a request made during subagent execution. This is typically an internal subagent request or context formatting issue rather than a mistake in your delegation prompt.';
     nextSteps = [

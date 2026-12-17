@@ -201,6 +201,48 @@ describe('LocalSessionInvocation', () => {
       expect(display.terminateReason).toBe(AgentTerminateMode.GOAL);
     });
 
+    it.each([
+      {
+        reason: AgentTerminateMode.TIMEOUT,
+        expectedGuidance: 'Next steps: The subagent hit its time limit',
+      },
+      {
+        reason: AgentTerminateMode.MAX_TURNS,
+        expectedGuidance: 'Next steps: The subagent hit its turn limit',
+      },
+    ])(
+      'should append early termination guidance for $reason',
+      async ({ reason, expectedGuidance }) => {
+        setupMockSession({
+          output: {
+            result: 'Partial progress...',
+            terminate_reason: reason,
+          },
+        });
+        const invocation = new LocalSessionInvocation(
+          testDefinition,
+          mockContext,
+          { query: 'Execute task' },
+          mockMessageBus,
+        );
+
+        const result = await invocation.execute({
+          abortSignal: new AbortController().signal,
+          updateOutput: vi.fn(),
+        });
+
+        const display = result.returnDisplay as SubagentProgress;
+        expect(display.state).toBe('completed');
+        expect(display.result).toBe('Partial progress...');
+        expect(display.terminateReason).toBe(reason);
+        expect(result.llmContent).toEqual([
+          {
+            text: expect.stringContaining(expectedGuidance),
+          },
+        ]);
+      },
+    );
+
     it('should stream THOUGHT_CHUNK activity', async () => {
       const mockSession = setupMockSession({});
       const params = { query: 'think' };
