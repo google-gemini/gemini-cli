@@ -286,6 +286,28 @@ describe('ExtensionEnablementManager', () => {
       expect(manager.isEnabled('ext', '/work')).toBe(false);
     });
 
+    it('handles extension names matching Object.prototype properties', () => {
+      const writeSpy = vi.spyOn(fs, 'writeFileSync');
+      for (const extName of ['toString', 'valueOf']) {
+        writeSpy.mockClear();
+        expect(manager.isEnabled(extName, '/work')).toBe(true);
+        manager.remove(extName);
+        expect(writeSpy).not.toHaveBeenCalled();
+
+        manager.disable(extName, true, '/work');
+        expect(manager.readConfig()[extName]).toEqual({
+          overrides: ['!/work/*'],
+        });
+        expect(manager.isEnabled(extName, '/work/project')).toBe(false);
+
+        manager.enable(extName, true, '/work');
+        expect(manager.isEnabled(extName, '/work/project')).toBe(true);
+
+        manager.remove(extName);
+        expect(Object.hasOwn(manager.readConfig(), extName)).toBe(false);
+      }
+    });
+
     it('should return an empty object on generic read error', () => {
       vi.spyOn(fs, 'readFileSync').mockImplementation(() => {
         throw new Error('Read error');

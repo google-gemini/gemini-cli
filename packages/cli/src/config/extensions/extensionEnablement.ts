@@ -156,7 +156,7 @@ export class ExtensionEnablementManager {
       return false;
     }
 
-    const name = extensionName.toLocaleLowerCase();
+    const name = extensionName.toLowerCase();
     if (this.enabledExtensionNamesOverride.length > 0) {
       return this.enabledExtensionNamesOverride.includes(name);
     }
@@ -171,7 +171,10 @@ export class ExtensionEnablementManager {
     const explicit = this.getEnablementOverride(extensionName);
     if (explicit !== undefined) return explicit;
 
-    const rules = this.readConfig()[extensionName]?.overrides ?? [];
+    const config = this.readConfig();
+    const rules = Object.hasOwn(config, extensionName)
+      ? config[extensionName].overrides
+      : [];
     if (rules.length === 0) return true;
 
     const parsedOverrides = rules.map(Override.fromFileRule);
@@ -251,7 +254,7 @@ export class ExtensionEnablementManager {
     scopePath: string,
   ): void {
     const config = this.readConfig();
-    if (!config[extensionName]) {
+    if (!Object.hasOwn(config, extensionName)) {
       config[extensionName] = { overrides: [] };
     }
     const override = Override.fromInput(scopePath, includeSubdirs);
@@ -280,7 +283,7 @@ export class ExtensionEnablementManager {
 
   remove(extensionName: string): void {
     const config = this.readConfig();
-    if (config[extensionName]) {
+    if (Object.hasOwn(config, extensionName)) {
       delete config[extensionName];
       this.writeConfig(config);
     }
