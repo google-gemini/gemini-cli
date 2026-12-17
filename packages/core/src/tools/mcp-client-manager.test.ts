@@ -845,6 +845,22 @@ describe('McpClientManager', () => {
       );
     });
 
+    it('should populate getLastError(name) when discoverInto fails during discovery', async () => {
+      mockConfig.getMcpServers.mockReturnValue({
+        'failing-server': { command: 'node' },
+      });
+      mockedMcpClient.discoverInto.mockRejectedValueOnce(
+        new Error('tools/list failed with mismatched id'),
+      );
+      const manager = setupManager(new McpClientManager('0.0.1', mockConfig));
+      await manager.startConfiguredMcpServers();
+
+      expect(manager.getLastError('failing-server')).toBe(
+        "Error during discovery for MCP server 'failing-server': tools/list failed with mismatched id",
+      );
+      expect(mockedMcpClient.disconnect).toHaveBeenCalledOnce();
+    });
+
     it('should show previously deduplicated errors after interaction clears state', () => {
       const manager = setupManager(new McpClientManager('0.0.1', mockConfig));
 

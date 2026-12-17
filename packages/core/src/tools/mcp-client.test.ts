@@ -37,6 +37,7 @@ import {
   hasNetworkTransport,
   isEnabled,
   McpClient,
+  MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC,
   populateMcpServerCommand,
   discoverPrompts,
   type McpContext,
@@ -212,7 +213,10 @@ describe('mcp-client', () => {
       });
       expect(mockedClient.listTools).toHaveBeenCalledWith(
         {},
-        expect.objectContaining({ timeout: 600000, progressReporter: client }),
+        expect.objectContaining({
+          timeout: MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC,
+          progressReporter: client,
+        }),
       );
     });
 
