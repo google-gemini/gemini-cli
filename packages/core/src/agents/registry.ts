@@ -640,10 +640,35 @@ export class AgentRegistry {
         return definition.promptConfig;
       },
       get toolConfig() {
-        return definition.toolConfig;
+        return overrides.tools
+          ? { tools: overrides.tools }
+          : definition.toolConfig;
       },
       get processOutput() {
         return definition.processOutput;
+      },
+      get onBeforeTurn() {
+        return definition.onBeforeTurn;
+      },
+      get workspaceDirectories() {
+        return definition.workspaceDirectories;
+      },
+      get memoryInboxAccess() {
+        return definition.memoryInboxAccess;
+      },
+      get autoMemoryExtractionWriteAccess() {
+        return definition.autoMemoryExtractionWriteAccess;
+      },
+      get includeExtensionContext() {
+        return definition.includeExtensionContext;
+      },
+      get mcpServers() {
+        return overrides.mcpServers
+          ? {
+              ...definition.mcpServers,
+              ...overrides.mcpServers,
+            }
+          : definition.mcpServers;
       },
       get runConfig() {
         return overrides.runConfig
@@ -659,19 +684,6 @@ export class AgentRegistry {
           : definition.modelConfig;
       },
     };
-
-    if (overrides.tools) {
-      merged.toolConfig = {
-        tools: overrides.tools,
-      };
-    }
-
-    if (overrides.mcpServers) {
-      merged.mcpServers = {
-        ...definition.mcpServers,
-        ...overrides.mcpServers,
-      };
-    }
 
     return merged;
   }
