@@ -4,12 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { expect, describe, it } from 'vitest';
+import { expect, describe, it, vi } from 'vitest';
 import {
   doesToolInvocationMatch,
+  exceedsJsonByteLimit,
   getToolSuggestion,
   isParallelizable,
+  jsonEscapedByteLength,
   truncateToolOutput,
+  truncateToolOutputForJson,
   truncateFunctionResponsePart,
 } from './tool-utils.js';
 import type { Part } from '@google/genai';
@@ -330,6 +333,105 @@ describe('truncateToolOutput', () => {
   });
 });
 
+describe('JSON-escaped byte length and truncateToolOutputForJson', () => {
+  it('computes exact JSON-escaped UTF-8 byte lengths excluding surrounding quotes', () => {
+    expect(jsonEscapedByteLength('')).toBe(0);
+    expect(jsonEscapedByteLength('a')).toBe(1);
+    expect(jsonEscapedByteLength('"')).toBe(2);
+    expect(jsonEscapedByteLength('\\')).toBe(2);
+    expect(jsonEscapedByteLength('\n')).toBe(2);
+    expect(jsonEscapedByteLength('\r\n')).toBe(4);
+    expect(jsonEscapedByteLength('\x1b')).toBe(6);
+    expect(jsonEscapedByteLength('\uD800')).toBe(6);
+    expect(jsonEscapedByteLength('😀')).toBe(4);
+    expect(jsonEscapedByteLength('中')).toBe(3);
+  });
+
+  it('checks JSON byte limits accurately and skips JSON.stringify on decisive raw UTF-8 lengths', () => {
+    expect(exceedsJsonByteLimit('', 0)).toBe(false);
+    expect(exceedsJsonByteLimit('', -1)).toBe(true);
+    expect(exceedsJsonByteLimit('\x1b', 5)).toBe(true);
+    expect(exceedsJsonByteLimit('\x1b', 6)).toBe(false);
+    expect(exceedsJsonByteLimit('"', 1)).toBe(true);
+    expect(exceedsJsonByteLimit('"', 2)).toBe(false);
+
+    const stringifySpy = vi.spyOn(JSON, 'stringify');
+    try {
+      // Raw UTF-8 already exceeds maxBytes.
+      expect(exceedsJsonByteLimit('a'.repeat(100_000), 65_536)).toBe(true);
+      // Even at 6x expansion, raw UTF-8 fits within maxBytes.
+      expect(exceedsJsonByteLimit('\x1b'.repeat(10_000), 65_536)).toBe(false);
+      expect(stringifySpy).not.toHaveBeenCalled();
+
+      // In the ambiguous band, JSON.stringify is used.
+      expect(exceedsJsonByteLimit('\x1b'.repeat(12_000), 65_536)).toBe(true);
+      expect(exceedsJsonByteLimit('a'.repeat(20_000), 65_536)).toBe(false);
+      expect(stringifySpy).toHaveBeenCalledTimes(2);
+    } finally {
+      stringifySpy.mockRestore();
+    }
+  });
+
+  it('caps control-char expansion without altering truncateToolOutput UTF-8 behavior', () => {
+    const input = '\x1b'.repeat(20_000); // 20 KB UTF-8, 120 KB JSON-escaped
+    expect(truncateToolOutput(input, MAX_STORED_TOOL_OUTPUT_BYTES)).toBe(input);
+
+    const truncated = truncateToolOutputForJson(
+      input,
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+    expect(truncated.length).toBeLessThan(input.length);
+    expect(
+      Buffer.byteLength(JSON.stringify(truncated), 'utf8') - 2,
+    ).toBeLessThanOrEqual(MAX_STORED_TOOL_OUTPUT_BYTES);
+    expect(Buffer.byteLength(truncated, 'utf8')).toBeLessThanOrEqual(
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+  });
+
+  it('preserves text at the exact JSON byte limit and accounts for escaped paths and closing tags', () => {
+    const exact = '\x1b'.repeat(20); // 120 JSON-escaped bytes
+    expect(truncateToolOutputForJson(exact, 120)).toBe(exact);
+    expect(
+      Buffer.byteLength(
+        JSON.stringify(truncateToolOutputForJson(exact, 119)),
+        'utf8',
+      ) - 2,
+    ).toBeLessThanOrEqual(119);
+
+    const winPath = 'C:\\Users\\dev\\tool-outputs\\out.txt';
+    const withPath = truncateToolOutputForJson(
+      '\x1b'.repeat(200),
+      200,
+      winPath,
+    );
+    expect(
+      Buffer.byteLength(JSON.stringify(withPath), 'utf8') - 2,
+    ).toBeLessThanOrEqual(200);
+    expect(withPath).toContain(winPath);
+
+    const suffix = '\n... [Tool output truncated to conserve memory]';
+    const wrapped = `<untrusted_context>\n${'\x1b'.repeat(500)}\n</untrusted_context>`;
+    const wrappedResult = truncateToolOutputForJson(wrapped, 200);
+    expect(
+      Buffer.byteLength(JSON.stringify(wrappedResult), 'utf8') - 2,
+    ).toBeLessThanOrEqual(200);
+    expect(wrappedResult.endsWith(`\n</untrusted_context>${suffix}`)).toBe(
+      true,
+    );
+  });
+
+  it('handles quotes, CRLF graphemes, and multi-byte emojis within the JSON byte budget', () => {
+    const mixed = '"\\\r\n👩‍👩‍👦‍👦'.repeat(200);
+    const result = truncateToolOutputForJson(mixed, 300);
+    expect(
+      Buffer.byteLength(JSON.stringify(result), 'utf8') - 2,
+    ).toBeLessThanOrEqual(300);
+    expect(result.includes('\uFFFD')).toBe(false);
+    expect(Buffer.from(result, 'utf8').toString('utf8')).toBe(result);
+  });
+});
+
 describe('truncateFunctionResponsePart', () => {
   it('recursively deep-truncates nested objects and arrays while leaving small values untouched', () => {
     const largeA = 'A'.repeat(100_000);
@@ -516,6 +618,67 @@ describe('truncateFunctionResponsePart', () => {
       MAX_STORED_TOOL_OUTPUT_BYTES,
     );
     expect(output.endsWith(`\n</untrusted_context>${suffix}`)).toBe(true);
+  });
+
+  it('truncates text and response strings whose JSON-escaped size exceeds maxBytes while leaving smaller ones untouched', () => {
+    const esc = '\x1b'.repeat(39_900); // 39.9 KB UTF-8, ~239 KB JSON-escaped
+    const quotes = '"'.repeat(40_000); // 40 KB UTF-8, 80 KB JSON-escaped
+
+    const objPart: Part = {
+      functionResponse: {
+        name: 'run_shell_command',
+        response: { output: esc, extra: quotes },
+      },
+    };
+    const truncatedObj = truncateFunctionResponsePart(
+      objPart,
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+    const resp = truncatedObj.functionResponse?.response as {
+      output: string;
+      extra: string;
+    };
+    expect(jsonEscapedByteLength(resp.output)).toBeLessThanOrEqual(
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+    expect(jsonEscapedByteLength(resp.extra)).toBeLessThanOrEqual(
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+
+    const textPart: Part = { text: esc };
+    const truncatedText = truncateFunctionResponsePart(
+      textPart,
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+    expect(jsonEscapedByteLength(truncatedText.text ?? '')).toBeLessThanOrEqual(
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+
+    const strPart: Part = {
+      functionResponse: {
+        name: 'stringTool',
+        response: esc as unknown as Record<string, unknown>,
+      },
+    };
+    const truncatedStr = truncateFunctionResponsePart(
+      strPart,
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+    expect(
+      jsonEscapedByteLength(
+        truncatedStr.functionResponse?.response as unknown as string,
+      ),
+    ).toBeLessThanOrEqual(MAX_STORED_TOOL_OUTPUT_BYTES);
+
+    const withinLimit: Part = {
+      functionResponse: {
+        name: 'run_shell_command',
+        response: { output: '"'.repeat(10_000) }, // 20 KB JSON-escaped
+      },
+    };
+    expect(
+      truncateFunctionResponsePart(withinLimit, MAX_STORED_TOOL_OUTPUT_BYTES),
+    ).toBe(withinLimit);
   });
 });
 
