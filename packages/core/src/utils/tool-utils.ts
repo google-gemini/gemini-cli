@@ -167,6 +167,42 @@ const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const UNTRUSTED_CONTEXT_OPEN_TAG_REGEX = /<untrusted_context[^>]*>/gi;
 const UNTRUSTED_CONTEXT_CLOSE_TAG_REGEX = /<\/untrusted_context>/i;
 const UNTRUSTED_CONTEXT_CLOSE_SUFFIX = '\n</untrusted_context>';
+// Control chars (U+0000-U+001F) and lone surrogates escape to 6-byte \uXXXX sequences.
+const MAX_JSON_ESCAPE_EXPANSION = 6;
+
+function utf8ByteLength(text: string): number {
+  return Buffer.byteLength(text, 'utf8');
+}
+
+/**
+ * Returns the UTF-8 byte length of a string's JSON-escaped contents (excluding
+ * the surrounding double quotes emitted by JSON.stringify).
+ */
+export function jsonEscapedByteLength(text: string): number {
+  if (text.length === 1) {
+    const code = text.charCodeAt(0);
+    if (code >= 0x20 && code <= 0x7e && code !== 0x22 && code !== 0x5c) {
+      return 1;
+    }
+  }
+  return Buffer.byteLength(JSON.stringify(text), 'utf8') - 2;
+}
+
+/**
+ * Returns true if the string's JSON-escaped UTF-8 byte length (excluding
+ * surrounding quotes) exceeds maxBytes, skipping JSON.stringify when raw UTF-8
+ * length alone is already decisive.
+ */
+export function exceedsJsonByteLimit(text: string, maxBytes: number): boolean {
+  const utf8Bytes = utf8ByteLength(text);
+  if (utf8Bytes > maxBytes) {
+    return true;
+  }
+  if (utf8Bytes * MAX_JSON_ESCAPE_EXPANSION <= maxBytes) {
+    return false;
+  }
+  return jsonEscapedByteLength(text) > maxBytes;
+}
 
 function hasUnclosedUntrustedContext(text: string): boolean {
   let lastOpenEnd = -1;
@@ -179,32 +215,27 @@ function hasUnclosedUntrustedContext(text: string): boolean {
   return !UNTRUSTED_CONTEXT_CLOSE_TAG_REGEX.test(text.slice(lastOpenEnd));
 }
 
-/**
- * Truncates large tool execution output to stay within a maximum byte cap using
- * grapheme-cluster-aware segmentation (Intl.Segmenter). This prevents cutting in
- * the middle of surrogate pairs or multi-byte Unicode characters / emojis.
- *
- * @param text The raw tool output string.
- * @param maxBytes Maximum allowed bytes (defaults to MAX_STORED_TOOL_OUTPUT_BYTES = 64 KB).
- * @param savedFilePath Optional file path where the complete raw output was saved.
- * @returns The output truncated to at most maxBytes.
- */
-export function truncateToolOutput(
+function truncateToolOutputInternal(
   text: string,
-  maxBytes: number = MAX_STORED_TOOL_OUTPUT_BYTES,
-  savedFilePath?: string,
+  maxBytes: number,
+  savedFilePath: string | undefined,
+  useJsonBytes: boolean,
 ): string {
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) {
+  const isOverLimit = useJsonBytes
+    ? exceedsJsonByteLimit(text, maxBytes)
+    : utf8ByteLength(text) > maxBytes;
+  if (!isOverLimit) {
     return text;
   }
 
+  const measureBytes = useJsonBytes ? jsonEscapedByteLength : utf8ByteLength;
   const suffix = savedFilePath
     ? `\n... [Tool output truncated to conserve memory. For full output see: ${savedFilePath}]`
     : '\n... [Tool output truncated to conserve memory]';
-  const targetBytes = Math.max(0, maxBytes - Buffer.byteLength(suffix, 'utf8'));
+  const targetBytes = Math.max(0, maxBytes - measureBytes(suffix));
   const closedTargetBytes = Math.max(
     0,
-    targetBytes - Buffer.byteLength(UNTRUSTED_CONTEXT_CLOSE_SUFFIX, 'utf8'),
+    targetBytes - measureBytes(UNTRUSTED_CONTEXT_CLOSE_SUFFIX),
   );
 
   let accumulatedBytes = 0;
@@ -212,7 +243,7 @@ export function truncateToolOutput(
   let closeRoomEnd = 0;
 
   for (const { segment } of segmenter.segment(text)) {
-    const segmentBytes = Buffer.byteLength(segment, 'utf8');
+    const segmentBytes = measureBytes(segment);
     if (accumulatedBytes + segmentBytes > targetBytes) {
       break;
     }
@@ -236,17 +267,47 @@ export function truncateToolOutput(
 }
 
 /**
- * Truncates large tool response fields in a Gemini Part to keep stored chat history bounded.
+ * Truncates large tool execution output to stay within a maximum byte cap using
+ * grapheme-cluster-aware segmentation (Intl.Segmenter). This prevents cutting in
+ * the middle of surrogate pairs or multi-byte Unicode characters / emojis.
+ *
+ * @param text The raw tool output string.
+ * @param maxBytes Maximum allowed bytes (defaults to MAX_STORED_TOOL_OUTPUT_BYTES = 64 KB).
+ * @param savedFilePath Optional file path where the complete raw output was saved.
+ * @returns The output truncated to at most maxBytes.
+ */
+export function truncateToolOutput(
+  text: string,
+  maxBytes: number = MAX_STORED_TOOL_OUTPUT_BYTES,
+  savedFilePath?: string,
+): string {
+  return truncateToolOutputInternal(text, maxBytes, savedFilePath, false);
+}
+
+/**
+ * Truncates large tool execution output so its JSON-escaped UTF-8 byte length
+ * (excluding surrounding quotes) stays within maxBytes.
+ */
+export function truncateToolOutputForJson(
+  text: string,
+  maxBytes: number = MAX_STORED_TOOL_OUTPUT_BYTES,
+  savedFilePath?: string,
+): string {
+  return truncateToolOutputInternal(text, maxBytes, savedFilePath, true);
+}
+
+/**
+ * Truncates large tool response fields in a Gemini Part to keep stored and serialized chat history bounded.
  */
 export function truncateFunctionResponsePart(
   part: Part,
   maxBytes: number = MAX_STORED_TOOL_OUTPUT_BYTES,
   savedFilePath?: string,
 ): Part {
-  if (part.text && Buffer.byteLength(part.text, 'utf8') > maxBytes) {
+  if (part.text && exceedsJsonByteLimit(part.text, maxBytes)) {
     return {
       ...part,
-      text: truncateToolOutput(part.text, maxBytes, savedFilePath),
+      text: truncateToolOutputForJson(part.text, maxBytes, savedFilePath),
     };
   }
 
@@ -256,14 +317,14 @@ export function truncateFunctionResponsePart(
 
   const resp: unknown = part.functionResponse.response;
   if (typeof resp === 'string') {
-    if (Buffer.byteLength(resp, 'utf8') > maxBytes) {
+    if (exceedsJsonByteLimit(resp, maxBytes)) {
       return {
         ...part,
         functionResponse: {
           // eslint-disable-next-line @typescript-eslint/no-misused-spread
           ...part.functionResponse,
           // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-          response: truncateToolOutput(
+          response: truncateToolOutputForJson(
             resp,
             maxBytes,
             savedFilePath,
@@ -277,8 +338,8 @@ export function truncateFunctionResponsePart(
   if (typeof resp === 'object' && resp !== null) {
     const truncateValue = (val: unknown): unknown => {
       if (typeof val === 'string') {
-        if (Buffer.byteLength(val, 'utf8') > maxBytes) {
-          return truncateToolOutput(val, maxBytes, savedFilePath);
+        if (exceedsJsonByteLimit(val, maxBytes)) {
+          return truncateToolOutputForJson(val, maxBytes, savedFilePath);
         }
         return val;
       }
