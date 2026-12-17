@@ -1911,6 +1911,79 @@ describe('sandbox', () => {
       ).toEqual([]);
     });
 
+    it('adds the host gateway entry on the default network', async () => {
+      vi.stubEnv('GEMINI_SANDBOX_PROXY_COMMAND', '');
+      mockContainerSpawn();
+      const config: SandboxConfig = createMockSandboxConfig({
+        command: 'docker',
+        image: 'gemini-cli-sandbox',
+        networkAccess: true,
+      });
+
+      await expect(
+        start_sandbox(config, [], undefined, CLI_ARGV),
+      ).resolves.toBe(0);
+
+      const runArgs = findSpawnArgs('docker', 'run');
+      expect(runArgs[runArgs.indexOf('--add-host') + 1]).toBe(
+        'host.docker.internal:host-gateway',
+      );
+      expect(runArgs).not.toContain('--network');
+    });
+
+    it('omits the host gateway entry when network access is disabled', async () => {
+      vi.stubEnv('GEMINI_SANDBOX_PROXY_COMMAND', '');
+      mockContainerSpawn();
+      const config: SandboxConfig = createMockSandboxConfig({
+        command: 'docker',
+        image: 'gemini-cli-sandbox',
+        networkAccess: false,
+      });
+
+      await expect(
+        start_sandbox(config, [], undefined, CLI_ARGV),
+      ).resolves.toBe(0);
+
+      const runArgs = findSpawnArgs('docker', 'run');
+      expect(runArgs).not.toContain('--add-host');
+      expect(runArgs).not.toContain('host.docker.internal:host-gateway');
+      expect(runArgs[runArgs.indexOf('--network') + 1]).toBe(
+        'gemini-cli-sandbox',
+      );
+      expect(execSync).toHaveBeenCalledWith(
+        expect.stringContaining('network create --internal gemini-cli-sandbox'),
+        expect.any(Object),
+      );
+    });
+
+    it('omits the host gateway entry when a proxy command is set', async () => {
+      vi.stubEnv('GEMINI_SANDBOX_PROXY_COMMAND', 'some-proxy-cmd');
+      mockContainerSpawn();
+      const config: SandboxConfig = createMockSandboxConfig({
+        command: 'docker',
+        image: 'gemini-cli-sandbox',
+        networkAccess: true,
+      });
+
+      await expect(
+        start_sandbox(config, [], undefined, CLI_ARGV),
+      ).resolves.toBe(0);
+
+      const runArgs = vi
+        .mocked(spawn)
+        .mock.calls.map(([, args]) => args as string[])
+        .find(
+          (args) =>
+            args?.[0] === 'run' && !args.includes('gemini-cli-sandbox-proxy'),
+        );
+      expect(runArgs).toBeDefined();
+      expect(runArgs).not.toContain('--add-host');
+      expect(runArgs).not.toContain('host.docker.internal:host-gateway');
+      expect(runArgs![runArgs!.indexOf('--network') + 1]).toBe(
+        'gemini-cli-sandbox',
+      );
+    });
+
     describe('LXC sandbox', () => {
       const LXC_RUNNING = JSON.stringify([
         { name: 'gemini-sandbox', status: 'Running' },

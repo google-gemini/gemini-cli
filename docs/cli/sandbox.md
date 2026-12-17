@@ -143,6 +143,14 @@ bridges the IDE companion connection into the container over `docker exec` (or
 only the IDE calls that Gemini CLI needs are relayed. For details, see
 [Using with sandboxing](../ide-integration/index.md#using-with-sandboxing).
 
+**How it works (Host access):**
+
+The `host.docker.internal` host name is available only when the sandbox uses the
+default network, which is when network access is on and
+`GEMINI_SANDBOX_PROXY_COMMAND` isn't set. If you set `"networkAccess": false` in
+the `tools.sandbox` object or set `GEMINI_SANDBOX_PROXY_COMMAND`, the container
+joins an internal network, and Gemini CLI doesn't add this host name.
+
 **Quick setup:**
 
 To enable Docker sandboxing, run Gemini CLI with the sandbox flag and specify

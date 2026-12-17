@@ -593,8 +593,14 @@ export async function start_sandbox(
       args.push('-t');
     }
 
-    // allow access to host.docker.internal
-    args.push('--add-host', 'host.docker.internal:host-gateway');
+    const proxyCommand = process.env['GEMINI_SANDBOX_PROXY_COMMAND'];
+    // The container joins the internal network when network access is off or a proxy is set.
+    const useInternalNetwork = !config.networkAccess || !!proxyCommand;
+
+    // allow access to host.docker.internal on the default network
+    if (!useInternalNetwork) {
+      args.push('--add-host', 'host.docker.internal:host-gateway');
+    }
 
     // mount current directory as working directory in sandbox (set via --workdir)
     if (isSensitiveHostPath(workdir)) {
@@ -755,8 +761,6 @@ export async function start_sandbox(
     // copy proxy environment variables, replacing localhost with SANDBOX_PROXY_NAME
     // copy as both upper-case and lower-case as is required by some utilities
     // GEMINI_SANDBOX_PROXY_COMMAND implies HTTPS_PROXY unless HTTP_PROXY is set
-    const proxyCommand = process.env['GEMINI_SANDBOX_PROXY_COMMAND'];
-
     if (proxyCommand) {
       let proxy =
         process.env['HTTPS_PROXY'] ||
@@ -779,9 +783,8 @@ export async function start_sandbox(
     }
 
     // handle network access and proxy configuration
-    if (!config.networkAccess || proxyCommand) {
-      const isInternal = !config.networkAccess || !!proxyCommand;
-      const networkFlags = isInternal ? '--internal' : '';
+    if (useInternalNetwork) {
+      const networkFlags = '--internal';
 
       execSync(
         `${command} network inspect ${SANDBOX_NETWORK_NAME} || ${command} network create ${networkFlags} ${SANDBOX_NETWORK_NAME}`,
