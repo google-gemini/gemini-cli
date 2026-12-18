@@ -360,8 +360,10 @@ export async function shouldUseCurrentUserInSandbox(): Promise<boolean> {
 }
 
 export function parseImageName(image: string): string {
-  const [fullName, tag] = image.split(':');
-  const name = fullName.split('/').at(-1) ?? 'unknown-image';
+  // Only the last path segment can carry a tag; a colon in an earlier segment
+  // is a registry port (e.g. `localhost:5000/my-image:v1` -> `my-image-v1`).
+  const lastSegment = image.split('/').at(-1) ?? 'unknown-image';
+  const [name, tag] = lastSegment.split(':');
   return tag ? `${name}-${tag}` : name;
 }
 

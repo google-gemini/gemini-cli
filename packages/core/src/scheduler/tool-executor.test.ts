@@ -23,6 +23,7 @@ import * as coreToolHookTriggers from '../core/coreToolHookTriggers.js';
 import { ShellToolInvocation } from '../tools/shell.js';
 import { createMockMessageBus } from '../test-utils/mock-message-bus.js';
 import { MAX_STORED_TOOL_OUTPUT_BYTES } from '../utils/constants.js';
+import { jsonEscapedByteLength } from '../utils/tool-utils.js';
 import {
   extractUntrustedContext,
   REMOTE_SHELL_OUTPUT_SOURCE,
@@ -1201,6 +1202,316 @@ describe('ToolExecutor', () => {
           true,
         );
         expect(fileUtils.formatTruncatedToolOutput).not.toHaveBeenCalled();
+      }
+    });
+
+    it('truncates shell output within the char threshold when JSON-escaped size exceeds byte cap', async () => {
+      vi.spyOn(config, 'getTruncateToolOutputThreshold').mockReturnValue(
+        40_000,
+      );
+      const mockTool = new MockTool({ name: SHELL_TOOL_NAME });
+      const invocation = mockTool.build({});
+      const rawOutput = `<untrusted_context>\nOutput: ${'\x1b'.repeat(39_900)}\n</untrusted_context>`;
+
+      vi.mocked(coreToolHookTriggers.executeToolWithHooks).mockResolvedValue({
+        llmContent: rawOutput,
+        returnDisplay: rawOutput,
+      });
+
+      const result = await executor.execute({
+        call: {
+          status: CoreToolCallStatus.Scheduled,
+          request: {
+            callId: 'call-shell-esc-fallback',
+            name: SHELL_TOOL_NAME,
+            args: { command: 'echo esc' },
+            isClientInitiated: false,
+            prompt_id: 'prompt-shell-esc-fallback',
+          },
+          tool: mockTool,
+          invocation: invocation as unknown as AnyToolInvocation,
+          startTime: Date.now(),
+        },
+        signal: new AbortController().signal,
+        onUpdateToolCall: vi.fn(),
+      });
+
+      expect(result.status).toBe(CoreToolCallStatus.Success);
+      if (result.status === CoreToolCallStatus.Success) {
+        const output = (
+          result.response.responseParts[0]?.functionResponse?.response as {
+            output: string;
+          }
+        ).output;
+        const expectedSuffix =
+          '\n... [Tool output truncated to conserve memory. For full output see: /tmp/truncated_output.txt]';
+
+        expect(fileUtils.formatTruncatedToolOutput).not.toHaveBeenCalled();
+        expect(fileUtils.saveTruncatedToolOutput).toHaveBeenCalledWith(
+          rawOutput,
+          SHELL_TOOL_NAME,
+          'call-shell-esc-fallback',
+          expect.any(String),
+          expect.any(String),
+        );
+        expect(jsonEscapedByteLength(output)).toBeLessThanOrEqual(
+          MAX_STORED_TOOL_OUTPUT_BYTES,
+        );
+        expect(output.endsWith(`\n</untrusted_context>${expectedSuffix}`)).toBe(
+          true,
+        );
+      }
+    });
+
+    it('re-truncates shell and MCP outputs in pass 2 when formatted output exceeds byte cap only after JSON escaping', async () => {
+      vi.spyOn(config, 'getTruncateToolOutputThreshold').mockReturnValue(
+        40_000,
+      );
+      const formattedBanner =
+        'Output too large. Showing first 8,000 and last 32,000 characters. For full output see: /tmp/truncated_output.txt\n';
+      const formattedOverJson = `${formattedBanner}${'\x1b'.repeat(40_000)}`;
+      const expectedSuffix =
+        '\n... [Tool output truncated to conserve memory. For full output see: /tmp/truncated_output.txt]';
+
+      // Shell branch
+      vi.mocked(fileUtils.formatTruncatedToolOutput).mockReturnValueOnce(
+        formattedOverJson,
+      );
+      const shellTool = new MockTool({ name: SHELL_TOOL_NAME });
+      const rawShell = `<untrusted_context>\nOutput: ${'\x1b'.repeat(50_000)}\n</untrusted_context>`;
+      vi.mocked(
+        coreToolHookTriggers.executeToolWithHooks,
+      ).mockResolvedValueOnce({
+        llmContent: rawShell,
+        returnDisplay: rawShell,
+      });
+
+      const shellResult = await executor.execute({
+        call: {
+          status: CoreToolCallStatus.Scheduled,
+          request: {
+            callId: 'call-shell-esc-pass2',
+            name: SHELL_TOOL_NAME,
+            args: { command: 'echo esc' },
+            isClientInitiated: false,
+            prompt_id: 'prompt-shell-esc-pass2',
+          },
+          tool: shellTool,
+          invocation: shellTool.build({}) as unknown as AnyToolInvocation,
+          startTime: Date.now(),
+        },
+        signal: new AbortController().signal,
+        onUpdateToolCall: vi.fn(),
+      });
+
+      expect(shellResult.status).toBe(CoreToolCallStatus.Success);
+      if (shellResult.status === CoreToolCallStatus.Success) {
+        const output = (
+          shellResult.response.responseParts[0]?.functionResponse?.response as {
+            output: string;
+          }
+        ).output;
+        expect(output).not.toContain(
+          'Showing first 8,000 and last 32,000 characters',
+        );
+        expect(jsonEscapedByteLength(output)).toBeLessThanOrEqual(
+          MAX_STORED_TOOL_OUTPUT_BYTES,
+        );
+        expect(output.endsWith(`\n</untrusted_context>${expectedSuffix}`)).toBe(
+          true,
+        );
+        expect(logToolOutputTruncated).toHaveBeenCalledWith(
+          config,
+          expect.objectContaining({
+            tool_name: SHELL_TOOL_NAME,
+            truncated_content_length: output.length,
+          }),
+        );
+      }
+
+      // Single-part MCP branch
+      vi.mocked(fileUtils.formatTruncatedToolOutput).mockReturnValueOnce(
+        formattedOverJson,
+      );
+      const mcpTool = new DiscoveredMCPTool(
+        {} as CallableTool,
+        'my-server',
+        'get_esc',
+        'Returns escaped text',
+        {},
+        createMockMessageBus(),
+      );
+      const rawMcp = `<untrusted_context>\n${'\x1b'.repeat(50_000)}\n</untrusted_context>`;
+      vi.mocked(
+        coreToolHookTriggers.executeToolWithHooks,
+      ).mockResolvedValueOnce({
+        llmContent: [{ text: rawMcp }],
+        returnDisplay: rawMcp,
+      });
+
+      const mcpResult = await executor.execute({
+        call: {
+          status: CoreToolCallStatus.Scheduled,
+          request: {
+            callId: 'call-mcp-esc-pass2',
+            name: 'get_esc',
+            args: {},
+            isClientInitiated: false,
+            prompt_id: 'prompt-mcp-esc-pass2',
+          },
+          tool: mcpTool,
+          invocation: mcpTool.build({}) as unknown as AnyToolInvocation,
+          startTime: Date.now(),
+        },
+        signal: new AbortController().signal,
+        onUpdateToolCall: vi.fn(),
+      });
+
+      expect(mcpResult.status).toBe(CoreToolCallStatus.Success);
+      if (mcpResult.status === CoreToolCallStatus.Success) {
+        const output = (
+          mcpResult.response.responseParts[0]?.functionResponse?.response as {
+            output: string;
+          }
+        ).output;
+        expect(output).not.toContain(
+          'Showing first 8,000 and last 32,000 characters',
+        );
+        expect(jsonEscapedByteLength(output)).toBeLessThanOrEqual(
+          MAX_STORED_TOOL_OUTPUT_BYTES,
+        );
+        expect(output.endsWith(`\n</untrusted_context>${expectedSuffix}`)).toBe(
+          true,
+        );
+      }
+    });
+
+    it('bounds multi-part arrays and single text Part objects using JSON-escaped bytes', async () => {
+      const chunk = '\x1b'.repeat(6_000); // 6 KB UTF-8, 36 KB JSON-escaped each
+      const arrayTool = new MockTool({ name: 'multiEscTool' });
+      vi.mocked(
+        coreToolHookTriggers.executeToolWithHooks,
+      ).mockResolvedValueOnce({
+        llmContent: [chunk, { text: chunk }],
+        returnDisplay: 'multi',
+      } as ToolResult);
+
+      const arrayResult = await executor.execute({
+        call: {
+          status: CoreToolCallStatus.Scheduled,
+          request: {
+            callId: 'call-multi-esc',
+            name: 'multiEscTool',
+            args: {},
+            isClientInitiated: false,
+            prompt_id: 'prompt-multi-esc',
+          },
+          tool: arrayTool,
+          invocation: arrayTool.build({}) as unknown as AnyToolInvocation,
+          startTime: Date.now(),
+        },
+        signal: new AbortController().signal,
+        onUpdateToolCall: vi.fn(),
+      });
+
+      expect(arrayResult.status).toBe(CoreToolCallStatus.Success);
+      if (arrayResult.status === CoreToolCallStatus.Success) {
+        const output = (
+          arrayResult.response.responseParts[0]?.functionResponse?.response as {
+            output: string;
+          }
+        ).output;
+        expect(fileUtils.saveTruncatedToolOutput).toHaveBeenCalledWith(
+          `${chunk}\n${chunk}`,
+          'multiEscTool',
+          'call-multi-esc',
+          expect.any(String),
+          expect.any(String),
+        );
+        expect(jsonEscapedByteLength(output)).toBeLessThanOrEqual(
+          MAX_STORED_TOOL_OUTPUT_BYTES,
+        );
+        expect(output).toContain('/tmp/truncated_output.txt');
+      }
+
+      const singlePartTool = new MockTool({ name: 'singleEscPartTool' });
+      const bigEsc = '\x1b'.repeat(20_000);
+      vi.mocked(
+        coreToolHookTriggers.executeToolWithHooks,
+      ).mockResolvedValueOnce({
+        llmContent: { text: bigEsc },
+        returnDisplay: 'single',
+      } as ToolResult);
+
+      const singleResult = await executor.execute({
+        call: {
+          status: CoreToolCallStatus.Scheduled,
+          request: {
+            callId: 'call-single-esc',
+            name: 'singleEscPartTool',
+            args: {},
+            isClientInitiated: false,
+            prompt_id: 'prompt-single-esc',
+          },
+          tool: singlePartTool,
+          invocation: singlePartTool.build({}) as unknown as AnyToolInvocation,
+          startTime: Date.now(),
+        },
+        signal: new AbortController().signal,
+        onUpdateToolCall: vi.fn(),
+      });
+
+      expect(singleResult.status).toBe(CoreToolCallStatus.Success);
+      if (singleResult.status === CoreToolCallStatus.Success) {
+        const output = (
+          singleResult.response.responseParts[0]?.functionResponse
+            ?.response as { output: string }
+        ).output;
+        expect(jsonEscapedByteLength(output)).toBeLessThanOrEqual(
+          MAX_STORED_TOOL_OUTPUT_BYTES,
+        );
+        expect(output).toContain('/tmp/truncated_output.txt');
+      }
+    });
+
+    it('leaves moderately escaped shell output within both limits untouched', async () => {
+      vi.spyOn(config, 'getTruncateToolOutputThreshold').mockReturnValue(
+        40_000,
+      );
+      const mockTool = new MockTool({ name: SHELL_TOOL_NAME });
+      const rawOutput = '"'.repeat(20_000); // 20 KB UTF-8, 40 KB JSON-escaped
+      vi.mocked(coreToolHookTriggers.executeToolWithHooks).mockResolvedValue({
+        llmContent: rawOutput,
+        returnDisplay: rawOutput,
+      });
+
+      const result = await executor.execute({
+        call: {
+          status: CoreToolCallStatus.Scheduled,
+          request: {
+            callId: 'call-shell-quotes-ok',
+            name: SHELL_TOOL_NAME,
+            args: { command: 'echo quotes' },
+            isClientInitiated: false,
+            prompt_id: 'prompt-shell-quotes-ok',
+          },
+          tool: mockTool,
+          invocation: mockTool.build({}) as unknown as AnyToolInvocation,
+          startTime: Date.now(),
+        },
+        signal: new AbortController().signal,
+        onUpdateToolCall: vi.fn(),
+      });
+
+      expect(result.status).toBe(CoreToolCallStatus.Success);
+      if (result.status === CoreToolCallStatus.Success) {
+        const output = (
+          result.response.responseParts[0]?.functionResponse?.response as {
+            output: string;
+          }
+        ).output;
+        expect(output).toBe(rawOutput);
+        expect(fileUtils.saveTruncatedToolOutput).not.toHaveBeenCalled();
       }
     });
   });
