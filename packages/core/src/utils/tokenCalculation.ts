@@ -38,22 +38,35 @@ const DEFAULT_CHARS_PER_TOKEN = 4;
  * Heuristic estimation of tokens for a text string.
  */
 function estimateTextTokens(text: string, charsPerToken: number): number {
+  if (text.length === 0) {
+    return 0;
+  }
   if (text.length > MAX_CHARS_FOR_FULL_HEURISTIC) {
     return text.length / charsPerToken;
   }
 
-  let tokens = 0;
-  const asciiTokensPerChar = 1 / charsPerToken;
+  // Fast path for pure-ASCII text in Node runtimes: in UTF-8, byteLength ===
+  // UTF-16 length iff every code unit is <= 127, avoiding per-character scans
+  // and float drift. Non-Node runtimes fall through to the portable scan below.
+  if (
+    text.charCodeAt(0) <= 127 &&
+    typeof Buffer !== 'undefined' &&
+    typeof Buffer.byteLength === 'function' &&
+    Buffer.byteLength(text, 'utf8') === text.length
+  ) {
+    return text.length / charsPerToken;
+  }
 
-  // Optimized loop: charCodeAt is faster than for...of on large strings
+  let nonAsciiCount = 0;
   for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) <= 127) {
-      tokens += asciiTokensPerChar;
-    } else {
-      tokens += NON_ASCII_TOKENS_PER_CHAR;
+    if (text.charCodeAt(i) > 127) {
+      nonAsciiCount++;
     }
   }
-  return tokens;
+  return (
+    (text.length - nonAsciiCount) / charsPerToken +
+    nonAsciiCount * NON_ASCII_TOKENS_PER_CHAR
+  );
 }
 
 /**

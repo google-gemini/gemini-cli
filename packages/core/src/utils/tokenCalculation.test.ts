@@ -305,5 +305,55 @@ describe('tokenCalculation', () => {
       expect(estimateTokenCountSync([{ text: '' }])).toBe(0);
       expect(estimateTokenCountSync([{} as Part])).toBe(0);
     });
+
+    it('should avoid floating-point undercount drift when charsPerToken is not a power of two', () => {
+      // With repeated `+= 1 / 3`, 6 ASCII chars accumulated 1.9999999999999998 -> floor 1 instead of 2.
+      expect(estimateTokenCountSync([{ text: 'abcdef' }], 0, 3)).toBe(2);
+      expect(estimateTokenCountSync([{ text: 'a'.repeat(300) }], 0, 3)).toBe(
+        100,
+      );
+      expect(estimateTokenCountSync([{ text: 'abcdef你好' }], 0, 3)).toBe(5);
+    });
+
+    it('should handle ASCII, boundary U+007F/U+0080, CJK, and emoji surrogate pairs consistently', () => {
+      // Pure ASCII including control chars and DEL (0x7f)
+      expect(estimateTokenCountSync([{ text: '\x00\x1f\x7f!' }], 0, 4)).toBe(1);
+      // U+0080 is non-ASCII (1.5 tokens) + 3 ASCII chars (0.75) = 2.25 -> 2
+      expect(estimateTokenCountSync([{ text: 'abc\u0080' }], 0, 4)).toBe(2);
+      // Emoji surrogate pair = 2 UTF-16 code units > 127 => 2 * 1.5 = 3
+      expect(estimateTokenCountSync([{ text: '🚀' }], 0, 4)).toBe(3);
+      // Mixed ASCII prefix + CJK tail (non-ASCII after ASCII start)
+      expect(estimateTokenCountSync([{ text: 'abcdefgh你好' }], 0, 4)).toBe(5);
+    });
+
+    it('should match Buffer results when Buffer is unavailable in non-Node runtimes', () => {
+      const cases: Array<[string, number]> = [
+        ['abcdef', 3],
+        ['a'.repeat(300), 3],
+        ['\x00\x1f\x7f!', 4],
+        ['abc\u0080', 4],
+        ['abcdefgh你好', 4],
+        ['🚀', 4],
+        ['hello 🚀 world', 4],
+        ['abc\uD800', 4],
+        ['\uDC00xyz', 4],
+        ['abc\uD800def\uDC00', 3],
+      ];
+
+      const expected = cases.map(([text, charsPerToken]) =>
+        estimateTokenCountSync([{ text }], 0, charsPerToken),
+      );
+
+      vi.stubGlobal('Buffer', undefined);
+      try {
+        cases.forEach(([text, charsPerToken], index) => {
+          expect(estimateTokenCountSync([{ text }], 0, charsPerToken)).toBe(
+            expected[index],
+          );
+        });
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
   });
 });
