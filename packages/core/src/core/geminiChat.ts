@@ -1284,6 +1284,8 @@ export class GeminiChat {
         let totalTools = 0;
         for (const tool of config.tools) {
           if (
+            tool &&
+            typeof tool === 'object' &&
             'functionDeclarations' in tool &&
             Array.isArray(tool.functionDeclarations)
           ) {
@@ -1300,6 +1302,8 @@ export class GeminiChat {
           const limitedTools: NonNullable<GenerateContentConfig['tools']> = [];
           for (const tool of config.tools) {
             if (
+              tool &&
+              typeof tool === 'object' &&
               'functionDeclarations' in tool &&
               Array.isArray(tool.functionDeclarations)
             ) {

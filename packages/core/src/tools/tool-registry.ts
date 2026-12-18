@@ -662,7 +662,7 @@ export class ToolRegistry {
    */
   getFunctionDeclarations(modelId?: string): FunctionDeclaration[] {
     const isPlanMode = this.config.getApprovalMode() === ApprovalMode.PLAN;
-    const plansDir = this.config.storage.getPlansDir();
+    const plansDir = isPlanMode ? this.config.storage.getPlansDir() : undefined;
 
     const mainAgentTools = this.isMainRegistry
       ? this.config.getMainAgentTools()
