@@ -2029,3 +2029,23 @@ describe('fileUtils', () => {
     });
   });
 });
+
+describe('processSingleFileContent trailing newline (#30823)', () => {
+  it('does not report a complete file ending in a newline as truncated', async () => {
+    const dir = actualNodeFs.mkdtempSync(path.join(os.tmpdir(), 'fileutils-nl-'));
+    const file = path.join(dir, 'f.txt');
+    const lines = Array.from({ length: 2000 }, (_, i) => `Line ${i + 1}`);
+    actualNodeFs.writeFileSync(file, lines.join('\n') + '\n', 'utf8');
+    try {
+      const result = await processSingleFileContent(
+        file,
+        dir,
+        new StandardFileSystemService(),
+      );
+      expect(result.isTruncated).toBeFalsy();
+      expect(result.originalLineCount).toBe(2000);
+    } finally {
+      actualNodeFs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
