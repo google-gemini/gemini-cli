@@ -43,9 +43,22 @@ jobs:
 
       - name: 'Get release information'
         id: 'release_info'
+        env:
+          VERSION_INPUT: '${{ github.event.inputs.version || github.event.release.tag_name }}'
+          TIME_INPUT: '${{ github.event.inputs.time || github.event.release.created_at }}'
+          GH_TOKEN: '${{ secrets.GEMINI_CLI_ROBOT_GITHUB_PAT }}'
+          BODY: '${{ github.event.inputs.body || github.event.release.body }}'
         run: |
-          VERSION="${{ github.event.inputs.version || github.event.release.tag_name }}"
-          TIME="${{ github.event.inputs.time || github.event.release.created_at }}"
+          # SECURITY: inputs are never interpolated inline (this step exports a PAT).
+          # They arrive via env and are strictly validated before use.
+          case "$VERSION_INPUT" in
+            *[!A-Za-z0-9._-]*) echo "Invalid version: $VERSION_INPUT"; exit 1 ;;
+          esac
+          case "$TIME_INPUT" in
+            *[!A-Za-z0-9:_.+-T]*) echo "Invalid time: $TIME_INPUT"; exit 1 ;;
+          esac
+          VERSION="$VERSION_INPUT"
+          TIME="$TIME_INPUT"
 
           echo "VERSION=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "TIME=${TIME}" >> "$GITHUB_OUTPUT"
@@ -54,14 +67,13 @@ jobs:
           echo 'RAW_CHANGELOG<<EOF' >> "$GITHUB_OUTPUT"
           printf "%s\n" "$BODY" >> "$GITHUB_OUTPUT"
           echo 'EOF' >> "$GITHUB_OUTPUT"
-        env:
-          GH_TOKEN: '${{ secrets.GEMINI_CLI_ROBOT_GITHUB_PAT }}'
-          BODY: '${{ github.event.inputs.body || github.event.release.body }}'
 
       - name: 'Validate version'
         id: 'validate_version'
+        env:
+          RELEASE_VERSION: '${{ steps.release_info.outputs.VERSION }}'
         run: |
-          if echo "${{ steps.release_info.outputs.VERSION }}" | grep -q "nightly"; then
+          if echo "$RELEASE_VERSION" | grep -q "nightly"; then
             echo "Nightly release detected. Stopping workflow."
             echo "CONTINUE=false" >> "$GITHUB_OUTPUT"
           else
@@ -70,7 +82,7 @@ jobs:
 
       - name: 'Generate Changelog with Gemini'
         if: "steps.validate_version.outputs.CONTINUE == 'true'"
-        uses: 'google-github-actions/run-gemini-cli@a3bf79042542528e91937b3a3a6fbc4967ee3c31' # ratchet:google-github-actions/run-gemini-cli@v0
+        uses: 'google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489' # ratchet:google-github-actions/run-gemini-cli@v0.1.22 (GHSA-jj69-4grx-fqj5 / GHSA-wpqr-6v78-jr5g fixed)
         env:
           GEMINI_CLI_TRUST_WORKSPACE: true
         with:
