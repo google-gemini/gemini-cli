@@ -92,6 +92,10 @@ contain other project-specific files related to Gemini CLI's operation, such as:
 Settings are organized into categories. All settings should be placed within
 their corresponding top-level category object in your `settings.json` file.
 
+The `admin` category is managed through
+[Enterprise Admin Controls](../admin/enterprise-controls.md). Gemini CLI ignores
+`admin` entries in local settings files, including system settings files.
+
 <!-- SETTINGS-AUTOGEN:START -->
 
 #### `policyPaths`

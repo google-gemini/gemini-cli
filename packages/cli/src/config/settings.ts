@@ -1040,6 +1040,14 @@ function resolveSettings(
     return {};
   }
 
+  if (settingsErrors && Object.hasOwn(rawSettings, 'admin')) {
+    settingsErrors.push({
+      message: `Ignoring "admin" settings in ${filePath}. Configure them through remote admin controls.`,
+      path: filePath,
+      severity: 'warning',
+    });
+  }
+
   const expandedSettings = resolveEnvVarsInObject(rawSettings);
 
   // Validate settings structure with Zod after environment variable expansion
