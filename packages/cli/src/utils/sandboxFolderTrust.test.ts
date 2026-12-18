@@ -167,7 +167,8 @@ describe('resolveFolderTrustForSandbox', () => {
   });
 
   it('leaves decisions made through environment variables unchanged', async () => {
-    // e.g. GEMINI_RESTRICTED_MODE=true, which the sandboxed process inherits.
+    // e.g. GEMINI_RESTRICTED_MODE=true, which the sandboxed process inherits
+    // (sandbox-exec) or receives through --env (container sandboxes).
     vi.spyOn(trustedFolders, 'isWorkspaceTrusted').mockReturnValue({
       isTrusted: false,
       source: 'env',
@@ -220,6 +221,9 @@ describe('formatFolderTrustPrompt', () => {
     expect(text).toContain('1. Trust folder (my-app)');
     expect(text).toContain('2. Trust parent folder (projects)');
     expect(text).toContain("3. Don't trust");
+    expect(text).toContain(
+      'trusting a folder also applies its project sandbox files, such as .gemini/sandbox.bashrc and .gemini/sandbox-macos-<profile>.sb.',
+    );
   });
 
   it('falls back to the full path when the folder has no base name', () => {

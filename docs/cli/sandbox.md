@@ -149,7 +149,8 @@ only the IDE calls that Gemini CLI needs are relayed. For details, see
 
 **How it works (Host access):**
 
-The `host.docker.internal` host name is available only when the sandbox uses the
+Gemini CLI adds the `host.docker.internal` host name (with
+`--add-host host.docker.internal:host-gateway`) only when the sandbox uses the
 default network, which is when network access is on and
 `GEMINI_SANDBOX_PROXY_COMMAND` isn't set. If you set `"networkAccess": false` in
 the `tools.sandbox` object or set `GEMINI_SANDBOX_PROXY_COMMAND`, the container

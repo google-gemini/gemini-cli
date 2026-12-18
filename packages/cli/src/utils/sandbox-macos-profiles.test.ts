@@ -13,15 +13,66 @@ import { BUILTIN_SEATBELT_PROFILE_CONTENTS } from './sandboxBuiltinProfiles.js';
 const utilsDir = path.dirname(fileURLToPath(import.meta.url));
 
 /**
- * Returns the `(allow file-write* ...)` blocks of a profile, without SBPL
- * comments.
+ * Returns every `allow` rule of a profile that grants a write operation
+ * (`file-write*`, `file-write-data`, `file-write-create`, and so on), without
+ * SBPL comments. Rules can span one or more lines, and the write operation can
+ * follow other operations, as in `(allow file-read* file-write* ...)`.
  */
 function getAllowWriteBlocks(profile: string): string {
   const rules = profile.replace(/;.*$/gm, '');
-  const blocks = rules.match(/\(allow file-write\*[\s\S]*?\n\)/g) ?? [];
+  const blocks: string[] = [];
+  const ruleStart = /\(allow\b[^()]*?\bfile-write/g;
+  let match: RegExpExecArray | null;
+  while ((match = ruleStart.exec(rules)) !== null) {
+    let depth = 0;
+    let inString = false;
+    let end = match.index;
+    for (; end < rules.length; end++) {
+      const char = rules[end];
+      if (inString) {
+        if (char === '\\') {
+          end++;
+        } else if (char === '"') {
+          inString = false;
+        }
+      } else if (char === '"') {
+        inString = true;
+      } else if (char === '(') {
+        depth++;
+      } else if (char === ')' && --depth === 0) {
+        break;
+      }
+    }
+    blocks.push(rules.slice(match.index, end + 1));
+    ruleStart.lastIndex = end + 1;
+  }
   expect(blocks.length).toBeGreaterThan(0);
   return blocks.join('\n');
 }
+
+describe('getAllowWriteBlocks', () => {
+  it('finds single-line, combined, and specific write rules', () => {
+    const profile = [
+      '(version 1)',
+      '(allow file-read* (subpath "/usr"))',
+      '(allow file-write-data (literal "/dev/null"))',
+      '(allow file-read* file-write* (subpath "/tmp/a(b)"))',
+      '(allow file-write-create',
+      '    (subpath "/var/folders") ; trailing comment with "/.npm"',
+      ')',
+      '(deny file-write* (subpath "/etc"))',
+    ].join('\n');
+
+    const blocks = getAllowWriteBlocks(profile);
+
+    expect(blocks).toContain('"/dev/null"');
+    expect(blocks).toContain('"/tmp/a(b)"');
+    expect(blocks).toContain('"/var/folders"');
+    expect(blocks).not.toContain('"/usr"');
+    expect(blocks).not.toContain('"/etc"');
+    expect(blocks).not.toContain('"/.npm"');
+  });
+});
 
 /**
  * Strip SBPL comments (`; ...` to end of line) so assertions run against the

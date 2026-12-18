@@ -81,8 +81,10 @@ export async function resolveFolderTrustForSandbox({
 
   const trust = isWorkspaceTrusted(settings.merged, workspaceDir);
   if (trust.source === 'env') {
-    // Decisions made through environment variables (e.g. `--skip-trust`) are
-    // already inherited by the sandboxed process.
+    // Decisions made through environment variables (e.g. `--skip-trust` or
+    // `GEMINI_RESTRICTED_MODE`) reach the sandboxed process unchanged:
+    // `sandbox-exec` inherits the environment, and container sandboxes receive
+    // `GEMINI_CLI_TRUST_WORKSPACE` and `GEMINI_RESTRICTED_MODE` through `--env`.
     return;
   }
 
@@ -128,6 +130,8 @@ export function formatFolderTrustPrompt(
     'Do you trust the files in this folder?',
     '',
     'Trusting a folder allows Gemini CLI to load its local configurations, including custom commands, hooks, MCP servers, agent skills, and settings. These configurations could execute code on your behalf or change the behavior of the CLI.',
+    '',
+    'In the sandbox, trusting a folder also applies its project sandbox files, such as .gemini/sandbox.bashrc and .gemini/sandbox-macos-<profile>.sb.',
     '',
   ];
 

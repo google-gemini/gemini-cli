@@ -302,11 +302,10 @@ export async function start_sandbox(
         const npmCacheDir = userHome
           ? path.join(userHome, '.cache', GEMINI_DIR, 'npm')
           : '';
-        if (userHome) {
-          const seatbeltCacheDir = path.join(userHome, '.cache', GEMINI_DIR);
+        if (npmCacheDir) {
           try {
-            fs.mkdirSync(seatbeltCacheDir, { recursive: true });
-            // Keep the npm cache in a directory owned by the sandbox.
+            // Keep the npm cache in a directory owned by the sandbox. The
+            // recursive call also creates the parent ~/.cache/.gemini.
             fs.mkdirSync(npmCacheDir, { recursive: true });
           } catch {
             // Silently ignore directory creation failures
@@ -901,11 +900,18 @@ export async function start_sandbox(
       args.push('--env', `GEMINI_MODEL=${process.env['GEMINI_MODEL']}`);
     }
 
-    // copy the folder trust decision made before the sandbox started
+    // copy the folder trust decision made before the sandbox started, and
+    // GEMINI_RESTRICTED_MODE, which takes precedence over it
     if (process.env['GEMINI_CLI_TRUST_WORKSPACE']) {
       args.push(
         '--env',
         `GEMINI_CLI_TRUST_WORKSPACE=${process.env['GEMINI_CLI_TRUST_WORKSPACE']}`,
+      );
+    }
+    if (process.env['GEMINI_RESTRICTED_MODE']) {
+      args.push(
+        '--env',
+        `GEMINI_RESTRICTED_MODE=${process.env['GEMINI_RESTRICTED_MODE']}`,
       );
     }
 
@@ -1413,6 +1419,7 @@ async function start_lxc_sandbox(
       GOOGLE_CLOUD_LOCATION: process.env['GOOGLE_CLOUD_LOCATION'],
       GEMINI_MODEL: process.env['GEMINI_MODEL'],
       GEMINI_CLI_TRUST_WORKSPACE: process.env['GEMINI_CLI_TRUST_WORKSPACE'],
+      GEMINI_RESTRICTED_MODE: process.env['GEMINI_RESTRICTED_MODE'],
       TERM: process.env['TERM'],
       COLORTERM: process.env['COLORTERM'],
       GEMINI_CLI_IDE_SERVER_PORT: process.env['GEMINI_CLI_IDE_SERVER_PORT'],

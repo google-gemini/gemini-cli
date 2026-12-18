@@ -756,11 +756,12 @@ export async function main() {
 
       const sandboxArgs = injectStdinIntoArgs(process.argv, stdinData);
 
-      // Resolve folder trust before entering the sandbox, because the macOS
-      // Seatbelt profiles deny the sandboxed process access to the trusted
-      // folders file. A cancelled prompt or failed save throws a FatalError,
-      // which the main().catch handler in index.ts prints before exiting with
-      // its exit code.
+      // Resolve folder trust before entering the sandbox, for every sandbox
+      // method: the sandboxed process can't read or update the host trusted
+      // folders file, and the launcher needs the decision to choose which
+      // project sandbox files to apply. A cancelled prompt or failed save
+      // throws a FatalError, which the main().catch handler in index.ts prints
+      // before exiting with its exit code.
       await resolveFolderTrustForSandbox({
         sandboxCommand: sandboxConfig.command,
         settings,
