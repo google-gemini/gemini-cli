@@ -194,4 +194,40 @@ describe('McpComplianceTransport', () => {
     mockTransport.onmessage!(errorResponse);
     expect(onMessage).toHaveBeenCalledWith(errorResponse);
   });
+
+  it('should handle null result gracefully without throwing', async () => {
+    const mockTransport = createMockTransport();
+    const complianceTransport = new McpComplianceTransport(mockTransport);
+    const onMessage = vi.fn();
+    complianceTransport.onmessage = onMessage;
+
+    const nullResultResponse = {
+      jsonrpc: '2.0',
+      id: 1,
+      result: null,
+    } as unknown as JSONRPCMessage;
+
+    expect(() => mockTransport.onmessage!(nullResultResponse)).not.toThrow();
+    expect(onMessage).toHaveBeenCalledWith(nullResultResponse);
+  });
+
+  it('should handle null content items gracefully without throwing', async () => {
+    const mockTransport = createMockTransport();
+    const complianceTransport = new McpComplianceTransport(mockTransport);
+    const onMessage = vi.fn();
+    complianceTransport.onmessage = onMessage;
+
+    const nullContentItemResponse = {
+      jsonrpc: '2.0',
+      id: 1,
+      result: {
+        content: [null],
+      },
+    } as unknown as JSONRPCMessage;
+
+    expect(() =>
+      mockTransport.onmessage!(nullContentItemResponse),
+    ).not.toThrow();
+    expect(onMessage).toHaveBeenCalledWith(nullContentItemResponse);
+  });
 });
