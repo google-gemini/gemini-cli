@@ -653,6 +653,9 @@ function transformMcpContentToParts(sdkResponse: Part[]): Part[] {
 
   const transformed = mcpContent.flatMap(
     (block: McpContentBlock): Part | Part[] | null => {
+      if (!block || typeof block !== 'object') {
+        return null;
+      }
       switch (block.type) {
         case 'text':
           return transformTextBlock(block);
@@ -691,6 +694,9 @@ function getStringifiedResultForDisplay(rawResponse: Part[]): string {
   }
 
   const displayParts = mcpContent.map((block: McpContentBlock): string => {
+    if (!block || typeof block !== 'object') {
+      return '[Invalid content block]';
+    }
     switch (block.type) {
       case 'text':
         return block.text;
