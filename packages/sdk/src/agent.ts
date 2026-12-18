@@ -83,15 +83,15 @@ export class GeminiCliAgent {
     }
 
     const truncatedId = sessionId.slice(0, 8);
-    // Optimization: filenames include first 8 chars of sessionId.
-    // Filter sessions that might match.
-    const candidates = sessions.filter((s) => s.filePath.includes(truncatedId));
-
-    // If optimization fails (e.g. old files), check all?
-    // Assuming filenames always follow convention if created by this tool.
-    // But we can fallback to checking all if needed, but let's stick to candidates first.
-    // If candidates is empty, maybe fallback to all.
-    const filesToCheck = candidates.length > 0 ? candidates : sessions;
+    // Filenames conventionally include the first 8 characters of the session
+    // ID, so check the recordings whose name carries them first. The name is
+    // only a hint, though: a renamed or imported recording can lack the prefix
+    // while an unrelated file happens to carry it, so the remaining recordings
+    // are still scanned when the fast path holds no exact match.
+    const filesToCheck = [
+      ...sessions.filter((s) => s.filePath.includes(truncatedId)),
+      ...sessions.filter((s) => !s.filePath.includes(truncatedId)),
+    ];
 
     for (const sessionFile of filesToCheck) {
       const absolutePath = path.join(
