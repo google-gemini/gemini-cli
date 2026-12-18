@@ -121,6 +121,23 @@ describe('checkpoint utils', () => {
       const actual = formatCheckpointDisplayList(filenames);
       expect(actual).toEqual(expected);
     });
+
+    // Editing package.json embeds ".json" in the basename itself, so only the
+    // trailing extension may be stripped (#30885).
+    it('getCheckpointInfoList strips only the trailing .json', () => {
+      const actual = getCheckpointInfoList(
+        new Map([
+          [
+            '2025-01-01T12-00-00_000Z-package.json-replace.json',
+            JSON.stringify({ messageId: 'p1' }),
+          ],
+        ]),
+      );
+      expect(actual).toHaveLength(1);
+      expect(actual[0]!.checkpoint).toBe(
+        '2025-01-01T12-00-00_000Z-package.json-replace',
+      );
+    });
   });
 
   describe('processRestorableToolCalls', () => {
@@ -174,6 +191,35 @@ describe('checkpoint utils', () => {
       expect(fileContent.clientHistory).toEqual([{ role: 'user', parts: [] }]);
       expect(fileContent.toolCall.name).toBe('replace');
       expect(fileContent.messageId).toBe('p1');
+    });
+
+    it('keeps the basename extension in the checkpoint map key (#30885)', async () => {
+      const toolCalls = [
+        {
+          callId: '2',
+          name: 'replace',
+          args: { file_path: '/x/package.json' },
+          prompt_id: 'p2',
+          isClientInitiated: false,
+        },
+      ] as ToolCallRequestInfo[];
+
+      (mockGitService.createFileSnapshot as Mock).mockResolvedValue('hash2');
+      (mockGeminiClient.getHistory as Mock).mockReturnValue([]);
+
+      const { checkpointsToWrite, toolCallToCheckpointMap, errors } =
+        await processRestorableToolCalls(
+          toolCalls,
+          mockGitService,
+          mockGeminiClient,
+          'history',
+        );
+
+      expect(errors).toHaveLength(0);
+      const fileName = checkpointsToWrite.keys().next().value!;
+      const mapValue = toolCallToCheckpointMap.get('2')!;
+      expect(mapValue.endsWith('.json')).toBe(false);
+      expect(mapValue).toBe(fileName.slice(0, -'.json'.length));
     });
 
     it('should handle git snapshot failure by using current commit hash', async () => {
