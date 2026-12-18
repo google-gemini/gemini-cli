@@ -10,6 +10,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { FileDiscoveryService } from './fileDiscoveryService.js';
 import { GEMINI_IGNORE_FILE_NAME } from '../config/constants.js';
+import { isNodeError } from '../utils/errors.js';
 
 describe('FileDiscoveryService - Symlink Ignore Handling', () => {
   let testRootDir: string;
@@ -33,7 +34,7 @@ describe('FileDiscoveryService - Symlink Ignore Handling', () => {
     return linkPath;
   }
 
-  beforeEach(async () => {
+  beforeEach(async (ctx) => {
     testRootDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'file-discovery-symlink-test-'),
     );
@@ -44,6 +45,28 @@ describe('FileDiscoveryService - Symlink Ignore Handling', () => {
     }
     projectRoot = path.join(testRootDir, 'project');
     await fs.mkdir(projectRoot, { recursive: true });
+
+    const target = path.join(projectRoot, 'symlink-probe-target');
+    const link = path.join(projectRoot, 'symlink-probe-link');
+    await fs.writeFile(target, '');
+    try {
+      await fs.symlink(target, link, 'file');
+    } catch (error) {
+      if (
+        process.platform === 'win32' &&
+        isNodeError(error) &&
+        error.code === 'EPERM'
+      ) {
+        ctx.skip(
+          'Symlink creation requires elevated privileges or Developer Mode on Windows',
+        );
+        return;
+      }
+      throw error;
+    } finally {
+      await fs.rm(link, { force: true });
+      await fs.rm(target, { force: true });
+    }
   });
 
   afterEach(async () => {
