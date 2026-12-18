@@ -82,6 +82,10 @@ import {
   initializeApp,
   type InitializationResult,
 } from './core/initializer.js';
+import {
+  applyIdeTrustToSettings,
+  syncInitialIdeTrust,
+} from './core/ideTrust.js';
 import { validateAuthMethod } from './config/auth.js';
 import { runAcpClient } from './acp/acpStdioTransport.js';
 import { validateNonInteractiveAuth } from './validateNonInterActiveAuth.js';
@@ -619,6 +623,16 @@ export async function main() {
     }
   }
 
+  if (
+    !argv.listExtensions &&
+    !argv.listSessions &&
+    !argv.deleteSession &&
+    !argv.listModels
+  ) {
+    await syncInitialIdeTrust(settings.merged);
+    applyIdeTrustToSettings(settings);
+  }
+
   const partialConfig = await loadCliConfig(settings.merged, sessionId, argv, {
     projectHooks: settings.workspace.settings.hooks,
     skipExtensions: true,
@@ -782,6 +796,10 @@ export async function main() {
   // to run Gemini CLI. It is now safe to perform expensive initialization that
   // may have side effects.
   {
+    if (!argv.listExtensions && !argv.listSessions && !argv.deleteSession) {
+      applyIdeTrustToSettings(settings);
+    }
+
     const loadConfigHandle = startupProfiler.start('load_cli_config');
     config = await loadCliConfig(settings.merged, sessionId, argv, {
       projectHooks: settings.workspace.settings.hooks,
