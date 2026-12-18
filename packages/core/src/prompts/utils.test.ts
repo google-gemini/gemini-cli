@@ -5,6 +5,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import os from 'node:os';
 import * as path from 'node:path';
 import {
   resolvePathFromEnv,
@@ -13,10 +14,6 @@ import {
 } from './utils.js';
 import type { Config } from '../config/config.js';
 import type { ToolRegistry } from '../tools/tool-registry.js';
-
-vi.mock('../utils/paths.js', () => ({
-  homedir: vi.fn().mockReturnValue('/mock/home'),
-}));
 
 vi.mock('../utils/debugLogger.js', () => ({
   debugLogger: {
@@ -33,6 +30,17 @@ vi.mock('./snippets.legacy.js', () => ({
 }));
 
 describe('resolvePathFromEnv', () => {
+  let homedirSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue('/mock/home');
+  });
+
+  afterEach(() => {
+    homedirSpy.mockRestore();
+    vi.unstubAllEnvs();
+  });
+
   it('should return default values for undefined input', () => {
     const result = resolvePathFromEnv(undefined);
     expect(result).toEqual({
@@ -146,9 +154,18 @@ describe('resolvePathFromEnv', () => {
     expect(result.isDisabled).toBe(false);
   });
 
-  it('should handle home directory resolution failure gracefully', async () => {
-    const { homedir } = await import('../utils/paths.js');
-    vi.mocked(homedir).mockImplementationOnce(() => {
+  it('should resolve a tilde path to os.homedir() even when GEMINI_CLI_HOME is set', () => {
+    vi.stubEnv('GEMINI_CLI_HOME', '/custom/gemini-cli-home');
+    const result = resolvePathFromEnv('~/prompts/system.md');
+    expect(result).toEqual({
+      isSwitch: false,
+      value: path.resolve(path.join('/mock/home', 'prompts/system.md')),
+      isDisabled: false,
+    });
+  });
+
+  it('should handle home directory resolution failure gracefully', () => {
+    homedirSpy.mockImplementationOnce(() => {
       throw new Error('No home directory');
     });
 

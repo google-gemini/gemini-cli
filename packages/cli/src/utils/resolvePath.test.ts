@@ -7,6 +7,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { homedir as coreHomedir } from '@google/gemini-cli-core';
 import { resolvePath } from './resolvePath.js';
 
 vi.mock('node:os', () => ({
@@ -14,7 +15,7 @@ vi.mock('node:os', () => ({
 }));
 
 vi.mock('@google/gemini-cli-core', () => ({
-  homedir: () => os.homedir(),
+  homedir: vi.fn(() => os.homedir()),
 }));
 
 describe('resolvePath', () => {
@@ -98,6 +99,35 @@ describe('resolvePath', () => {
       ['/foo/bar', '/foo/bar'],
     ])('on POSIX, resolvePath(%s) should return %s', (input, expected) => {
       expect(resolvePath(input)).toBe(expected);
+    });
+  });
+
+  describe('when GEMINI_CLI_HOME differs from real home', () => {
+    beforeEach(() => {
+      vi.stubEnv('GEMINI_CLI_HOME', '/custom/gemini-cli-home');
+      vi.mocked(coreHomedir).mockReturnValue('/custom/gemini-cli-home');
+      vi.mocked(os.homedir).mockReturnValue('/home/user');
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      vi.mocked(coreHomedir).mockImplementation(() => os.homedir());
+    });
+
+    it('should expand ~/projects and ~ to os.homedir() instead of GEMINI_CLI_HOME', () => {
+      expect(resolvePath('~/projects')).toBe(
+        path.join('/home/user', 'projects'),
+      );
+      expect(resolvePath('~')).toBe(path.normalize('/home/user'));
+    });
+
+    it('should expand %userprofile% paths to os.homedir() instead of GEMINI_CLI_HOME', () => {
+      expect(resolvePath('%userprofile%/projects')).toBe(
+        path.join('/home/user', 'projects'),
+      );
+      expect(resolvePath('%USERPROFILE%/projects')).toBe(
+        path.join('/home/user', 'projects'),
+      );
     });
   });
 });

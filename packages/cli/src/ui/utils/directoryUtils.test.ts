@@ -4,8 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { vi, describe, it, expect, beforeEach } from 'vitest';
+import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { expandHomeDir, getDirectorySuggestions } from './directoryUtils.js';
+import { homedir as coreHomedir } from '@google/gemini-cli-core';
+import * as os from 'node:os';
 import type * as osActual from 'node:os';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
@@ -16,12 +18,16 @@ vi.mock('@google/gemini-cli-core', async (importOriginal) => {
     await importOriginal<typeof import('@google/gemini-cli-core')>();
   return {
     ...original,
-    homedir: () => mockHomeDir,
+    homedir: vi.fn(() => mockHomeDir),
   };
 });
 
 const mockHomeDir =
   process.platform === 'win32' ? 'C:\\Users\\testuser' : '/home/testuser';
+const mockGeminiCliHome =
+  process.platform === 'win32'
+    ? 'C:\\custom\\gemini-cli-home'
+    : '/custom/gemini-cli-home';
 
 vi.mock('node:os', async (importOriginal) => {
   const original = await importOriginal<typeof osActual>();
@@ -74,6 +80,12 @@ function createMockDir(entries: MockDirent[]) {
 describe('directoryUtils', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(os.homedir).mockReturnValue(mockHomeDir);
+    vi.mocked(coreHomedir).mockReturnValue(mockHomeDir);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   describe('expandHomeDir', () => {
@@ -100,6 +112,22 @@ describe('directoryUtils', () => {
 
     it('should return an empty string if input is empty', () => {
       expect(expandHomeDir('')).toBe('');
+    });
+
+    it('should expand ~ and %userprofile% to os.homedir() when GEMINI_CLI_HOME differs', () => {
+      vi.stubEnv('GEMINI_CLI_HOME', mockGeminiCliHome);
+      vi.mocked(coreHomedir).mockReturnValue(mockGeminiCliHome);
+
+      expect(expandHomeDir('~')).toBe(mockHomeDir);
+      expect(expandHomeDir('~/projects')).toBe(
+        path.join(mockHomeDir, 'projects'),
+      );
+      expect(expandHomeDir('%userprofile%/projects')).toBe(
+        path.join(mockHomeDir, 'projects'),
+      );
+      expect(expandHomeDir('%USERPROFILE%/projects')).toBe(
+        path.join(mockHomeDir, 'projects'),
+      );
     });
   });
 
@@ -180,6 +208,24 @@ describe('directoryUtils', () => {
 
       const suggestions = await getDirectorySuggestions('~/Down');
       expect(suggestions).toEqual(['~/Downloads/']);
+    });
+
+    it('should search os.homedir() for ~ partials when GEMINI_CLI_HOME differs', async () => {
+      vi.stubEnv('GEMINI_CLI_HOME', mockGeminiCliHome);
+      vi.mocked(coreHomedir).mockReturnValue(mockGeminiCliHome);
+      vi.mocked(fs.existsSync).mockReturnValue(true);
+      vi.mocked(fs.statSync).mockReturnValue({
+        isDirectory: () => true,
+      } as fs.Stats);
+      vi.mocked(fsPromises.opendir).mockResolvedValue(
+        createMockDir([
+          { name: 'Downloads', isDirectory: () => true },
+        ]) as unknown as fs.Dir,
+      );
+
+      const suggestions = await getDirectorySuggestions('~Down');
+      expect(fsPromises.opendir).toHaveBeenCalledWith(mockHomeDir);
+      expect(suggestions).toEqual([`~${path.sep}Downloads${path.sep}`]);
     });
 
     it('should return suggestions for ../', async () => {

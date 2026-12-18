@@ -4,10 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import * as os from 'node:os';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 import { opendir } from 'node:fs/promises';
-import { homedir, type WorkspaceContext } from '@google/gemini-cli-core';
+import type { WorkspaceContext } from '@google/gemini-cli-core';
 
 const MAX_SUGGESTIONS = 50;
 const MATCH_BUFFER_MULTIPLIER = 3;
@@ -18,9 +19,9 @@ export function expandHomeDir(p: string): string {
   }
   let expandedPath = p;
   if (p.toLowerCase().startsWith('%userprofile%')) {
-    expandedPath = homedir() + p.substring('%userprofile%'.length);
+    expandedPath = os.homedir() + p.substring('%userprofile%'.length);
   } else if (p === '~' || p.startsWith('~/')) {
-    expandedPath = homedir() + p.substring(1);
+    expandedPath = os.homedir() + p.substring(1);
   }
   return path.normalize(expandedPath);
 }
@@ -56,7 +57,7 @@ function parsePartialPath(partialPath: string): ParsedPath {
       !partialPath.includes('/') &&
       !partialPath.includes(path.sep)
     ) {
-      searchDir = homedir();
+      searchDir = os.homedir();
       filter = partialPath.substring(1);
     }
   }
