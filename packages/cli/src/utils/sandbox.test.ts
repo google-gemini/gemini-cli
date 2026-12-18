@@ -1517,13 +1517,17 @@ describe('sandbox', () => {
       );
     });
 
-    it('should pass through GOOGLE_GEMINI_BASE_URL and GOOGLE_VERTEX_BASE_URL', async () => {
+    it('should pass through GOOGLE_GEMINI_BASE_URL, GOOGLE_VERTEX_BASE_URL and GOOGLE_GENAI_API_VERSION', async () => {
       const config: SandboxConfig = createMockSandboxConfig({
         command: 'docker',
         image: 'gemini-cli-sandbox',
       });
       process.env['GOOGLE_GEMINI_BASE_URL'] = 'http://gemini.proxy';
       process.env['GOOGLE_VERTEX_BASE_URL'] = 'http://vertex.proxy';
+      vi.stubEnv(
+        'GOOGLE_GENAI_API_VERSION',
+        'v1beta1/projects/my-project/locations/global/publishers/google',
+      );
 
       // Mock image check to return true
       interface MockProcessWithStdout extends EventEmitter {
@@ -1559,6 +1563,8 @@ describe('sandbox', () => {
           'GOOGLE_GEMINI_BASE_URL=http://gemini.proxy',
           '--env',
           'GOOGLE_VERTEX_BASE_URL=http://vertex.proxy',
+          '--env',
+          'GOOGLE_GENAI_API_VERSION=v1beta1/projects/my-project/locations/global/publishers/google',
         ]),
         expect.any(Object),
       );
@@ -1788,6 +1794,10 @@ describe('sandbox', () => {
 
       it('should run lxc exec with correct args for a running container', async () => {
         process.env['TEST_LXC_LIST_OUTPUT'] = LXC_RUNNING;
+        vi.stubEnv(
+          'GOOGLE_GENAI_API_VERSION',
+          'v1beta1/projects/my-project/locations/global/publishers/google',
+        );
         const config: SandboxConfig = createMockSandboxConfig({
           command: 'lxc',
           image: 'gemini-sandbox',
@@ -1815,7 +1825,13 @@ describe('sandbox', () => {
 
         expect(spawn).toHaveBeenCalledWith(
           'lxc',
-          expect.arrayContaining(['exec', 'gemini-sandbox', '--cwd']),
+          expect.arrayContaining([
+            'exec',
+            'gemini-sandbox',
+            '--cwd',
+            '--env',
+            'GOOGLE_GENAI_API_VERSION=v1beta1/projects/my-project/locations/global/publishers/google',
+          ]),
           expect.objectContaining({ stdio: 'inherit' }),
         );
       });
