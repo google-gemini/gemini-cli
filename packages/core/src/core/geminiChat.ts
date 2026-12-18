@@ -1275,6 +1275,56 @@ export class GeminiChat {
 
       if (this.onModelChanged) {
         this.tools = await this.onModelChanged(modelToUse);
+        config.tools = this.tools;
+      }
+
+      // Enforce 128 tool limit for Gemini API.
+      const MAX_TOOLS = 128;
+      if (config.tools && config.tools.length > 0) {
+        let totalTools = 0;
+        for (const tool of config.tools) {
+          if (
+            'functionDeclarations' in tool &&
+            Array.isArray(tool.functionDeclarations)
+          ) {
+            totalTools += tool.functionDeclarations.length;
+          }
+        }
+
+        if (totalTools > MAX_TOOLS) {
+          debugLogger.warn(
+            `Total tools exceed Gemini API limit of ${MAX_TOOLS} (found ${totalTools}). Truncating.`,
+          );
+          // Truncate function declarations to fit within the limit.
+          let remainingSlots = MAX_TOOLS;
+          const limitedTools: NonNullable<GenerateContentConfig['tools']> = [];
+          for (const tool of config.tools) {
+            if (
+              'functionDeclarations' in tool &&
+              Array.isArray(tool.functionDeclarations)
+            ) {
+              if (remainingSlots <= 0) {
+                continue;
+              }
+              if (tool.functionDeclarations.length <= remainingSlots) {
+                limitedTools.push(tool);
+                remainingSlots -= tool.functionDeclarations.length;
+              } else {
+                limitedTools.push({
+                  ...tool,
+                  functionDeclarations: tool.functionDeclarations.slice(
+                    0,
+                    remainingSlots,
+                  ),
+                });
+                remainingSlots = 0;
+              }
+            } else {
+              limitedTools.push(tool);
+            }
+          }
+          config.tools = limitedTools;
+        }
       }
 
       // Strip tool call ID prefixes and empty parts first, then normalize the
