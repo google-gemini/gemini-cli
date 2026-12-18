@@ -37,7 +37,7 @@ vi.mock('../ui/commands/ideCommand.js', async () => {
   };
 });
 vi.mock('../ui/commands/restoreCommand.js', () => ({
-  restoreCommand: vi.fn(),
+  restoreCommand: vi.fn().mockReturnValue(null),
 }));
 vi.mock('../ui/commands/permissionsCommand.js', async () => {
   const { CommandKind } = await import('../ui/commands/types.js');
@@ -387,6 +387,7 @@ describe('BuiltinCommandLoader profile', () => {
 
   beforeEach(() => {
     vi.resetModules();
+    (restoreCommand as Mock).mockReturnValue(null);
     mockConfig = {
       getFolderTrust: vi.fn().mockReturnValue(false),
       isPlanEnabled: vi.fn().mockReturnValue(true),
