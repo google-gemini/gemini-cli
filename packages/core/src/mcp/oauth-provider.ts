@@ -182,7 +182,12 @@ export class MCPOAuthProvider {
     const allowLoopback = mcpServerUrl
       ? isLoopbackUrl(mcpServerUrl)
       : isLoopbackUrl(issuer);
-    const authUrl = new URL(issuer);
+    let authUrl: URL;
+    try {
+      authUrl = new URL(issuer);
+    } catch {
+      throw new Error(`Invalid issuer URL: ${issuer}`);
+    }
 
     // Preserve path components for issuers with path-based discovery (e.g., Keycloak)
     // Extract issuer by removing the OIDC protocol-specific path suffix
