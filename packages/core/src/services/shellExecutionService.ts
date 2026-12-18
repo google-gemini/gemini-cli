@@ -538,8 +538,16 @@ export class ShellExecutionService {
     this.backgroundLogPids.delete(pid);
     if (stream && !stream.closed) {
       await new Promise<void>((resolve) => {
+        // A destroyed stream may still be closing its file descriptor.
         stream.once('close', resolve);
-        stream.end();
+        if (!stream.destroyed) {
+          try {
+            stream.end();
+          } catch (error) {
+            debugLogger.warn('Failed to end background log stream:', error);
+            stream.destroy();
+          }
+        }
       });
     }
 

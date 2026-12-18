@@ -17,7 +17,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import EventEmitter from 'node:events';
-import type { Readable } from 'node:stream';
+import { type Readable, Writable } from 'node:stream';
 import { type ChildProcess } from 'node:child_process';
 import {
   ShellExecutionService,
@@ -911,6 +911,43 @@ describe('ShellExecutionService', () => {
 
       await ShellExecutionService.kill(handle.pid!);
       expect(mockWriteStream.end).toHaveBeenCalled();
+    });
+
+    it('waits for a destroyed background log stream to close without ending it', async () => {
+      let completeDestroy!: () => void;
+      const stream = new Writable({
+        destroy(_error, callback) {
+          completeDestroy = () => callback(null);
+        },
+      });
+      const end = vi.spyOn(stream, 'end');
+      mockCreateWriteStream.mockReturnValueOnce(stream);
+      mockGetPty.mockResolvedValue(null);
+      const handle = await ShellExecutionService.execute(
+        'background-with-closing-log',
+        '/',
+        onOutputEventMock,
+        new AbortController().signal,
+        true,
+        shellExecutionConfig,
+      );
+      expect(ShellExecutionService.background(handle.pid!)).toBe(true);
+
+      stream.destroy();
+      expect(stream.destroyed).toBe(true);
+      expect(stream.closed).toBe(false);
+
+      const onCleanup = vi.fn();
+      const cleanup = ShellExecutionService.kill(handle.pid!).then(onCleanup);
+      try {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(onCleanup).not.toHaveBeenCalled();
+      } finally {
+        completeDestroy();
+        await cleanup;
+      }
+      expect(end).not.toHaveBeenCalled();
+      expect(onCleanup).toHaveBeenCalledOnce();
     });
 
     it('continues draining stdout and stderr if background log setup fails', async () => {
