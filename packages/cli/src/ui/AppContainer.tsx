@@ -237,6 +237,12 @@ const EXIT_SYNCHRONIZED_OUTPUT = '\x1b[?2026l';
  * scrollback, leaving stale frames there on every refresh.
  */
 const CLEAR_VIEWPORT = ansiEscapes.cursorTo(0, 0) + ansiEscapes.eraseDown;
+// ansiEscapes.clearTerminal already ends scrollback (\x1b[3J) on POSIX, but omits it on Windows.
+const CLEAR_TERMINAL_AND_SCROLLBACK = ansiEscapes.clearTerminal.includes(
+  '\x1b[3J',
+)
+  ? ansiEscapes.clearTerminal
+  : `${ansiEscapes.clearTerminal}\x1b[3J`;
 
 /**
  * Delay after the last terminal width change before the static history is
@@ -810,47 +816,54 @@ export const AppContainer = (props: AppContainerProps) => {
     }
   }, [stdout, clearResizeCorkSafetyTimer]);
 
-  const refreshStatic = useCallback(() => {
-    if (!isAlternateBuffer && !config.getUseTerminalBuffer()) {
-      clearResizeDebounceTimer();
-      refreshStdoutSize(stdout);
-      if (
-        typeof stdout.prependListener === 'function' &&
-        stdout.columns !== undefined &&
-        stdout.columns !== terminalWidthRef.current
-      ) {
-        corkStdout();
+  const refreshStatic = useCallback(
+    (options?: { clearScrollback?: boolean }) => {
+      if (!isAlternateBuffer && !config.getUseTerminalBuffer()) {
+        clearResizeDebounceTimer();
+        refreshStdoutSize(stdout);
+        if (
+          typeof stdout.prependListener === 'function' &&
+          stdout.columns !== undefined &&
+          stdout.columns !== terminalWidthRef.current
+        ) {
+          corkStdout();
+          clearResizeCorkSafetyTimer();
+          resizeCorkSafetyTimerRef.current = setTimeout(() => {
+            discardCorkedStdoutBuffer(stdout);
+            uncorkStdout();
+          }, RESIZE_CORK_SAFETY_TIMEOUT_MS);
+          return;
+        }
         clearResizeCorkSafetyTimer();
-        resizeCorkSafetyTimerRef.current = setTimeout(() => {
+        lastRefreshedColumnsRef.current = terminalWidthRef.current;
+        if (typeof stdout.cork === 'function') {
+          corkStdout();
           discardCorkedStdoutBuffer(stdout);
-          uncorkStdout();
-        }, RESIZE_CORK_SAFETY_TIMEOUT_MS);
-        return;
+          isRefreshingStaticRef.current = true;
+          stdout.write(ENTER_SYNCHRONIZED_OUTPUT);
+        }
+        if (options?.clearScrollback) {
+          stdout.write(CLEAR_TERMINAL_AND_SCROLLBACK);
+        } else {
+          // Only clear the viewport so the terminal's scrollback is preserved.
+          stdout.write(CLEAR_VIEWPORT);
+        }
       }
-      clearResizeCorkSafetyTimer();
-      lastRefreshedColumnsRef.current = terminalWidthRef.current;
-      if (typeof stdout.cork === 'function') {
-        corkStdout();
-        discardCorkedStdoutBuffer(stdout);
-        isRefreshingStaticRef.current = true;
-        stdout.write(ENTER_SYNCHRONIZED_OUTPUT);
+      if (!isAlternateBuffer || config.getUseTerminalBuffer()) {
+        setHistoryRemountKey((prev) => prev + 1);
       }
-      // Only clear the viewport so the terminal's scrollback is preserved.
-      stdout.write(CLEAR_VIEWPORT);
-    }
-    if (!isAlternateBuffer || config.getUseTerminalBuffer()) {
-      setHistoryRemountKey((prev) => prev + 1);
-    }
-  }, [
-    setHistoryRemountKey,
-    isAlternateBuffer,
-    stdout,
-    config,
-    clearResizeDebounceTimer,
-    clearResizeCorkSafetyTimer,
-    corkStdout,
-    uncorkStdout,
-  ]);
+    },
+    [
+      setHistoryRemountKey,
+      isAlternateBuffer,
+      stdout,
+      config,
+      clearResizeDebounceTimer,
+      clearResizeCorkSafetyTimer,
+      corkStdout,
+      uncorkStdout,
+    ],
+  );
 
   useLayoutEffect(() => {
     if (isRefreshingStaticRef.current) {

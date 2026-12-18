@@ -3658,6 +3658,46 @@ describe('AppContainer State Management', () => {
 
       unmount();
     });
+
+    it('refreshStatic clears terminal scrollback in default inline mode when clearScrollback is true', async () => {
+      vi.spyOn(mockConfig, 'getUseTerminalBuffer').mockReturnValue(false);
+      vi.spyOn(mockConfig, 'getUseAlternateBuffer').mockReturnValue(false);
+
+      const { unmount } = await act(async () => renderAppContainer());
+      expect(capturedUIActions).toBeTruthy();
+
+      const initialRemountKey = capturedUIState.historyRemountKey;
+      mocks.mockStdout.write.mockClear();
+
+      act(() => {
+        capturedUIActions.refreshStatic({ clearScrollback: true });
+      });
+
+      expect(getScrollbackPurgingWrites().length).toBeGreaterThan(0);
+      expect(mocks.mockStdout.write).not.toHaveBeenCalledWith(CLEAR_VIEWPORT);
+      expect(capturedUIState.historyRemountKey).toBe(initialRemountKey + 1);
+
+      unmount();
+    });
+
+    it('handleClearScreen (Ctrl+L) preserves terminal scrollback in default inline mode', async () => {
+      vi.spyOn(mockConfig, 'getUseTerminalBuffer').mockReturnValue(false);
+      vi.spyOn(mockConfig, 'getUseAlternateBuffer').mockReturnValue(false);
+
+      const { unmount } = await act(async () => renderAppContainer());
+      expect(capturedUIActions).toBeTruthy();
+
+      mocks.mockStdout.write.mockClear();
+
+      act(() => {
+        capturedUIActions.handleClearScreen();
+      });
+
+      expect(mocks.mockStdout.write).toHaveBeenCalledWith(CLEAR_VIEWPORT);
+      expect(getScrollbackPurgingWrites()).toHaveLength(0);
+
+      unmount();
+    });
   });
 
   describe('Submission Handling', () => {

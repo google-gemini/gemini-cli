@@ -101,7 +101,7 @@ export const useSlashCommandProcessor = (
   addItem: UseHistoryManagerReturn['addItem'],
   clearItems: UseHistoryManagerReturn['clearItems'],
   loadHistory: UseHistoryManagerReturn['loadHistory'],
-  refreshStatic: () => void,
+  refreshStatic: (options?: { clearScrollback?: boolean }) => void,
   toggleVimEnabled: () => Promise<boolean>,
   setIsProcessing: (isProcessing: boolean) => void,
   actions: SlashCommandProcessorActions,
@@ -232,7 +232,7 @@ export const useSlashCommandProcessor = (
         addItem,
         clear: () => {
           clearItems();
-          refreshStatic();
+          refreshStatic({ clearScrollback: true });
           setBannerVisible(false);
         },
         loadHistory: (history, postLoadInput) => {
