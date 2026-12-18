@@ -120,6 +120,38 @@ export class Storage {
     return runtimeDir;
   }
 
+  /**
+   * Removes orphaned `projects.json.<uuid>.tmp` files left behind when a
+   * previous process died between creating the temp file and renaming it
+   * (fast invocations like `--version` are especially susceptible). Only
+   * files older than an hour are removed so a concurrent, healthy writer
+   * never loses its in-flight temp file. Errors are swallowed: cleanup is
+   * best-effort and must never break initialization (issue #30652).
+   */
+  static async cleanupOrphanedRegistryTemps(): Promise<void> {
+    const runtimeDir = Storage.getGlobalRuntimeDir();
+    try {
+      const entries = await fs.promises.readdir(runtimeDir);
+      const now = Date.now();
+      for (const entry of entries) {
+        if (!entry.startsWith('projects.json.') || !entry.endsWith('.tmp')) {
+          continue;
+        }
+        const full = path.join(runtimeDir, entry);
+        try {
+          const stat = await fs.promises.stat(full);
+          if (now - stat.mtimeMs > 3600_000) {
+            await fs.promises.unlink(full);
+          }
+        } catch {
+          // Individual failures are non-fatal.
+        }
+      }
+    } catch {
+      // Directory missing or unreadable: nothing to clean.
+    }
+  }
+
   static getInstallationIdPath(): string {
     return path.join(Storage.getGlobalRuntimeDir(), 'installation_id');
   }
@@ -285,6 +317,7 @@ export class Storage {
       }
 
       await Storage.ensureGlobalRuntimeDirExists();
+      await Storage.cleanupOrphanedRegistryTemps();
 
       const registryPath = path.join(
         Storage.getGlobalRuntimeDir(),
