@@ -737,6 +737,69 @@ describe('ToolRegistry', () => {
       expect(declarations).toHaveLength(1);
       expect(declarations[0].name).toBe(`mcp_${serverName}_${toolName}`);
     });
+
+    it('should limit tools to 128 and prioritize built-in tools and fair MCP distribution', () => {
+      // Add 150 tools: 30 built-in, 120 MCP tools across 2 servers (60 on server1, 60 on server2)
+      for (let i = 0; i < 30; i++) {
+        const tool = new MockTool({
+          name: `builtin_${i}`,
+          description: `Built-in tool ${i}`,
+        });
+        toolRegistry.registerTool(tool);
+      }
+
+      for (let i = 0; i < 60; i++) {
+        const tool = createMCPTool(
+          'server1',
+          `mcp1_${i}`,
+          `MCP 1 tool ${i}`,
+          createMockCallableTool([{ name: `mcp1_${i}`, description: '' }]),
+        );
+        toolRegistry.registerTool(tool);
+      }
+
+      for (let i = 0; i < 60; i++) {
+        const tool = createMCPTool(
+          'server2',
+          `mcp2_${i}`,
+          `MCP 2 tool ${i}`,
+          createMockCallableTool([{ name: `mcp2_${i}`, description: '' }]),
+        );
+        toolRegistry.registerTool(tool);
+      }
+
+      const declarations = toolRegistry.getFunctionDeclarations();
+      expect(declarations).toHaveLength(128);
+
+      // Verify all 30 built-in tools are present
+      for (let i = 0; i < 30; i++) {
+        expect(declarations.some((d) => d.name === `builtin_${i}`)).toBe(true);
+      }
+
+      // 128 total - 30 built-in = 98 MCP slots. 98 / 2 = 49 per server.
+      const s1Count = declarations.filter(
+        (d) => d.name && d.name.includes('mcp1_'),
+      ).length;
+      const s2Count = declarations.filter(
+        (d) => d.name && d.name.includes('mcp2_'),
+      ).length;
+      expect(s1Count).toBe(49);
+      expect(s2Count).toBe(49);
+    });
+
+    it('should return all tools when total tools <= 128', () => {
+      for (let i = 0; i < 50; i++) {
+        toolRegistry.registerTool(
+          new MockTool({
+            name: `tool_${i}`,
+            description: `Tool ${i}`,
+          }),
+        );
+      }
+
+      const declarations = toolRegistry.getFunctionDeclarations();
+      expect(declarations).toHaveLength(50);
+    });
   });
 
   describe('plan mode', () => {

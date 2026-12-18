@@ -662,22 +662,21 @@ export class ToolRegistry {
    */
   getFunctionDeclarations(modelId?: string): FunctionDeclaration[] {
     const isPlanMode = this.config.getApprovalMode() === ApprovalMode.PLAN;
-
-    const declarations: FunctionDeclaration[] = [];
-    const seenNames = new Set<string>();
+    const plansDir = isPlanMode ? this.config.storage.getPlansDir() : undefined;
 
     const mainAgentTools = this.isMainRegistry
       ? this.config.getMainAgentTools()
       : undefined;
 
-    this.getActiveTools().forEach((tool) => {
+    const seenInitialNames = new Set<string>();
+    const activeTools = this.getActiveTools().filter((tool) => {
       const toolName =
         tool instanceof DiscoveredMCPTool
           ? tool.getFullyQualifiedName()
           : tool.name;
 
-      if (seenNames.has(toolName)) {
-        return;
+      if (seenInitialNames.has(toolName)) {
+        return false;
       }
 
       if (
@@ -686,6 +685,32 @@ export class ToolRegistry {
         !mainAgentTools.includes(tool.constructor.name) &&
         !mainAgentTools.some((t) => t.startsWith(`${tool.constructor.name}(`))
       ) {
+        return false;
+      }
+
+      seenInitialNames.add(toolName);
+      return true;
+    });
+
+    const MAX_TOOLS = 128;
+    let toolsToInclude = activeTools;
+    if (activeTools.length > MAX_TOOLS) {
+      toolsToInclude = this.smartLimitTools(activeTools, MAX_TOOLS);
+      debugLogger.warn(
+        `More than ${MAX_TOOLS} tools available (${activeTools.length}). Smart-limited to ${MAX_TOOLS}.`,
+      );
+    }
+
+    const declarations: FunctionDeclaration[] = [];
+    const seenNames = new Set<string>();
+
+    toolsToInclude.forEach((tool) => {
+      const toolName =
+        tool instanceof DiscoveredMCPTool
+          ? tool.getFullyQualifiedName()
+          : tool.name;
+
+      if (seenNames.has(toolName)) {
         return;
       }
 
@@ -705,7 +730,6 @@ export class ToolRegistry {
         isPlanMode &&
         (toolName === WRITE_FILE_TOOL_NAME || toolName === EDIT_TOOL_NAME)
       ) {
-        const plansDir = this.config.storage.getPlansDir();
         schema = {
           ...schema,
           description: `ONLY FOR PLANS: ${schema.description}. You are currently in Plan Mode and may ONLY use this tool to write or update plans (.md files) in the plans directory: ${plansDir}/. You cannot use this tool to modify source code directly.`,
@@ -714,6 +738,63 @@ export class ToolRegistry {
       declarations.push(schema);
     });
     return declarations;
+  }
+
+  /**
+   * Smartly limits the number of tools to fit within the Gemini API limit.
+   * Priority:
+   * 1. Built-in tools.
+   * 2. Discovered tools (non-MCP).
+   * 3. MCP tools (fairly distributed among servers).
+   */
+  private smartLimitTools(
+    tools: AnyDeclarativeTool[],
+    limit: number,
+  ): AnyDeclarativeTool[] {
+    const builtIn = tools.filter(
+      (t) =>
+        !(t instanceof DiscoveredTool) && !(t instanceof DiscoveredMCPTool),
+    );
+    const discovered = tools.filter((t) => t instanceof DiscoveredTool);
+    const mcp = tools.filter(
+      (t): t is DiscoveredMCPTool => t instanceof DiscoveredMCPTool,
+    );
+
+    const result: AnyDeclarativeTool[] = [...builtIn, ...discovered];
+    if (result.length >= limit) {
+      return result.slice(0, limit);
+    }
+
+    const remaining = limit - result.length;
+    // Distribute remaining slots among MCP servers
+    const mcpByServer = new Map<string, DiscoveredMCPTool[]>();
+    for (const t of mcp) {
+      const list = mcpByServer.get(t.serverName) ?? [];
+      list.push(t);
+      mcpByServer.set(t.serverName, list);
+    }
+
+    const serverNames = Array.from(mcpByServer.keys());
+    if (serverNames.length === 0) return result;
+
+    let added = 0;
+    let index = 0;
+    while (added < remaining) {
+      let anyAddedInThisRound = false;
+      for (const serverName of serverNames) {
+        const serverTools = mcpByServer.get(serverName);
+        if (serverTools && index < serverTools.length) {
+          result.push(serverTools[index]);
+          added++;
+          anyAddedInThisRound = true;
+          if (added >= remaining) break;
+        }
+      }
+      if (!anyAddedInThisRound) break;
+      index++;
+    }
+
+    return result;
   }
 
   /**

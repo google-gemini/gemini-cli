@@ -11,6 +11,7 @@ import {
   type Content,
   type GenerateContentResponse,
   type Part,
+  type Tool,
   Language,
 } from '@google/genai';
 import type { ContentGenerator } from '../core/contentGenerator.js';
@@ -7347,6 +7348,96 @@ describe('GeminiChat', () => {
         role: 'user',
         parts: [{ text: 'Tell me more about it' }],
       });
+    });
+  });
+
+  describe('tool limiting safety net', () => {
+    it('should truncate tools to 128 as a safety net in sendMessageStream', async () => {
+      const tools: Tool[] = Array.from({ length: 150 }, (_, i) => ({
+        functionDeclarations: [{ name: `tool_${i}`, description: `tool ${i}` }],
+      }));
+
+      chat.setTools(tools);
+
+      vi.mocked(mockContentGenerator.generateContentStream).mockResolvedValue(
+        (async function* () {
+          yield {
+            candidates: [
+              {
+                content: { parts: [{ text: 'Response' }] },
+                finishReason: 'STOP',
+              },
+            ],
+          } as unknown as GenerateContentResponse;
+        })(),
+      );
+
+      const stream = await chat.sendMessageStream(
+        { model: 'test-model' },
+        'hello',
+        'test-id',
+        new AbortController().signal,
+        LlmRole.MAIN,
+      );
+      for await (const _ of stream) {
+        // consume stream
+      }
+
+      const lastCall = vi.mocked(mockContentGenerator.generateContentStream)
+        .mock.calls[0];
+      const callConfig = lastCall?.[0]?.config;
+
+      let totalFunctions = 0;
+      for (const t of callConfig?.tools ?? []) {
+        if ('functionDeclarations' in t && t.functionDeclarations) {
+          totalFunctions += t.functionDeclarations.length;
+        }
+      }
+      expect(totalFunctions).toBe(128);
+    });
+
+    it('should not modify tools when total is <= 128', async () => {
+      const tools: Tool[] = Array.from({ length: 50 }, (_, i) => ({
+        functionDeclarations: [{ name: `tool_${i}`, description: `tool ${i}` }],
+      }));
+
+      chat.setTools(tools);
+
+      vi.mocked(mockContentGenerator.generateContentStream).mockResolvedValue(
+        (async function* () {
+          yield {
+            candidates: [
+              {
+                content: { parts: [{ text: 'Response' }] },
+                finishReason: 'STOP',
+              },
+            ],
+          } as unknown as GenerateContentResponse;
+        })(),
+      );
+
+      const stream = await chat.sendMessageStream(
+        { model: 'test-model' },
+        'hello',
+        'test-id-2',
+        new AbortController().signal,
+        LlmRole.MAIN,
+      );
+      for await (const _ of stream) {
+        // consume stream
+      }
+
+      const lastCall = vi.mocked(mockContentGenerator.generateContentStream)
+        .mock.calls[0];
+      const callConfig = lastCall?.[0]?.config;
+
+      let totalFunctions = 0;
+      for (const t of callConfig?.tools ?? []) {
+        if ('functionDeclarations' in t && t.functionDeclarations) {
+          totalFunctions += t.functionDeclarations.length;
+        }
+      }
+      expect(totalFunctions).toBe(50);
     });
   });
 });
