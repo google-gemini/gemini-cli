@@ -9,10 +9,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { quote, parse, type ParseEntry } from 'shell-quote';
 import {
+  execFile,
   spawn,
   spawnSync,
+  type ChildProcess,
   type SpawnOptionsWithoutStdio,
 } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   CommandParseCache,
   getActiveCommandParseCache,
@@ -4300,6 +4303,144 @@ export const spawnAsync = async (
   }
 };
 
+const STREAMING_TERMINATION_GRACE_MS = 200;
+const STREAMING_PROCESS_COMMAND_TIMEOUT_MS = 1000;
+
+function waitForStreamingExit(child: ChildProcess): Promise<void> {
+  if (
+    child.pid === undefined ||
+    child.exitCode !== null ||
+    child.signalCode !== null
+  ) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      child.removeListener('exit', done);
+      resolve();
+    };
+    const timer = setTimeout(done, STREAMING_TERMINATION_GRACE_MS);
+    child.once('exit', done);
+  });
+}
+
+function signalStreamingProcess(pid: number, signal: NodeJS.Signals | 0) {
+  try {
+    return process.kill(pid, signal);
+  } catch {
+    return false;
+  }
+}
+
+function runStreamingProcessCommand(
+  command: string,
+  args: string[],
+): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    const controller = new AbortController();
+    const helper = execFile(
+      command,
+      args,
+      { signal: controller.signal, killSignal: 'SIGKILL', windowsHide: true },
+      (error, stdout) => {
+        clearTimeout(timer);
+        resolve(error ? undefined : stdout);
+      },
+    );
+    const timer = setTimeout(() => {
+      // Bound cancellation even if the OS cannot terminate the helper.
+      resolve(undefined);
+      controller.abort();
+      helper.unref();
+    }, STREAMING_PROCESS_COMMAND_TIMEOUT_MS);
+  });
+}
+
+async function getStreamingDescendants(pid: number): Promise<number[]> {
+  // A single bounded lookup covers Unix children that were not spawned in
+  // their own group, including Bun where detached spawning is unreliable.
+  const tree = await runStreamingProcessCommand('ps', [
+    '-A',
+    '-o',
+    'pid=',
+    '-o',
+    'ppid=',
+  ]);
+  if (!tree) return [];
+  const children = new Map<number, number[]>();
+  for (const line of tree.split('\n')) {
+    const [childPid = 0, parentPid = 0] = line.trim().split(/\s+/).map(Number);
+    if (childPid > 0 && parentPid > 0) {
+      const siblings = children.get(parentPid) ?? [];
+      siblings.push(childPid);
+      children.set(parentPid, siblings);
+    }
+  }
+
+  const descendants = new Set([pid]);
+  for (const parentPid of descendants) {
+    for (const childPid of children.get(parentPid) ?? []) {
+      descendants.add(childPid);
+    }
+  }
+  descendants.delete(pid);
+  return [...descendants].reverse();
+}
+
+async function terminateStreamingProcess(
+  child: ChildProcess,
+  detached: boolean,
+): Promise<void> {
+  const { pid } = child;
+  if (pid === undefined) return;
+
+  const childIsRunning = () =>
+    child.exitCode === null && child.signalCode === null;
+
+  if (os.platform() === 'win32') {
+    if (!childIsRunning()) return;
+    const taskkill = path.join(
+      process.env['SystemRoot'] || 'C:\\Windows',
+      'System32',
+      'taskkill.exe',
+    );
+    const args = ['/pid', String(pid), '/t'];
+    await runStreamingProcessCommand(taskkill, args);
+    await waitForStreamingExit(child);
+    if (childIsRunning()) {
+      const result = await runStreamingProcessCommand(taskkill, [
+        ...args,
+        '/f',
+      ]);
+      if (result === undefined && childIsRunning()) child.kill('SIGKILL');
+    }
+    return;
+  }
+
+  if (detached && signalStreamingProcess(-pid, 'SIGTERM')) {
+    await delay(STREAMING_TERMINATION_GRACE_MS);
+    // The group can survive its leader when a descendant inherits stdio.
+    if (signalStreamingProcess(-pid, 0)) {
+      signalStreamingProcess(-pid, 'SIGKILL');
+    }
+    return;
+  }
+
+  if (!childIsRunning()) return;
+  const descendants = await getStreamingDescendants(pid);
+  if (!childIsRunning()) return;
+  for (const descendant of descendants) {
+    signalStreamingProcess(descendant, 'SIGTERM');
+  }
+  child.kill('SIGTERM');
+  await delay(STREAMING_TERMINATION_GRACE_MS);
+  for (const descendant of descendants) {
+    signalStreamingProcess(descendant, 'SIGKILL');
+  }
+  if (childIsRunning()) child.kill('SIGKILL');
+}
+
 /**
  * Executes a command and yields lines of output as they appear.
  * Use for large outputs where buffering is not feasible.
@@ -4317,19 +4458,33 @@ export async function* execStreaming(
     sandboxManager?: SandboxManager;
   },
 ): AsyncGenerator<string, void, void> {
-  const sandboxManager = options?.sandboxManager ?? new NoopSandboxManager();
+  const {
+    signal,
+    allowedExitCodes = [0],
+    sandboxManager = new NoopSandboxManager(),
+    ...spawnOptions
+  } = options ?? {};
+  if (signal?.aborted) return;
+
   const prepared = await sandboxManager.prepareCommand({
     command,
     args,
-    cwd: options?.cwd?.toString() ?? process.cwd(),
-    env: options?.env ?? process.env,
+    cwd: spawnOptions.cwd?.toString() ?? process.cwd(),
+    env: spawnOptions.env ?? process.env,
   });
 
   try {
+    if (signal?.aborted) return;
     const { program: finalCommand, args: finalArgs, env: finalEnv } = prepared;
 
+    // Match the shell service's default group setup, preserving explicit
+    // detached options and avoiding Bun's detached spawning issue.
+    const detached =
+      spawnOptions.detached ??
+      (os.platform() !== 'win32' && !('bun' in process.versions));
     const child = spawn(finalCommand, finalArgs, {
-      ...options,
+      ...spawnOptions,
+      detached,
       env: finalEnv,
       // ensure we don't open a window on windows if possible/relevant
       windowsHide: true,
@@ -4351,87 +4506,70 @@ export async function* execStreaming(
       }
     });
 
-    let error: Error | null = null;
-    child.on('error', (err) => {
-      error = err;
+    let closed = false;
+    let complete!: (result: number | null | Error | undefined) => void;
+    const completion = new Promise<number | null | Error | undefined>(
+      (resolve) => {
+        complete = resolve;
+      },
+    );
+    child.once('close', (code) => {
+      closed = true;
+      complete(code);
+    });
+    child.on('error', (error) => {
+      complete(error);
+      rl.close();
     });
 
-    const onAbort = () => {
-      // If manually aborted by signal, we kill immediately.
-      if (!child.killed) child.kill();
+    let termination: Promise<void> | undefined;
+    const stop = () => {
+      if (termination) return;
+      termination = closed
+        ? Promise.resolve()
+        : terminateStreamingProcess(child, detached)
+            .then(() => waitForStreamingExit(child))
+            .catch((error: unknown) => {
+              debugLogger.debug(
+                'Failed to terminate streaming command:',
+                error,
+              );
+            });
+      complete(undefined);
+      rl.close();
+      child.stdin?.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      if (child.pid !== undefined) child.unref();
     };
 
-    if (options?.signal?.aborted) {
-      onAbort();
-    } else {
-      options?.signal?.addEventListener('abort', onAbort);
-    }
-
-    let finished = false;
+    signal?.addEventListener('abort', stop, { once: true });
     try {
-      for await (const line of rl) {
-        if (options?.signal?.aborted) break;
-        yield line;
+      if (signal?.aborted) stop();
+      if (!termination) {
+        for await (const line of rl) {
+          if (signal?.aborted) break;
+          yield line;
+        }
       }
-      finished = true;
+
+      const result = await completion;
+      if (termination || result === undefined) return;
+      if (result instanceof Error) throw result;
+      if (result === null || !allowedExitCodes.includes(result)) {
+        const stderr = Buffer.concat(errorChunks).toString('utf8');
+        const truncatedMsg =
+          stderrTotalBytes >= MAX_STDERR_BYTES ? '...[truncated]' : '';
+        throw new Error(
+          `Process exited with code ${result}: ${stderr}${truncatedMsg}`,
+        );
+      }
     } finally {
+      signal?.removeEventListener('abort', stop);
+      // A consumer break enters finally without observing command completion.
+      if (!closed) stop();
       rl.close();
-      options?.signal?.removeEventListener('abort', onAbort);
-
-      // Ensure process is killed when the generator is closed (consumer breaks loop)
-      let killedByGenerator = false;
-      if (!finished && child.exitCode === null && !child.killed) {
-        try {
-          child.kill();
-        } catch {
-          // ignore error if process is already dead
-        }
-        killedByGenerator = true;
-      }
-
-      // Ensure we wait for the process to exit to check codes
-      await new Promise<void>((resolve, reject) => {
-        // If an error occurred before we got here (e.g. spawn failure), reject immediately.
-        if (error) {
-          reject(error);
-          return;
-        }
-
-        function checkExit(code: number | null) {
-          // If we aborted or killed it manually, we treat it as success (stop waiting)
-          if (options?.signal?.aborted || killedByGenerator) {
-            resolve();
-            return;
-          }
-
-          const allowed = options?.allowedExitCodes ?? [0];
-          if (code !== null && allowed.includes(code)) {
-            resolve();
-          } else {
-            // If we have an accumulated error or explicit error event
-            if (error) reject(error);
-            else {
-              const stderr = Buffer.concat(errorChunks).toString('utf8');
-              const truncatedMsg =
-                stderrTotalBytes >= MAX_STDERR_BYTES ? '...[truncated]' : '';
-              reject(
-                new Error(
-                  `Process exited with code ${code}: ${stderr}${truncatedMsg}`,
-                ),
-              );
-            }
-          }
-        }
-
-        if (child.exitCode !== null) {
-          checkExit(child.exitCode);
-        } else {
-          child.on('close', (code) => checkExit(code));
-          child.on('error', (err) => {
-            reject(err);
-          });
-        }
-      });
+      await termination;
     }
   } finally {
     prepared.cleanup?.();
