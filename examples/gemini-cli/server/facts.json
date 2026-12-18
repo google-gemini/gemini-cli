@@ -1,0 +1,24 @@
+{
+  "$schema": "https://0xcopy.github.io/models-metadata/schemas/facts.v0.json",
+  "layer": "model",
+  "as_of": "2026-12-02",
+  "scope": {
+    "provider": "google",
+    "model": "gemini-2.5-pro"
+  },
+  "limit": {
+    "context": 1048576,
+    "output": 65536,
+    "source": "example fixture, modelled on google-gemini/gemini-cli d2d10b90 defaultModelConfigs/tokenLimits",
+    "basis": "published"
+  },
+  "modalities": {
+    "input": [
+      "text",
+      "image"
+    ],
+    "output": [
+      "text"
+    ]
+  }
+}
