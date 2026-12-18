@@ -742,4 +742,86 @@ describe('deleteSession', () => {
       expect.stringContaining('Oldest session'),
     );
   });
+
+  it('should reject a non-existent UUID starting with a valid session index digit', async () => {
+    const mockSessions: SessionInfo[] = [
+      {
+        id: '11111111-0000-4000-8000-000000000000',
+        file: 'session-file-1',
+        fileName: 'session-file-1.json',
+        startTime: new Date('2025-01-18T12:00:00.000Z').toISOString(),
+        lastUpdated: new Date('2025-01-18T12:00:00.000Z').toISOString(),
+        messageCount: 5,
+        displayName: 'Session 1',
+        firstUserMessage: 'Session 1',
+        isCurrentSession: false,
+        index: 1,
+      },
+      {
+        id: '22222222-0000-4000-8000-000000000000',
+        file: 'session-file-2',
+        fileName: 'session-file-2.json',
+        startTime: new Date('2025-01-19T12:00:00.000Z').toISOString(),
+        lastUpdated: new Date('2025-01-19T12:00:00.000Z').toISOString(),
+        messageCount: 5,
+        displayName: 'Session 2',
+        firstUserMessage: 'Session 2',
+        isCurrentSession: false,
+        index: 2,
+      },
+      {
+        id: '33333333-0000-4000-8000-000000000000',
+        file: 'session-file-3',
+        fileName: 'session-file-3.json',
+        startTime: new Date('2025-01-20T12:00:00.000Z').toISOString(),
+        lastUpdated: new Date('2025-01-20T12:00:00.000Z').toISOString(),
+        messageCount: 5,
+        displayName: 'Session 3',
+        firstUserMessage: 'Session 3',
+        isCurrentSession: false,
+        index: 3,
+      },
+    ];
+
+    mockListSessions.mockResolvedValue(mockSessions);
+    mockDeleteSession.mockImplementation(() => {});
+
+    const missingUuid = '3f9a1c2e-0000-4000-8000-000000000000';
+    await deleteSession(mockConfig, missingUuid);
+
+    expect(mockDeleteSession).not.toHaveBeenCalled();
+    expect(mocks.writeToStderr).toHaveBeenCalledWith(
+      `Invalid session identifier "${missingUuid}". Use --list-sessions to see available sessions.`,
+    );
+  });
+
+  it.each(['1abc', '1.5', '+1', '01'])(
+    'should reject non-strict numeric identifier "%s"',
+    async (invalidId) => {
+      const mockSessions: SessionInfo[] = [
+        {
+          id: 'session-1',
+          file: 'session-file-1',
+          fileName: 'session-file-1.json',
+          startTime: new Date('2025-01-20T12:00:00.000Z').toISOString(),
+          lastUpdated: new Date('2025-01-20T12:00:00.000Z').toISOString(),
+          messageCount: 5,
+          displayName: 'Session 1',
+          firstUserMessage: 'Session 1',
+          isCurrentSession: false,
+          index: 1,
+        },
+      ];
+
+      mockListSessions.mockResolvedValue(mockSessions);
+      mockDeleteSession.mockImplementation(() => {});
+
+      await deleteSession(mockConfig, invalidId);
+
+      expect(mockDeleteSession).not.toHaveBeenCalled();
+      expect(mocks.writeToStderr).toHaveBeenCalledWith(
+        `Invalid session identifier "${invalidId}". Use --list-sessions to see available sessions.`,
+      );
+    },
+  );
 });
