@@ -29,6 +29,13 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { exec } from 'node:child_process';
 import { promisify } from 'node:util';
+import {
+  applyEdits,
+  modify,
+  parse,
+  printParseErrorCode,
+  type ParseError,
+} from 'jsonc-parser';
 import { terminalCapabilityManager } from './terminalCapabilityManager.js';
 
 import { debugLogger, homedir } from '@google/gemini-cli-core';
@@ -44,13 +51,16 @@ export const VSCODE_SHIFT_ENTER_SEQUENCE = '\\\r\n';
 
 const execAsync = promisify(exec);
 
-/**
- * Removes single-line JSON comments (// ...) from a string to allow parsing
- * VS Code style JSON files that may contain comments.
- */
-function stripJsonComments(content: string): string {
-  // Remove single-line comments (// ...)
-  return content.replace(/^\s*\/\/.*$/gm, '');
+function parseKeybindings(content: string): unknown {
+  const errors: ParseError[] = [];
+  const parsed: unknown = parse(content, errors, { allowTrailingComma: true });
+  const [firstError] = errors;
+  if (firstError) {
+    throw new SyntaxError(
+      `${printParseErrorCode(firstError.error)} at offset ${firstError.offset}`,
+    );
+  }
+  return parsed;
 }
 
 export interface TerminalSetupResult {
@@ -231,13 +241,12 @@ async function configureVSCodeStyle(
     await fs.mkdir(configDir, { recursive: true });
 
     let keybindings: unknown[] = [];
+    let keybindingsContent = '[]';
     try {
       const content = await fs.readFile(keybindingsFile, 'utf8');
       await backupFile(keybindingsFile);
       try {
-        const cleanContent = stripJsonComments(content);
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        const parsedContent = JSON.parse(cleanContent);
+        const parsedContent = parseKeybindings(content);
         if (!Array.isArray(parsedContent)) {
           return {
             success: false,
@@ -248,6 +257,7 @@ async function configureVSCodeStyle(
           };
         }
         keybindings = parsedContent;
+        keybindingsContent = content;
       } catch (parseError) {
         return {
           success: false,
@@ -345,11 +355,15 @@ async function configureVSCodeStyle(
 
     for (const { hasOurBinding, target } of results) {
       if (!hasOurBinding) {
-        keybindings.unshift(target);
+        const edits = modify(keybindingsContent, [0], target, {
+          isArrayInsertion: true,
+          formattingOptions: { insertSpaces: true, tabSize: 4 },
+        });
+        keybindingsContent = applyEdits(keybindingsContent, edits);
       }
     }
 
-    await fs.writeFile(keybindingsFile, JSON.stringify(keybindings, null, 4));
+    await fs.writeFile(keybindingsFile, keybindingsContent);
     return {
       success: true,
       message: `Added ${targetBindings
@@ -401,8 +415,7 @@ export async function shouldPromptForTerminalSetup(): Promise<boolean> {
 
   try {
     const content = await fs.readFile(keybindingsFile, 'utf8');
-    const cleanContent = stripJsonComments(content);
-    const parsedContent: unknown = JSON.parse(cleanContent) as unknown;
+    const parsedContent = parseKeybindings(content);
 
     if (!Array.isArray(parsedContent)) {
       return true;

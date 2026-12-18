@@ -109,6 +109,8 @@ const cliConfig = {
   plugins: createWasmPlugins(),
   alias: {
     'is-in-ci': path.resolve(__dirname, 'packages/cli/src/patches/is-in-ci.ts'),
+    // The UMD entry loads its parser modules through an indirect require.
+    'jsonc-parser': 'jsonc-parser/lib/esm/main.js',
     '@google/gemini-cli-devtools': path.resolve(
       __dirname,
       'packages/devtools/src/index.ts',

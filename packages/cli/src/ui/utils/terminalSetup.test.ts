@@ -189,15 +189,25 @@ describe('terminalSetup', () => {
       expect(result.message).toContain('invalid JSON');
     });
 
-    it('should handle comments in JSON', async () => {
-      process.env['TERM_PROGRAM'] = 'vscode';
-      const jsonWithComments = '// This is a comment\n[]';
+    it('should add bindings to a JSONC file and preserve its existing binding and comments', async () => {
+      vi.stubEnv('TERM_PROGRAM', 'vscode');
+      vi.stubEnv('APPDATA', 'appdata');
+      mocks.platform.mockReturnValue('win32');
+      const jsonWithComments = `[
+        // Reload the window
+        {
+          "key": "ctrl+alt+u", /* Custom shortcut */
+          "command": "workbench.action.reloadWindow"
+        },
+      ]`;
       mocks.readFile.mockResolvedValue(jsonWithComments);
 
       const result = await terminalSetup();
 
       expect(result.success).toBe(true);
-      expect(mocks.writeFile).toHaveBeenCalled();
+      const writtenContent: unknown = mocks.writeFile.mock.calls[0]?.[1];
+      expect(writtenContent).toContain('"key": "shift+enter"');
+      expect(writtenContent).toContain(jsonWithComments.slice(1));
     });
   });
 
@@ -211,7 +221,7 @@ describe('terminalSetup', () => {
       expect(result).toBe(false);
     });
 
-    it('should return false when both Shift+Enter and Ctrl+Enter bindings already exist', async () => {
+    it('should return false when both Shift+Enter and Ctrl+Enter bindings already exist in JSONC', async () => {
       vi.mocked(
         terminalCapabilityManager.isKittyProtocolEnabled,
       ).mockReturnValue(false);
@@ -229,7 +239,9 @@ describe('terminalSetup', () => {
           args: { text: VSCODE_SHIFT_ENTER_SEQUENCE },
         },
       ];
-      mocks.readFile.mockResolvedValue(JSON.stringify(existingBindings));
+      mocks.readFile.mockResolvedValue(
+        JSON.stringify(existingBindings, null, 2).replace(/\n\]$/, ',\n]'),
+      );
 
       const result = await shouldPromptForTerminalSetup();
       expect(result).toBe(false);
