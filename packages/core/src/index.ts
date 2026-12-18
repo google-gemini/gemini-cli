@@ -43,6 +43,7 @@ export * from './core/geminiChat.js';
 export * from './core/logger.js';
 export * from './core/prompts.js';
 export * from './core/tokenLimits.js';
+export * from './core/modelsMetadata.js';
 export * from './core/turn.js';
 export * from './core/geminiRequest.js';
 export * from './scheduler/scheduler.js';

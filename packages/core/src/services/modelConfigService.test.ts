@@ -4,8 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect } from 'vitest';
+import { createHash } from 'node:crypto';
+import { describe, it, expect, afterEach } from 'vitest';
 import { DEFAULT_MODEL_CONFIGS } from '../config/defaultModelConfigs.js';
+import {
+  registerModelListingFacts,
+  clearModelMetadataFacts,
+} from '../core/modelsMetadata.js';
 import {
   ModelConfigService,
   type ModelConfigAlias,
@@ -1183,6 +1188,65 @@ describe('ModelConfigService', () => {
       expect(optionsWithUndefined.map((o) => o.modelId)).toContain(
         'gemini-3-pro',
       );
+    });
+  });
+
+  describe('models-metadata describedby precedence (C4)', () => {
+    afterEach(() => {
+      clearModelMetadataFacts();
+    });
+
+    function registerFacts(modelId: string, output: number) {
+      const raw = Buffer.from(
+        JSON.stringify({
+          layer: 'model',
+          limit: { context: 1_048_576, output },
+        }),
+        'utf8',
+      );
+      registerModelListingFacts({
+        data: [
+          {
+            id: modelId,
+            describedby: [
+              {
+                mediaType: 'application/json',
+                size: raw.length,
+                digest:
+                  'sha256:' + createHash('sha256').update(raw).digest('hex'),
+                data: raw.toString('base64'),
+              },
+            ],
+          },
+        ],
+      });
+    }
+
+    it('uses listing output limit when maxOutputTokens is not set', () => {
+      registerFacts('custom-listed-model', 32_768);
+      const service = new ModelConfigService({});
+      const resolved = service.getResolvedConfig({
+        model: 'custom-listed-model',
+      });
+      expect(resolved.generateContentConfig.maxOutputTokens).toBe(32_768);
+    });
+
+    it('gives user customOverrides precedence over listing facts', () => {
+      registerFacts('custom-listed-model', 32_768);
+      const service = new ModelConfigService({
+        customOverrides: [
+          {
+            match: { model: 'custom-listed-model' },
+            modelConfig: {
+              generateContentConfig: { maxOutputTokens: 4_096 },
+            },
+          },
+        ],
+      });
+      const resolved = service.getResolvedConfig({
+        model: 'custom-listed-model',
+      });
+      expect(resolved.generateContentConfig.maxOutputTokens).toBe(4_096);
     });
   });
 });

@@ -26,6 +26,7 @@ import {
   PREVIEW_GEMINI_MODEL,
   PREVIEW_GEMINI_MODEL_AUTO,
 } from '../config/models.js';
+import { getModelMetadataFacts } from './modelsMetadata.js';
 
 type Model = string;
 type TokenCount = number;
@@ -35,6 +36,10 @@ export const DEFAULT_OUTPUT_TOKEN_LIMIT = 65_536;
 export const GEMMA_4_TOKEN_LIMIT = 256_000;
 
 export function tokenLimit(model: Model): TokenCount {
+  const factsContext = getModelMetadataFacts(model)?.context;
+  if (factsContext !== undefined) {
+    return factsContext;
+  }
   // Add other models as they become relevant or if specified by config
   // Pulled from https://ai.google.dev/gemini-api/docs/models
   switch (model) {
@@ -53,6 +58,10 @@ export function tokenLimit(model: Model): TokenCount {
 }
 
 export function outputTokenLimit(model: Model): TokenCount | undefined {
+  const factsOutput = getModelMetadataFacts(model)?.output;
+  if (factsOutput !== undefined) {
+    return factsOutput;
+  }
   // Add other models as they become relevant or if specified by config
   // Pulled from https://ai.google.dev/gemini-api/docs/models
   switch (model) {
