@@ -285,5 +285,41 @@ describe('getUserStartupWarnings', () => {
         isAlternateBuffer: false,
       });
     });
+
+    it('should skip compatibility warnings when isInteractive is false while keeping non-UI warnings', async () => {
+      const compWarning = {
+        id: '256-color',
+        message: 'Warning: 256-color support not detected.',
+        priority: WarningPriority.High,
+      };
+      vi.mocked(getCompatibilityWarnings).mockReturnValue([compWarning]);
+      const rootDir = path.parse(testRootDir).root;
+
+      const warnings = await getUserStartupWarnings({}, rootDir, {
+        isInteractive: false,
+      });
+
+      expect(getCompatibilityWarnings).not.toHaveBeenCalled();
+      expect(warnings).not.toContainEqual(compWarning);
+      expect(warnings.some((w) => w.id === 'root-directory')).toBe(true);
+    });
+
+    it('should include compatibility warnings when isInteractive is true', async () => {
+      const compWarning = {
+        id: '256-color',
+        message: 'Warning: 256-color support not detected.',
+        priority: WarningPriority.High,
+      };
+      vi.mocked(getCompatibilityWarnings).mockReturnValue([compWarning]);
+      const projectDir = path.join(testRootDir, 'project-interactive');
+      await fs.mkdir(projectDir);
+
+      const warnings = await getUserStartupWarnings({}, projectDir, {
+        isInteractive: true,
+      });
+
+      expect(getCompatibilityWarnings).toHaveBeenCalledTimes(1);
+      expect(warnings).toContainEqual(compWarning);
+    });
   });
 });

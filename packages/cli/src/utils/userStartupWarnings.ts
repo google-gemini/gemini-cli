@@ -116,7 +116,7 @@ const WARNING_CHECKS: readonly WarningCheck[] = [
 export async function getUserStartupWarnings(
   settings: Settings,
   workspaceRoot: string = process.cwd(),
-  options?: { isAlternateBuffer?: boolean },
+  options?: { isAlternateBuffer?: boolean; isInteractive?: boolean },
 ): Promise<StartupWarning[]> {
   const results = await Promise.all(
     WARNING_CHECKS.map(async (check) => {
@@ -133,7 +133,10 @@ export async function getUserStartupWarnings(
   );
   const warnings = results.filter((w): w is StartupWarning => w !== null);
 
-  if (settings.ui?.showCompatibilityWarnings !== false) {
+  if (
+    options?.isInteractive !== false &&
+    settings.ui?.showCompatibilityWarnings !== false
+  ) {
     warnings.push(
       ...getCompatibilityWarnings({
         isAlternateBuffer: options?.isAlternateBuffer,
