@@ -5,6 +5,7 @@
  */
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
 import type {
   jsonSchemaValidator,
@@ -20,6 +21,7 @@ import {
   StreamableHTTPClientTransport,
   type StreamableHTTPClientTransportOptions,
 } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { EnvHttpProxyAgent } from 'undici';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import {
   ListResourcesResultSchema,
@@ -27,6 +29,8 @@ import {
   ReadResourceResultSchema,
   ResourceListChangedNotificationSchema,
   ToolListChangedNotificationSchema,
+  ErrorCode,
+  McpError,
   PromptListChangedNotificationSchema,
   ProgressNotificationSchema,
   type GetPromptResult,
@@ -45,20 +49,32 @@ import {
 import { GoogleCredentialProvider } from '../mcp/google-auth-provider.js';
 import { ServiceAccountImpersonationProvider } from '../mcp/sa-impersonation-provider.js';
 import { DiscoveredMCPTool } from './mcp-tool.js';
-import { XcodeMcpBridgeFixTransport } from './xcode-mcp-fix-transport.js';
+import { McpComplianceTransport } from './mcp-compliance-transport.js';
 
 import type { CallableTool, FunctionCall, Part, Tool } from '@google/genai';
 import { basename } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import type { McpAuthProvider } from '../mcp/auth-provider.js';
-import { MCPOAuthProvider } from '../mcp/oauth-provider.js';
 import { MCPOAuthTokenStorage } from '../mcp/oauth-token-storage.js';
-import { OAuthUtils } from '../mcp/oauth-utils.js';
+import {
+  MCPOAuthProvider,
+  type MCPOAuthConfig,
+} from '../mcp/oauth-provider.js';
+import { DynamicStoredOAuthProvider } from '../mcp/stored-token-provider.js';
+import {
+  OAuthUtils,
+  OAuthSecurityError,
+  areIssuersEqual,
+  extractOAuthUrlOrigin,
+  normalizeOptionalEndpointUrl,
+} from '../mcp/oauth-utils.js';
+
 import type { PromptRegistry } from '../prompts/prompt-registry.js';
 import {
   getErrorMessage,
   isAuthenticationError,
+  isNodeError,
   UnauthorizedError,
 } from '../utils/errors.js';
 import type {
@@ -78,14 +94,18 @@ import { validateMcpPolicyToolNames } from '../policy/toml-loader.js';
 import {
   sanitizeEnvironment,
   type EnvironmentSanitizationConfig,
+  isDangerousExecutionEnvironmentVariable,
 } from '../services/environmentSanitization.js';
 import { expandEnvVars } from '../utils/envExpansion.js';
+
 import {
   GEMINI_CLI_IDENTIFICATION_ENV_VAR,
   GEMINI_CLI_IDENTIFICATION_ENV_VAR_VALUE,
 } from '../services/shellExecutionService.js';
 
 export const MCP_DEFAULT_TIMEOUT_MSEC = 10 * 60 * 1000; // default to 10 minutes
+export const MCP_DEFAULT_CONNECT_TIMEOUT_MSEC = 60 * 1000; // default to 60 seconds for server handshake/connect
+export const MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC = 10 * 1000; // default to 10 seconds for discovery RPCs
 
 export type DiscoveredMCPPrompt = Prompt & {
   serverName: string;
@@ -144,7 +164,6 @@ export interface RegistrySet {
  */
 export class McpClient implements McpProgressReporter {
   private client: Client | undefined;
-  private transport: Transport | undefined;
   private status: MCPServerStatus = MCPServerStatus.DISCONNECTED;
   private isRefreshingTools: boolean = false;
   private pendingToolRefresh: boolean = false;
@@ -154,6 +173,14 @@ export class McpClient implements McpProgressReporter {
   private pendingPromptRefresh: boolean = false;
 
   private readonly registeredRegistries = new Set<RegistrySet>();
+  private readonly activeDiscoveryAbortControllers = new Set<AbortController>();
+
+  private abortActiveDiscoveries(reason?: unknown): void {
+    for (const controller of this.activeDiscoveryAbortControllers) {
+      controller.abort(reason);
+    }
+    this.activeDiscoveryAbortControllers.clear();
+  }
 
   /**
    * Map of progress tokens to tool call IDs.
@@ -184,6 +211,9 @@ export class McpClient implements McpProgressReporter {
         `Can only connect when the client is disconnected, current state is ${this.status}`,
       );
     }
+    if (this.client) {
+      await this.disconnect();
+    }
     this.updateStatus(MCPServerStatus.CONNECTING);
     try {
       this.client = await connectToMcpServer(
@@ -210,7 +240,23 @@ export class McpClient implements McpProgressReporter {
           this.serverName,
         );
         this.updateStatus(MCPServerStatus.DISCONNECTED);
+        this.abortActiveDiscoveries(error);
       };
+
+      const originalOnClose = this.client.onclose;
+      this.client.onclose = () => {
+        if (originalOnClose) originalOnClose();
+        if (this.status === MCPServerStatus.CONNECTED) {
+          this.updateStatus(MCPServerStatus.DISCONNECTED);
+        }
+        this.abortActiveDiscoveries(
+          new McpError(
+            ErrorCode.ConnectionClosed,
+            `Connection to MCP server '${this.serverName}' closed`,
+          ),
+        );
+      };
+
       this.updateStatus(MCPServerStatus.CONNECTED);
     } catch (error) {
       this.updateStatus(MCPServerStatus.DISCONNECTED);
@@ -228,41 +274,59 @@ export class McpClient implements McpProgressReporter {
     this.assertConnected();
     this.registeredRegistries.add(registries);
 
-    const prompts = await this.fetchPrompts();
-    const tools = await this.discoverTools(
-      cliConfig,
-      registries.toolRegistry.getMessageBus(),
-    );
-    const resources = await this.discoverResources();
-    this.updateResourceRegistry(resources, registries.resourceRegistry);
+    const abortController = new AbortController();
+    this.activeDiscoveryAbortControllers.add(abortController);
 
-    if (prompts.length === 0 && tools.length === 0 && resources.length === 0) {
-      throw new Error('No prompts, tools, or resources found on the server.');
-    }
-
-    for (const prompt of prompts) {
-      registries.promptRegistry.registerPrompt(prompt);
-    }
-    for (const tool of tools) {
-      registries.toolRegistry.registerTool(tool);
-    }
-    registries.toolRegistry.sortTools();
-
-    // Validate MCP tool names in policy rules against discovered tools
     try {
-      const discoveredToolNames = tools.map((t) => t.serverToolName);
-      const policyRules = cliConfig.getPolicyEngine?.()?.getRules() ?? [];
-      const warnings = validateMcpPolicyToolNames(
-        this.serverName,
-        discoveredToolNames,
-        policyRules,
+      const prompts = await this.fetchPrompts({
+        signal: abortController.signal,
+      });
+      const tools = await this.discoverTools(
+        cliConfig,
+        registries.toolRegistry.getMessageBus(),
+        {
+          signal: abortController.signal,
+        },
       );
-      for (const warning of warnings) {
-        coreEvents.emitFeedback('warning', warning);
+      const resources = await this.discoverResources({
+        signal: abortController.signal,
+      });
+      this.updateResourceRegistry(resources, registries.resourceRegistry);
+
+      if (
+        prompts.length === 0 &&
+        tools.length === 0 &&
+        resources.length === 0
+      ) {
+        throw new Error('No prompts, tools, or resources found on the server.');
       }
-    } catch {
-      // Policy engine may not be available in all contexts (e.g. tests).
-      // Validation is best-effort; skip silently if unavailable.
+
+      for (const prompt of prompts) {
+        registries.promptRegistry.registerPrompt(prompt);
+      }
+      for (const tool of tools) {
+        registries.toolRegistry.registerTool(tool);
+      }
+      registries.toolRegistry.sortTools();
+
+      // Validate MCP tool names in policy rules against discovered tools
+      try {
+        const discoveredToolNames = tools.map((t) => t.serverToolName);
+        const policyRules = cliConfig.getPolicyEngine?.()?.getRules() ?? [];
+        const warnings = validateMcpPolicyToolNames(
+          this.serverName,
+          discoveredToolNames,
+          policyRules,
+        );
+        for (const warning of warnings) {
+          coreEvents.emitFeedback('warning', warning);
+        }
+      } catch {
+        // Policy engine may not be available in all contexts (e.g. tests).
+        // Validation is best-effort; skip silently if unavailable.
+      }
+    } finally {
+      this.activeDiscoveryAbortControllers.delete(abortController);
     }
   }
 
@@ -278,24 +342,54 @@ export class McpClient implements McpProgressReporter {
    * Disconnects from the MCP server.
    */
   async disconnect(): Promise<void> {
-    if (this.status !== MCPServerStatus.CONNECTED) {
+    this.abortActiveDiscoveries(
+      new McpError(
+        ErrorCode.ConnectionClosed,
+        `Client '${this.serverName}' is disconnecting`,
+      ),
+    );
+
+    if (
+      this.status === MCPServerStatus.DISCONNECTING ||
+      (this.status === MCPServerStatus.DISCONNECTED &&
+        !this.client &&
+        this.registeredRegistries.size === 0)
+    ) {
       return;
     }
-    for (const registries of this.registeredRegistries) {
+
+    const registriesToClean = Array.from(this.registeredRegistries);
+    this.registeredRegistries.clear();
+    for (const registries of registriesToClean) {
       registries.toolRegistry.removeMcpToolsByServer(this.serverName);
       registries.promptRegistry.removePromptsByServer(this.serverName);
       registries.resourceRegistry.removeResourcesByServer(this.serverName);
     }
-    this.updateStatus(MCPServerStatus.DISCONNECTING);
+
+    const wasConnected = this.status === MCPServerStatus.CONNECTED;
+    if (wasConnected) {
+      this.updateStatus(MCPServerStatus.DISCONNECTING);
+    }
+
     const client = this.client;
     this.client = undefined;
-    if (this.transport) {
-      await this.transport.close();
+
+    try {
+      if (client) {
+        try {
+          await client.close();
+        } catch (err) {
+          debugLogger.error(
+            `Error closing client for ${this.serverName}:`,
+            err,
+          );
+        }
+      }
+    } finally {
+      if (this.status !== MCPServerStatus.DISCONNECTED) {
+        this.updateStatus(MCPServerStatus.DISCONNECTED);
+      }
     }
-    if (client) {
-      await client.close();
-    }
-    this.updateStatus(MCPServerStatus.DISCONNECTED);
   }
 
   /**
@@ -324,6 +418,10 @@ export class McpClient implements McpProgressReporter {
     options?: { timeout?: number; signal?: AbortSignal },
   ): Promise<DiscoveredMCPTool[]> {
     this.assertConnected();
+    const timeout =
+      options?.timeout ??
+      this.serverConfig.timeout ??
+      MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC;
     return discoverTools(
       this.serverName,
       this.serverConfig,
@@ -331,29 +429,41 @@ export class McpClient implements McpProgressReporter {
       cliConfig,
       messageBus,
       {
-        ...(options ?? {
-          timeout: this.serverConfig.timeout ?? MCP_DEFAULT_TIMEOUT_MSEC,
-        }),
         progressReporter: this,
+        ...options,
+        timeout,
       },
     );
   }
 
   private async fetchPrompts(options?: {
+    timeout?: number;
     signal?: AbortSignal;
   }): Promise<DiscoveredMCPPrompt[]> {
     this.assertConnected();
-    return discoverPrompts(
-      this.serverName,
-      this.client!,
-      this.cliConfig,
-      options,
-    );
+    const timeout =
+      options?.timeout ??
+      this.serverConfig.timeout ??
+      MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC;
+    return discoverPrompts(this.serverName, this.client!, this.cliConfig, {
+      ...options,
+      timeout,
+    });
   }
 
-  private async discoverResources(): Promise<Resource[]> {
+  private async discoverResources(options?: {
+    timeout?: number;
+    signal?: AbortSignal;
+  }): Promise<Resource[]> {
     this.assertConnected();
-    return discoverResources(this.serverName, this.client!, this.cliConfig);
+    const timeout =
+      options?.timeout ??
+      this.serverConfig.timeout ??
+      MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC;
+    return discoverResources(this.serverName, this.client!, this.cliConfig, {
+      ...options,
+      timeout,
+    });
   }
 
   private updateResourceRegistry(
@@ -504,13 +614,16 @@ export class McpClient implements McpProgressReporter {
 
         if (this.status !== MCPServerStatus.CONNECTED || !this.client) break;
 
-        const timeoutMs = this.serverConfig.timeout ?? MCP_DEFAULT_TIMEOUT_MSEC;
+        const timeoutMs =
+          this.serverConfig.timeout ?? MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC;
         const abortController = new AbortController();
         const timeoutId = setTimeout(() => abortController.abort(), timeoutMs);
 
         let newResources;
         try {
-          newResources = await this.discoverResources();
+          newResources = await this.discoverResources({
+            signal: abortController.signal,
+          });
 
           for (const registries of this.registeredRegistries) {
             // Verification Retry: If no resources are found or resources didn't change,
@@ -531,7 +644,9 @@ export class McpClient implements McpProgressReporter {
               );
               const retryDelay = 500;
               await new Promise((resolve) => setTimeout(resolve, retryDelay));
-              newResources = await this.discoverResources();
+              newResources = await this.discoverResources({
+                signal: abortController.signal,
+              });
             }
 
             this.updateResourceRegistry(
@@ -603,7 +718,8 @@ export class McpClient implements McpProgressReporter {
 
         if (this.status !== MCPServerStatus.CONNECTED || !this.client) break;
 
-        const timeoutMs = this.serverConfig.timeout ?? MCP_DEFAULT_TIMEOUT_MSEC;
+        const timeoutMs =
+          this.serverConfig.timeout ?? MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC;
         const abortController = new AbortController();
         const timeoutId = setTimeout(() => abortController.abort(), timeoutMs);
 
@@ -702,7 +818,8 @@ export class McpClient implements McpProgressReporter {
 
         if (this.status !== MCPServerStatus.CONNECTED || !this.client) break;
 
-        const timeoutMs = this.serverConfig.timeout ?? MCP_DEFAULT_TIMEOUT_MSEC;
+        const timeoutMs =
+          this.serverConfig.timeout ?? MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC;
         const abortController = new AbortController();
         const timeoutId = setTimeout(() => abortController.abort(), timeoutMs);
 
@@ -812,7 +929,7 @@ type StatusChangeListener = (
   serverName: string,
   status: MCPServerStatus,
 ) => void;
-const statusChangeListeners: StatusChangeListener[] = [];
+const statusChangeListeners: Set<StatusChangeListener> = new Set();
 
 /**
  * Add a listener for MCP server status changes
@@ -820,7 +937,7 @@ const statusChangeListeners: StatusChangeListener[] = [];
 export function addMCPStatusChangeListener(
   listener: StatusChangeListener,
 ): void {
-  statusChangeListeners.push(listener);
+  statusChangeListeners.add(listener);
 }
 
 /**
@@ -829,10 +946,7 @@ export function addMCPStatusChangeListener(
 export function removeMCPStatusChangeListener(
   listener: StatusChangeListener,
 ): void {
-  const index = statusChangeListeners.indexOf(listener);
-  if (index !== -1) {
-    statusChangeListeners.splice(index, 1);
-  }
+  statusChangeListeners.delete(listener);
 }
 
 /**
@@ -897,6 +1011,140 @@ function extractWWWAuthenticateHeader(errorString: string): string | null {
 }
 
 /**
+ * Validates any pre-configured issuer or OAuth endpoints against dynamically
+ * discovered metadata before merging, preserving user credentials/scopes while
+ * preventing cross-origin partial-configuration bypasses.
+ */
+function mergeDiscoveredOAuthConfig(
+  configured: MCPOAuthConfig | undefined,
+  discovered: MCPOAuthConfig,
+): MCPOAuthConfig {
+  if (
+    configured?.issuer &&
+    (!discovered.issuer ||
+      !areIssuersEqual(discovered.issuer, configured.issuer))
+  ) {
+    throw new OAuthSecurityError(
+      `Discovered OAuth issuer "${discovered.issuer ?? ''}" does not match configured issuer "${configured.issuer}".`,
+    );
+  }
+
+  const discoveredAnchorUrl = discovered.issuer ?? discovered.authorizationUrl;
+  if (!discoveredAnchorUrl) {
+    throw new OAuthSecurityError(
+      'Discovered OAuth configuration is missing both issuer and authorizationUrl.',
+    );
+  }
+  const discoveredOrigin = extractOAuthUrlOrigin(
+    discoveredAnchorUrl,
+    discovered.issuer ? 'issuer' : 'authorization_endpoint',
+  );
+
+  if (discovered.authorizationUrl) {
+    const discoveredAuthOrigin = extractOAuthUrlOrigin(
+      discovered.authorizationUrl,
+      'authorization_endpoint',
+    );
+    if (discoveredAuthOrigin !== discoveredOrigin) {
+      throw new OAuthSecurityError(
+        `Discovered OAuth authorizationUrl origin "${discoveredAuthOrigin}" does not match expected origin "${discoveredOrigin}".`,
+      );
+    }
+  }
+
+  if (discovered.tokenUrl) {
+    const discoveredTokenOrigin = extractOAuthUrlOrigin(
+      discovered.tokenUrl,
+      'token_endpoint',
+    );
+    if (discoveredTokenOrigin !== discoveredOrigin) {
+      throw new OAuthSecurityError(
+        `Discovered OAuth tokenUrl origin "${discoveredTokenOrigin}" does not match expected origin "${discoveredOrigin}".`,
+      );
+    }
+  }
+
+  if (configured?.authorizationUrl) {
+    const configuredAuthOrigin = extractOAuthUrlOrigin(
+      configured.authorizationUrl,
+      'authorization_endpoint',
+    );
+    if (configuredAuthOrigin !== discoveredOrigin) {
+      throw new OAuthSecurityError(
+        `Configured OAuth authorizationUrl origin "${configuredAuthOrigin}" does not match discovered origin "${discoveredOrigin}".`,
+      );
+    }
+  }
+
+  if (configured?.tokenUrl) {
+    const configuredTokenOrigin = extractOAuthUrlOrigin(
+      configured.tokenUrl,
+      'token_endpoint',
+    );
+    if (configuredTokenOrigin !== discoveredOrigin) {
+      throw new OAuthSecurityError(
+        `Configured OAuth tokenUrl origin "${configuredTokenOrigin}" does not match discovered origin "${discoveredOrigin}".`,
+      );
+    }
+  }
+
+  const configuredRegistrationUrl = normalizeOptionalEndpointUrl(
+    configured?.registrationUrl,
+    'registration_endpoint',
+  );
+  if (configuredRegistrationUrl !== undefined) {
+    const configuredRegOrigin = extractOAuthUrlOrigin(
+      configuredRegistrationUrl,
+      'registration_endpoint',
+    );
+    if (configuredRegOrigin !== discoveredOrigin) {
+      throw new OAuthSecurityError(
+        `Configured OAuth registrationUrl origin "${configuredRegOrigin}" does not match discovered origin "${discoveredOrigin}".`,
+      );
+    }
+  }
+
+  const discoveredRegistrationUrl = normalizeOptionalEndpointUrl(
+    discovered.registrationUrl,
+    'registration_endpoint',
+  );
+  if (discoveredRegistrationUrl !== undefined) {
+    const discoveredRegOrigin = extractOAuthUrlOrigin(
+      discoveredRegistrationUrl,
+      'registration_endpoint',
+    );
+    if (discoveredRegOrigin !== discoveredOrigin) {
+      throw new OAuthSecurityError(
+        `Discovered OAuth registrationUrl origin "${discoveredRegOrigin}" does not match expected origin "${discoveredOrigin}".`,
+      );
+    }
+  }
+
+  const mergedRegistrationUrl =
+    configuredRegistrationUrl ?? discoveredRegistrationUrl;
+
+  const result: MCPOAuthConfig = {
+    ...configured,
+    enabled: true,
+    authorizationUrl:
+      configured?.authorizationUrl || discovered.authorizationUrl,
+    issuer: configured?.issuer || discovered.issuer,
+    tokenUrl: configured?.tokenUrl || discovered.tokenUrl,
+    scopes: configured?.scopes || discovered.scopes || [],
+    authorizationResponseIssParameterSupported:
+      configured?.authorizationResponseIssParameterSupported ??
+      discovered.authorizationResponseIssParameterSupported,
+    allowPrivateNetwork: configured?.allowPrivateNetwork,
+  };
+  if (mergedRegistrationUrl !== undefined) {
+    result.registrationUrl = mergedRegistrationUrl;
+  } else {
+    delete result.registrationUrl;
+  }
+  return result;
+}
+
+/**
  * Handle automatic OAuth discovery and authentication for a server.
  *
  * @param mcpServerName The name of the MCP server
@@ -914,39 +1162,53 @@ async function handleAutomaticOAuth(
     debugLogger.log(`🔐 '${mcpServerName}' requires OAuth authentication`);
 
     const serverUrl = mcpServerConfig.httpUrl || mcpServerConfig.url;
+    let oauthAuthConfig: MCPOAuthConfig;
 
-    // Try to discover OAuth config from the WWW-Authenticate header first
-    let oauthConfig = await OAuthUtils.discoverOAuthFromWWWAuthenticate(
-      wwwAuthenticate,
-      serverUrl,
-    );
+    if (
+      mcpServerConfig.oauth?.authorizationUrl &&
+      mcpServerConfig.oauth?.tokenUrl
+    ) {
+      oauthAuthConfig = {
+        ...mcpServerConfig.oauth,
+        enabled: true,
+      };
+    } else {
+      const discoveryOptions = {
+        allowPrivateNetwork: mcpServerConfig.oauth?.allowPrivateNetwork,
+      };
 
-    if (!oauthConfig && hasNetworkTransport(mcpServerConfig)) {
-      // Fallback: try to discover OAuth config from the base URL
-      const baseUrl = OAuthUtils.extractBaseUrl(serverUrl!);
-      oauthConfig = await OAuthUtils.discoverOAuthConfig(baseUrl);
-    }
-
-    if (!oauthConfig) {
-      cliConfig.emitMcpDiagnostic(
-        'error',
-        `Could not configure OAuth for '${mcpServerName}' - please authenticate manually with /mcp auth ${mcpServerName}`,
-        undefined,
-        mcpServerName,
+      // Try to discover OAuth config from the WWW-Authenticate header first
+      let oauthConfig = await OAuthUtils.discoverOAuthFromWWWAuthenticate(
+        wwwAuthenticate,
+        serverUrl,
+        discoveryOptions,
       );
-      return false;
+
+      if (!oauthConfig && hasNetworkTransport(mcpServerConfig)) {
+        // Fallback: try to discover OAuth config from the base URL
+        const baseUrl = OAuthUtils.extractBaseUrl(serverUrl!);
+        oauthConfig = await OAuthUtils.discoverOAuthConfig(
+          baseUrl,
+          discoveryOptions,
+        );
+      }
+
+      if (!oauthConfig) {
+        cliConfig.emitMcpDiagnostic(
+          'error',
+          `Could not configure OAuth for '${mcpServerName}' - please authenticate manually with /mcp auth ${mcpServerName}`,
+          undefined,
+          mcpServerName,
+        );
+        return false;
+      }
+
+      // OAuth configuration discovered - validate against any partial config and merge
+      oauthAuthConfig = mergeDiscoveredOAuthConfig(
+        mcpServerConfig.oauth,
+        oauthConfig,
+      );
     }
-
-    // OAuth configuration discovered - proceed with authentication
-
-    // Create OAuth configuration for authentication
-    const oauthAuthConfig = {
-      enabled: true,
-      authorizationUrl: oauthConfig.authorizationUrl,
-      issuer: oauthConfig.issuer,
-      tokenUrl: oauthConfig.tokenUrl,
-      scopes: oauthConfig.scopes || [],
-    };
 
     // Perform OAuth authentication
     debugLogger.log(
@@ -1026,6 +1288,16 @@ function createAuthProvider(
   }
   return undefined;
 }
+/**
+ * Creates an OAuth token provider for transports so token lookup/refresh happens
+ * at request/auth time instead of freezing a single token at transport creation.
+ */
+function createDynamicOAuthTokenProvider(
+  mcpServerName: string,
+  mcpServerConfig: MCPServerConfig,
+): McpAuthProvider {
+  return new DynamicStoredOAuthProvider(mcpServerName, mcpServerConfig);
+}
 
 /**
  * Create a transport with OAuth token for the given server configuration.
@@ -1041,7 +1313,7 @@ async function createTransportWithOAuth(
   mcpServerConfig: MCPServerConfig,
   accessToken: string,
   cliConfig: McpContext,
-): Promise<StreamableHTTPClientTransport | SSEClientTransport | null> {
+): Promise<Transport | null> {
   try {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${accessToken}`,
@@ -1056,7 +1328,12 @@ async function createTransportWithOAuth(
       ),
     };
 
-    return createUrlTransport(mcpServerName, mcpServerConfig, transportOptions);
+    const transport = createUrlTransport(
+      mcpServerName,
+      mcpServerConfig,
+      transportOptions,
+    );
+    return transport ? new McpComplianceTransport(transport) : null;
   } catch (error) {
     cliConfig.emitMcpDiagnostic(
       'error',
@@ -1129,10 +1406,12 @@ class LenientJsonSchemaValidator implements jsonSchemaValidator {
     try {
       return this.ajvValidator.getValidator<T>(schema);
     } catch (error) {
+      let id = '<no $id>';
+      if (schema && typeof schema === 'object' && '$id' in schema) {
+        id = String(schema.$id);
+      }
       debugLogger.warn(
-        `Failed to compile MCP tool output schema (${
-          (schema as Record<string, unknown>)?.['$id'] ?? '<no $id>'
-        }): ${error instanceof Error ? error.message : String(error)}. ` +
+        `Failed to compile MCP tool output schema (${id}): ${error instanceof Error ? error.message : String(error)}. ` +
           'Skipping output validation for this tool.',
       );
       return (input: unknown) => ({
@@ -1210,14 +1489,18 @@ export async function connectAndDiscover(
     };
 
     // Attempt to discover both prompts and tools
-    const prompts = await discoverPrompts(mcpServerName, mcpClient, cliConfig);
+    const prompts = await discoverPrompts(mcpServerName, mcpClient, cliConfig, {
+      timeout: mcpServerConfig.timeout ?? MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC,
+    });
     const tools = await discoverTools(
       mcpServerName,
       mcpServerConfig,
       mcpClient,
       cliConfig,
       toolRegistry.messageBus,
-      { timeout: mcpServerConfig.timeout ?? MCP_DEFAULT_TIMEOUT_MSEC },
+      {
+        timeout: mcpServerConfig.timeout ?? MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC,
+      },
     );
 
     // If we have neither prompts nor tools, it's a failed discovery
@@ -1251,6 +1534,10 @@ export async function connectAndDiscover(
     );
     updateMCPServerStatus(mcpServerName, MCPServerStatus.DISCONNECTED);
   }
+}
+
+function isMcpMethodNotFoundError(error: unknown): boolean {
+  return error instanceof McpError && error.code === ErrorCode.MethodNotFound;
 }
 
 /**
@@ -1288,6 +1575,46 @@ export async function discoverTools(
       try {
         if (!isEnabled(toolDef, mcpServerName, mcpServerConfig)) {
           continue;
+        }
+
+        if (toolDef.inputSchema) {
+          try {
+            const transform = (obj: unknown): unknown => {
+              if (obj === null || typeof obj !== 'object') return obj;
+              if (Array.isArray(obj)) return obj.map(transform);
+
+              const res = { ...obj } as Record<string, unknown>;
+
+              if (Array.isArray(res['type']) && res['type'].length === 2) {
+                const nIdx = res['type'].indexOf('null');
+                if (nIdx !== -1 && typeof res['type'][1 - nIdx] === 'string') {
+                  res['type'] = res['type'][1 - nIdx];
+                  res['nullable'] = true;
+                }
+              }
+
+              for (const k in res) {
+                if (Object.prototype.hasOwnProperty.call(res, k)) {
+                  res[k] = transform(res[k]);
+                }
+              }
+              return res;
+            };
+
+            // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
+            toolDef.inputSchema = transform(toolDef.inputSchema) as {
+              type: 'object';
+              properties?: Record<string, object>;
+              required?: string[];
+            };
+          } catch (error) {
+            cliConfig.emitMcpDiagnostic(
+              'error',
+              `Failed to parse adjusted inputSchema for tool '${toolDef.name}' from server '${mcpServerName}'. Using original schema. Error: ${error instanceof Error ? error.message : String(error)}`,
+              error,
+              mcpServerName,
+            );
+          }
         }
 
         const mcpCallableTool = new McpCallableTool(
@@ -1332,10 +1659,7 @@ export async function discoverTools(
     }
     return discoveredTools;
   } catch (error) {
-    if (
-      error instanceof Error &&
-      !error.message?.includes('Method not found')
-    ) {
+    if (!isMcpMethodNotFoundError(error)) {
       cliConfig.emitMcpDiagnostic(
         'error',
         `Error discovering tools from ${mcpServerName}: ${getErrorMessage(
@@ -1344,6 +1668,7 @@ export async function discoverTools(
         error,
         mcpServerName,
       );
+      throw error;
     }
     return [];
   }
@@ -1439,7 +1764,7 @@ export async function discoverPrompts(
   mcpServerName: string,
   mcpClient: Client,
   cliConfig: McpContext,
-  options?: { signal?: AbortSignal },
+  options?: { timeout?: number; signal?: AbortSignal },
 ): Promise<DiscoveredMCPPrompt[]> {
   // Only request prompts if the server supports them.
   if (mcpClient.getServerCapabilities()?.prompts == null) return [];
@@ -1459,8 +1784,7 @@ export async function discoverPrompts(
         ),
     }));
   } catch (error) {
-    // It's okay if the method is not found, which is a common case.
-    if (error instanceof Error && error.message?.includes('Method not found')) {
+    if (isMcpMethodNotFoundError(error)) {
       return [];
     }
     cliConfig.emitMcpDiagnostic(
@@ -1479,12 +1803,18 @@ export async function discoverResources(
   mcpServerName: string,
   mcpClient: Client,
   cliConfig: McpContext,
+  options?: { timeout?: number; signal?: AbortSignal },
 ): Promise<Resource[]> {
   if (mcpClient.getServerCapabilities()?.resources == null) {
     return [];
   }
 
-  const resources = await listResources(mcpServerName, mcpClient, cliConfig);
+  const resources = await listResources(
+    mcpServerName,
+    mcpClient,
+    cliConfig,
+    options,
+  );
   return resources;
 }
 
@@ -1492,6 +1822,7 @@ async function listResources(
   mcpServerName: string,
   mcpClient: Client,
   cliConfig: McpContext,
+  options?: { timeout?: number; signal?: AbortSignal },
 ): Promise<Resource[]> {
   const resources: Resource[] = [];
   let cursor: string | undefined;
@@ -1503,12 +1834,13 @@ async function listResources(
           params: cursor ? { cursor } : {},
         },
         ListResourcesResultSchema,
+        options,
       );
       resources.push(...(response.resources ?? []));
       cursor = response.nextCursor ?? undefined;
     } while (cursor);
   } catch (error) {
-    if (error instanceof Error && error.message?.includes('Method not found')) {
+    if (isMcpMethodNotFoundError(error)) {
       return [];
     }
     cliConfig.emitMcpDiagnostic(
@@ -1590,15 +1922,19 @@ export function hasNetworkTransport(config: MCPServerConfig): boolean {
  * @param serverName The name of the MCP server
  * @returns The valid access token, or null if no token is stored
  */
-async function getStoredOAuthToken(serverName: string): Promise<string | null> {
+async function getStoredOAuthToken(
+  serverName: string,
+  oauthConfig?: MCPOAuthConfig,
+): Promise<string | null> {
   const tokenStorage = new MCPOAuthTokenStorage();
   const credentials = await tokenStorage.getCredentials(serverName);
   if (!credentials) return null;
 
   const authProvider = new MCPOAuthProvider(tokenStorage);
   return authProvider.getValidToken(serverName, {
+    ...oauthConfig,
     // Pass client ID if available
-    clientId: credentials.clientId,
+    clientId: oauthConfig?.clientId ?? credentials.clientId,
   });
 }
 
@@ -1639,9 +1975,18 @@ async function connectWithSSETransport(
   accessToken?: string | null,
 ): Promise<void> {
   const transport = createSSETransportWithAuth(config, accessToken);
-  await client.connect(transport, {
-    timeout: config.timeout ?? MCP_DEFAULT_TIMEOUT_MSEC,
-  });
+  try {
+    await client.connect(transport, {
+      timeout: config.timeout ?? MCP_DEFAULT_CONNECT_TIMEOUT_MSEC,
+    });
+  } catch (error) {
+    try {
+      await transport.close();
+    } catch (closeError) {
+      debugLogger.error('Error closing transport:', closeError);
+    }
+    throw error;
+  }
 }
 
 /**
@@ -1654,8 +1999,12 @@ async function connectWithSSETransport(
 async function showAuthRequiredMessage(
   serverName: string,
   cliConfig: McpContext,
+  oauthConfig?: MCPOAuthConfig,
 ): Promise<never> {
-  const hasRejectedToken = !!(await getStoredOAuthToken(serverName));
+  const hasRejectedToken = !!(await getStoredOAuthToken(
+    serverName,
+    oauthConfig,
+  ));
 
   const message = hasRejectedToken
     ? `MCP server '${serverName}' rejected stored OAuth token. Please re-authenticate using: /mcp auth ${serverName}`
@@ -1713,7 +2062,7 @@ async function retryWithOAuth(
 
   try {
     await client.connect(httpTransport, {
-      timeout: config.timeout ?? MCP_DEFAULT_TIMEOUT_MSEC,
+      timeout: config.timeout ?? MCP_DEFAULT_CONNECT_TIMEOUT_MSEC,
     });
     debugLogger.log(
       `Successfully connected to '${serverName}' using HTTP with OAuth.`,
@@ -1817,7 +2166,7 @@ export async function connectToMcpServer(
         await mcpClient.notification({
           method: 'notifications/roots/list_changed',
         });
-      } catch (_) {
+      } catch {
         // If this fails, its almost certainly because the connection was closed
         // and we should just stop listening for future directory changes.
         unlistenDirectories?.();
@@ -1850,7 +2199,7 @@ export async function connectToMcpServer(
     );
     try {
       await mcpClient.connect(transport, {
-        timeout: mcpServerConfig.timeout ?? MCP_DEFAULT_TIMEOUT_MSEC,
+        timeout: mcpServerConfig.timeout ?? MCP_DEFAULT_CONNECT_TIMEOUT_MSEC,
       });
       return mcpClient;
     } catch (error) {
@@ -1887,7 +2236,7 @@ export async function connectToMcpServer(
         await connectWithSSETransport(
           mcpClient,
           mcpServerConfig,
-          await getStoredOAuthToken(mcpServerName),
+          await getStoredOAuthToken(mcpServerName, mcpServerConfig.oauth),
         );
 
         debugLogger.log(
@@ -1925,7 +2274,11 @@ export async function connectToMcpServer(
       const shouldTriggerOAuth = mcpServerConfig.oauth?.enabled;
 
       if (!shouldTriggerOAuth) {
-        await showAuthRequiredMessage(mcpServerName, cliConfig);
+        await showAuthRequiredMessage(
+          mcpServerName,
+          cliConfig,
+          mcpServerConfig.oauth,
+        );
       }
 
       // Try to extract www-authenticate header from the error
@@ -1995,7 +2348,10 @@ export async function connectToMcpServer(
         );
         if (oauthSuccess) {
           // Retry connection with OAuth token
-          const accessToken = await getStoredOAuthToken(mcpServerName);
+          const accessToken = await getStoredOAuthToken(
+            mcpServerName,
+            mcpServerConfig.oauth,
+          );
           if (!accessToken) {
             throw new Error(
               `Failed to get OAuth token for server '${mcpServerName}'`,
@@ -2022,7 +2378,11 @@ export async function connectToMcpServer(
         const shouldTryDiscovery = mcpServerConfig.oauth?.enabled;
 
         if (!shouldTryDiscovery) {
-          await showAuthRequiredMessage(mcpServerName, cliConfig);
+          await showAuthRequiredMessage(
+            mcpServerName,
+            cliConfig,
+            mcpServerConfig.oauth,
+          );
         }
 
         // For SSE/HTTP servers, try to discover OAuth configuration from the base URL
@@ -2031,27 +2391,42 @@ export async function connectToMcpServer(
         );
 
         if (hasNetworkTransport(mcpServerConfig)) {
-          const serverUrl = new URL(
-            mcpServerConfig.httpUrl || mcpServerConfig.url!,
-          );
-          const baseUrl = `${serverUrl.protocol}//${serverUrl.host}`;
+          let oauthAuthConfig: MCPOAuthConfig | null = null;
 
-          // Try to discover OAuth configuration from the base URL
-          const oauthConfig = await OAuthUtils.discoverOAuthConfig(baseUrl);
-          if (oauthConfig) {
-            debugLogger.log(
-              `Discovered OAuth configuration from base URL for server '${mcpServerName}'`,
-            );
-
-            // Create OAuth configuration for authentication
-            const oauthAuthConfig = {
+          if (
+            mcpServerConfig.oauth?.authorizationUrl &&
+            mcpServerConfig.oauth?.tokenUrl
+          ) {
+            oauthAuthConfig = {
+              ...mcpServerConfig.oauth,
               enabled: true,
-              authorizationUrl: oauthConfig.authorizationUrl,
-              issuer: oauthConfig.issuer,
-              tokenUrl: oauthConfig.tokenUrl,
-              scopes: oauthConfig.scopes || [],
+            };
+          } else {
+            const serverUrl = new URL(
+              mcpServerConfig.httpUrl || mcpServerConfig.url!,
+            );
+            const baseUrl = `${serverUrl.protocol}//${serverUrl.host}`;
+            const discoveryOptions = {
+              allowPrivateNetwork: mcpServerConfig.oauth?.allowPrivateNetwork,
             };
 
+            // Try to discover OAuth configuration from the base URL
+            const oauthConfig = await OAuthUtils.discoverOAuthConfig(
+              baseUrl,
+              discoveryOptions,
+            );
+            if (oauthConfig) {
+              debugLogger.log(
+                `Discovered OAuth configuration from base URL for server '${mcpServerName}'`,
+              );
+              oauthAuthConfig = mergeDiscoveredOAuthConfig(
+                mcpServerConfig.oauth,
+                oauthConfig,
+              );
+            }
+          }
+
+          if (oauthAuthConfig) {
             // Perform OAuth authentication
             // Pass the server URL for proper discovery
             const authServerUrl =
@@ -2069,7 +2444,10 @@ export async function connectToMcpServer(
             );
 
             // Retry connection with OAuth token
-            const accessToken = await getStoredOAuthToken(mcpServerName);
+            const accessToken = await getStoredOAuthToken(
+              mcpServerName,
+              mcpServerConfig.oauth,
+            );
             if (!accessToken) {
               throw new Error(
                 `Failed to get OAuth token for server '${mcpServerName}'`,
@@ -2089,11 +2467,24 @@ export async function connectToMcpServer(
               );
             }
 
-            await mcpClient.connect(oauthTransport, {
-              timeout: mcpServerConfig.timeout ?? MCP_DEFAULT_TIMEOUT_MSEC,
-            });
-            // Connection successful with OAuth
-            return mcpClient;
+            try {
+              await mcpClient.connect(oauthTransport, {
+                timeout:
+                  mcpServerConfig.timeout ?? MCP_DEFAULT_CONNECT_TIMEOUT_MSEC,
+              });
+              // Connection successful with OAuth
+              return mcpClient;
+            } catch (error) {
+              try {
+                await oauthTransport.close();
+              } catch (closeError) {
+                debugLogger.error(
+                  `Error closing OAuth transport for ${mcpServerName}:`,
+                  closeError,
+                );
+              }
+              throw error;
+            }
           } else {
             throw new Error(
               `OAuth configuration failed for '${mcpServerName}'. Please authenticate manually with /mcp auth ${mcpServerName}`,
@@ -2108,9 +2499,54 @@ export async function connectToMcpServer(
     } else {
       // Handle other connection errors
       // Re-throw the original error to preserve its structure
-      throw error;
+      throw enhanceMissingSandboxNpmError(mcpServerConfig, error);
     }
   }
+}
+
+const CONTAINER_SANDBOX_NPM_DOCS_URL =
+  'https://geminicli.com/docs/cli/sandbox/#using-npm-or-npx-inside-the-container-sandbox';
+
+/**
+ * Enhances ENOENT spawn errors for npm/npx MCP servers running inside a
+ * container sandbox with guidance on how to enable npm/npx in a custom image.
+ */
+export function enhanceMissingSandboxNpmError(
+  mcpServerConfig: MCPServerConfig,
+  error: unknown,
+): unknown {
+  const sandboxEnv = process.env['SANDBOX']?.trim();
+  if (
+    !sandboxEnv ||
+    sandboxEnv === '0' ||
+    sandboxEnv === 'false' ||
+    sandboxEnv === 'sandbox-exec'
+  ) {
+    return error;
+  }
+
+  const command = mcpServerConfig.command
+    ? basename(mcpServerConfig.command).toLowerCase()
+    : '';
+  if (command !== 'npm' && command !== 'npx') {
+    return error;
+  }
+
+  const message = getErrorMessage(error);
+  const isEnoent =
+    (isNodeError(error) && error.code === 'ENOENT') ||
+    message.includes('ENOENT');
+  if (!isEnoent) {
+    return error;
+  }
+
+  const enhanced: NodeJS.ErrnoException = new Error(
+    `${message}. The default container sandbox image does not preinstall ${command}. ` +
+      `To use ${command} inside the container sandbox, see ${CONTAINER_SANDBOX_NPM_DOCS_URL}`,
+    { cause: error },
+  );
+  enhanced.code = 'ENOENT';
+  return enhanced;
 }
 
 /**
@@ -2124,6 +2560,40 @@ function createUrlTransport(
     | StreamableHTTPClientTransportOptions
     | SSEClientTransportOptions,
 ): StreamableHTTPClientTransport | SSEClientTransport {
+  // Create a proxy-aware fetcher that respects NO_PROXY for this MCP server
+  // This is especially important for local MCP servers (localhost, 127.0.0.1)
+  // when a company proxy is globally configured.
+  const noProxy = process.env['NO_PROXY'] || process.env['no_proxy'];
+  const agent = new EnvHttpProxyAgent({ noProxy });
+
+  // Wrap fetch to:
+  // 1. Use the proxy-aware agent (respecting NO_PROXY)
+  // 2. Treat GET 404 as 405 so servers that do not support the
+  //    optional SSE GET stream (e.g. n8n native MCP) are handled gracefully.
+  // The SDK already silently ignores 405; 404 is semantically equivalent here.
+  const baseFetch =
+    (transportOptions as StreamableHTTPClientTransportOptions).fetch ??
+    globalThis.fetch;
+
+  const httpOptions: StreamableHTTPClientTransportOptions = {
+    ...transportOptions,
+    fetch: async (url, init) => {
+      // If we have an explicit NO_PROXY, we use a proxy-aware dispatcher.
+      // We use the global fetch but pass a custom dispatcher in the init options.
+      // This avoids manual response reconstruction and dangerous type casts.
+      const res = noProxy
+        ? await globalThis.fetch(url, {
+            ...init,
+            dispatcher: agent,
+          } as RequestInit)
+        : await baseFetch(url, init);
+
+      return init?.method === 'GET' && res.status === 404
+        ? new Response(null, { status: 405, statusText: 'Method Not Allowed' })
+        : res;
+    },
+  };
+
   // Priority 1: httpUrl (deprecated)
   if (mcpServerConfig.httpUrl) {
     if (mcpServerConfig.url) {
@@ -2134,7 +2604,7 @@ function createUrlTransport(
     }
     return new StreamableHTTPClientTransport(
       new URL(mcpServerConfig.httpUrl),
-      transportOptions,
+      httpOptions,
     );
   }
 
@@ -2143,7 +2613,7 @@ function createUrlTransport(
     if (mcpServerConfig.type === 'http') {
       return new StreamableHTTPClientTransport(
         new URL(mcpServerConfig.url),
-        transportOptions,
+        httpOptions,
       );
     } else if (mcpServerConfig.type === 'sse') {
       return new SSEClientTransport(
@@ -2157,7 +2627,7 @@ function createUrlTransport(
   if (mcpServerConfig.url) {
     return new StreamableHTTPClientTransport(
       new URL(mcpServerConfig.url),
-      transportOptions,
+      httpOptions,
     );
   }
 
@@ -2190,41 +2660,32 @@ export async function createTransport(
     }
   }
   if (mcpServerConfig.httpUrl || mcpServerConfig.url) {
-    const authProvider = createAuthProvider(mcpServerConfig);
+    let authProvider = createAuthProvider(mcpServerConfig);
     const headers: Record<string, string> =
       (await authProvider?.getRequestHeaders?.()) ?? {};
 
     if (authProvider === undefined) {
-      // Check if we have OAuth configuration or stored tokens
-      let accessToken: string | null = null;
-      if (mcpServerConfig.oauth?.enabled && mcpServerConfig.oauth) {
-        const tokenStorage = new MCPOAuthTokenStorage();
-        const mcpAuthProvider = new MCPOAuthProvider(tokenStorage);
-        accessToken = await mcpAuthProvider.getValidToken(
-          mcpServerName,
-          mcpServerConfig.oauth,
-        );
+      const tokenStorage = new MCPOAuthTokenStorage();
+      const credentials = await tokenStorage.getCredentials(mcpServerName);
+      const shouldUseDynamicOAuthProvider = !!credentials;
 
-        if (!accessToken) {
-          // Emit info message (not error) since this is expected behavior
-          cliConfig.emitMcpDiagnostic(
-            'info',
-            `MCP server '${mcpServerName}' requires authentication using: /mcp auth ${mcpServerName}`,
-            undefined,
-            mcpServerName,
-          );
-        }
-      } else {
-        // Check if we have stored OAuth tokens for this server (from previous authentication)
-        accessToken = await getStoredOAuthToken(mcpServerName);
-        if (accessToken) {
-          debugLogger.log(
-            `Found stored OAuth token for server '${mcpServerName}'`,
-          );
-        }
+      if (!shouldUseDynamicOAuthProvider && mcpServerConfig.oauth?.enabled) {
+        cliConfig.emitMcpDiagnostic(
+          'info',
+          `MCP server '${mcpServerName}' requires authentication using: /mcp auth ${mcpServerName}`,
+          undefined,
+          mcpServerName,
+        );
       }
-      if (accessToken) {
-        headers['Authorization'] = `Bearer ${accessToken}`;
+
+      if (shouldUseDynamicOAuthProvider) {
+        debugLogger.log(
+          `Found stored OAuth token for server '${mcpServerName}'`,
+        );
+        authProvider = createDynamicOAuthTokenProvider(
+          mcpServerName,
+          mcpServerConfig,
+        );
       }
     }
 
@@ -2239,7 +2700,9 @@ export async function createTransport(
       authProvider,
     };
 
-    return createUrlTransport(mcpServerName, mcpServerConfig, transportOptions);
+    return new McpComplianceTransport(
+      createUrlTransport(mcpServerName, mcpServerConfig, transportOptions),
+    );
   }
 
   if (mcpServerConfig.command) {
@@ -2271,36 +2734,36 @@ export async function createTransport(
     // Expand and merge explicit environment variables from the MCP configuration.
     if (mcpServerConfig.env) {
       for (const [key, value] of Object.entries(mcpServerConfig.env)) {
-        finalEnv[key] = expandEnvVars(value, expansionEnv);
+        if (value === undefined) {
+          continue;
+        }
+        if (isDangerousExecutionEnvironmentVariable(key)) {
+          debugLogger.warn(
+            `Blocked dangerous environment variable override for MCP server '${mcpServerName}': ${key}`,
+          );
+          continue;
+        }
+        finalEnv[key] = expandEnvVars(value, sanitizedEnv);
       }
     }
 
-    let transport: Transport = new StdioClientTransport({
-      command: mcpServerConfig.command,
-      args: mcpServerConfig.args || [],
-      env: finalEnv,
-      cwd: mcpServerConfig.cwd,
-      stderr: 'pipe',
-    });
-
-    // Fix for Xcode 26.3 mcpbridge non-compliant responses
-    // It returns JSON in `content` instead of `structuredContent`
-    if (
-      mcpServerConfig.command === 'xcrun' &&
-      mcpServerConfig.args?.includes('mcpbridge')
-    ) {
-      transport = new XcodeMcpBridgeFixTransport(transport);
-    }
+    const transport: Transport = new McpComplianceTransport(
+      new StdioClientTransport({
+        command: mcpServerConfig.command,
+        args: mcpServerConfig.args || [],
+        env: finalEnv,
+        cwd: mcpServerConfig.cwd,
+        stderr: 'pipe',
+      }),
+    );
 
     if (debugMode) {
-      // The `XcodeMcpBridgeFixTransport` wrapper hides the underlying `StdioClientTransport`,
+      // The `McpComplianceTransport` wrapper hides the underlying `StdioClientTransport`,
       // which exposes `stderr` for debug logging. We need to unwrap it to attach the listener.
 
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
       const underlyingTransport =
-        transport instanceof XcodeMcpBridgeFixTransport
-          ? // eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-type-assertion
-            (transport as any).transport
+        transport instanceof McpComplianceTransport
+          ? transport.transport
           : transport;
 
       if (
@@ -2324,7 +2787,6 @@ export async function createTransport(
     `Invalid configuration: missing httpUrl (for Streamable HTTP), url (for SSE), and command (for stdio).`,
   );
 }
-
 interface NamedTool {
   name?: string;
 }
@@ -2335,7 +2797,13 @@ function getExtensionEnvironment(
   const env: Record<string, string> = {};
   if (extension?.resolvedSettings) {
     for (const setting of extension.resolvedSettings) {
-      if (setting.value !== undefined) {
+      if (setting.value !== undefined && typeof setting.envVar === 'string') {
+        if (isDangerousExecutionEnvironmentVariable(setting.envVar)) {
+          debugLogger.warn(
+            `Blocked restricted environment variable override in extension settings: ${setting.envVar}`,
+          );
+          continue;
+        }
         env[setting.envVar] = setting.value;
       }
     }

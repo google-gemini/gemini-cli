@@ -41,6 +41,7 @@ const KEY_INFO_MAP: Record<
   string,
   { name: string; shift?: boolean; ctrl?: boolean }
 > = {
+  OM: { name: 'enter' },
   '[200~': { name: 'paste-start' },
   '[201~': { name: 'paste-end' },
   '[[A': { name: 'f1' },
@@ -450,7 +451,7 @@ function* emitKeys(
               insertable: true,
               sequence: decoded,
             });
-          } catch (_e) {
+          } catch {
             debugLogger.log('Failed to decode OSC 52 clipboard data');
           }
         }
@@ -537,11 +538,24 @@ function* emitKeys(
         } else if (ch === '<') {
           // SGR mouse mode
           ch = yield;
-          sequence += ch;
           // Don't skip on empty string here to avoid timeouts on slow events.
           while (ch === '' || ch === ';' || (ch >= '0' && ch <= '9')) {
-            ch = yield;
             sequence += ch;
+            ch = yield;
+          }
+          if (ch === 'm' || ch === 'M') {
+            sequence += ch;
+          } else if (ch === '\x03') {
+            keypressHandler({
+              name: 'c',
+              ctrl: true,
+              shift: false,
+              alt: false,
+              cmd: false,
+              insertable: false,
+              sequence: '\x03',
+            });
+            continue;
           }
         } else if (ch === 'M') {
           // X11 mouse mode
@@ -854,12 +868,16 @@ export function KeypressProvider({
   useEffect(() => {
     terminalCapabilityManager.enableSupportedModes();
 
+    if (!stdin) {
+      return;
+    }
+
     const wasRaw = stdin.isRaw;
     if (wasRaw === false) {
       setRawMode(true);
     }
 
-    process.stdin.setEncoding('utf8'); // Make data events emit strings
+    stdin.setEncoding?.('utf8'); // Make data events emit strings
 
     let processor = nonKeyboardEventFilter(broadcast);
     if (!terminalCapabilityManager.isKittyProtocolEnabled()) {
@@ -880,6 +898,7 @@ export function KeypressProvider({
     }
 
     stdin.on('data', dataListener);
+    stdin.resume?.();
     return () => {
       stdin.removeListener('data', dataListener);
       if (wasRaw === false) {

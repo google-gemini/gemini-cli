@@ -15,6 +15,7 @@ import type {
   SendStreamingMessageSuccessResponse,
 } from '@a2a-js/sdk';
 import express from 'express';
+import { randomUUID } from 'node:crypto';
 import type { Server } from 'node:http';
 import request from 'supertest';
 import {
@@ -41,6 +42,11 @@ import type { Command, CommandContext } from '../commands/types.js';
 
 const mockToolConfirmationFn = async () =>
   ({}) as unknown as ToolCallConfirmationDetails;
+
+// Every route requires `Authorization: Bearer <GEMINI_IPC_SECRET>`.
+const TEST_AUTH_TOKEN = randomUUID();
+const authedAgent = (target: express.Express) =>
+  request.agent(target).set('Authorization', `Bearer ${TEST_AUTH_TOKEN}`);
 
 const streamToSSEEvents = (
   stream: string,
@@ -112,11 +118,15 @@ describe('E2E Tests', () => {
   let server: Server;
 
   beforeAll(async () => {
+    // createApp() reads the secret once, so it has to be set before the shared
+    // app is created as well as for the tests that create their own.
+    vi.stubEnv('GEMINI_IPC_SECRET', TEST_AUTH_TOKEN);
     app = await createApp();
     server = app.listen(0); // Listen on a random available port
   });
 
   beforeEach(() => {
+    vi.stubEnv('GEMINI_IPC_SECRET', TEST_AUTH_TOKEN);
     getApprovalModeSpy.mockReturnValue(ApprovalMode.DEFAULT);
   });
 
@@ -131,6 +141,7 @@ describe('E2E Tests', () => {
 
   afterEach(() => {
     vi.clearAllMocks();
+    vi.unstubAllEnvs();
   });
 
   it('should create a new task and stream status updates (text-content) via POST /', async () => {
@@ -138,7 +149,7 @@ describe('E2E Tests', () => {
       yield* [{ type: 'content', value: 'Hello how are you?' }];
     });
 
-    const agent = request.agent(app);
+    const agent = authedAgent(app);
     const res = await agent
       .post('/')
       .send(createStreamMessageRequest('hello', 'a2a-test-message'))
@@ -200,7 +211,7 @@ describe('E2E Tests', () => {
       getTool: vi.fn().mockReturnValue(mockTool),
     });
 
-    const agent = request.agent(app);
+    const agent = authedAgent(app);
     const res = await agent
       .post('/')
       .send(createStreamMessageRequest('run a tool', 'a2a-tool-test-message'))
@@ -228,7 +239,7 @@ describe('E2E Tests', () => {
     expect(toolCallUpdateEvent.status.message?.parts).toMatchObject([
       {
         data: {
-          status: 'validating',
+          status: 'scheduled',
           request: { callId: 'test-call-id' },
         },
       },
@@ -302,7 +313,7 @@ describe('E2E Tests', () => {
       }),
     });
 
-    const agent = request.agent(app);
+    const agent = authedAgent(app);
     const res = await agent
       .post('/')
       .send(
@@ -330,7 +341,7 @@ describe('E2E Tests', () => {
     expect(toolCallValidateEvent1.status.message?.parts).toMatchObject([
       {
         data: {
-          status: 'validating',
+          status: 'scheduled',
           request: { callId: 'test-call-id-1' },
         },
       },
@@ -352,7 +363,7 @@ describe('E2E Tests', () => {
       kind: 'state-change',
     });
 
-    // 4. Tool 1 is validating.
+    // 4. Tool 1 is scheduled.
     const toolCallUpdate1 = events[3].result as TaskStatusUpdateEvent;
     expect(toolCallUpdate1.metadata?.['coderAgent']).toMatchObject({
       kind: 'tool-call-update',
@@ -361,12 +372,12 @@ describe('E2E Tests', () => {
       {
         data: {
           request: { callId: 'test-call-id-1' },
-          status: 'validating',
+          status: 'scheduled',
         },
       },
     ]);
 
-    // 5. Tool 2 is validating.
+    // 5. Tool 2 is scheduled.
     const toolCallUpdate2 = events[4].result as TaskStatusUpdateEvent;
     expect(toolCallUpdate2.metadata?.['coderAgent']).toMatchObject({
       kind: 'tool-call-update',
@@ -375,17 +386,17 @@ describe('E2E Tests', () => {
       {
         data: {
           request: { callId: 'test-call-id-2' },
-          status: 'validating',
+          status: 'scheduled',
         },
       },
     ]);
 
     // 6. Tool 1 is awaiting approval.
-    const toolCallAwaitEvent = events[5].result as TaskStatusUpdateEvent;
-    expect(toolCallAwaitEvent.metadata?.['coderAgent']).toMatchObject({
+    const toolCallAwaitEvent1 = events[5].result as TaskStatusUpdateEvent;
+    expect(toolCallAwaitEvent1.metadata?.['coderAgent']).toMatchObject({
       kind: 'tool-call-confirmation',
     });
-    expect(toolCallAwaitEvent.status.message?.parts).toMatchObject([
+    expect(toolCallAwaitEvent1.status.message?.parts).toMatchObject([
       {
         data: {
           request: { callId: 'test-call-id-1' },
@@ -394,14 +405,257 @@ describe('E2E Tests', () => {
       },
     ]);
 
-    // 7. The final event is "input-required".
-    const finalEvent = events[6].result as TaskStatusUpdateEvent;
+    // 7. Tool 2 is awaiting approval.
+    const toolCallAwaitEvent2 = events[6].result as TaskStatusUpdateEvent;
+    expect(toolCallAwaitEvent2.metadata?.['coderAgent']).toMatchObject({
+      kind: 'tool-call-confirmation',
+    });
+    expect(toolCallAwaitEvent2.status.message?.parts).toMatchObject([
+      {
+        data: {
+          request: { callId: 'test-call-id-2' },
+          status: 'awaiting_approval',
+        },
+      },
+    ]);
+
+    // 8. The final event is "input-required".
+    const finalEvent = events[7].result as TaskStatusUpdateEvent;
     expect(finalEvent.final).toBe(true);
     expect(finalEvent.status.state).toBe('input-required');
 
     // The scheduler now waits for approval, so no more events are sent.
     assertUniqueFinalEventIsLast(events);
-    expect(events.length).toBe(7);
+    expect(events.length).toBe(8);
+  });
+
+  it('should continue to the next sequential edit tool call when the first is rejected', async () => {
+    const coreMod = await import('@google/gemini-cli-core');
+    const originalGetMessageBus = config?.getMessageBus;
+
+    sendMessageStreamSpy.mockImplementationOnce(async function* () {
+      yield* [
+        {
+          type: GeminiEventType.ToolCallRequest,
+          value: {
+            callId: 'write-call-1',
+            name: 'write_file',
+            args: { file_path: '/tmp/file1.txt', content: 'one' },
+          },
+        },
+        {
+          type: GeminiEventType.ToolCallRequest,
+          value: {
+            callId: 'write-call-2',
+            name: 'write_file',
+            args: { file_path: '/tmp/file2.txt', content: 'two' },
+          },
+        },
+      ];
+    });
+    sendMessageStreamSpy.mockImplementation(async function* () {
+      yield* [{ type: 'content', value: 'Completed batch.' }];
+    });
+
+    const mockWriteTool = new MockTool({
+      name: 'write_file',
+      displayName: 'Write File',
+      shouldConfirmExecute: vi.fn(
+        async () =>
+          ({
+            type: 'edit',
+            title: 'Confirm write_file',
+            fileName: 'file.txt',
+            fileDiff: 'diff',
+            filePath: '/tmp/file.txt',
+            originalContent: '',
+            newContent: 'content',
+          }) as unknown as ToolCallConfirmationDetails,
+      ),
+      execute: vi.fn().mockResolvedValue({
+        llmContent: 'File written successfully.',
+        returnDisplay: 'File written successfully.',
+      }),
+    });
+
+    getToolRegistrySpy.mockReturnValue({
+      getAllTools: vi.fn().mockReturnValue([mockWriteTool]),
+      getToolsByServer: vi.fn().mockReturnValue([]),
+      getAllToolNames: vi.fn().mockReturnValue(['write_file']),
+      getTool: vi.fn().mockImplementation((name: string) => {
+        if (name === 'write_file') return mockWriteTool;
+        return undefined;
+      }),
+    });
+
+    const configMod = await import('../config/config.js');
+    vi.mocked(configMod.loadConfig).mockImplementationOnce(async () => {
+      const mockConfig = createMockConfig({
+        getToolRegistry: getToolRegistrySpy,
+        getApprovalMode: getApprovalModeSpy,
+        getShellExecutionConfig: getShellExecutionConfigSpy,
+        getExtensions: getExtensionsSpy,
+      }) as Config;
+      const realBus = new coreMod.MessageBus(mockConfig.getPolicyEngine());
+      mockConfig.getMessageBus = vi.fn().mockReturnValue(realBus);
+      config = mockConfig;
+      return config;
+    });
+
+    const agent = authedAgent(app);
+
+    // 1. Initial prompt schedules write-call-1 and write-call-2.
+    // write-call-1 transitions to awaiting_approval while write-call-2 stays queued.
+    const res1 = await agent
+      .post('/')
+      .send(
+        createStreamMessageRequest('create two files', 'a2a-seq-edit-msg-1'),
+      )
+      .set('Content-Type', 'application/json')
+      .expect(200);
+
+    const events1 = streamToSSEEvents(res1.text);
+    assertTaskCreationAndWorkingStatus(events1);
+    assertUniqueFinalEventIsLast(events1);
+
+    const taskId = (events1[0].result as { id: string }).id;
+
+    // Verify write-call-1 is awaiting_approval in stream 1
+    const awaitingCall1 = events1.find((e) => {
+      const update = e.result as TaskStatusUpdateEvent;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const part = update.status?.message?.parts?.[0] as any;
+      return (
+        part?.data?.request?.callId === 'write-call-1' &&
+        part?.data?.status === 'awaiting_approval'
+      );
+    });
+    expect(awaitingCall1).toBeDefined();
+
+    // 2. Reject write-call-1 (outcome: 'cancel')
+    const res2 = await agent
+      .post('/')
+      .send({
+        jsonrpc: '2.0',
+        id: '2',
+        method: 'message/stream',
+        params: {
+          message: {
+            kind: 'message',
+            role: 'user',
+            taskId,
+            parts: [
+              {
+                kind: 'data',
+                data: {
+                  callId: 'write-call-1',
+                  outcome: 'cancel',
+                },
+              },
+            ],
+            messageId: 'a2a-seq-edit-msg-2',
+          },
+          metadata: {
+            coderAgent: {
+              kind: 'agent-settings',
+              workspacePath: '/tmp',
+            },
+          },
+        },
+      })
+      .set('Content-Type', 'application/json')
+      .expect(200);
+
+    const events2 = streamToSSEEvents(res2.text);
+    assertUniqueFinalEventIsLast(events2);
+
+    // Verify write-call-1 was cancelled, and write-call-2 was NOT auto-cancelled,
+    // instead transitioning to awaiting_approval!
+    const cancelledCall1 = events2.find((e) => {
+      const update = e.result as TaskStatusUpdateEvent;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const part = update.status?.message?.parts?.[0] as any;
+      return (
+        part?.data?.request?.callId === 'write-call-1' &&
+        part?.data?.status === 'cancelled'
+      );
+    });
+    expect(cancelledCall1).toBeDefined();
+
+    const cancelledCall2 = events2.find((e) => {
+      const update = e.result as TaskStatusUpdateEvent;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const part = update.status?.message?.parts?.[0] as any;
+      return (
+        part?.data?.request?.callId === 'write-call-2' &&
+        part?.data?.status === 'cancelled'
+      );
+    });
+    expect(cancelledCall2).toBeUndefined();
+
+    const awaitingCall2 = events2.find((e) => {
+      const update = e.result as TaskStatusUpdateEvent;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const part = update.status?.message?.parts?.[0] as any;
+      return (
+        part?.data?.request?.callId === 'write-call-2' &&
+        part?.data?.status === 'awaiting_approval'
+      );
+    });
+    expect(awaitingCall2).toBeDefined();
+
+    // 3. Approve write-call-2 (outcome: 'proceed_once')
+    const res3 = await agent
+      .post('/')
+      .send({
+        jsonrpc: '2.0',
+        id: '3',
+        method: 'message/stream',
+        params: {
+          message: {
+            kind: 'message',
+            role: 'user',
+            taskId,
+            parts: [
+              {
+                kind: 'data',
+                data: {
+                  callId: 'write-call-2',
+                  outcome: 'proceed_once',
+                },
+              },
+            ],
+            messageId: 'a2a-seq-edit-msg-3',
+          },
+          metadata: {
+            coderAgent: {
+              kind: 'agent-settings',
+              workspacePath: '/tmp',
+            },
+          },
+        },
+      })
+      .set('Content-Type', 'application/json')
+      .expect(200);
+
+    const events3 = streamToSSEEvents(res3.text);
+    assertUniqueFinalEventIsLast(events3);
+
+    const successCall2 = events3.find((e) => {
+      const update = e.result as TaskStatusUpdateEvent;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const part = update.status?.message?.parts?.[0] as any;
+      return (
+        part?.data?.request?.callId === 'write-call-2' &&
+        part?.data?.status === 'success'
+      );
+    });
+    expect(successCall2).toBeDefined();
+    expect(mockWriteTool.execute).toHaveBeenCalledTimes(1);
+
+    if (originalGetMessageBus && config) {
+      config.getMessageBus = originalGetMessageBus;
+    }
   });
 
   it('should handle multiple tool calls sequentially in YOLO mode', async () => {
@@ -461,7 +715,7 @@ describe('E2E Tests', () => {
       }),
     });
 
-    const agent = request.agent(app);
+    const agent = authedAgent(app);
     const res = await agent
       .post('/')
       .send(
@@ -499,7 +753,7 @@ describe('E2E Tests', () => {
       // Tool 1 Lifecycle
       {
         kind: 'tool-call-update',
-        status: 'validating',
+        status: 'scheduled',
         callId: 'test-call-id-1',
       },
       {
@@ -520,7 +774,7 @@ describe('E2E Tests', () => {
       // Tool 2 Lifecycle
       {
         kind: 'tool-call-update',
-        status: 'validating',
+        status: 'scheduled',
         callId: 'test-call-id-2',
       },
       {
@@ -583,7 +837,7 @@ describe('E2E Tests', () => {
       getTool: vi.fn().mockReturnValue(mockTool),
     });
 
-    const agent = request.agent(app);
+    const agent = authedAgent(app);
     const res = await agent
       .post('/')
       .send(
@@ -603,26 +857,40 @@ describe('E2E Tests', () => {
     expect(workingEvent2.kind).toBe('status-update');
     expect(workingEvent2.status.state).toBe('working');
 
-    // Status update: tool-call-update (validating)
-    const validatingEvent = events[3].result as TaskStatusUpdateEvent;
-    expect(validatingEvent.metadata?.['coderAgent']).toMatchObject({
+    // Status update: tool-call-update (scheduled)
+    const scheduledEvent1 = events[3].result as TaskStatusUpdateEvent;
+    expect(scheduledEvent1.metadata?.['coderAgent']).toMatchObject({
       kind: 'tool-call-update',
     });
-    expect(validatingEvent.status.message?.parts).toMatchObject([
+    expect(scheduledEvent1.status.message?.parts).toMatchObject([
       {
         data: {
-          status: 'validating',
+          status: 'scheduled',
           request: { callId: 'test-call-id-no-approval' },
         },
       },
     ]);
 
     // Status update: tool-call-update (scheduled)
-    const scheduledEvent = events[4].result as TaskStatusUpdateEvent;
-    expect(scheduledEvent.metadata?.['coderAgent']).toMatchObject({
+    const scheduledEvent2 = events[4].result as TaskStatusUpdateEvent;
+    expect(scheduledEvent2.metadata?.['coderAgent']).toMatchObject({
       kind: 'tool-call-update',
     });
-    expect(scheduledEvent.status.message?.parts).toMatchObject([
+    expect(scheduledEvent2.status.message?.parts).toMatchObject([
+      {
+        data: {
+          status: 'scheduled',
+          request: { callId: 'test-call-id-no-approval' },
+        },
+      },
+    ]);
+
+    // Status update: tool-call-update (scheduled)
+    const scheduledEvent3 = events[5].result as TaskStatusUpdateEvent;
+    expect(scheduledEvent3.metadata?.['coderAgent']).toMatchObject({
+      kind: 'tool-call-update',
+    });
+    expect(scheduledEvent3.status.message?.parts).toMatchObject([
       {
         data: {
           status: 'scheduled',
@@ -632,7 +900,7 @@ describe('E2E Tests', () => {
     ]);
 
     // Status update: tool-call-update (executing)
-    const executingEvent = events[5].result as TaskStatusUpdateEvent;
+    const executingEvent = events[6].result as TaskStatusUpdateEvent;
     expect(executingEvent.metadata?.['coderAgent']).toMatchObject({
       kind: 'tool-call-update',
     });
@@ -646,7 +914,7 @@ describe('E2E Tests', () => {
     ]);
 
     // Status update: tool-call-update (success)
-    const successEvent = events[6].result as TaskStatusUpdateEvent;
+    const successEvent = events[7].result as TaskStatusUpdateEvent;
     expect(successEvent.metadata?.['coderAgent']).toMatchObject({
       kind: 'tool-call-update',
     });
@@ -660,12 +928,12 @@ describe('E2E Tests', () => {
     ]);
 
     // Status update: working (before sending tool result to LLM)
-    const workingEvent3 = events[7].result as TaskStatusUpdateEvent;
+    const workingEvent3 = events[8].result as TaskStatusUpdateEvent;
     expect(workingEvent3.kind).toBe('status-update');
     expect(workingEvent3.status.state).toBe('working');
 
     // Status update: text-content (final LLM response)
-    const textContentEvent = events[8].result as TaskStatusUpdateEvent;
+    const textContentEvent = events[9].result as TaskStatusUpdateEvent;
     expect(textContentEvent.metadata?.['coderAgent']).toMatchObject({
       kind: 'text-content',
     });
@@ -674,7 +942,7 @@ describe('E2E Tests', () => {
     ]);
 
     assertUniqueFinalEventIsLast(events);
-    expect(events.length).toBe(10);
+    expect(events.length).toBe(11);
   });
 
   it('should bypass tool approval in YOLO mode', async () => {
@@ -714,7 +982,7 @@ describe('E2E Tests', () => {
       getTool: vi.fn().mockReturnValue(mockTool),
     });
 
-    const agent = request.agent(app);
+    const agent = authedAgent(app);
     const res = await agent
       .post('/')
       .send(
@@ -734,15 +1002,15 @@ describe('E2E Tests', () => {
     expect(workingEvent2.kind).toBe('status-update');
     expect(workingEvent2.status.state).toBe('working');
 
-    // Status update: tool-call-update (validating)
-    const validatingEvent = events[3].result as TaskStatusUpdateEvent;
-    expect(validatingEvent.metadata?.['coderAgent']).toMatchObject({
+    // Status update: tool-call-update (scheduled)
+    const scheduledEvent = events[3].result as TaskStatusUpdateEvent;
+    expect(scheduledEvent.metadata?.['coderAgent']).toMatchObject({
       kind: 'tool-call-update',
     });
-    expect(validatingEvent.status.message?.parts).toMatchObject([
+    expect(scheduledEvent.status.message?.parts).toMatchObject([
       {
         data: {
-          status: 'validating',
+          status: 'scheduled',
           request: { callId: 'test-call-id-yolo' },
         },
       },
@@ -762,8 +1030,22 @@ describe('E2E Tests', () => {
       },
     ]);
 
+    // Status update: tool-call-update (scheduled)
+    const scheduledEvent3 = events[5].result as TaskStatusUpdateEvent;
+    expect(scheduledEvent3.metadata?.['coderAgent']).toMatchObject({
+      kind: 'tool-call-update',
+    });
+    expect(scheduledEvent3.status.message?.parts).toMatchObject([
+      {
+        data: {
+          status: 'scheduled',
+          request: { callId: 'test-call-id-yolo' },
+        },
+      },
+    ]);
+
     // Status update: tool-call-update (executing)
-    const executingEvent = events[5].result as TaskStatusUpdateEvent;
+    const executingEvent = events[6].result as TaskStatusUpdateEvent;
     expect(executingEvent.metadata?.['coderAgent']).toMatchObject({
       kind: 'tool-call-update',
     });
@@ -777,7 +1059,7 @@ describe('E2E Tests', () => {
     ]);
 
     // Status update: tool-call-update (success)
-    const successEvent = events[6].result as TaskStatusUpdateEvent;
+    const successEvent = events[7].result as TaskStatusUpdateEvent;
     expect(successEvent.metadata?.['coderAgent']).toMatchObject({
       kind: 'tool-call-update',
     });
@@ -791,12 +1073,12 @@ describe('E2E Tests', () => {
     ]);
 
     // Status update: working (before sending tool result to LLM)
-    const workingEvent3 = events[7].result as TaskStatusUpdateEvent;
+    const workingEvent3 = events[8].result as TaskStatusUpdateEvent;
     expect(workingEvent3.kind).toBe('status-update');
     expect(workingEvent3.status.state).toBe('working');
 
     // Status update: text-content (final LLM response)
-    const textContentEvent = events[8].result as TaskStatusUpdateEvent;
+    const textContentEvent = events[9].result as TaskStatusUpdateEvent;
     expect(textContentEvent.metadata?.['coderAgent']).toMatchObject({
       kind: 'text-content',
     });
@@ -805,7 +1087,7 @@ describe('E2E Tests', () => {
     ]);
 
     assertUniqueFinalEventIsLast(events);
-    expect(events.length).toBe(10);
+    expect(events.length).toBe(11);
   });
 
   it('should include traceId in status updates when available', async () => {
@@ -817,7 +1099,7 @@ describe('E2E Tests', () => {
       ];
     });
 
-    const agent = request.agent(app);
+    const agent = authedAgent(app);
     const res = await agent
       .post('/')
       .send(createStreamMessageRequest('hello', 'a2a-trace-id-test'))
@@ -872,7 +1154,7 @@ describe('E2E Tests', () => {
         .spyOn(commandRegistry, 'getAllCommands')
         .mockReturnValue(mockCommands);
 
-      const agent = request.agent(app);
+      const agent = authedAgent(app);
       const res = await agent.get('/listCommands').expect(200);
 
       expect(res.body).toEqual({
@@ -919,7 +1201,7 @@ describe('E2E Tests', () => {
         .spyOn(commandRegistry, 'getAllCommands')
         .mockReturnValue([cyclicCommand]);
 
-      const agent = request.agent(app);
+      const agent = authedAgent(app);
       const res = await agent.get('/listCommands').expect(200);
 
       expect(res.body.commands[0].name).toBe('cyclic-command');
@@ -957,7 +1239,7 @@ describe('E2E Tests', () => {
       };
       vi.spyOn(commandRegistry, 'get').mockReturnValue(mockExtensionsCommand);
 
-      const agent = request.agent(app);
+      const agent = authedAgent(app);
       const res = await agent
         .post('/executeCommand')
         .send({ command: 'extensions list', args: [] })
@@ -974,7 +1256,7 @@ describe('E2E Tests', () => {
     it('should return 404 for invalid command', async () => {
       vi.spyOn(commandRegistry, 'get').mockReturnValue(undefined);
 
-      const agent = request.agent(app);
+      const agent = authedAgent(app);
       const res = await agent
         .post('/executeCommand')
         .send({ command: 'invalid command' })
@@ -986,7 +1268,7 @@ describe('E2E Tests', () => {
     });
 
     it('should return 400 for missing command', async () => {
-      const agent = request.agent(app);
+      const agent = authedAgent(app);
       await agent
         .post('/executeCommand')
         .send({ args: [] })
@@ -995,8 +1277,15 @@ describe('E2E Tests', () => {
       expect(getExtensionsSpy).not.toHaveBeenCalled();
     });
 
+    it('should return 400 when request body is empty', async () => {
+      const agent = authedAgent(app);
+      const res = await agent.post('/executeCommand').expect(400);
+      expect(res.body.error).toBe('Invalid "command" field.');
+      expect(getExtensionsSpy).not.toHaveBeenCalled();
+    });
+
     it('should return 400 if args is not an array', async () => {
-      const agent = request.agent(app);
+      const agent = authedAgent(app);
       const res = await agent
         .post('/executeCommand')
         .send({ command: 'extensions.list', args: 'not-an-array' })
@@ -1017,8 +1306,8 @@ describe('E2E Tests', () => {
       };
       vi.spyOn(commandRegistry, 'get').mockReturnValue(mockCommand);
 
-      delete process.env['CODER_AGENT_WORKSPACE_PATH'];
-      const response = await request(app)
+      vi.stubEnv('CODER_AGENT_WORKSPACE_PATH', '');
+      const response = await authedAgent(app)
         .post('/executeCommand')
         .send({ command: 'test-command', args: [] });
 
@@ -1037,8 +1326,8 @@ describe('E2E Tests', () => {
       };
       vi.spyOn(commandRegistry, 'get').mockReturnValue(mockWorkspaceCommand);
 
-      delete process.env['CODER_AGENT_WORKSPACE_PATH'];
-      const response = await request(app)
+      vi.stubEnv('CODER_AGENT_WORKSPACE_PATH', '');
+      const response = await authedAgent(app)
         .post('/executeCommand')
         .send({ command: 'workspace-command', args: [] });
 
@@ -1059,8 +1348,8 @@ describe('E2E Tests', () => {
       };
       vi.spyOn(commandRegistry, 'get').mockReturnValue(mockWorkspaceCommand);
 
-      process.env['CODER_AGENT_WORKSPACE_PATH'] = '/tmp/test-workspace';
-      const response = await request(app)
+      vi.stubEnv('CODER_AGENT_WORKSPACE_PATH', '/tmp/test-workspace');
+      const response = await authedAgent(app)
         .post('/executeCommand')
         .send({ command: 'workspace-command', args: [] });
 
@@ -1081,7 +1370,7 @@ describe('E2E Tests', () => {
       };
       vi.spyOn(commandRegistry, 'get').mockReturnValue(mockCommand);
 
-      const agent = request.agent(app);
+      const agent = authedAgent(app);
       const res = await agent
         .post('/executeCommand')
         .send({ command: 'context-check-command', args: [] })
@@ -1121,7 +1410,7 @@ describe('E2E Tests', () => {
         };
         vi.spyOn(commandRegistry, 'get').mockReturnValue(mockStreamCommand);
 
-        const agent = request.agent(app);
+        const agent = authedAgent(app);
         agent
           .post('/executeCommand')
           .send({ command: 'stream-test', args: [] })
@@ -1170,7 +1459,7 @@ describe('E2E Tests', () => {
         };
         vi.spyOn(commandRegistry, 'get').mockReturnValue(mockNonStreamCommand);
 
-        const agent = request.agent(app);
+        const agent = authedAgent(app);
         const res = await agent
           .post('/executeCommand')
           .send({ command: 'non-stream-test', args: [] })
@@ -1218,6 +1507,109 @@ describe('E2E Tests', () => {
 
       listenSpy.mockRestore();
       exitSpy.mockRestore();
+    });
+  });
+
+  describe('createApp V2 settings compatibility', () => {
+    it('should read V2 security.folderTrust.enabled from loadSettings during app initialization', async () => {
+      const settingsMod = await import('../config/settings.js');
+      const coreMod = await import('@google/gemini-cli-core');
+      const configMod = await import('../config/config.js');
+
+      const loadSettingsSpy = vi
+        .spyOn(settingsMod, 'loadSettings')
+        .mockReturnValue({
+          security: {
+            folderTrust: {
+              enabled: false,
+            },
+          },
+          logging: {
+            level: 'debug',
+          },
+        });
+      const checkPathTrustSpy = vi
+        .spyOn(coreMod, 'checkPathTrust')
+        .mockReturnValue({ isTrusted: true, source: 'file' });
+
+      await createApp();
+
+      expect(loadSettingsSpy).toHaveBeenCalled();
+      expect(checkPathTrustSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          isFolderTrustEnabled: false,
+        }),
+      );
+      expect(configMod.loadConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          security: {
+            folderTrust: {
+              enabled: false,
+            },
+          },
+        }),
+        expect.anything(),
+        'a2a-server',
+        true,
+        expect.any(String),
+      );
+
+      loadSettingsSpy.mockRestore();
+      checkPathTrustSpy.mockRestore();
+    });
+
+    it('should mount express.json() before A2AExpressApp.setupRoutes so SDK routes receive parsed req.body', async () => {
+      const sdkExpressMod = await import('@a2a-js/sdk/server/express');
+      const originalSetupRoutes =
+        sdkExpressMod.A2AExpressApp.prototype.setupRoutes;
+
+      const setupRoutesSpy = vi
+        .spyOn(sdkExpressMod.A2AExpressApp.prototype, 'setupRoutes')
+        .mockImplementation(function (
+          this: InstanceType<typeof sdkExpressMod.A2AExpressApp>,
+          expressApp,
+          baseUrl,
+          middlewares,
+          agentCardPath,
+        ) {
+          expressApp.post('/__sdk_route_body_probe', (req, res) => {
+            res.status(200).json({ parsedBody: req.body ?? null });
+          });
+          return originalSetupRoutes.call(
+            this,
+            expressApp,
+            baseUrl,
+            middlewares,
+            agentCardPath,
+          );
+        });
+
+      try {
+        const testApp = await createApp();
+        const payload = {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'message/send',
+          params: {
+            message: {
+              kind: 'message',
+              role: 'user',
+              parts: [{ kind: 'text', text: 'hello' }],
+              messageId: 'probe-msg-1',
+            },
+          },
+        };
+
+        const res = await authedAgent(testApp)
+          .post('/__sdk_route_body_probe')
+          .set('Content-Type', 'application/json')
+          .send(payload)
+          .expect(200);
+
+        expect(res.body).toEqual({ parsedBody: payload });
+      } finally {
+        setupRoutesSpy.mockRestore();
+      }
     });
   });
 });

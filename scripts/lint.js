@@ -99,15 +99,15 @@ const shellcheckInstaller = isWindows
     `;
 
 const yamllintCheck = isWindows
-  ? `if exist "${PYTHON_VENV_PATH}\\Scripts\\yamllint.exe" (exit 0) else (exit 1)`
-  : `test -x "${PYTHON_VENV_PATH}/bin/yamllint"`;
+  ? `"${PYTHON_VENV_PATH}\\Scripts\\yamllint.exe" --version`
+  : `"${PYTHON_VENV_PATH}/bin/yamllint" --version`;
 
 const yamllintInstaller = isWindows
-  ? `python -m venv "${PYTHON_VENV_PATH}" && ` +
+  ? `python -m venv --clear "${PYTHON_VENV_PATH}" && ` +
     `"${pythonVenvPythonPath}" -m pip install --upgrade pip && ` +
     `"${pythonVenvPythonPath}" -m pip install "yamllint==${YAMLLINT_VERSION}" --index-url https://pypi.org/simple`
   : `
-    python3 -m venv "${PYTHON_VENV_PATH}" && \
+    python3 -m venv --clear "${PYTHON_VENV_PATH}" && \
     "${pythonVenvPythonPath}" -m pip install --upgrade pip && \
     "${pythonVenvPythonPath}" -m pip install "yamllint==${YAMLLINT_VERSION}" --index-url https://pypi.org/simple
   `;
@@ -177,7 +177,7 @@ function runCommand(command, stdio = 'inherit') {
     ].join(sep);
     execSync(command, { stdio, env, shell: true });
     return true;
-  } catch (_e) {
+  } catch {
     return false;
   }
 }
@@ -267,7 +267,7 @@ export function runSensitiveKeywordLinter() {
         .trim()
         .split('\n')
         .filter(Boolean);
-    } catch (_error) {
+    } catch {
       console.error(`Could not get changed files against origin/${baseRef}.`);
       try {
         console.log('Falling back to diff against HEAD~1');
@@ -276,7 +276,7 @@ export function runSensitiveKeywordLinter() {
           .trim()
           .split('\n')
           .filter(Boolean);
-      } catch (_fallbackError) {
+      } catch {
         console.error('Could not get changed files against HEAD~1 either.');
         process.exit(1);
       }

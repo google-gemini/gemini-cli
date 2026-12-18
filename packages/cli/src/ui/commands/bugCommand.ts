@@ -16,13 +16,20 @@ import { GIT_COMMIT_INFO } from '../../generated/git-commit.js';
 import { formatBytes } from '../utils/formatters.js';
 import {
   IdeClient,
-  sessionId,
   getVersion,
   INITIAL_HISTORY_LENGTH,
   debugLogger,
+  collectSubagentBugReportContext,
+  formatSubagentSummaryForBugInfo,
+  writeSubagentBugReportFile,
 } from '@google/gemini-cli-core';
 import { terminalCapabilityManager } from '../utils/terminalCapabilityManager.js';
 import { exportHistoryToFile } from '../utils/historyExportUtils.js';
+import {
+  captureHeapSnapshot,
+  MEMORY_SNAPSHOT_AUTO_THRESHOLD_BYTES,
+} from '../utils/memorySnapshot.js';
+import { stat } from 'node:fs/promises';
 import path from 'node:path';
 
 export const bugCommand: SlashCommand = {
@@ -59,7 +66,7 @@ export const bugCommand: SlashCommand = {
     let info = `
 * **CLI Version:** ${cliVersion}
 * **Git Commit:** ${GIT_COMMIT_INFO}
-* **Session ID:** ${sessionId}
+* **Session ID:** ${config?.getSessionId() || 'Unknown'}
 * **Operating System:** ${osVersion}
 * **Sandbox Environment:** ${sandboxEnv}
 * **Model Version:** ${modelVersion}
@@ -75,25 +82,123 @@ export const bugCommand: SlashCommand = {
 
     const chat = agentContext?.geminiClient?.getChat();
     const history = chat?.getHistory() || [];
+    const tempDir = config?.storage?.getProjectTempDir();
+    const exportTimestamp = Date.now();
+    let historyFilePath: string | undefined;
+    let subagentFilePath: string | undefined;
     let historyFileMessage = '';
     let problemValue = bugDescription;
 
-    if (history.length > INITIAL_HISTORY_LENGTH) {
-      const tempDir = config?.storage?.getProjectTempDir();
-      if (tempDir) {
-        const historyFileName = `bug-report-history-${Date.now()}.json`;
-        const historyFilePath = path.join(tempDir, historyFileName);
-        try {
-          await exportHistoryToFile({ history, filePath: historyFilePath });
-          historyFileMessage = `\n\n--------------------------------------------------------------------------------\n\n📄 **Chat History Exported**\nTo help us debug, we've exported your current chat history to:\n${historyFilePath}\n\nPlease consider attaching this file to your GitHub issue if you feel comfortable doing so.\n\n**Privacy Disclaimer:** Please do not upload any logs containing sensitive or private information that you are not comfortable sharing publicly.`;
-          problemValue += `\n\n[ACTION REQUIRED] 📎 PLEASE ATTACH THE EXPORTED CHAT HISTORY JSON FILE TO THIS ISSUE IF YOU FEEL COMFORTABLE SHARING IT.`;
-        } catch (err) {
-          const errorMessage = err instanceof Error ? err.message : String(err);
-          debugLogger.error(
-            `Failed to export chat history for bug report: ${errorMessage}`,
-          );
+    if (history.length > INITIAL_HISTORY_LENGTH && tempDir) {
+      const historyFileName = `bug-report-history-${exportTimestamp}.json`;
+      const targetHistoryPath = path.join(tempDir, historyFileName);
+      try {
+        await exportHistoryToFile({ history, filePath: targetHistoryPath });
+        historyFilePath = targetHistoryPath;
+      } catch (err) {
+        const errorMessage = err instanceof Error ? err.message : String(err);
+        debugLogger.error(
+          `Failed to export chat history for bug report: ${errorMessage}`,
+        );
+      }
+    }
+
+    if (tempDir) {
+      const recordingService = chat?.getChatRecordingService?.();
+      let parentConversation = null;
+      try {
+        parentConversation =
+          (await recordingService?.getConversationAsync?.()) ??
+          recordingService?.getConversation?.() ??
+          null;
+      } catch (err) {
+        debugLogger.error(
+          'Failed to load parent conversation for subagent bug report:',
+          err,
+        );
+      }
+
+      const sessionIds = new Set<string>();
+      if (parentConversation?.sessionId) {
+        sessionIds.add(parentConversation.sessionId);
+      }
+      const allSessionIds = config?.getAllSessionIds?.();
+      if (allSessionIds && allSessionIds.length > 0) {
+        for (const id of allSessionIds) {
+          sessionIds.add(id);
+        }
+      } else {
+        const currentSessionId = config?.getSessionId?.();
+        if (currentSessionId) {
+          sessionIds.add(currentSessionId);
         }
       }
+
+      if (sessionIds.size > 0) {
+        let subagentArtifact = null;
+        try {
+          subagentArtifact = await collectSubagentBugReportContext({
+            tempDir,
+            sessionIds: Array.from(sessionIds),
+            parentConversation,
+            projectRoot: config?.getProjectRoot?.(),
+            getAgentKind: (name) =>
+              config?.getAgentRegistry?.()?.getDefinition?.(name)?.kind,
+          });
+        } catch (err) {
+          debugLogger.error(
+            'Failed to collect subagent context for bug report:',
+            err,
+          );
+        }
+
+        if (subagentArtifact) {
+          const targetSubagentPath = path.join(
+            tempDir,
+            `bug-report-subagents-${exportTimestamp}.json`,
+          );
+          try {
+            await writeSubagentBugReportFile(
+              subagentArtifact,
+              targetSubagentPath,
+            );
+            subagentFilePath = targetSubagentPath;
+          } catch (err) {
+            debugLogger.error(
+              'Failed to write subagent context for bug report:',
+              err,
+            );
+          }
+          if (subagentFilePath) {
+            info += formatSubagentSummaryForBugInfo(subagentArtifact);
+          }
+        }
+      }
+    }
+
+    const exportSections: string[] = [];
+    const exportLabels: string[] = [];
+    if (historyFilePath) {
+      exportSections.push(
+        `📄 **Chat History Exported**\nTo help us debug, we've exported your current chat history to:\n\`${historyFilePath}\``,
+      );
+      exportLabels.push('CHAT HISTORY');
+    }
+    if (subagentFilePath) {
+      const subagentIntro = historyFilePath
+        ? "We've also"
+        : "To help us debug, we've";
+      exportSections.push(
+        `🤖 **Subagent Context Exported**\n${subagentIntro} exported bounded, best-effort redacted subagent context to:\n\`${subagentFilePath}\``,
+      );
+      exportLabels.push('SUBAGENT CONTEXT');
+    }
+
+    if (exportSections.length > 0) {
+      const isMultiple = exportSections.length > 1;
+      const filePhrase = isMultiple ? 'these files' : 'this file';
+      historyFileMessage = `\n\n--------------------------------------------------------------------------------\n\n${exportSections.join('\n\n')}\n\nPlease consider attaching ${filePhrase} to your GitHub issue if you feel comfortable doing so.\n\n**Privacy Disclaimer:** Please do not upload any logs containing sensitive or private information that you are not comfortable sharing publicly.`;
+      problemValue += `\n\n[ACTION REQUIRED] 📎 PLEASE ATTACH THE EXPORTED ${exportLabels.join(' AND ')} JSON ${isMultiple ? 'FILES' : 'FILE'} TO THIS ISSUE IF YOU FEEL COMFORTABLE SHARING ${isMultiple ? 'THEM' : 'IT'}.`;
     }
 
     let bugReportUrl =
@@ -129,6 +234,53 @@ export const bugCommand: SlashCommand = {
         },
         Date.now(),
       );
+    }
+
+    const rss = process.memoryUsage().rss;
+    if (rss >= MEMORY_SNAPSHOT_AUTO_THRESHOLD_BYTES && tempDir) {
+      const snapshotPath = path.join(
+        tempDir,
+        `bug-memory-${Date.now()}.heapsnapshot`,
+      );
+      context.ui.addItem(
+        {
+          type: MessageType.INFO,
+          text: `High memory usage detected (${formatBytes(rss)}). Capturing V8 heap snapshot to \`${snapshotPath}\`.\nThis can take 20+ seconds and the CLI may be temporarily unresponsive; please do not exit.`,
+        },
+        Date.now(),
+      );
+      try {
+        const startedAt = Date.now();
+        await captureHeapSnapshot(snapshotPath);
+        const durationMs = Date.now() - startedAt;
+        let sizeText = '';
+        try {
+          const { size } = await stat(snapshotPath);
+          sizeText = ` (${formatBytes(size)})`;
+        } catch {
+          // Size reporting is best-effort; the snapshot itself was captured successfully.
+        }
+        context.ui.addItem(
+          {
+            type: MessageType.INFO,
+            text: `Heap snapshot saved${sizeText} in ${durationMs}ms:\n\`${snapshotPath}\`\n\nConsider attaching it to your bug report only if it does not contain sensitive information.`,
+          },
+          Date.now(),
+        );
+      } catch (error) {
+        const errorMessage =
+          error instanceof Error ? error.message : String(error);
+        debugLogger.error(
+          `Failed to capture heap snapshot for bug report: ${errorMessage}`,
+        );
+        context.ui.addItem(
+          {
+            type: MessageType.ERROR,
+            text: `Failed to capture heap snapshot: ${errorMessage}`,
+          },
+          Date.now(),
+        );
+      }
     }
   },
 };

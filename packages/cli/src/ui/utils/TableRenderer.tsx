@@ -5,19 +5,21 @@
  */
 
 import React, { useMemo } from 'react';
-import { Text, Box } from 'ink';
+import {
+  Text,
+  Box,
+  StyledLine,
+  toStyledCharacters,
+  wordBreakStyledChars,
+  wrapStyledChars,
+  widestLineFromStyledChars,
+  styledCharsWidth,
+  styledLineToString,
+} from 'ink';
 import { theme } from '../semantic-colors.js';
 import { parseMarkdownToANSI } from './markdownParsingUtils.js';
 import { stripUnsafeCharacters } from './textUtils.js';
-import {
-  type StyleSpan,
-  ansiToStyleSpans,
-  styleSpansWidth,
-  breakStyleSpansIntoWords,
-  wrapStyleSpans,
-  widestLineFromStyleSpans,
-  styleSpansToString,
-} from './styleSpan.js';
+import { safeRepeat } from './borderStyles.js';
 
 interface TableRendererProps {
   headers: string[];
@@ -30,23 +32,23 @@ const COLUMN_PADDING = 2;
 const TABLE_MARGIN = 2;
 
 /**
- * Parses markdown to StyleSpan array by first converting to ANSI.
+ * Parses markdown to StyledLine by first converting to ANSI.
  * This ensures character counts are accurate (markdown markers are removed
  * and styles are applied using run-length encoding).
  */
-const parseMarkdownToStyleSpans = (
+const parseMarkdownToStyledLine = (
   text: string,
   defaultColor?: string,
-): StyleSpan[] => {
+): StyledLine => {
   const ansi = parseMarkdownToANSI(text, defaultColor);
   return ansiToStyleSpans(ansi);
 };
 
-const calculateWidths = (spans: StyleSpan[]) => {
-  const contentWidth = styleSpansWidth(spans);
+const calculateWidths = (styledLine: StyledLine) => {
+  const contentWidth = styledCharsWidth(styledLine);
 
-  const words: StyleSpan[][] = breakStyleSpansIntoWords(spans);
-  const maxWordWidth = widestLineFromStyleSpans(words);
+  const words: StyledLine[] = wordBreakStyledChars(styledLine);
+  const maxWordWidth = widestLineFromStyledChars(words);
 
   return { contentWidth, maxWordWidth };
 };
@@ -66,10 +68,10 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
   rows,
   terminalWidth,
 }) => {
-  const styledHeaders = useMemo(
+  const styledHeaders = useMemo<StyledLine[]>(
     () =>
       headers.map((header) =>
-        parseMarkdownToStyleSpans(
+        parseMarkdownToStyledLine(
           stripUnsafeCharacters(header),
           theme.text.link,
         ),
@@ -77,11 +79,11 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
     [headers],
   );
 
-  const styledRows = useMemo(
+  const styledRows = useMemo<StyledLine[][]>(
     () =>
       rows.map((row) =>
         row.map((cell) =>
-          parseMarkdownToStyleSpans(
+          parseMarkdownToStyledLine(
             stripUnsafeCharacters(cell),
             theme.text.primary,
           ),
@@ -99,14 +101,14 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
     // --- Define Constraints per Column ---
     const constraints = Array.from({ length: numColumns }).map(
       (_, colIndex) => {
-        const headerStyledChars = styledHeaders[colIndex] || [];
+        const headerStyledLine = styledHeaders[colIndex] || StyledLine.empty(0);
         let { contentWidth: maxContentWidth, maxWordWidth } =
-          calculateWidths(headerStyledChars);
+          calculateWidths(headerStyledLine);
 
         styledRows.forEach((row) => {
-          const cellStyledChars = row[colIndex] || [];
+          const cellStyledLine = row[colIndex] || StyledLine.empty(0);
           const { contentWidth: cellWidth, maxWordWidth: cellWordWidth } =
-            calculateWidths(cellStyledChars);
+            calculateWidths(cellStyledLine);
 
           maxContentWidth = Math.max(maxContentWidth, cellWidth);
           maxWordWidth = Math.max(maxWordWidth, cellWordWidth);
@@ -173,17 +175,23 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
     }
 
     // --- Pre-wrap and Optimize Widths ---
-    const actualColumnWidths = new Array(numColumns).fill(0);
+    const actualColumnWidths: number[] = [];
+    for (let i = 0; i < numColumns; i++) {
+      actualColumnWidths.push(0);
+    }
 
-    const wrapAndProcessRow = (row: StyleSpan[][]) => {
+    const wrapAndProcessRow = (row: StyledLine[]) => {
       const rowResult: ProcessedLine[][] = [];
       // Ensure we iterate up to numColumns, filling with empty cells if needed
       for (let colIndex = 0; colIndex < numColumns; colIndex++) {
-        const cellSpans = row[colIndex] || [];
+        const cellStyledLine = row[colIndex] || StyledLine.empty(0);
         const allocatedWidth = finalContentWidths[colIndex];
         const contentWidth = Math.max(1, allocatedWidth);
 
-        const wrappedLines = wrapStyleSpans(cellSpans, contentWidth);
+        const wrappedStyledLines = wrapStyledChars(
+          cellStyledLine,
+          contentWidth,
+        );
 
         const maxLineWidth = widestLineFromStyleSpans(wrappedLines);
         actualColumnWidths[colIndex] = Math.max(
@@ -191,9 +199,9 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
           maxLineWidth,
         );
 
-        const lines = wrappedLines.map((line) => ({
-          text: styleSpansToString(line),
-          width: styleSpansWidth(line),
+        const lines = wrappedStyledLines.map((line) => ({
+          text: styledLineToString(line),
+          width: styledCharsWidth(line),
         }));
         rowResult.push(lines);
       }
@@ -204,11 +212,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
     const wrappedRows = styledRows.map((row) => wrapAndProcessRow(row));
 
     // Use the TIGHTEST widths that fit the wrapped content + padding
-    const adjustedWidths = actualColumnWidths.map(
-      (w) =>
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-return
-        w + COLUMN_PADDING,
-    );
+    const adjustedWidths = actualColumnWidths.map((w) => w + COLUMN_PADDING);
 
     return { wrappedHeaders, wrappedRows, adjustedWidths };
   }, [styledHeaders, styledRows, terminalWidth]);
@@ -233,7 +237,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
         ) : (
           <Text>{content.text}</Text>
         )}
-        {' '.repeat(paddingNeeded)}
+        {safeRepeat(' ', paddingNeeded)}
       </Text>
     );
   };
@@ -247,7 +251,9 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
     };
 
     const char = chars[type];
-    const borderParts = adjustedWidths.map((w) => char.horizontal.repeat(w));
+    const borderParts = adjustedWidths.map((w) =>
+      safeRepeat(char.horizontal, w),
+    );
     const border = char.left + borderParts.join(char.middle) + char.right;
 
     return <Text color={theme.border.default}>{border}</Text>;
@@ -259,7 +265,6 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
     isHeader = false,
   ): React.ReactNode => {
     const renderedCells = cells.map((cell, index) => {
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
       const width = adjustedWidths[index] || 0;
       return renderCell(cell, width, isHeader);
     });
@@ -305,7 +310,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
   };
 
   return (
-    <Box flexDirection="column" marginY={1}>
+    <Box flexDirection="column">
       {/* Top border */}
       {renderBorder('top')}
 

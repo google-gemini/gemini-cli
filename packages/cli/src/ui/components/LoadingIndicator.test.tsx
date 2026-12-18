@@ -63,6 +63,17 @@ describe('<LoadingIndicator />', () => {
     expect(lastFrame({ allowEmpty: true })?.trim()).toBe('');
   });
 
+  it('should not show cancel and timer when idle even if a phrase exists', async () => {
+    const { lastFrame, waitUntilReady } = await renderWithContext(
+      <LoadingIndicator currentLoadingPhrase="Retrying..." elapsedTime={5} />,
+      StreamingState.Idle,
+    );
+    await waitUntilReady();
+    const output = lastFrame();
+    expect(output).toContain('Retrying...');
+    expect(output).not.toContain('(esc to cancel');
+  });
+
   it('should render spinner, phrase, and time when streamingState is Responding', async () => {
     const { lastFrame, waitUntilReady } = await renderWithContext(
       <LoadingIndicator {...defaultProps} />,
@@ -302,6 +313,43 @@ describe('<LoadingIndicator />', () => {
     const output = lastFrame();
     expect(output).toContain('This should be displayed');
     expect(output).not.toContain('This should not be displayed');
+    unmount();
+  });
+
+  it('should prioritize statusPhrase over thought.subject', async () => {
+    const props = {
+      thought: {
+        subject: 'Thinking...',
+        description: 'A description',
+      },
+      statusPhrase: 'Trying to reach gemini-2.5-flash (Attempt 1/5)',
+      elapsedTime: 5,
+    };
+    const { lastFrame, unmount, waitUntilReady } = await renderWithContext(
+      <LoadingIndicator {...props} />,
+      StreamingState.Responding,
+    );
+    await waitUntilReady();
+    const output = lastFrame();
+    expect(output).toContain('Trying to reach gemini-2.5-flash (Attempt 1/5)');
+    expect(output).not.toContain('Thinking...');
+    unmount();
+  });
+
+  it('should prioritize statusPhrase over currentLoadingPhrase', async () => {
+    const props = {
+      statusPhrase: 'Trying to reach gemini-2.5-flash (Attempt 2/5)',
+      currentLoadingPhrase: 'Tip: Use /clear to reset history',
+      elapsedTime: 5,
+    };
+    const { lastFrame, unmount, waitUntilReady } = await renderWithContext(
+      <LoadingIndicator {...props} />,
+      StreamingState.Responding,
+    );
+    await waitUntilReady();
+    const output = lastFrame();
+    expect(output).toContain('Trying to reach gemini-2.5-flash (Attempt 2/5)');
+    expect(output).not.toContain('Tip: Use /clear to reset history');
     unmount();
   });
 

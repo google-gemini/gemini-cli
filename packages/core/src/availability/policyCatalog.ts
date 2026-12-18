@@ -28,10 +28,14 @@ type PolicyConfig = Omit<ModelPolicy, 'actions' | 'stateTransitions'> & {
 
 export interface ModelPolicyOptions {
   previewEnabled: boolean;
+  isAutoSelection?: boolean;
   userTier?: UserTierId;
   useGemini31?: boolean;
+  useLatestFlashLite?: boolean;
   useGemini31FlashLite?: boolean;
   useCustomToolModel?: boolean;
+  useLatestFlash?: boolean;
+  useGemini3_5Flash?: boolean;
 }
 
 const DEFAULT_ACTIONS: ModelPolicyActionMap = {
@@ -41,7 +45,7 @@ const DEFAULT_ACTIONS: ModelPolicyActionMap = {
   unknown: 'prompt',
 };
 
-const SILENT_ACTIONS: ModelPolicyActionMap = {
+export const SILENT_ACTIONS: ModelPolicyActionMap = {
   terminal: 'silent',
   transient: 'silent',
   not_found: 'silent',
@@ -55,26 +59,14 @@ const DEFAULT_STATE: ModelPolicyStateMap = {
   unknown: 'terminal',
 };
 
-const DEFAULT_CHAIN: ModelPolicyChain = [
-  definePolicy({ model: DEFAULT_GEMINI_MODEL }),
-  definePolicy({ model: DEFAULT_GEMINI_FLASH_MODEL, isLastResort: true }),
-];
-
-const FLASH_LITE_CHAIN: ModelPolicyChain = [
-  definePolicy({
-    model: DEFAULT_GEMINI_FLASH_LITE_MODEL,
-    actions: SILENT_ACTIONS,
-  }),
-  definePolicy({
-    model: DEFAULT_GEMINI_FLASH_MODEL,
-    actions: SILENT_ACTIONS,
-  }),
-  definePolicy({
-    model: DEFAULT_GEMINI_MODEL,
-    isLastResort: true,
-    actions: SILENT_ACTIONS,
-  }),
-];
+const AUTO_ROUTING_OVERRIDES = {
+  maxAttempts: 3,
+  actions: { ...DEFAULT_ACTIONS, transient: 'silent' } as ModelPolicyActionMap,
+  stateTransitions: {
+    ...DEFAULT_STATE,
+    transient: 'sticky_retry',
+  } as ModelPolicyStateMap,
+};
 
 /**
  * Returns the default ordered model policy chain for the user.
@@ -82,20 +74,48 @@ const FLASH_LITE_CHAIN: ModelPolicyChain = [
 export function getModelPolicyChain(
   options: ModelPolicyOptions,
 ): ModelPolicyChain {
+  const isAuto = options.isAutoSelection ?? false;
+
   if (options.previewEnabled) {
-    const previewModel = resolveModel(
+    const proModel = resolveModel(
       PREVIEW_GEMINI_MODEL,
       options.useGemini31,
-      options.useGemini31FlashLite,
       options.useCustomToolModel,
+      true,
+      undefined,
+      options.useLatestFlash,
+      options.useLatestFlashLite,
     );
     return [
-      definePolicy({ model: previewModel }),
-      definePolicy({ model: PREVIEW_GEMINI_FLASH_MODEL, isLastResort: true }),
+      definePolicy({
+        model: proModel,
+        ...(isAuto
+          ? {
+              maxAttempts: 3,
+              actions: { ...DEFAULT_ACTIONS, transient: 'silent' },
+              stateTransitions: { ...DEFAULT_STATE, transient: 'sticky_retry' },
+            }
+          : {}),
+      }),
+      definePolicy({
+        model: PREVIEW_GEMINI_FLASH_MODEL,
+        isLastResort: true,
+        maxAttempts: 10,
+      }),
     ];
   }
 
-  return cloneChain(DEFAULT_CHAIN);
+  return [
+    definePolicy({
+      model: DEFAULT_GEMINI_MODEL,
+      ...(isAuto ? AUTO_ROUTING_OVERRIDES : {}),
+    }),
+    definePolicy({
+      model: DEFAULT_GEMINI_FLASH_MODEL,
+      isLastResort: true,
+      maxAttempts: 10,
+    }),
+  ];
 }
 
 export function createSingleModelChain(model: string): ModelPolicyChain {
@@ -103,7 +123,21 @@ export function createSingleModelChain(model: string): ModelPolicyChain {
 }
 
 export function getFlashLitePolicyChain(): ModelPolicyChain {
-  return cloneChain(FLASH_LITE_CHAIN);
+  return [
+    definePolicy({
+      model: DEFAULT_GEMINI_FLASH_LITE_MODEL,
+      actions: SILENT_ACTIONS,
+    }),
+    definePolicy({
+      model: DEFAULT_GEMINI_FLASH_MODEL,
+      actions: SILENT_ACTIONS,
+    }),
+    definePolicy({
+      model: DEFAULT_GEMINI_MODEL,
+      isLastResort: true,
+      actions: SILENT_ACTIONS,
+    }),
+  ];
 }
 
 /**
@@ -137,22 +171,11 @@ function definePolicy(config: PolicyConfig): ModelPolicy {
   return {
     model: config.model,
     isLastResort: config.isLastResort,
+    maxAttempts: config.maxAttempts,
     actions: { ...DEFAULT_ACTIONS, ...(config.actions ?? {}) },
     stateTransitions: {
       ...DEFAULT_STATE,
       ...(config.stateTransitions ?? {}),
     },
   };
-}
-
-function clonePolicy(policy: ModelPolicy): ModelPolicy {
-  return {
-    ...policy,
-    actions: { ...policy.actions },
-    stateTransitions: { ...policy.stateTransitions },
-  };
-}
-
-function cloneChain(chain: ModelPolicyChain): ModelPolicyChain {
-  return chain.map(clonePolicy);
 }

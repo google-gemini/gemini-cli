@@ -46,13 +46,15 @@ const mockIdeClient = vi.hoisted(() => ({
   getInstance: vi.fn().mockReturnValue(new Promise(() => {})),
 }));
 
-// Mock stdout
+// Mock stdout and ink app
 const mocks = vi.hoisted(() => ({
   mockStdout: { write: vi.fn() },
+  mockRerender: vi.fn(),
 }));
 const terminalNotificationsMocks = vi.hoisted(() => ({
   notifyViaTerminal: vi.fn().mockResolvedValue(true),
   isNotificationsEnabled: vi.fn(() => true),
+  getNotificationMethod: vi.fn(() => 'auto'),
   buildRunEventNotificationContent: vi.fn((event) => ({
     title: 'Mock Notification',
     subtitle: 'Mock Subtitle',
@@ -84,6 +86,7 @@ vi.mock('@google/gemini-cli-core', async (importOriginal) => {
     })),
     enableMouseEvents: vi.fn(),
     disableMouseEvents: vi.fn(),
+    disableLineWrapping: vi.fn(),
     FileDiscoveryService: vi.fn().mockImplementation(() => ({
       initialize: vi.fn(),
     })),
@@ -99,7 +102,7 @@ import { type LoadedSettings } from '../config/settings.js';
 import { createMockSettings } from '../test-utils/settings.js';
 import type { InitializationResult } from '../core/initializer.js';
 import { useQuotaAndFallback } from './hooks/useQuotaAndFallback.js';
-import { StreamingState } from './types.js';
+import { StreamingState, MessageType } from './types.js';
 import { UIStateContext, type UIState } from './contexts/UIStateContext.js';
 import {
   UIActionsContext,
@@ -112,23 +115,33 @@ import {
   type OverflowActions,
 } from './contexts/OverflowContext.js';
 
-// Mock useStdout to capture terminal title writes
+// Mock useStdout and useApp to capture terminal title writes and spy on re-renders
 vi.mock('ink', async (importOriginal) => {
   const actual = await importOriginal<typeof import('ink')>();
   return {
     ...actual,
     useStdout: () => ({ stdout: mocks.mockStdout }),
+    useApp: () => ({
+      rerender: mocks.mockRerender,
+    }),
     measureElement: vi.fn(),
   };
 });
 
+import { InputContext, type InputState } from './contexts/InputContext.js';
+import { QuotaContext, type QuotaState } from './contexts/QuotaContext.js';
+
 // Helper component will read the context values provided by AppContainer
 // so we can assert against them in our tests.
 let capturedUIState: UIState;
+let capturedInputState: InputState;
+let capturedQuotaState: QuotaState;
 let capturedUIActions: UIActions;
 let capturedOverflowActions: OverflowActions;
 function TestContextConsumer() {
   capturedUIState = useContext(UIStateContext)!;
+  capturedInputState = useContext(InputContext)!;
+  capturedQuotaState = useContext(QuotaContext)!;
   capturedUIActions = useContext(UIActionsContext)!;
   capturedOverflowActions = useOverflowActions()!;
   return null;
@@ -142,6 +155,9 @@ vi.mock('./hooks/useQuotaAndFallback.js');
 vi.mock('./hooks/useHistoryManager.js');
 vi.mock('./hooks/useThemeCommand.js');
 vi.mock('./auth/useAuth.js');
+vi.mock('../config/auth.js', () => ({
+  validateAuthMethod: vi.fn().mockResolvedValue(null),
+}));
 vi.mock('./hooks/useEditorSettings.js');
 vi.mock('./hooks/useSettingsCommand.js');
 vi.mock('./hooks/useModelCommand.js');
@@ -187,6 +203,7 @@ vi.mock('./hooks/useShellInactivityStatus.js', () => ({
 vi.mock('../utils/terminalNotifications.js', () => ({
   notifyViaTerminal: terminalNotificationsMocks.notifyViaTerminal,
   isNotificationsEnabled: terminalNotificationsMocks.isNotificationsEnabled,
+  getNotificationMethod: terminalNotificationsMocks.getNotificationMethod,
   buildRunEventNotificationContent:
     terminalNotificationsMocks.buildRunEventNotificationContent,
 }));
@@ -205,9 +222,12 @@ vi.mock('../utils/handleAutoUpdate.js');
 vi.mock('./utils/ConsolePatcher.js');
 vi.mock('../utils/cleanup.js');
 
+import { appEvents, AppEvent } from '../utils/events.js';
+
 import { useHistory } from './hooks/useHistoryManager.js';
 import { useThemeCommand } from './hooks/useThemeCommand.js';
 import { useAuthCommand } from './auth/useAuth.js';
+import { validateAuthMethod } from '../config/auth.js';
 import { useEditorSettings } from './hooks/useEditorSettings.js';
 import { useSettingsCommand } from './hooks/useSettingsCommand.js';
 import { useModelCommand } from './hooks/useModelCommand.js';
@@ -233,16 +253,35 @@ import { useInputHistoryStore } from './hooks/useInputHistoryStore.js';
 import { useKeypress, type Key } from './hooks/useKeypress.js';
 import * as useKeypressModule from './hooks/useKeypress.js';
 import { useSuspend } from './hooks/useSuspend.js';
+import { useTerminalSize } from './hooks/useTerminalSize.js';
+import { terminalCapabilityManager } from './utils/terminalCapabilityManager.js';
 import {
   writeToStdout,
   enableMouseEvents,
   disableMouseEvents,
+  disableLineWrapping,
 } from '@google/gemini-cli-core';
 import { type ExtensionManager } from '../config/extension-manager.js';
 import {
   WARNING_PROMPT_DURATION_MS,
   EXPAND_HINT_DURATION_MS,
 } from './constants.js';
+
+// In the default inline mode, refreshStatic must only clear the visible
+// viewport. It must never emit `\x1b[3J` (Erase Saved Lines), which purges the
+// terminal's native scrollback history, and it erases the viewport in place
+// instead of using `\x1b[2J`, which some terminals implement by moving the
+// visible screen into the scrollback.
+const CLEAR_VIEWPORT = ansiEscapes.cursorTo(0, 0) + ansiEscapes.eraseDown;
+const ERASE_SCROLLBACK = '\x1b[3J';
+// Mirrors the delay AppContainer waits after the last width change before
+// refreshing the static history.
+const RESIZE_DEBOUNCE_MS = 300;
+
+const getScrollbackPurgingWrites = () =>
+  mocks.mockStdout.write.mock.calls.filter((call: unknown[]) =>
+    String(call[0]).includes(ERASE_SCROLLBACK),
+  );
 
 describe('AppContainer State Management', () => {
   let mockConfig: Config;
@@ -317,6 +356,7 @@ describe('AppContainer State Management', () => {
   const mockedUseTerminalTheme = useTerminalTheme as Mock;
   const mockedUseShellInactivityStatus = useShellInactivityStatus as Mock;
   const mockedUseFocusState = useFocus as Mock;
+  const mockedUseTerminalSize = useTerminalSize as Mock;
 
   const DEFAULT_GEMINI_STREAM_MOCK = {
     streamingState: 'idle',
@@ -328,13 +368,13 @@ describe('AppContainer State Management', () => {
     handleApprovalModeChange: vi.fn(),
     activePtyId: null,
     loopDetectionConfirmationRequest: null,
-    backgroundShellCount: 0,
-    isBackgroundShellVisible: false,
-    toggleBackgroundShell: vi.fn(),
-    backgroundCurrentShell: vi.fn(),
-    backgroundShells: new Map(),
-    registerBackgroundShell: vi.fn(),
-    dismissBackgroundShell: vi.fn(),
+    backgroundTaskCount: 0,
+    isBackgroundTaskVisible: false,
+    toggleBackgroundTasks: vi.fn(),
+    backgroundCurrentExecution: vi.fn(),
+    backgroundTasks: new Map(),
+    registerBackgroundTask: vi.fn(),
+    dismissBackgroundTask: vi.fn(),
   };
 
   beforeEach(() => {
@@ -346,6 +386,7 @@ describe('AppContainer State Management', () => {
     // Initialize mock stdout for terminal title tests
 
     mocks.mockStdout.write.mockClear();
+    (disableMouseEvents as import('vitest').Mock).mockClear();
 
     capturedUIState = null!;
 
@@ -448,6 +489,10 @@ describe('AppContainer State Management', () => {
     mockedUseSuspend.mockReturnValue({
       handleSuspend: vi.fn(),
     });
+    mockedUseTerminalSize.mockReturnValue({
+      columns: 80,
+      rows: 24,
+    });
     mockedUseHookDisplayState.mockReturnValue([]);
     mockedUseTerminalTheme.mockReturnValue(undefined);
     mockedUseShellInactivityStatus.mockReturnValue({
@@ -470,18 +515,19 @@ describe('AppContainer State Management', () => {
 
     // Mock Config
     mockConfig = makeFakeConfig();
+    vi.spyOn(mockConfig, 'getUseRenderProcess').mockReturnValue(false);
 
     // Mock config's getTargetDir to return consistent workspace directory
     vi.spyOn(mockConfig, 'getTargetDir').mockReturnValue('/test/workspace');
     vi.spyOn(mockConfig, 'initialize').mockResolvedValue(undefined);
     vi.spyOn(mockConfig, 'getDebugMode').mockReturnValue(false);
 
-    mockExtensionManager = vi.mockObject({
+    mockExtensionManager = {
       getExtensions: vi.fn().mockReturnValue([]),
       setRequestConsent: vi.fn(),
       setRequestSetting: vi.fn(),
       start: vi.fn(),
-    } as unknown as ExtensionManager);
+    } as unknown as MockedObject<ExtensionManager>;
     vi.spyOn(mockConfig, 'getExtensionLoader').mockReturnValue(
       mockExtensionManager,
     );
@@ -565,6 +611,36 @@ describe('AppContainer State Management', () => {
   });
 
   describe('State Initialization', () => {
+    it('calls validateAuthMethod and onAuthError if validation fails', async () => {
+      const mockOnAuthError = vi.fn();
+      mockedUseAuthCommand.mockReturnValue({
+        authState: 'authenticated',
+        setAuthState: vi.fn(),
+        authError: null,
+        onAuthError: mockOnAuthError,
+      });
+      vi.mocked(validateAuthMethod).mockResolvedValueOnce('Validation Failed');
+
+      const { unmount } = await act(async () =>
+        renderAppContainer({
+          settings: createMockSettings({
+            merged: {
+              security: {
+                auth: { selectedType: 'oauth-personal', useExternal: false },
+              },
+            },
+          }),
+        }),
+      );
+
+      await waitFor(() => {
+        expect(validateAuthMethod).toHaveBeenCalledWith('oauth-personal');
+        expect(mockOnAuthError).toHaveBeenCalledWith('Validation Failed');
+      });
+
+      unmount();
+    });
+
     it('sends a macOS notification when confirmation is pending and terminal is unfocused', async () => {
       mockedUseFocusState.mockReturnValue({
         isFocused: false,
@@ -1256,6 +1332,42 @@ describe('AppContainer State Management', () => {
     });
   });
 
+  describe('SessionStart Hook Rendering', () => {
+    it('does not render systemMessage directly (avoids duplicate with HookSystemMessage event)', async () => {
+      const mockAddItem = vi.fn();
+      mockedUseHistory.mockReturnValue({
+        history: [],
+        addItem: mockAddItem,
+        updateItem: vi.fn(),
+        clearItems: vi.fn(),
+        loadHistory: vi.fn(),
+      });
+
+      const fireSessionStartEvent = vi.fn().mockResolvedValue({
+        systemMessage: 'Hello from SessionStart hook',
+        getAdditionalContext: vi.fn(() => undefined),
+      });
+      vi.spyOn(mockConfig, 'getHookSystem').mockReturnValue({
+        fireSessionEndEvent: vi.fn().mockResolvedValue(undefined),
+        fireSessionStartEvent,
+      } as unknown as ReturnType<Config['getHookSystem']>);
+
+      const { unmount } = await act(async () => renderAppContainer());
+      await waitFor(() => expect(fireSessionStartEvent).toHaveBeenCalled());
+
+      // The direct-render path (the bug) would call addItem with the
+      // systemMessage text and no `source` field. The HookSystemMessage
+      // event-listener path (the correct one) always sets `source`.
+      const directRenderCall = mockAddItem.mock.calls.find(
+        ([item]) =>
+          item?.text === 'Hello from SessionStart hook' && !item?.source,
+      );
+      expect(directRenderCall).toBeUndefined();
+
+      unmount();
+    });
+  });
+
   describe('Token Counting from Session Stats', () => {
     it('tracks token counts from session messages', async () => {
       // Session stats are provided through the SessionStatsProvider context
@@ -1303,15 +1415,15 @@ describe('AppContainer State Management', () => {
   });
 
   describe('Quota and Fallback Integration', () => {
-    it('passes a null proQuotaRequest to UIStateContext by default', async () => {
+    it('passes a null proQuotaRequest to QuotaContext by default', async () => {
       // The default mock from beforeEach already sets proQuotaRequest to null
       const { unmount } = await act(async () => renderAppContainer());
       // Assert that the context value is as expected
-      expect(capturedUIState.quota.proQuotaRequest).toBeNull();
+      expect(capturedQuotaState.proQuotaRequest).toBeNull();
       unmount();
     });
 
-    it('passes a valid proQuotaRequest to UIStateContext when provided by the hook', async () => {
+    it('passes a valid proQuotaRequest to QuotaContext when provided by the hook', async () => {
       // Arrange: Create a mock request object that a UI dialog would receive
       const mockRequest = {
         failedModel: 'gemini-pro',
@@ -1326,7 +1438,7 @@ describe('AppContainer State Management', () => {
       // Act: Render the container
       const { unmount } = await act(async () => renderAppContainer());
       // Assert: The mock request is correctly passed through the context
-      expect(capturedUIState.quota.proQuotaRequest).toEqual(mockRequest);
+      expect(capturedQuotaState.proQuotaRequest).toEqual(mockRequest);
       unmount();
     });
 
@@ -1356,6 +1468,7 @@ describe('AppContainer State Management', () => {
     beforeEach(() => {
       // Reset mock stdout for each test
       mocks.mockStdout.write.mockClear();
+      (disableMouseEvents as import('vitest').Mock).mockClear();
     });
 
     it('verifies useStdout is mocked', async () => {
@@ -2109,6 +2222,84 @@ describe('AppContainer State Management', () => {
         unmount();
       });
 
+      it('should await in-flight cancelOngoingRequest promise before quitting on rapid double press', async () => {
+        let resolveCancel!: () => void;
+        const cancelPromise = new Promise<void>((resolve) => {
+          resolveCancel = resolve;
+        });
+        mockCancelOngoingRequest.mockReturnValue(cancelPromise);
+
+        await setupKeypressTest();
+
+        pressKey('\x03', 2); // Rapid double Ctrl+C
+
+        expect(mockCancelOngoingRequest).toHaveBeenCalledTimes(2);
+        // Should not have called /quit yet while cancelPromise is still pending
+        expect(mockHandleSlashCommand).not.toHaveBeenCalled();
+
+        await act(async () => {
+          resolveCancel();
+          await cancelPromise;
+        });
+
+        expect(mockHandleSlashCommand).toHaveBeenCalledWith(
+          '/quit',
+          undefined,
+          undefined,
+          false,
+        );
+        unmount();
+      });
+
+      it('should bound waiting on a hanging cancelOngoingRequest to 1s via Promise.race on rapid double press', async () => {
+        mockCancelOngoingRequest.mockReturnValue(new Promise<void>(() => {}));
+
+        await setupKeypressTest();
+
+        pressKey('\x03', 2); // Rapid double Ctrl+C
+
+        expect(mockHandleSlashCommand).not.toHaveBeenCalled();
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1000);
+        });
+
+        expect(mockHandleSlashCommand).toHaveBeenCalledWith(
+          '/quit',
+          undefined,
+          undefined,
+          false,
+        );
+        unmount();
+      });
+
+      it('should safely handle rejected cancelOngoingRequest promise and still quit on rapid double press', async () => {
+        let rejectCancel!: (err: Error) => void;
+        const cancelPromise = new Promise<void>((_, reject) => {
+          rejectCancel = reject;
+        });
+        mockCancelOngoingRequest.mockReturnValue(cancelPromise);
+
+        await setupKeypressTest();
+
+        pressKey('\x03', 2); // Rapid double Ctrl+C
+
+        expect(mockHandleSlashCommand).not.toHaveBeenCalled();
+
+        await act(async () => {
+          rejectCancel(new Error('Cancel failed'));
+          await cancelPromise.catch(() => {});
+        });
+
+        expect(mockHandleSlashCommand).toHaveBeenCalledWith(
+          '/quit',
+          undefined,
+          undefined,
+          false,
+        );
+        unmount();
+      });
+
       it('should reset press count after a timeout', async () => {
         await setupKeypressTest();
 
@@ -2257,13 +2448,13 @@ describe('AppContainer State Management', () => {
       });
 
       it('should focus background shell on Tab when already visible (not toggle it off)', async () => {
-        const mockToggleBackgroundShell = vi.fn();
+        const mockToggleBackgroundTask = vi.fn();
         mockedUseGeminiStream.mockReturnValue({
           ...DEFAULT_GEMINI_STREAM_MOCK,
           activePtyId: null,
-          isBackgroundShellVisible: true,
-          backgroundShells: new Map([[123, { pid: 123, status: 'running' }]]),
-          toggleBackgroundShell: mockToggleBackgroundShell,
+          isBackgroundTaskVisible: true,
+          backgroundTasks: new Map([[123, { pid: 123, status: 'running' }]]),
+          toggleBackgroundTasks: mockToggleBackgroundTask,
         });
 
         await setupKeypressTest();
@@ -2277,7 +2468,7 @@ describe('AppContainer State Management', () => {
         // Should be focused
         expect(capturedUIState.embeddedShellFocused).toBe(true);
         // Should NOT have toggled (closed) the shell
-        expect(mockToggleBackgroundShell).not.toHaveBeenCalled();
+        expect(mockToggleBackgroundTask).not.toHaveBeenCalled();
 
         unmount();
       });
@@ -2285,13 +2476,13 @@ describe('AppContainer State Management', () => {
 
     describe('Background Shell Toggling (CTRL+B)', () => {
       it('should toggle background shell on Ctrl+B even if visible but not focused', async () => {
-        const mockToggleBackgroundShell = vi.fn();
+        const mockToggleBackgroundTask = vi.fn();
         mockedUseGeminiStream.mockReturnValue({
           ...DEFAULT_GEMINI_STREAM_MOCK,
           activePtyId: null,
-          isBackgroundShellVisible: true,
-          backgroundShells: new Map([[123, { pid: 123, status: 'running' }]]),
-          toggleBackgroundShell: mockToggleBackgroundShell,
+          isBackgroundTaskVisible: true,
+          backgroundTasks: new Map([[123, { pid: 123, status: 'running' }]]),
+          toggleBackgroundTasks: mockToggleBackgroundTask,
         });
 
         await setupKeypressTest();
@@ -2303,7 +2494,7 @@ describe('AppContainer State Management', () => {
         pressKey('\x02');
 
         // Should have toggled (closed) the shell
-        expect(mockToggleBackgroundShell).toHaveBeenCalled();
+        expect(mockToggleBackgroundTask).toHaveBeenCalled();
         // Should be unfocused
         expect(capturedUIState.embeddedShellFocused).toBe(false);
 
@@ -2311,28 +2502,28 @@ describe('AppContainer State Management', () => {
       });
 
       it('should show and focus background shell on Ctrl+B if hidden', async () => {
-        const mockToggleBackgroundShell = vi.fn();
+        const mockToggleBackgroundTask = vi.fn();
         const geminiStreamMock = {
           ...DEFAULT_GEMINI_STREAM_MOCK,
           activePtyId: null,
-          isBackgroundShellVisible: false,
-          backgroundShells: new Map([[123, { pid: 123, status: 'running' }]]),
-          toggleBackgroundShell: mockToggleBackgroundShell,
+          isBackgroundTaskVisible: false,
+          backgroundTasks: new Map([[123, { pid: 123, status: 'running' }]]),
+          toggleBackgroundTasks: mockToggleBackgroundTask,
         };
         mockedUseGeminiStream.mockReturnValue(geminiStreamMock);
 
         await setupKeypressTest();
 
         // Update the mock state when toggled to simulate real behavior
-        mockToggleBackgroundShell.mockImplementation(() => {
-          geminiStreamMock.isBackgroundShellVisible = true;
+        mockToggleBackgroundTask.mockImplementation(() => {
+          geminiStreamMock.isBackgroundTaskVisible = true;
         });
 
         // Press Ctrl+B
         pressKey('\x02');
 
         // Should have toggled (shown) the shell
-        expect(mockToggleBackgroundShell).toHaveBeenCalled();
+        expect(mockToggleBackgroundTask).toHaveBeenCalled();
         // Should be focused
         expect(capturedUIState.embeddedShellFocused).toBe(true);
 
@@ -2459,7 +2650,7 @@ describe('AppContainer State Management', () => {
     });
   });
 
-  describe('Copy Mode (CTRL+S)', () => {
+  describe('Copy Mode (F9)', () => {
     let rerender: () => void;
     let unmount: () => void;
     let stdin: Awaited<ReturnType<typeof render>>['stdin'];
@@ -2468,6 +2659,8 @@ describe('AppContainer State Management', () => {
       isAlternateMode = false,
       childHandler?: Mock,
     ) => {
+      vi.spyOn(mockConfig, 'getUseTerminalBuffer').mockReturnValue(false);
+
       vi.spyOn(mockConfig, 'getUseAlternateBuffer').mockReturnValue(
         isAlternateMode,
       );
@@ -2512,6 +2705,8 @@ describe('AppContainer State Management', () => {
 
     beforeEach(() => {
       mocks.mockStdout.write.mockClear();
+      (disableMouseEvents as import('vitest').Mock).mockClear();
+
       vi.useFakeTimers();
     });
 
@@ -2532,12 +2727,13 @@ describe('AppContainer State Management', () => {
         modeName: 'Alternate Buffer Mode',
       },
     ])('$modeName', ({ isAlternateMode, shouldEnable }) => {
-      it(`should ${shouldEnable ? 'toggle' : 'NOT toggle'} mouse off when Ctrl+S is pressed`, async () => {
+      it(`should ${shouldEnable ? 'toggle' : 'NOT toggle'} mouse off when F9 is pressed`, async () => {
         await setupCopyModeTest(isAlternateMode);
         mocks.mockStdout.write.mockClear(); // Clear initial enable call
+        (disableMouseEvents as import('vitest').Mock).mockClear();
 
         act(() => {
-          stdin.write('\x13'); // Ctrl+S
+          stdin.write('\x1b[20~'); // F9
         });
         rerender();
 
@@ -2550,13 +2746,13 @@ describe('AppContainer State Management', () => {
       });
 
       if (shouldEnable) {
-        it('should toggle mouse back on when Ctrl+S is pressed again', async () => {
+        it('should toggle mouse back on when F9 is pressed again', async () => {
           await setupCopyModeTest(isAlternateMode);
           (writeToStdout as Mock).mockClear();
 
           // Turn it on (disable mouse)
           act(() => {
-            stdin.write('\x13'); // Ctrl+S
+            stdin.write('\x1b[20~'); // F9
           });
           rerender();
           expect(disableMouseEvents).toHaveBeenCalled();
@@ -2576,7 +2772,7 @@ describe('AppContainer State Management', () => {
 
           // Enter copy mode
           act(() => {
-            stdin.write('\x13'); // Ctrl+S
+            stdin.write('\x1b[20~'); // F9
           });
           rerender();
 
@@ -2656,7 +2852,7 @@ describe('AppContainer State Management', () => {
 
           // 2. Enter copy mode
           act(() => {
-            stdin.write('\x13'); // Ctrl+S
+            stdin.write('\x1b[20~'); // F9
           });
           rerender();
 
@@ -2831,6 +3027,74 @@ describe('AppContainer State Management', () => {
       );
       unmount!();
     });
+
+    it('calls app.rerender() when ExternalEditorClosed event is received in terminalBuffer mode', async () => {
+      vi.spyOn(mockConfig, 'getUseTerminalBuffer').mockReturnValue(true);
+      vi.spyOn(mockConfig, 'getUseAlternateBuffer').mockReturnValue(false);
+      vi.spyOn(mockConfig, 'getScreenReader').mockReturnValue(false);
+
+      mocks.mockRerender.mockClear();
+
+      let unmount: () => void;
+      await act(async () => {
+        const result = await renderAppContainer();
+        unmount = result.unmount;
+      });
+      await waitFor(() => expect(capturedUIState).toBeTruthy());
+
+      const handler = mockCoreEvents.on.mock.calls.find(
+        (call: unknown[]) => call[0] === CoreEvent.ExternalEditorClosed,
+      )?.[1];
+      expect(handler).toBeDefined();
+
+      act(() => {
+        handler();
+      });
+
+      expect(mocks.mockRerender).toHaveBeenCalledTimes(1);
+      unmount!();
+    });
+
+    it.each([
+      { ambiguousWide: true, expectDisable: true },
+      { ambiguousWide: false, expectDisable: false },
+    ])(
+      'turns auto-wrap back off after ExternalEditorClosed in inline mode when ambiguousWide=$ambiguousWide',
+      async ({ ambiguousWide, expectDisable }) => {
+        vi.spyOn(mockConfig, 'getUseTerminalBuffer').mockReturnValue(false);
+        vi.spyOn(mockConfig, 'getUseAlternateBuffer').mockReturnValue(false);
+        vi.spyOn(mockConfig, 'getScreenReader').mockReturnValue(false);
+        const ambiguousSpy = vi
+          .spyOn(terminalCapabilityManager, 'areAmbiguousCharactersWide')
+          .mockReturnValue(ambiguousWide);
+
+        let unmount: () => void;
+        await act(async () => {
+          const result = await renderAppContainer();
+          unmount = result.unmount;
+        });
+        await waitFor(() => expect(capturedUIState).toBeTruthy());
+
+        const handler = mockCoreEvents.on.mock.calls.find(
+          (call: unknown[]) => call[0] === CoreEvent.ExternalEditorClosed,
+        )?.[1];
+        expect(handler).toBeDefined();
+
+        vi.mocked(disableLineWrapping).mockClear();
+        act(() => {
+          handler();
+        });
+
+        if (expectDisable) {
+          expect(disableLineWrapping).toHaveBeenCalledTimes(1);
+        } else {
+          expect(disableLineWrapping).not.toHaveBeenCalled();
+        }
+
+        ambiguousSpy.mockRestore();
+        unmount!();
+      },
+    );
 
     it('updates currentModel when ModelChanged event is received', async () => {
       // Arrange: Mock initial model
@@ -3028,7 +3292,7 @@ describe('AppContainer State Management', () => {
       });
 
       const { unmount } = await act(async () => renderAppContainer());
-      expect(capturedUIState.userMessages).toContain('previous message');
+      expect(capturedInputState.userMessages).toContain('previous message');
 
       const { onCancelSubmit } = extractUseGeminiStreamArgs(
         mockedUseGeminiStream.mock.lastCall!,
@@ -3056,8 +3320,8 @@ describe('AppContainer State Management', () => {
       const { rerender, unmount } = await act(async () => renderAppContainer());
 
       // Verify userMessages is populated from inputHistory
-      expect(capturedUIState.userMessages).toContain('first prompt');
-      expect(capturedUIState.userMessages).toContain('second prompt');
+      expect(capturedInputState.userMessages).toContain('first prompt');
+      expect(capturedInputState.userMessages).toContain('second prompt');
 
       // Clear the conversation history (simulating /clear command)
       const mockClearItems = vi.fn();
@@ -3076,8 +3340,8 @@ describe('AppContainer State Management', () => {
 
       // Verify that userMessages still contains the input history
       // (it should not be affected by clearing conversation history)
-      expect(capturedUIState.userMessages).toContain('first prompt');
-      expect(capturedUIState.userMessages).toContain('second prompt');
+      expect(capturedInputState.userMessages).toContain('first prompt');
+      expect(capturedInputState.userMessages).toContain('second prompt');
 
       unmount();
     });
@@ -3093,6 +3357,7 @@ describe('AppContainer State Management', () => {
 
       // Clear previous calls
       mocks.mockStdout.write.mockClear();
+      (disableMouseEvents as import('vitest').Mock).mockClear();
 
       const { unmount } = await act(async () => renderAppContainer());
 
@@ -3104,12 +3369,293 @@ describe('AppContainer State Management', () => {
         await new Promise((resolve) => setTimeout(resolve, 100));
       });
 
-      // Check that clearTerminal was NOT written to stdout
-      const clearTerminalCalls = mocks.mockStdout.write.mock.calls.filter(
-        (call: unknown[]) => call[0] === ansiEscapes.clearTerminal,
+      // Check that refreshStatic did NOT clear the viewport
+      const clearViewportCalls = mocks.mockStdout.write.mock.calls.filter(
+        (call: unknown[]) => call[0] === CLEAR_VIEWPORT,
       );
 
-      expect(clearTerminalCalls).toHaveLength(0);
+      expect(clearViewportCalls).toHaveLength(0);
+      unmount();
+    });
+
+    it('keeps constrainHeight true when OpenDebugConsole event is triggered', async () => {
+      const { unmount } = await act(async () => renderAppContainer());
+      expect(capturedUIState).toBeTruthy();
+      expect(capturedUIState.showErrorDetails).toBe(false);
+      expect(capturedUIState.constrainHeight).toBe(true);
+
+      const openDebugConsoleHandler = vi
+        .mocked(appEvents.on)
+        .mock.calls.find(
+          (call: unknown[]) => call[0] === AppEvent.OpenDebugConsole,
+        )?.[1] as (() => void) | undefined;
+      expect(openDebugConsoleHandler).toBeDefined();
+
+      act(() => {
+        openDebugConsoleHandler!();
+      });
+
+      expect(capturedUIState.showErrorDetails).toBe(true);
+      expect(capturedUIState.constrainHeight).toBe(true);
+      unmount();
+    });
+
+    it('debounces refreshStatic when terminal width changes in default inline mode, and ignores height-only changes', async () => {
+      vi.useFakeTimers();
+      try {
+        vi.spyOn(mockConfig, 'getUseTerminalBuffer').mockReturnValue(false);
+        vi.spyOn(mockConfig, 'getUseAlternateBuffer').mockReturnValue(false);
+
+        const { rerender, unmount } = await act(async () =>
+          renderAppContainer(),
+        );
+        expect(capturedUIState).toBeTruthy();
+
+        const initialRemountKey = capturedUIState.historyRemountKey;
+        mocks.mockStdout.write.mockClear();
+
+        // Initial mount should not trigger refreshStatic after the debounce delay
+        act(() => {
+          vi.advanceTimersByTime(RESIZE_DEBOUNCE_MS);
+        });
+        expect(mocks.mockStdout.write).not.toHaveBeenCalledWith(CLEAR_VIEWPORT);
+        expect(capturedUIState.historyRemountKey).toBe(initialRemountKey);
+
+        // Simulate height-only resize (e.g. mobile virtual keyboard toggle)
+        mockedUseTerminalSize.mockReturnValue({ columns: 80, rows: 16 });
+        await act(async () => {
+          rerender(getAppContainer());
+        });
+        act(() => {
+          vi.advanceTimersByTime(RESIZE_DEBOUNCE_MS);
+        });
+        expect(mocks.mockStdout.write).not.toHaveBeenCalledWith(CLEAR_VIEWPORT);
+        expect(capturedUIState.historyRemountKey).toBe(initialRemountKey);
+
+        // Simulate rapid consecutive horizontal resizes (columns: 80 -> 70 -> 60)
+        mockedUseTerminalSize.mockReturnValue({ columns: 70, rows: 16 });
+        await act(async () => {
+          rerender(getAppContainer());
+        });
+        act(() => {
+          vi.advanceTimersByTime(RESIZE_DEBOUNCE_MS - 100);
+        });
+        expect(mocks.mockStdout.write).not.toHaveBeenCalledWith(CLEAR_VIEWPORT);
+
+        // Second resize before the debounce delay elapses should reset the timer
+        mockedUseTerminalSize.mockReturnValue({ columns: 60, rows: 16 });
+        await act(async () => {
+          rerender(getAppContainer());
+        });
+        act(() => {
+          vi.advanceTimersByTime(RESIZE_DEBOUNCE_MS - 100);
+        });
+        expect(mocks.mockStdout.write).not.toHaveBeenCalledWith(CLEAR_VIEWPORT);
+        expect(capturedUIState.historyRemountKey).toBe(initialRemountKey);
+
+        // Remaining 100ms completes the debounce delay from the last width change
+        act(() => {
+          vi.advanceTimersByTime(100);
+        });
+        expect(mocks.mockStdout.write).toHaveBeenCalledWith(CLEAR_VIEWPORT);
+        expect(capturedUIState.historyRemountKey).toBe(initialRemountKey + 1);
+
+        unmount();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('corks stdout during horizontal resize, discards intermediate buffered writes, and wraps refreshStatic in synchronized output', async () => {
+      vi.useFakeTimers();
+      const mockStdoutWithCork = mocks.mockStdout as {
+        write: Mock;
+        columns?: number;
+        cork?: Mock;
+        uncork?: Mock;
+        prependListener?: Mock;
+        off?: Mock;
+        _writableState?: {
+          corked: number;
+          length: number;
+          writelen?: number;
+          buffered: Array<{
+            chunk?: string | Buffer | Uint8Array;
+            encoding?: string;
+            callback?: (err?: Error | null) => void;
+          }>;
+          bufferedIndex: number;
+        };
+      };
+
+      let resizeListener: (() => void) | undefined;
+      const bufferedCallback = vi.fn();
+      const writableState = {
+        corked: 0,
+        length: 0,
+        writelen: 0,
+        buffered: [] as Array<{
+          chunk?: string | Buffer | Uint8Array;
+          encoding?: string;
+          callback?: (err?: Error | null) => void;
+        }>,
+        bufferedIndex: 0,
+      };
+
+      mockStdoutWithCork.columns = 80;
+      mockStdoutWithCork._writableState = writableState;
+      mockStdoutWithCork.cork = vi.fn(() => {
+        writableState.corked += 1;
+      });
+      mockStdoutWithCork.uncork = vi.fn(() => {
+        writableState.corked = Math.max(0, writableState.corked - 1);
+      });
+      mockStdoutWithCork.prependListener = vi.fn(
+        (event: string, cb: () => void) => {
+          if (event === 'resize') {
+            resizeListener = cb;
+          }
+        },
+      );
+      mockStdoutWithCork.off = vi.fn();
+
+      try {
+        vi.spyOn(mockConfig, 'getUseTerminalBuffer').mockReturnValue(false);
+        vi.spyOn(mockConfig, 'getUseAlternateBuffer').mockReturnValue(false);
+
+        const { rerender, unmount } = await act(async () =>
+          renderAppContainer(),
+        );
+        expect(resizeListener).toBeTypeOf('function');
+        mocks.mockStdout.write.mockClear();
+        mockStdoutWithCork.cork.mockClear();
+        mockStdoutWithCork.uncork.mockClear();
+
+        // Simulate horizontal resize event before Ink.resized runs
+        mockStdoutWithCork.columns = 60;
+        resizeListener!();
+        expect(mockStdoutWithCork.cork).toHaveBeenCalledTimes(1);
+        expect(writableState.corked).toBe(1);
+
+        // Simulate intermediate buffered frame written while corked during resize drag
+        // alongside an active in-flight write at index 0 (bufferedIndex = 1, writelen = 10)
+        const inFlightCallback = vi.fn();
+        const discardedChunk = 'intermediate frame';
+        writableState.buffered.push(
+          {
+            chunk: 'in-flight',
+            encoding: 'utf8',
+            callback: inFlightCallback,
+          },
+          {
+            chunk: discardedChunk,
+            encoding: 'utf8',
+            callback: bufferedCallback,
+          },
+        );
+        writableState.bufferedIndex = 1;
+        writableState.writelen = 10;
+        writableState.length = 10 + Buffer.byteLength(discardedChunk, 'utf8');
+
+        mockedUseTerminalSize.mockReturnValue({ columns: 60, rows: 24 });
+        await act(async () => {
+          rerender(getAppContainer());
+        });
+
+        // Advance until the timer for 60 cols has 20ms left, then emit a new raw
+        // stdout resize event (columns = 50) BEFORE React commits the new size.
+        act(() => {
+          vi.advanceTimersByTime(RESIZE_DEBOUNCE_MS - 20);
+        });
+        mockStdoutWithCork.columns = 50;
+        resizeListener!();
+
+        // Advancing past the original debounce deadline must NOT flush or
+        // uncork stdout for the stale 60-col width.
+        act(() => {
+          vi.advanceTimersByTime(30);
+        });
+        expect(mocks.mockStdout.write).not.toHaveBeenCalled();
+        expect(mockStdoutWithCork.uncork).not.toHaveBeenCalled();
+        expect(writableState.corked).toBe(1);
+
+        // Now React commits the 50-col width and settles for the debounce delay
+        mockedUseTerminalSize.mockReturnValue({ columns: 50, rows: 24 });
+        await act(async () => {
+          rerender(getAppContainer());
+        });
+        act(() => {
+          vi.advanceTimersByTime(RESIZE_DEBOUNCE_MS);
+        });
+
+        // Intermediate buffered frame should have been discarded before the viewport clear,
+        // truncating buffered to startIndex (1) and preserving in-flight write state
+        expect(inFlightCallback).not.toHaveBeenCalled();
+        expect(bufferedCallback).toHaveBeenCalledWith(null);
+        expect(writableState.buffered).toHaveLength(1);
+        expect(writableState.bufferedIndex).toBe(1);
+        expect(writableState.length).toBe(10);
+        expect(writableState.writelen).toBe(10);
+
+        // The viewport clear should be wrapped in DEC Synchronized Output (\x1b[?2026h ... \x1b[?2026l) and uncorked in useLayoutEffect
+        expect(mocks.mockStdout.write).toHaveBeenNthCalledWith(
+          1,
+          '\x1b[?2026h',
+        );
+        expect(mocks.mockStdout.write).toHaveBeenNthCalledWith(
+          2,
+          CLEAR_VIEWPORT,
+        );
+        expect(mocks.mockStdout.write).toHaveBeenNthCalledWith(
+          3,
+          '\x1b[?2026l',
+        );
+        expect(getScrollbackPurgingWrites()).toHaveLength(0);
+        expect(mockStdoutWithCork.uncork).toHaveBeenCalledTimes(1);
+        expect(writableState.corked).toBe(0);
+
+        unmount();
+      } finally {
+        delete mockStdoutWithCork.columns;
+        delete mockStdoutWithCork.cork;
+        delete mockStdoutWithCork.uncork;
+        delete mockStdoutWithCork.prependListener;
+        delete mockStdoutWithCork.off;
+        delete mockStdoutWithCork._writableState;
+        vi.useRealTimers();
+      }
+    });
+
+    it('refreshStatic clears only the viewport and preserves terminal scrollback in default inline mode', async () => {
+      vi.spyOn(mockConfig, 'getUseTerminalBuffer').mockReturnValue(false);
+      vi.spyOn(mockConfig, 'getUseAlternateBuffer').mockReturnValue(false);
+
+      const { unmount } = await act(async () => renderAppContainer());
+      expect(capturedUIActions).toBeTruthy();
+
+      const initialRemountKey = capturedUIState.historyRemountKey;
+      mocks.mockStdout.write.mockClear();
+
+      act(() => {
+        capturedUIActions.refreshStatic();
+      });
+
+      // Only the visible viewport is erased so earlier turns remain available
+      // in the terminal's native scrollback.
+      expect(mocks.mockStdout.write).toHaveBeenCalledWith(CLEAR_VIEWPORT);
+      expect(mocks.mockStdout.write).not.toHaveBeenCalledWith(
+        ansiEscapes.clearTerminal,
+      );
+      expect(getScrollbackPurgingWrites()).toHaveLength(0);
+      // The viewport is erased in place rather than with Erase in Display.
+      expect(
+        mocks.mockStdout.write.mock.calls.filter((call: unknown[]) =>
+          String(call[0]).includes(ansiEscapes.eraseScreen),
+        ),
+      ).toHaveLength(0);
+      // Static history is still remounted so it is re-rendered after the clear.
+      expect(capturedUIState.historyRemountKey).toBe(initialRemountKey + 1);
+
       unmount();
     });
   });
@@ -3135,16 +3681,13 @@ describe('AppContainer State Management', () => {
 
       // Reset mock stdout to clear any initial writes
       mocks.mockStdout.write.mockClear();
+      (disableMouseEvents as import('vitest').Mock).mockClear();
 
       // Submit
       await act(async () => capturedUIActions.handleFinalSubmit('test prompt'));
 
       // Should be reset
       expect(capturedUIState.constrainHeight).toBe(true);
-      // Should refresh static (which clears terminal in non-alternate buffer)
-      expect(mocks.mockStdout.write).toHaveBeenCalledWith(
-        ansiEscapes.clearTerminal,
-      );
       unmount();
     });
 
@@ -3153,6 +3696,8 @@ describe('AppContainer State Management', () => {
         './hooks/atCommandProcessor.js'
       );
       vi.mocked(checkPermissions).mockResolvedValue([]);
+
+      vi.spyOn(mockConfig, 'getUseTerminalBuffer').mockReturnValue(false);
 
       vi.spyOn(mockConfig, 'getUseAlternateBuffer').mockReturnValue(true);
 
@@ -3170,16 +3715,15 @@ describe('AppContainer State Management', () => {
 
       // Reset mock stdout
       mocks.mockStdout.write.mockClear();
+      (disableMouseEvents as import('vitest').Mock).mockClear();
 
       // Submit
       await act(async () => capturedUIActions.handleFinalSubmit('test prompt'));
 
       // Should be reset
       expect(capturedUIState.constrainHeight).toBe(true);
-      // Should NOT refresh static's clearTerminal in alternate buffer
-      expect(mocks.mockStdout.write).not.toHaveBeenCalledWith(
-        ansiEscapes.clearTerminal,
-      );
+      // Should NOT refresh static's viewport clear in alternate buffer
+      expect(mocks.mockStdout.write).not.toHaveBeenCalledWith(CLEAR_VIEWPORT);
       unmount();
     });
   });
@@ -3403,6 +3947,8 @@ describe('AppContainer State Management', () => {
         ui: { useAlternateBuffer: true },
       });
 
+      vi.spyOn(mockConfig, 'getUseTerminalBuffer').mockReturnValue(false);
+
       vi.spyOn(mockConfig, 'getUseAlternateBuffer').mockReturnValue(true);
 
       const { unmount } = await act(async () =>
@@ -3421,6 +3967,174 @@ describe('AppContainer State Management', () => {
       await waitFor(() => {
         expect(capturedUIState.showIsExpandableHint).toBe(true);
       });
+
+      unmount();
+    });
+
+    it('does not collapse unconstrained height on navigation keys, but collapses on Escape', async () => {
+      const { stdin, unmount } = await act(async () => renderAppContainer());
+      await waitFor(() => expect(capturedOverflowActions).toBeTruthy());
+
+      expect(capturedUIState.constrainHeight).toBe(true);
+
+      // Expand via Ctrl+O
+      act(() => {
+        stdin.write('\x0f');
+      });
+      expect(capturedUIState.constrainHeight).toBe(false);
+
+      mocks.mockStdout.write.mockClear();
+
+      // Simulate PageUp and Up Arrow navigation keys
+      act(() => {
+        stdin.write('\x1b[5~');
+        stdin.write('\x1b[A');
+      });
+
+      // Should remain expanded and not clear terminal
+      expect(capturedUIState.constrainHeight).toBe(false);
+      expect(mocks.mockStdout.write).not.toHaveBeenCalledWith(CLEAR_VIEWPORT);
+
+      // Simulate Escape key to exit expanded view
+      act(() => {
+        stdin.write('\x1b');
+      });
+      act(() => {
+        vi.advanceTimersByTime(100);
+      });
+
+      await waitFor(() => {
+        expect(capturedUIState.constrainHeight).toBe(true);
+      });
+
+      unmount();
+    });
+
+    it('does not reset the hint timer when an overflowing ID is removed while others remain', async () => {
+      const { unmount } = await act(async () => renderAppContainer());
+      await waitFor(() => expect(capturedOverflowActions).toBeTruthy());
+
+      act(() => {
+        capturedOverflowActions.addOverflowingId('test-id-1');
+        capturedOverflowActions.addOverflowingId('test-id-2');
+      });
+
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+
+      await waitFor(() => {
+        expect(capturedUIState.showIsExpandableHint).toBe(true);
+      });
+
+      // Advance half the duration
+      act(() => {
+        vi.advanceTimersByTime(EXPAND_HINT_DURATION_MS / 2);
+      });
+      expect(capturedUIState.showIsExpandableHint).toBe(true);
+
+      // Removing one overflowing ID should NOT reset the hint timer
+      act(() => {
+        capturedOverflowActions.removeOverflowingId('test-id-2');
+      });
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+
+      // Advance the remaining half of the original timer
+      act(() => {
+        vi.advanceTimersByTime(EXPAND_HINT_DURATION_MS / 2 - 1);
+      });
+
+      await waitFor(() => {
+        expect(capturedUIState.showIsExpandableHint).toBe(false);
+      });
+
+      unmount();
+    });
+
+    it('does not clear terminal when expanding with Ctrl+O if there are no last-turn tool calls in history', async () => {
+      const { stdin, unmount } = await act(async () => renderAppContainer());
+
+      mocks.mockStdout.write.mockClear();
+
+      // Expand with Ctrl+O when history has no last-turn tool calls
+      act(() => {
+        stdin.write('\x0f');
+      });
+
+      expect(capturedUIState.constrainHeight).toBe(false);
+      expect(mocks.mockStdout.write).not.toHaveBeenCalledWith(CLEAR_VIEWPORT);
+
+      // Collapse with Ctrl+O should still refresh static and clear terminal
+      act(() => {
+        stdin.write('\x0f');
+      });
+
+      expect(capturedUIState.constrainHeight).toBe(true);
+      expect(mocks.mockStdout.write).toHaveBeenCalledWith(CLEAR_VIEWPORT);
+
+      unmount();
+    });
+
+    it('clears terminal when expanding with Ctrl+O if there are last-turn tool calls in history', async () => {
+      (useHistory as Mock).mockReturnValue({
+        history: [
+          { id: 1, type: 'user', text: 'run something' },
+          {
+            id: 2,
+            type: 'tool_group',
+            tools: [
+              {
+                callId: 'call-1',
+                name: 'test_tool',
+                description: 'desc',
+                status: CoreToolCallStatus.Success,
+                resultDisplay: 'result',
+                confirmationDetails: undefined,
+              },
+            ],
+          },
+        ],
+        addItem: vi.fn(),
+        updateItem: vi.fn(),
+        clearItems: vi.fn(),
+        loadHistory: vi.fn(),
+      });
+
+      const { stdin, unmount } = await act(async () => renderAppContainer());
+
+      mocks.mockStdout.write.mockClear();
+
+      act(() => {
+        stdin.write('\x0f');
+      });
+
+      expect(capturedUIState.constrainHeight).toBe(false);
+      expect(mocks.mockStdout.write).toHaveBeenCalledWith(CLEAR_VIEWPORT);
+
+      unmount();
+    });
+
+    it('passes pauseUpdates=true to useLoadingIndicator when expanded in standard mode', async () => {
+      const { stdin, unmount } = await act(async () => renderAppContainer());
+
+      expect(useLoadingIndicator).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          pauseUpdates: false,
+        }),
+      );
+
+      act(() => {
+        stdin.write('\x0f');
+      });
+
+      expect(capturedUIState.constrainHeight).toBe(false);
+      expect(useLoadingIndicator).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          pauseUpdates: true,
+        }),
+      );
 
       unmount();
     });
@@ -3553,6 +4267,67 @@ describe('AppContainer State Management', () => {
 
       expect(capturedUIState).toBeTruthy();
       expect(capturedUIState.allowPlanMode).toBe(false);
+      unmount();
+    });
+  });
+
+  describe('Compression Queuing', () => {
+    beforeEach(async () => {
+      const { checkPermissions } = await import(
+        './hooks/atCommandProcessor.js'
+      );
+      vi.mocked(checkPermissions).mockResolvedValue([]);
+
+      vi.spyOn(mockConfig, 'isModelSteeringEnabled').mockReturnValue(true);
+
+      const actual = await vi.importActual('./hooks/useMessageQueue.js');
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const { useMessageQueue: realUseMessageQueue } = actual as any;
+      mockedUseMessageQueue.mockImplementation(realUseMessageQueue);
+
+      // Start compression by mocking pendingHistoryItems to include a pending compression
+      mockedUseGeminiStream.mockImplementation(() => ({
+        ...DEFAULT_GEMINI_STREAM_MOCK,
+        pendingHistoryItems: [
+          {
+            type: MessageType.COMPRESSION,
+            compression: {
+              isPending: true,
+              originalTokenCount: null,
+              newTokenCount: null,
+              compressionStatus: null,
+            },
+          },
+        ],
+      }));
+    });
+
+    it('queues messages during compression instead of handling as steering hints', async () => {
+      const { unmount } = await act(async () => renderAppContainer());
+
+      // Verify state isolation
+      expect(capturedUIState.streamingState).toBe(StreamingState.Idle);
+
+      // Submit a message
+      await act(async () =>
+        capturedUIActions.handleFinalSubmit('follow up message'),
+      );
+
+      // Verify it was queued, not submitted as steering hint
+      expect(capturedUIState.messageQueue).toContain('follow up message');
+
+      unmount();
+    });
+
+    it('executes slash commands immediately during compression', async () => {
+      const { unmount } = await act(async () => renderAppContainer());
+
+      // Submit a slash command
+      await act(async () => capturedUIActions.handleFinalSubmit('/help'));
+
+      // Verify it was NOT queued
+      expect(capturedUIState.messageQueue).not.toContain('/help');
+
       unmount();
     });
   });

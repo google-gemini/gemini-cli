@@ -18,6 +18,9 @@ const {
   mockSendMessageStream,
   mockScheduleAgentTools,
   mockSetSystemInstruction,
+  mockRecordCompletedToolCalls,
+  mockSaveSummary,
+  mockSaveSubagentMetadata,
   mockCompress,
   mockMaybeDiscoverMcpServer,
   mockStopMcp,
@@ -32,6 +35,9 @@ const {
   }),
   mockScheduleAgentTools: vi.fn(),
   mockSetSystemInstruction: vi.fn(),
+  mockRecordCompletedToolCalls: vi.fn(),
+  mockSaveSummary: vi.fn(),
+  mockSaveSubagentMetadata: vi.fn(),
   mockCompress: vi.fn(),
   mockMaybeDiscoverMcpServer: vi.fn().mockResolvedValue(undefined),
   mockStopMcp: vi.fn().mockResolvedValue(undefined),
@@ -45,6 +51,7 @@ vi.mock('../tools/mcp-client-manager.js', () => ({
 }));
 
 import { debugLogger } from '../utils/debugLogger.js';
+import { runWithToolCallContext } from '../utils/toolCallContext.js';
 import { LocalAgentExecutor, type ActivityCallback } from './local-executor.js';
 import { makeFakeConfig } from '../test-utils/config.js';
 import { ToolRegistry } from '../tools/tool-registry.js';
@@ -52,7 +59,11 @@ import { PromptRegistry } from '../prompts/prompt-registry.js';
 import { ResourceRegistry } from '../resources/resource-registry.js';
 import { DiscoveredMCPTool } from '../tools/mcp-tool.js';
 import { LSTool } from '../tools/ls.js';
-import { LS_TOOL_NAME, READ_FILE_TOOL_NAME } from '../tools/tool-names.js';
+import {
+  COMPLETE_TASK_TOOL_NAME,
+  LS_TOOL_NAME,
+  READ_FILE_TOOL_NAME,
+} from '../tools/tool-names.js';
 import {
   GeminiChat,
   StreamEventType,
@@ -97,10 +108,12 @@ import {
   type OutputConfig,
   SubagentActivityErrorType,
 } from './types.js';
+import { ApprovalMode } from '../policy/types.js';
 import {
   ToolConfirmationOutcome,
   type AnyDeclarativeTool,
   type AnyToolInvocation,
+  Kind,
 } from '../tools/tools.js';
 import {
   type ToolCallRequestInfo,
@@ -108,7 +121,11 @@ import {
 } from '../scheduler/types.js';
 
 import { CompressionStatus } from '../core/turn.js';
-import { ChatCompressionService } from '../services/chatCompressionService.js';
+import {
+  ChatCompressionService,
+  COLLAPSE_HISTORY_BYTE_THRESHOLD,
+  RECENT_TURNS_PROTECTED,
+} from '../context/chatCompressionService.js';
 import type {
   ModelConfigKey,
   ResolvedModelConfig,
@@ -117,28 +134,44 @@ import { getModelConfigAlias, type AgentRegistry } from './registry.js';
 import type { ModelRouterService } from '../routing/modelRouterService.js';
 
 let mockChatHistory: Content[] = [];
-const mockSetHistory = vi.fn((newHistory: Content[]) => {
-  mockChatHistory = newHistory;
-});
+const mockSetHistory = vi.fn(
+  (newHistory: Array<Content | { content?: Content }>) => {
+    mockChatHistory = newHistory.map((h) =>
+      'content' in h && h.content ? h.content : (h as Content),
+    );
+  },
+);
 
-vi.mock('../services/chatCompressionService.js', () => ({
-  ChatCompressionService: vi.fn().mockImplementation(() => ({
-    compress: mockCompress,
-  })),
-}));
-
-vi.mock('../core/geminiChat.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../core/geminiChat.js')>();
+vi.mock('../context/chatCompressionService.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<
+      typeof import('../context/chatCompressionService.js')
+    >();
   return {
     ...actual,
-    GeminiChat: vi.fn().mockImplementation(() => ({
-      sendMessageStream: mockSendMessageStream,
-      getHistory: vi.fn((_curated?: boolean) => [...mockChatHistory]),
-      setHistory: mockSetHistory,
-      setSystemInstruction: mockSetSystemInstruction,
+    ChatCompressionService: vi.fn().mockImplementation(() => ({
+      compress: mockCompress,
     })),
   };
 });
+
+vi.mock('../core/geminiChat.js', () => ({
+  StreamEventType: {
+    CHUNK: 'chunk',
+  },
+  GeminiChat: vi.fn().mockImplementation(() => ({
+    initialize: vi.fn(),
+    sendMessageStream: mockSendMessageStream,
+    getHistory: vi.fn((_curated?: boolean) => [...mockChatHistory]),
+    setHistory: mockSetHistory,
+    setSystemInstruction: mockSetSystemInstruction,
+    recordCompletedToolCalls: mockRecordCompletedToolCalls,
+    getChatRecordingService: vi.fn().mockReturnValue({
+      saveSummary: mockSaveSummary,
+      saveSubagentMetadata: mockSaveSubagentMetadata,
+    }),
+  })),
+}));
 
 vi.mock('./agent-scheduler.js', () => ({
   scheduleAgentTools: mockScheduleAgentTools,
@@ -187,6 +220,41 @@ vi.mock('../utils/promptIdContext.js', async (importOriginal) => {
   };
 });
 
+vi.mock('../config/scoped-config.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../config/scoped-config.js')>();
+  return {
+    ...actual,
+    runWithScopedWorkspaceContext: vi.fn(actual.runWithScopedWorkspaceContext),
+    createScopedWorkspaceContext: vi.fn(actual.createScopedWorkspaceContext),
+    runWithScopedAutoMemoryExtractionWriteAccess: vi.fn(
+      actual.runWithScopedAutoMemoryExtractionWriteAccess,
+    ),
+    runWithScopedMemoryInboxAccess: vi.fn(
+      actual.runWithScopedMemoryInboxAccess,
+    ),
+  };
+});
+
+import {
+  runWithScopedWorkspaceContext,
+  createScopedWorkspaceContext,
+  runWithScopedAutoMemoryExtractionWriteAccess,
+  runWithScopedMemoryInboxAccess,
+} from '../config/scoped-config.js';
+const mockedRunWithScopedWorkspaceContext = vi.mocked(
+  runWithScopedWorkspaceContext,
+);
+const mockedCreateScopedWorkspaceContext = vi.mocked(
+  createScopedWorkspaceContext,
+);
+const mockedRunWithScopedMemoryInboxAccess = vi.mocked(
+  runWithScopedMemoryInboxAccess,
+);
+const mockedRunWithScopedAutoMemoryExtractionWriteAccess = vi.mocked(
+  runWithScopedAutoMemoryExtractionWriteAccess,
+);
+
 const MockedGeminiChat = vi.mocked(GeminiChat);
 const mockedGetDirectoryContextString = vi.mocked(getDirectoryContextString);
 const mockedPromptIdContext = vi.mocked(promptIdContext);
@@ -195,8 +263,36 @@ const mockedLogAgentFinish = vi.mocked(logAgentFinish);
 const mockedLogRecoveryAttempt = vi.mocked(logRecoveryAttempt);
 
 // Constants for testing
-const TASK_COMPLETE_TOOL_NAME = 'complete_task';
 const MOCK_TOOL_NOT_ALLOWED = new MockTool({ name: 'write_file_interactive' });
+
+/**
+ * Helper to mock a successful completion result from the scheduler.
+ */
+const mockCompletionResult = (
+  callId: string,
+  submittedOutput: string,
+  toolName = COMPLETE_TASK_TOOL_NAME,
+) => {
+  mockScheduleAgentTools.mockResolvedValueOnce([
+    {
+      status: 'success',
+      request: {
+        callId,
+        name: toolName,
+        args: {},
+        prompt_id: 'test-prompt',
+      },
+      response: {
+        resultDisplay: 'Task completed.',
+        responseParts: [],
+        data: {
+          taskCompleted: true,
+          submittedOutput,
+        },
+      },
+    },
+  ]);
+};
 
 /**
  * Helper to create a mock API response chunk.
@@ -313,11 +409,54 @@ describe('LocalAgentExecutor', () => {
     vi.resetAllMocks();
     mockCompress.mockClear();
     mockSetHistory.mockClear();
-    mockSendMessageStream.mockReset();
+    mockSendMessageStream.mockReset().mockResolvedValue({
+      async *[Symbol.asyncIterator]() {
+        yield {
+          type: StreamEventType.CHUNK,
+          value: { candidates: [] },
+        };
+      },
+    });
     mockSetSystemInstruction.mockReset();
-    mockScheduleAgentTools.mockReset();
+    mockScheduleAgentTools
+      .mockReset()
+      .mockImplementation(async (_config, requests) =>
+        // Default mock behavior for scheduleAgentTools
+        requests.map((req: ToolCallRequestInfo) => {
+          if (req.name === COMPLETE_TASK_TOOL_NAME) {
+            return {
+              status: 'success',
+              request: req,
+              response: {
+                resultDisplay: 'Task completed.',
+                responseParts: [],
+                data: {
+                  taskCompleted: true,
+                  submittedOutput:
+                    req.args['finalResult'] ||
+                    req.args['result'] ||
+                    JSON.stringify(req.args),
+                },
+              },
+            };
+          }
+          return {
+            status: 'success',
+            request: req,
+            response: {
+              resultDisplay: 'Mock tool executed',
+              responseParts: [],
+              data: {},
+            },
+          };
+        }),
+      );
     mockedLogAgentStart.mockReset();
     mockedLogAgentFinish.mockReset();
+    mockedRunWithScopedWorkspaceContext.mockClear();
+    mockedCreateScopedWorkspaceContext.mockClear();
+    mockedRunWithScopedMemoryInboxAccess.mockClear();
+    mockedRunWithScopedAutoMemoryExtractionWriteAccess.mockClear();
     mockedPromptIdContext.getStore.mockReset();
     mockedPromptIdContext.run.mockImplementation((_id, fn) => fn());
 
@@ -332,11 +471,17 @@ describe('LocalAgentExecutor', () => {
     MockedGeminiChat.mockImplementation(
       () =>
         ({
+          initialize: vi.fn(),
           sendMessageStream: mockSendMessageStream,
           setSystemInstruction: mockSetSystemInstruction,
           getHistory: vi.fn((_curated?: boolean) => [...mockChatHistory]),
           getLastPromptTokenCount: vi.fn(() => 100),
           setHistory: mockSetHistory,
+          recordCompletedToolCalls: mockRecordCompletedToolCalls,
+          getChatRecordingService: vi.fn().mockReturnValue({
+            saveSummary: mockSaveSummary,
+            saveSubagentMetadata: mockSaveSubagentMetadata,
+          }),
         }) as unknown as GeminiChat,
     );
 
@@ -348,10 +493,9 @@ describe('LocalAgentExecutor', () => {
       get: () => 'test-prompt-id',
       configurable: true,
     });
-    parentToolRegistry = new ToolRegistry(mockConfig, mockConfig.messageBus);
-    parentToolRegistry.registerTool(
-      new LSTool(mockConfig, mockConfig.messageBus),
-    );
+    const { messageBus } = mockConfig as unknown as { messageBus: MessageBus };
+    parentToolRegistry = new ToolRegistry(mockConfig, messageBus);
+    parentToolRegistry.registerTool(new LSTool(mockConfig, messageBus));
     parentToolRegistry.registerTool(
       new MockTool({ name: READ_FILE_TOOL_NAME }),
     );
@@ -403,7 +547,7 @@ describe('LocalAgentExecutor', () => {
 
       mockModelResponse([
         {
-          name: TASK_COMPLETE_TOOL_NAME,
+          name: COMPLETE_TASK_TOOL_NAME,
           args: { finalResult: 'done' },
           id: 'call1',
         },
@@ -478,7 +622,7 @@ describe('LocalAgentExecutor', () => {
 
       mockModelResponse([
         {
-          name: TASK_COMPLETE_TOOL_NAME,
+          name: COMPLETE_TASK_TOOL_NAME,
           args: { finalResult: 'done' },
           id: 'call1',
         },
@@ -524,7 +668,7 @@ describe('LocalAgentExecutor', () => {
 
       mockModelResponse([
         {
-          name: TASK_COMPLETE_TOOL_NAME,
+          name: COMPLETE_TASK_TOOL_NAME,
           args: { finalResult: 'done' },
           id: 'call1',
         },
@@ -574,27 +718,29 @@ describe('LocalAgentExecutor', () => {
 
       expect(agentRegistry).not.toBe(parentToolRegistry);
       expect(agentRegistry.getAllToolNames()).toEqual(
-        expect.arrayContaining([LS_TOOL_NAME, READ_FILE_TOOL_NAME]),
+        expect.arrayContaining([
+          LS_TOOL_NAME,
+          READ_FILE_TOOL_NAME,
+          COMPLETE_TASK_TOOL_NAME,
+        ]),
       );
-      expect(agentRegistry.getAllToolNames()).toHaveLength(2);
+      expect(agentRegistry.getAllToolNames()).toHaveLength(3);
       expect(agentRegistry.getTool(MOCK_TOOL_NOT_ALLOWED.name)).toBeUndefined();
     });
 
-    it('should use parentPromptId from context to create agentId', async () => {
-      const parentId = 'parent-id';
-      Object.defineProperty(mockConfig, 'promptId', {
-        get: () => parentId,
-        configurable: true,
-      });
-
+    it('should not include parentCallId in agentId even when available', async () => {
       const definition = createTestDefinition();
-      const executor = await LocalAgentExecutor.create(
-        definition,
-        mockConfig,
-        onActivity,
+      const parentCallId = 'parent-call-123';
+
+      const executor = await runWithToolCallContext(
+        { callId: parentCallId, schedulerId: 'test-scheduler' },
+        () => LocalAgentExecutor.create(definition, mockConfig, onActivity),
       );
 
-      expect(executor['agentId']).toBeDefined();
+      expect(executor['agentId']).not.toContain(parentCallId);
+      expect(executor['agentId']).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+      );
     });
 
     it('should correctly apply templates to initialMessages', async () => {
@@ -611,7 +757,7 @@ describe('LocalAgentExecutor', () => {
       // Mock a response to prevent the loop from running forever
       mockModelResponse([
         {
-          name: TASK_COMPLETE_TOOL_NAME,
+          name: COMPLETE_TASK_TOOL_NAME,
           args: { finalResult: 'done' },
           id: 'call1',
         },
@@ -629,19 +775,28 @@ describe('LocalAgentExecutor', () => {
 
       expect(startHistory).toBeDefined();
       expect(startHistory).toHaveLength(2);
+      const history = startHistory!;
 
       // Perform checks on defined objects to satisfy TS
-      const firstPart = startHistory?.[0]?.parts?.[0];
+      const firstPart =
+        'content' in history[0]
+          ? history[0].content.parts?.[0]
+          : history[0].parts?.[0];
       expect(firstPart?.text).toBe('Goal: TestGoal');
 
-      const secondPart = startHistory?.[1]?.parts?.[0];
+      const secondPart =
+        'content' in history[1]
+          ? history[1].content.parts?.[0]
+          : history[1].parts?.[0];
       expect(secondPart?.text).toBe('OK, starting on TestGoal.');
     });
 
     it('should filter out subagent tools to prevent recursion', async () => {
       const subAgentName = 'recursive-agent';
       // Register a mock tool that simulates a subagent
-      parentToolRegistry.registerTool(new MockTool({ name: subAgentName }));
+      parentToolRegistry.registerTool(
+        new MockTool({ name: subAgentName, kind: Kind.Agent }),
+      );
 
       // Mock the agent registry to return the subagent name
       vi.spyOn(
@@ -670,7 +825,9 @@ describe('LocalAgentExecutor', () => {
       // LS_TOOL_NAME is already registered in beforeEach
       const otherTool = new MockTool({ name: 'other-tool' });
       parentToolRegistry.registerTool(otherTool);
-      parentToolRegistry.registerTool(new MockTool({ name: subAgentName }));
+      parentToolRegistry.registerTool(
+        new MockTool({ name: subAgentName, kind: Kind.Agent }),
+      );
 
       // Mock the agent registry to return the subagent name
       vi.spyOn(
@@ -779,6 +936,124 @@ describe('LocalAgentExecutor', () => {
       // Assert that there is exactly ONE schema for this tool
       expect(foundSchemas).toHaveLength(1);
     });
+
+    it('should provide tools to the model when toolConfig is OMITTED (default to all tools)', async () => {
+      const fullDefinition = createTestDefinition();
+      const { toolConfig: _, ...definition } = fullDefinition;
+
+      const executor = await LocalAgentExecutor.create(
+        definition as LocalAgentDefinition,
+        mockConfig,
+        onActivity,
+      );
+
+      const toolsList = (
+        executor as unknown as { prepareToolsList: () => FunctionDeclaration[] }
+      ).prepareToolsList();
+
+      // Verify that LS_TOOL_NAME is in the list (since LS was registered in beforeEach)
+      const toolNames = toolsList.map((t) => t.name);
+      expect(toolNames).toContain(LS_TOOL_NAME);
+    });
+  });
+
+  describe('run (Workspace Scoping)', () => {
+    it('should use runWithScopedWorkspaceContext when workspaceDirectories is set', async () => {
+      const definition = createTestDefinition();
+      definition.workspaceDirectories = ['/tmp/extra-dir'];
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      // Mock a simple complete_task response so run() terminates
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { finalResult: 'done' },
+          id: 'c1',
+        },
+      ]);
+
+      await executor.run({ goal: 'test' }, signal);
+
+      expect(mockedCreateScopedWorkspaceContext).toHaveBeenCalledOnce();
+      expect(mockedRunWithScopedWorkspaceContext).toHaveBeenCalledOnce();
+    });
+
+    it('should use runWithScopedMemoryInboxAccess when memoryInboxAccess is set', async () => {
+      const definition = createTestDefinition();
+      definition.memoryInboxAccess = true;
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { finalResult: 'done' },
+          id: 'c1',
+        },
+      ]);
+
+      await executor.run({ goal: 'test' }, signal);
+
+      expect(mockedRunWithScopedMemoryInboxAccess).toHaveBeenCalledOnce();
+    });
+
+    it('should use the extraction write scope when autoMemoryExtractionWriteAccess is set', async () => {
+      const definition = createTestDefinition();
+      definition.autoMemoryExtractionWriteAccess = true;
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { finalResult: 'done' },
+          id: 'c1',
+        },
+      ]);
+
+      await executor.run({ goal: 'test' }, signal);
+
+      expect(
+        mockedRunWithScopedAutoMemoryExtractionWriteAccess,
+      ).toHaveBeenCalledOnce();
+    });
+
+    it('should not use runWithScopedWorkspaceContext when workspaceDirectories is not set', async () => {
+      const definition = createTestDefinition();
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      // Mock a simple complete_task response so run() terminates
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { finalResult: 'done' },
+          id: 'c1',
+        },
+      ]);
+
+      await executor.run({ goal: 'test' }, signal);
+
+      expect(mockedCreateScopedWorkspaceContext).not.toHaveBeenCalled();
+      expect(mockedRunWithScopedWorkspaceContext).not.toHaveBeenCalled();
+      expect(mockedRunWithScopedMemoryInboxAccess).not.toHaveBeenCalled();
+      expect(
+        mockedRunWithScopedAutoMemoryExtractionWriteAccess,
+      ).not.toHaveBeenCalled();
+    });
   });
 
   describe('run (Execution Loop and Logic)', () => {
@@ -838,7 +1113,7 @@ describe('LocalAgentExecutor', () => {
             prompt_id: 'test-prompt',
           },
           tool: {} as AnyDeclarativeTool,
-          invocation: {} as AnyToolInvocation,
+          invocation: {} as unknown as AnyToolInvocation,
           response: {
             callId: 'call1',
             resultDisplay: 'file1.txt',
@@ -862,21 +1137,49 @@ describe('LocalAgentExecutor', () => {
       mockModelResponse(
         [
           {
-            name: TASK_COMPLETE_TOOL_NAME,
+            name: COMPLETE_TASK_TOOL_NAME,
             args: { finalResult: 'Found file1.txt' },
             id: 'call2',
           },
         ],
         'T2: Done',
       );
+      mockScheduleAgentTools.mockResolvedValueOnce([
+        {
+          status: 'success',
+          request: {
+            callId: 'call2',
+            name: COMPLETE_TASK_TOOL_NAME,
+            args: { finalResult: 'Found file1.txt' },
+            prompt_id: 'p1',
+          },
+          response: {
+            resultDisplay: 'Output submitted and task completed.',
+            responseParts: [
+              {
+                functionResponse: {
+                  name: COMPLETE_TASK_TOOL_NAME,
+                  id: 'call2',
+                  response: { result: 'Output submitted and task completed.' },
+                },
+              },
+            ],
+            data: {
+              taskCompleted: true,
+              submittedOutput: 'Found file1.txt',
+            },
+          },
+        },
+      ]);
 
       const output = await executor.run(inputs, signal);
 
       expect(mockSendMessageStream).toHaveBeenCalledTimes(2);
+      expect(mockScheduleAgentTools).toHaveBeenCalledTimes(2);
 
       const systemInstruction = MockedGeminiChat.mock.calls[0][1];
       expect(systemInstruction).toContain(
-        `MUST call the \`${TASK_COMPLETE_TOOL_NAME}\` tool`,
+        `MUST call the \`${COMPLETE_TASK_TOOL_NAME}\` tool`,
       );
       expect(systemInstruction).toContain('Mocked Environment Context');
       expect(systemInstruction).toContain(
@@ -896,14 +1199,17 @@ describe('LocalAgentExecutor', () => {
       expect(sentTools).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ name: LS_TOOL_NAME }),
-          expect.objectContaining({ name: TASK_COMPLETE_TOOL_NAME }),
+          expect.objectContaining({ name: COMPLETE_TASK_TOOL_NAME }),
         ]),
       );
 
       const completeToolDef = sentTools!.find(
-        (t) => t.name === TASK_COMPLETE_TOOL_NAME,
+        (t) => t.name === COMPLETE_TASK_TOOL_NAME,
       );
-      expect(completeToolDef?.parameters?.required).toContain('finalResult');
+      const completeSchema = completeToolDef?.parametersJsonSchema as
+        | Record<string, unknown>
+        | undefined;
+      expect(completeSchema?.['required']).toContain('finalResult');
 
       expect(output.result).toBe('Found file1.txt');
       expect(output.terminate_reason).toBe(AgentTerminateMode.GOAL);
@@ -924,6 +1230,34 @@ describe('LocalAgentExecutor', () => {
 
       // Context checks
       expect(mockedPromptIdContext.run).toHaveBeenCalledTimes(2); // Two turns
+
+      // Recording checks
+      expect(mockRecordCompletedToolCalls).toHaveBeenCalledTimes(2);
+      expect(mockRecordCompletedToolCalls).toHaveBeenNthCalledWith(
+        1,
+        expect.any(String), // model
+        expect.arrayContaining([
+          expect.objectContaining({
+            status: 'success',
+            request: expect.objectContaining({ name: LS_TOOL_NAME }),
+          }),
+        ]),
+      );
+      expect(mockSaveSummary).toHaveBeenCalledTimes(1);
+      expect(mockSaveSummary).toHaveBeenCalledWith('Found file1.txt');
+      expect(mockSaveSubagentMetadata).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agentName: definition.name,
+          objective: expect.any(String),
+        }),
+      );
+      expect(mockSaveSubagentMetadata).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          terminateReason: AgentTerminateMode.GOAL,
+          turnCount: 2,
+          durationMs: expect.any(Number),
+        }),
+      );
       const agentId = executor['agentId'];
       expect(mockedPromptIdContext.run).toHaveBeenNthCalledWith(
         1,
@@ -952,18 +1286,269 @@ describe('LocalAgentExecutor', () => {
           expect.objectContaining({
             type: 'TOOL_CALL_START',
             data: expect.objectContaining({
-              name: TASK_COMPLETE_TOOL_NAME,
+              name: COMPLETE_TASK_TOOL_NAME,
               args: { finalResult: 'Found file1.txt' },
             }),
           }),
           expect.objectContaining({
             type: 'TOOL_CALL_END',
             data: expect.objectContaining({
-              name: TASK_COMPLETE_TOOL_NAME,
+              name: COMPLETE_TASK_TOOL_NAME,
               output: expect.stringContaining('Output submitted'),
             }),
           }),
         ]),
+      );
+    });
+
+    it('should fall back to generic_tool when a parse-error function call has a missing name', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME], {}, 'none');
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      // Turn 1: malformed JSON args AND missing tool name
+      mockModelResponse([
+        {
+          name: undefined,
+          args: '{invalid-json' as unknown as Record<string, unknown>,
+          id: 'bad-call-1',
+        },
+      ]);
+
+      // Turn 2: agent recovers and completes
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { result: 'Recovered' },
+          id: 'call2',
+        },
+      ]);
+      mockScheduleAgentTools.mockResolvedValueOnce([
+        {
+          status: 'success',
+          request: {
+            callId: 'call2',
+            name: COMPLETE_TASK_TOOL_NAME,
+            args: { result: 'Recovered' },
+            prompt_id: 'p1',
+          },
+          response: {
+            resultDisplay: 'Done',
+            responseParts: [
+              {
+                functionResponse: {
+                  name: COMPLETE_TASK_TOOL_NAME,
+                  id: 'call2',
+                  response: { result: 'Done' },
+                },
+              },
+            ],
+            data: {
+              taskCompleted: true,
+              submittedOutput: 'Recovered',
+            },
+          },
+        },
+      ]);
+
+      const output = await executor.run(
+        { goal: 'Recover from malformed call' },
+        new AbortController().signal,
+      );
+      expect(output.terminate_reason).toBe(AgentTerminateMode.GOAL);
+
+      // Verify Turn 2 received a valid functionResponse name ('generic_tool')
+      const turn2Parts = mockSendMessageStream.mock.calls[1][1] as Array<{
+        functionResponse?: { name?: string; id?: string };
+      }>;
+      expect(turn2Parts[0]?.functionResponse?.name).toBe('generic_tool');
+      expect(turn2Parts[0]?.functionResponse?.id).toBe('bad-call-1');
+
+      // Verify the parse error was recorded with 'generic_tool'
+      expect(mockRecordCompletedToolCalls).toHaveBeenNthCalledWith(
+        1,
+        expect.any(String),
+        expect.arrayContaining([
+          expect.objectContaining({
+            status: 'error',
+            request: expect.objectContaining({
+              callId: 'bad-call-1',
+              name: 'generic_tool',
+            }),
+          }),
+        ]),
+      );
+    });
+
+    it('should fall back to generic_tool when a function call has a missing name and valid args', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME], {}, 'none');
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      // Turn 1: valid args object, but missing tool name
+      mockModelResponse([
+        {
+          name: undefined,
+          args: { path: '.' },
+          id: 'missing-name-1',
+        },
+      ]);
+
+      // Turn 2: agent recovers and completes
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { result: 'Recovered from missing name' },
+          id: 'call2',
+        },
+      ]);
+      mockScheduleAgentTools.mockResolvedValueOnce([
+        {
+          status: 'success',
+          request: {
+            callId: 'call2',
+            name: COMPLETE_TASK_TOOL_NAME,
+            args: { result: 'Recovered from missing name' },
+            prompt_id: 'p1',
+          },
+          response: {
+            resultDisplay: 'Done',
+            responseParts: [
+              {
+                functionResponse: {
+                  name: COMPLETE_TASK_TOOL_NAME,
+                  id: 'call2',
+                  response: { result: 'Done' },
+                },
+              },
+            ],
+            data: {
+              taskCompleted: true,
+              submittedOutput: 'Recovered from missing name',
+            },
+          },
+        },
+      ]);
+
+      const output = await executor.run(
+        { goal: 'Recover from missing name' },
+        new AbortController().signal,
+      );
+      expect(output.terminate_reason).toBe(AgentTerminateMode.GOAL);
+
+      const turn2Parts = mockSendMessageStream.mock.calls[1][1] as Array<{
+        functionResponse?: {
+          name?: string;
+          id?: string;
+          response?: { error?: string };
+        };
+      }>;
+      expect(turn2Parts[0]?.functionResponse?.name).toBe('generic_tool');
+      expect(turn2Parts[0]?.functionResponse?.id).toBe('missing-name-1');
+      expect(turn2Parts[0]?.functionResponse?.response?.error).toBe(
+        'Function call is missing a tool name.',
+      );
+
+      expect(mockRecordCompletedToolCalls).toHaveBeenNthCalledWith(
+        1,
+        expect.any(String),
+        expect.arrayContaining([
+          expect.objectContaining({
+            status: 'error',
+            request: expect.objectContaining({
+              callId: 'missing-name-1',
+              name: 'generic_tool',
+            }),
+            response: expect.objectContaining({
+              resultDisplay: 'Function call is missing a tool name.',
+            }),
+          }),
+        ]),
+      );
+    });
+
+    it('should still record syncErrorCalls when scheduleAgentTools throws on a mixed turn', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME], {}, 'none');
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      // Mixed turn: one unauthorized tool (syncErrorCall) + one valid tool request
+      mockModelResponse([
+        {
+          name: 'unauthorized_tool',
+          args: {},
+          id: 'sync-err-1',
+        },
+        {
+          name: LS_TOOL_NAME,
+          args: { path: '.' },
+          id: 'valid-call-1',
+        },
+      ]);
+      mockScheduleAgentTools.mockRejectedValueOnce(
+        new Error('scheduler abort'),
+      );
+
+      await expect(
+        executor.run(
+          { goal: 'Mixed turn failure' },
+          new AbortController().signal,
+        ),
+      ).rejects.toThrow('scheduler abort');
+
+      expect(mockRecordCompletedToolCalls).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.arrayContaining([
+          expect.objectContaining({
+            status: 'error',
+            request: expect.objectContaining({
+              callId: 'sync-err-1',
+              name: 'unauthorized_tool',
+            }),
+          }),
+        ]),
+      );
+      expect(mockSaveSubagentMetadata).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          terminateReason: AgentTerminateMode.ERROR,
+          error: expect.stringContaining('scheduler abort'),
+        }),
+      );
+    });
+
+    it('should record ABORTED terminateReason in saveSubagentMetadata when externally aborted', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME], {}, 'none');
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+      const controller = new AbortController();
+      const abortErr = new Error('Aborted');
+      abortErr.name = 'AbortError';
+
+      mockSendMessageStream.mockImplementationOnce(async () => {
+        controller.abort();
+        throw abortErr;
+      });
+
+      await expect(
+        executor.run({ goal: 'Abort metadata test' }, controller.signal),
+      ).rejects.toThrow('Aborted');
+
+      expect(mockSaveSubagentMetadata).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          terminateReason: AgentTerminateMode.ABORTED,
+        }),
       );
     });
 
@@ -989,7 +1574,7 @@ describe('LocalAgentExecutor', () => {
             prompt_id: 'test-prompt',
           },
           tool: {} as AnyDeclarativeTool,
-          invocation: {} as AnyToolInvocation,
+          invocation: {} as unknown as AnyToolInvocation,
           response: {
             callId: 'call1',
             resultDisplay: 'ok',
@@ -1012,13 +1597,14 @@ describe('LocalAgentExecutor', () => {
       mockModelResponse(
         [
           {
-            name: TASK_COMPLETE_TOOL_NAME,
+            name: COMPLETE_TASK_TOOL_NAME,
             args: { result: 'All work done' },
             id: 'call2',
           },
         ],
         'Task finished.',
       );
+      mockCompletionResult('call2', 'All work done');
 
       const output = await executor.run({ goal: 'Do work' }, signal);
 
@@ -1031,15 +1617,55 @@ describe('LocalAgentExecutor', () => {
       expect(sentTools).toBeDefined();
 
       const completeToolDef = sentTools!.find(
-        (t) => t.name === TASK_COMPLETE_TOOL_NAME,
+        (t) => t.name === COMPLETE_TASK_TOOL_NAME,
       );
-      expect(completeToolDef?.parameters?.required).toEqual(['result']);
+      const schema = completeToolDef?.parametersJsonSchema as
+        | Record<string, unknown>
+        | undefined;
+      expect(schema?.['required']).toContain('result');
       expect(completeToolDef?.description).toContain(
         'submit your final findings',
       );
 
       expect(output.result).toBe('All work done');
       expect(output.terminate_reason).toBe(AgentTerminateMode.GOAL);
+      expect(mockScheduleAgentTools).toHaveBeenCalledTimes(2);
+    });
+
+    it('should inject Plan Mode context into the system prompt when in Plan Mode', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME], {}, 'none');
+      vi.spyOn(mockConfig, 'getApprovalMode').mockReturnValue(
+        ApprovalMode.PLAN,
+      );
+      vi.spyOn(mockConfig.storage, 'getPlansDir').mockReturnValue(
+        '/mock/plans',
+      );
+
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      // Turn 1: Model calls complete_task immediately
+      mockModelResponse(
+        [
+          {
+            name: COMPLETE_TASK_TOOL_NAME,
+            args: { result: 'Plan done' },
+            id: 'call1',
+          },
+        ],
+        'Task finished.',
+      );
+
+      await executor.run({ goal: 'Do plan' }, signal);
+
+      const systemInstruction = MockedGeminiChat.mock.calls[0][1];
+      expect(systemInstruction).toContain('Execution Constraints');
+      expect(systemInstruction).toContain(
+        'You are currently operating in Plan Mode. Your write tools are globally restricted to only modifying plan (.md) files in the plans directory: /mock/plans/',
+      );
     });
 
     it('should error immediately if the model stops tools without calling complete_task (Protocol Violation)', async () => {
@@ -1064,7 +1690,7 @@ describe('LocalAgentExecutor', () => {
             prompt_id: 'test-prompt',
           },
           tool: {} as AnyDeclarativeTool,
-          invocation: {} as AnyToolInvocation,
+          invocation: {} as unknown as AnyToolInvocation,
           response: {
             callId: 'call1',
             resultDisplay: 'ok',
@@ -1094,7 +1720,7 @@ describe('LocalAgentExecutor', () => {
 
       expect(mockSendMessageStream).toHaveBeenCalledTimes(3);
 
-      const expectedError = `Agent stopped calling tools but did not call '${TASK_COMPLETE_TOOL_NAME}'.`;
+      const expectedError = `Agent stopped calling tools but did not call '${COMPLETE_TASK_TOOL_NAME}'.`;
 
       expect(output.terminate_reason).toBe(
         AgentTerminateMode.ERROR_NO_COMPLETE_TASK_CALL,
@@ -1132,24 +1758,58 @@ describe('LocalAgentExecutor', () => {
       // Turn 1: Missing arg
       mockModelResponse([
         {
-          name: TASK_COMPLETE_TOOL_NAME,
+          name: COMPLETE_TASK_TOOL_NAME,
           args: { wrongArg: 'oops' },
           id: 'call1',
+        },
+      ]);
+      // Mock failure in scheduler for Turn 1
+      mockScheduleAgentTools.mockResolvedValueOnce([
+        {
+          status: 'error',
+          request: {
+            callId: 'call1',
+            name: COMPLETE_TASK_TOOL_NAME,
+            args: { wrongArg: 'oops' },
+            prompt_id: 'p1',
+          },
+          response: {
+            resultDisplay: 'Error',
+            responseParts: [
+              {
+                functionResponse: {
+                  name: COMPLETE_TASK_TOOL_NAME,
+                  id: 'call1',
+                  response: {
+                    error:
+                      "Missing required argument 'finalResult' for completion.",
+                  },
+                },
+              },
+            ],
+            error: {
+              message:
+                "Missing required argument 'finalResult' for completion.",
+              type: 'INVALID_TOOL_PARAMS' as unknown as SubagentActivityErrorType,
+            },
+          },
         },
       ]);
 
       // Turn 2: Corrected
       mockModelResponse([
         {
-          name: TASK_COMPLETE_TOOL_NAME,
+          name: COMPLETE_TASK_TOOL_NAME,
           args: { finalResult: 'Corrected result' },
           id: 'call2',
         },
       ]);
+      mockCompletionResult('call2', 'Corrected result');
 
       const output = await executor.run({ goal: 'Error test' }, signal);
 
       expect(mockSendMessageStream).toHaveBeenCalledTimes(2);
+      expect(mockScheduleAgentTools).toHaveBeenCalledTimes(2);
 
       const expectedError =
         "Missing required argument 'finalResult' for completion.";
@@ -1159,7 +1819,7 @@ describe('LocalAgentExecutor', () => {
           type: 'ERROR',
           data: expect.objectContaining({
             context: 'tool_call',
-            name: TASK_COMPLETE_TOOL_NAME,
+            name: COMPLETE_TASK_TOOL_NAME,
             error: expectedError,
             errorType: SubagentActivityErrorType.GENERIC,
           }),
@@ -1174,7 +1834,7 @@ describe('LocalAgentExecutor', () => {
       expect((turn2Parts as Part[])[0]).toEqual(
         expect.objectContaining({
           functionResponse: expect.objectContaining({
-            name: TASK_COMPLETE_TOOL_NAME,
+            name: COMPLETE_TASK_TOOL_NAME,
             response: { error: expectedError },
             id: 'call1',
           }),
@@ -1185,7 +1845,7 @@ describe('LocalAgentExecutor', () => {
       expect(output.terminate_reason).toBe(AgentTerminateMode.GOAL);
     });
 
-    it('should handle multiple calls to complete_task in the same turn (accept first, block rest)', async () => {
+    it('should handle multiple calls to complete_task in the same turn', async () => {
       const definition = createTestDefinition([], {}, 'none');
       const executor = await LocalAgentExecutor.create(
         definition,
@@ -1196,36 +1856,62 @@ describe('LocalAgentExecutor', () => {
       // Turn 1: Duplicate calls
       mockModelResponse([
         {
-          name: TASK_COMPLETE_TOOL_NAME,
-          args: { result: 'done' },
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { result: 'first' },
           id: 'call1',
         },
         {
-          name: TASK_COMPLETE_TOOL_NAME,
-          args: { result: 'ignored' },
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { result: 'second' },
           id: 'call2',
+        },
+      ]);
+
+      mockScheduleAgentTools.mockResolvedValueOnce([
+        {
+          status: 'success',
+          request: {
+            callId: 'call1',
+            name: COMPLETE_TASK_TOOL_NAME,
+            args: { result: 'first' },
+            prompt_id: 'p1',
+          },
+          response: {
+            resultDisplay: 'ok',
+            responseParts: [],
+            data: { taskCompleted: true, submittedOutput: 'first' },
+          },
+        },
+        {
+          status: 'success',
+          request: {
+            callId: 'call2',
+            name: COMPLETE_TASK_TOOL_NAME,
+            args: { result: 'second' },
+            prompt_id: 'p1',
+          },
+          response: {
+            resultDisplay: 'ok',
+            responseParts: [],
+            data: { taskCompleted: true, submittedOutput: 'second' },
+          },
         },
       ]);
 
       const output = await executor.run({ goal: 'Dup test' }, signal);
 
       expect(mockSendMessageStream).toHaveBeenCalledTimes(1);
+      expect(mockScheduleAgentTools).toHaveBeenCalledTimes(1);
       expect(output.terminate_reason).toBe(AgentTerminateMode.GOAL);
+      // In current impl, the first successful complete_task in the batch is respected.
+      expect(output.result).toBe('first');
 
       const completions = activities.filter(
         (a) =>
           a.type === 'TOOL_CALL_END' &&
-          a.data['name'] === TASK_COMPLETE_TOOL_NAME,
+          a.data['name'] === COMPLETE_TASK_TOOL_NAME,
       );
-      const errors = activities.filter(
-        (a) => a.type === 'ERROR' && a.data['name'] === TASK_COMPLETE_TOOL_NAME,
-      );
-
-      expect(completions).toHaveLength(1);
-      expect(errors).toHaveLength(1);
-      expect(errors[0].data['error']).toContain(
-        'Task already marked complete in this turn',
-      );
+      expect(completions).toHaveLength(2);
     });
 
     it('should execute parallel tool calls and then complete', async () => {
@@ -1261,31 +1947,48 @@ describe('LocalAgentExecutor', () => {
         async (_ctx, requests: ToolCallRequestInfo[]) => {
           const results = await Promise.all(
             requests.map(async (reqInfo) => {
-              callsStarted++;
-              if (callsStarted === 2) resolveCalls();
-              await vi.advanceTimersByTimeAsync(100);
-              return {
-                status: CoreToolCallStatus.Success,
-                request: reqInfo,
-                tool: {} as AnyDeclarativeTool,
-                invocation: {} as AnyToolInvocation,
-                response: {
-                  callId: reqInfo.callId,
-                  resultDisplay: 'ok',
-                  responseParts: [
-                    {
-                      functionResponse: {
-                        name: reqInfo.name,
-                        response: {},
-                        id: reqInfo.callId,
+              if (reqInfo.name === LS_TOOL_NAME) {
+                callsStarted++;
+                if (callsStarted === 2) resolveCalls();
+                await vi.advanceTimersByTimeAsync(100);
+                return {
+                  status: CoreToolCallStatus.Success,
+                  request: reqInfo,
+                  tool: {} as AnyDeclarativeTool,
+                  invocation: {} as unknown as AnyToolInvocation,
+                  response: {
+                    callId: reqInfo.callId,
+                    resultDisplay: 'ok',
+                    responseParts: [
+                      {
+                        functionResponse: {
+                          name: reqInfo.name,
+                          response: {},
+                          id: reqInfo.callId,
+                        },
                       },
+                    ],
+                    error: undefined,
+                    errorType: undefined,
+                    contentLength: 0,
+                  },
+                };
+              } else if (reqInfo.name === COMPLETE_TASK_TOOL_NAME) {
+                return {
+                  status: CoreToolCallStatus.Success,
+                  request: reqInfo,
+                  response: {
+                    callId: reqInfo.callId,
+                    resultDisplay: 'Task completed.',
+                    responseParts: [],
+                    data: {
+                      taskCompleted: true,
+                      submittedOutput: reqInfo.args['finalResult'] as string,
                     },
-                  ],
-                  error: undefined,
-                  errorType: undefined,
-                  contentLength: 0,
-                },
-              };
+                  },
+                };
+              }
+              throw new Error(`Unexpected tool: ${reqInfo.name}`);
             }),
           );
           return results;
@@ -1295,7 +1998,7 @@ describe('LocalAgentExecutor', () => {
       // Turn 2: Completion
       mockModelResponse([
         {
-          name: TASK_COMPLETE_TOOL_NAME,
+          name: COMPLETE_TASK_TOOL_NAME,
           args: { finalResult: 'done' },
           id: 'c3',
         },
@@ -1310,7 +2013,7 @@ describe('LocalAgentExecutor', () => {
 
       const output = await runPromise;
 
-      expect(mockScheduleAgentTools).toHaveBeenCalledTimes(1);
+      expect(mockScheduleAgentTools).toHaveBeenCalledTimes(2);
       expect(output.terminate_reason).toBe(AgentTerminateMode.GOAL);
 
       // Safe access to message parts
@@ -1351,7 +2054,7 @@ describe('LocalAgentExecutor', () => {
       // Turn 2: Model gives up and completes
       mockModelResponse([
         {
-          name: TASK_COMPLETE_TOOL_NAME,
+          name: COMPLETE_TASK_TOOL_NAME,
           args: { finalResult: 'Could not read file.' },
           id: 'c2',
         },
@@ -1361,10 +2064,30 @@ describe('LocalAgentExecutor', () => {
         .spyOn(debugLogger, 'warn')
         .mockImplementation(() => {});
 
+      mockScheduleAgentTools.mockResolvedValueOnce([
+        {
+          status: 'success',
+          request: {
+            callId: 'c2',
+            name: COMPLETE_TASK_TOOL_NAME,
+            args: { finalResult: 'Could not read file.' },
+            prompt_id: 'p2',
+          },
+          response: {
+            resultDisplay: 'Output submitted and task completed.',
+            responseParts: [],
+            data: {
+              taskCompleted: true,
+              submittedOutput: 'Could not read file.',
+            },
+          },
+        },
+      ]);
+
       await executor.run({ goal: 'Sec test' }, signal);
 
-      // Verify external executor was not called (Security held)
-      expect(mockScheduleAgentTools).not.toHaveBeenCalled();
+      // Verify external executor was called exactly once (for complete_task)
+      expect(mockScheduleAgentTools).toHaveBeenCalledTimes(1);
 
       // 2. Verify console warning
       expect(consoleWarnSpy).toHaveBeenCalledWith(
@@ -1419,16 +2142,43 @@ describe('LocalAgentExecutor', () => {
       // Turn 1: Invalid arg (too short)
       mockModelResponse([
         {
-          name: TASK_COMPLETE_TOOL_NAME,
+          name: COMPLETE_TASK_TOOL_NAME,
           args: { finalResult: 'short' },
           id: 'call1',
+        },
+      ]);
+      const expectedError =
+        'Output validation failed: {"formErrors":["String must contain at least 10 character(s)"],"fieldErrors":{}}';
+      mockScheduleAgentTools.mockResolvedValueOnce([
+        {
+          status: 'error',
+          request: {
+            callId: 'call1',
+            name: COMPLETE_TASK_TOOL_NAME,
+            args: { finalResult: 'short' },
+            prompt_id: 'p1',
+          },
+          response: {
+            resultDisplay: expectedError,
+            responseParts: [
+              {
+                functionResponse: {
+                  name: COMPLETE_TASK_TOOL_NAME,
+                  id: 'call1',
+                  response: { error: expectedError },
+                },
+              },
+            ],
+            data: { taskCompleted: false },
+            error: new Error(expectedError),
+          },
         },
       ]);
 
       // Turn 2: Corrected
       mockModelResponse([
         {
-          name: TASK_COMPLETE_TOOL_NAME,
+          name: COMPLETE_TASK_TOOL_NAME,
           args: { finalResult: 'This is a much longer and valid result' },
           id: 'call2',
         },
@@ -1438,16 +2188,13 @@ describe('LocalAgentExecutor', () => {
 
       expect(mockSendMessageStream).toHaveBeenCalledTimes(2);
 
-      const expectedError =
-        'Output validation failed: {"formErrors":["String must contain at least 10 character(s)"],"fieldErrors":{}}';
-
       // Check that the error was reported in the activity stream
       expect(activities).toContainEqual(
         expect.objectContaining({
           type: 'ERROR',
           data: expect.objectContaining({
             context: 'tool_call',
-            name: TASK_COMPLETE_TOOL_NAME,
+            name: COMPLETE_TASK_TOOL_NAME,
             error: expect.stringContaining('Output validation failed'),
             errorType: SubagentActivityErrorType.GENERIC,
           }),
@@ -1460,7 +2207,7 @@ describe('LocalAgentExecutor', () => {
       expect(turn2Parts).toEqual([
         expect.objectContaining({
           functionResponse: expect.objectContaining({
-            name: TASK_COMPLETE_TOOL_NAME,
+            name: COMPLETE_TASK_TOOL_NAME,
             response: { error: expectedError },
             id: 'call1',
           }),
@@ -1534,7 +2281,7 @@ describe('LocalAgentExecutor', () => {
             prompt_id: 'test-prompt',
           },
           tool: {} as AnyDeclarativeTool,
-          invocation: {} as AnyToolInvocation,
+          invocation: {} as unknown as AnyToolInvocation,
           response: {
             callId: 'call1',
             resultDisplay: '',
@@ -1557,15 +2304,34 @@ describe('LocalAgentExecutor', () => {
       // Turn 2: Model sees the error and completes
       mockModelResponse([
         {
-          name: TASK_COMPLETE_TOOL_NAME,
+          name: COMPLETE_TASK_TOOL_NAME,
           args: { finalResult: 'Aborted due to tool failure.' },
           id: 'call2',
+        },
+      ]);
+      mockScheduleAgentTools.mockResolvedValueOnce([
+        {
+          status: 'success',
+          request: {
+            callId: 'call2',
+            name: COMPLETE_TASK_TOOL_NAME,
+            args: { finalResult: 'Aborted due to tool failure.' },
+            prompt_id: 'p2',
+          },
+          response: {
+            resultDisplay: 'Task completed.',
+            responseParts: [],
+            data: {
+              taskCompleted: true,
+              submittedOutput: 'Aborted due to tool failure.',
+            },
+          },
         },
       ]);
 
       const output = await executor.run({ goal: 'Tool failure test' }, signal);
 
-      expect(mockScheduleAgentTools).toHaveBeenCalledTimes(1);
+      expect(mockScheduleAgentTools).toHaveBeenCalledTimes(2);
       expect(mockSendMessageStream).toHaveBeenCalledTimes(2);
 
       // Verify the error was reported in the activity stream
@@ -1623,7 +2389,7 @@ describe('LocalAgentExecutor', () => {
             prompt_id: 'test-prompt',
           },
           tool: {} as AnyDeclarativeTool,
-          invocation: {} as AnyToolInvocation,
+          invocation: {} as unknown as AnyToolInvocation,
           outcome: ToolConfirmationOutcome.Cancel, // Soft rejection
           response: {
             callId: 'call1',
@@ -1650,7 +2416,7 @@ describe('LocalAgentExecutor', () => {
       // Turn 2: Model sees the rejection + consolidated instructions and completes
       mockModelResponse([
         {
-          name: TASK_COMPLETE_TOOL_NAME,
+          name: COMPLETE_TASK_TOOL_NAME,
           args: { finalResult: 'User rejected access to /secret.' },
           id: 'call2',
         },
@@ -1711,7 +2477,7 @@ describe('LocalAgentExecutor', () => {
             prompt_id: 'test-prompt',
           },
           tool: {} as AnyDeclarativeTool,
-          invocation: {} as AnyToolInvocation,
+          invocation: {} as unknown as AnyToolInvocation,
           outcome: undefined, // Hard abort
           response: {
             callId: 'call1',
@@ -1750,6 +2516,69 @@ describe('LocalAgentExecutor', () => {
       // Agent should terminate with ABORTED status
       expect(output.terminate_reason).toBe(AgentTerminateMode.ABORTED);
     });
+
+    it('should throw a critical error when a tool response is dropped by the scheduler', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME]);
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      // Turn 1: Model calls two tools
+      mockModelResponse([
+        { name: LS_TOOL_NAME, args: { path: 'dir1' }, id: 'call1' },
+        { name: LS_TOOL_NAME, args: { path: 'dir2' }, id: 'call2' },
+      ]);
+
+      // Simulate scheduler returning only ONE result for TWO calls (dropped response)
+      mockScheduleAgentTools.mockResolvedValueOnce([
+        {
+          status: 'success',
+          request: { callId: 'call1', name: LS_TOOL_NAME },
+          response: {
+            responseParts: [
+              {
+                functionResponse: {
+                  name: LS_TOOL_NAME,
+                  id: 'call1',
+                  response: { ok: true },
+                },
+              },
+            ],
+          },
+        },
+      ]);
+
+      await expect(
+        executor.run({ goal: 'Protocol test' }, signal),
+      ).rejects.toThrow(
+        'Critical System Failure: Tool execution result was lost/dropped by the scheduler',
+      );
+    });
+
+    it('should throw a critical error when all scheduler results are missing/dropped', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME]);
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      // Turn 1: Model calls one tool
+      mockModelResponse([
+        { name: LS_TOOL_NAME, args: { path: 'dir1' }, id: 'call1' },
+      ]);
+
+      // Simulate scheduler returning NO results (dropped response)
+      mockScheduleAgentTools.mockResolvedValueOnce([]);
+
+      await expect(
+        executor.run({ goal: 'Protocol test 2' }, signal),
+      ).rejects.toThrow(
+        'Critical System Failure: Tool execution result was lost/dropped by the scheduler',
+      );
+    });
   });
 
   describe('Model Routing', () => {
@@ -1784,7 +2613,7 @@ describe('LocalAgentExecutor', () => {
 
       mockModelResponse([
         {
-          name: TASK_COMPLETE_TOOL_NAME,
+          name: COMPLETE_TASK_TOOL_NAME,
           args: { finalResult: 'done' },
           id: 'call1',
         },
@@ -1794,6 +2623,103 @@ describe('LocalAgentExecutor', () => {
 
       expect(mockRouter.route).toHaveBeenCalled();
       expect(mockSendMessageStream).toHaveBeenCalledWith(
+        expect.objectContaining({ model: 'routed-model' }),
+        expect.any(Array),
+        expect.any(String),
+        expect.any(AbortSignal),
+        LlmRole.SUBAGENT,
+      );
+      expect(mockSaveSubagentMetadata).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          model: 'routed-model',
+          terminateReason: AgentTerminateMode.GOAL,
+        }),
+      );
+    });
+
+    it('should cache the routing decision across multiple turns', async () => {
+      const definition = createTestDefinition();
+      definition.modelConfig.model = 'auto';
+      definition.runConfig.maxTurns = 3;
+
+      const mockRouter = {
+        route: vi.fn().mockResolvedValue({
+          model: 'routed-model',
+          metadata: { source: 'test', reasoning: 'test' },
+        }),
+      };
+      vi.spyOn(mockConfig, 'getModelRouterService').mockReturnValue(
+        mockRouter as unknown as ModelRouterService,
+      );
+
+      vi.spyOn(
+        mockConfig.modelConfigService,
+        'getResolvedConfig',
+      ).mockReturnValue({
+        model: 'auto',
+        generateContentConfig: {},
+      } as unknown as ResolvedModelConfig);
+
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      mockModelResponse([
+        {
+          name: LS_TOOL_NAME,
+          args: {},
+          id: 'call1',
+        },
+      ]);
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { finalResult: 'done' },
+          id: 'call2',
+        },
+      ]);
+
+      mockScheduleAgentTools.mockResolvedValueOnce([
+        {
+          status: 'success',
+          request: {
+            callId: 'call1',
+            name: LS_TOOL_NAME,
+            args: {},
+            prompt_id: 'test-prompt',
+          },
+          response: {
+            resultDisplay: 'ls result',
+            responseParts: [
+              {
+                functionResponse: {
+                  name: LS_TOOL_NAME,
+                  id: 'call1',
+                  response: { ok: true },
+                },
+              },
+            ],
+            data: {},
+          },
+        },
+      ]);
+
+      await executor.run({ goal: 'test' }, signal);
+
+      expect(mockRouter.route).toHaveBeenCalledTimes(1);
+      expect(mockSendMessageStream).toHaveBeenCalledTimes(2);
+      expect(mockSendMessageStream).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ model: 'routed-model' }),
+        expect.any(Array),
+        expect.any(String),
+        expect.any(AbortSignal),
+        LlmRole.SUBAGENT,
+      );
+      expect(mockSendMessageStream).toHaveBeenNthCalledWith(
+        2,
         expect.objectContaining({ model: 'routed-model' }),
         expect.any(Array),
         expect.any(String),
@@ -1830,7 +2756,7 @@ describe('LocalAgentExecutor', () => {
 
       mockModelResponse([
         {
-          name: TASK_COMPLETE_TOOL_NAME,
+          name: COMPLETE_TASK_TOOL_NAME,
           args: { finalResult: 'done' },
           id: 'call1',
         },
@@ -1863,7 +2789,7 @@ describe('LocalAgentExecutor', () => {
             prompt_id: 'test-prompt',
           },
           tool: {} as AnyDeclarativeTool,
-          invocation: {} as AnyToolInvocation,
+          invocation: {} as unknown as AnyToolInvocation,
           response: {
             callId: id,
             resultDisplay: 'ok',
@@ -1956,6 +2882,12 @@ describe('LocalAgentExecutor', () => {
           terminate_reason: AgentTerminateMode.TIMEOUT,
         }),
       );
+      expect(mockSaveSubagentMetadata).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          terminateReason: AgentTerminateMode.TIMEOUT,
+          error: expect.stringContaining('Agent timed out after 0.5 minutes.'),
+        }),
+      );
     });
 
     it('should terminate with TIMEOUT if a tool call takes too long', async () => {
@@ -1977,7 +2909,7 @@ describe('LocalAgentExecutor', () => {
               status: 'success',
               request: requests[0],
               tool: {} as AnyDeclarativeTool,
-              invocation: {} as AnyToolInvocation,
+              invocation: {} as unknown as AnyToolInvocation,
               response: {
                 callId: 't1',
                 resultDisplay: 'ok',
@@ -2036,7 +2968,7 @@ describe('LocalAgentExecutor', () => {
             prompt_id: 'test-prompt',
           },
           tool: {} as AnyDeclarativeTool,
-          invocation: {} as AnyToolInvocation,
+          invocation: {} as unknown as AnyToolInvocation,
           response: {
             callId: id,
             resultDisplay: 'ok',
@@ -2069,7 +3001,7 @@ describe('LocalAgentExecutor', () => {
       mockModelResponse(
         [
           {
-            name: TASK_COMPLETE_TOOL_NAME,
+            name: COMPLETE_TASK_TOOL_NAME,
             args: { finalResult: 'Recovered!' },
             id: 't2',
           },
@@ -2157,7 +3089,7 @@ describe('LocalAgentExecutor', () => {
       mockModelResponse(
         [
           {
-            name: TASK_COMPLETE_TOOL_NAME,
+            name: COMPLETE_TASK_TOOL_NAME,
             args: { finalResult: 'Recovered from violation!' },
             id: 't3',
           },
@@ -2208,7 +3140,7 @@ describe('LocalAgentExecutor', () => {
         AgentTerminateMode.ERROR_NO_COMPLETE_TASK_CALL,
       );
       expect(output.result).toContain(
-        `Agent stopped calling tools but did not call '${TASK_COMPLETE_TOOL_NAME}'`,
+        `Agent stopped calling tools but did not call '${COMPLETE_TASK_TOOL_NAME}'`,
       );
 
       expect(activities).toContainEqual(
@@ -2251,7 +3183,7 @@ describe('LocalAgentExecutor', () => {
       mockModelResponse(
         [
           {
-            name: TASK_COMPLETE_TOOL_NAME,
+            name: COMPLETE_TASK_TOOL_NAME,
             args: { finalResult: 'Recovered from timeout!' },
             id: 't2',
           },
@@ -2359,7 +3291,7 @@ describe('LocalAgentExecutor', () => {
             prompt_id: 'test-prompt',
           },
           tool: {} as AnyDeclarativeTool,
-          invocation: {} as AnyToolInvocation,
+          invocation: {} as unknown as AnyToolInvocation,
           response: {
             callId: id,
             resultDisplay: 'ok',
@@ -2417,7 +3349,7 @@ describe('LocalAgentExecutor', () => {
       mockModelResponse(
         [
           {
-            name: TASK_COMPLETE_TOOL_NAME,
+            name: COMPLETE_TASK_TOOL_NAME,
             args: { finalResult: 'Recovered!' },
             id: 't2',
           },
@@ -2432,6 +3364,10 @@ describe('LocalAgentExecutor', () => {
       expect(recoveryEvent).toBeInstanceOf(RecoveryAttemptEvent);
       expect(recoveryEvent.success).toBe(true);
       expect(recoveryEvent.reason).toBe(AgentTerminateMode.MAX_TURNS);
+
+      // Verify that the summary is saved upon successful recovery
+      expect(mockSaveSummary).toHaveBeenCalledTimes(1);
+      expect(mockSaveSummary).toHaveBeenCalledWith('Recovered!');
     });
 
     describe('Model Steering', () => {
@@ -2472,7 +3408,7 @@ describe('LocalAgentExecutor', () => {
         mockModelResponse(
           [
             {
-              name: TASK_COMPLETE_TOOL_NAME,
+              name: COMPLETE_TASK_TOOL_NAME,
               args: { finalResult: 'Done' },
               id: 'call2',
             },
@@ -2502,7 +3438,7 @@ describe('LocalAgentExecutor', () => {
               prompt_id: 'p1',
             },
             tool: {} as AnyDeclarativeTool,
-            invocation: {} as AnyToolInvocation,
+            invocation: {} as unknown as AnyToolInvocation,
             response: {
               callId: 'call1',
               resultDisplay: 'file1.txt',
@@ -2546,7 +3482,7 @@ describe('LocalAgentExecutor', () => {
 
         mockModelResponse([
           {
-            name: TASK_COMPLETE_TOOL_NAME,
+            name: COMPLETE_TASK_TOOL_NAME,
             args: { finalResult: 'Done' },
             id: 'call1',
           },
@@ -2589,7 +3525,7 @@ describe('LocalAgentExecutor', () => {
         mockModelResponse(
           [
             {
-              name: TASK_COMPLETE_TOOL_NAME,
+              name: COMPLETE_TASK_TOOL_NAME,
               args: { finalResult: 'Done' },
               id: 'call2',
             },
@@ -2621,7 +3557,7 @@ describe('LocalAgentExecutor', () => {
               prompt_id: 'p1',
             },
             tool: {} as AnyDeclarativeTool,
-            invocation: {} as AnyToolInvocation,
+            invocation: {} as unknown as AnyToolInvocation,
             response: {
               callId: 'call1',
               resultDisplay: 'file1.txt',
@@ -2685,7 +3621,7 @@ describe('LocalAgentExecutor', () => {
 
         mockModelResponse([
           {
-            name: TASK_COMPLETE_TOOL_NAME,
+            name: COMPLETE_TASK_TOOL_NAME,
             args: { finalResult: 'Done' },
             id: 'call2',
           },
@@ -2710,7 +3646,7 @@ describe('LocalAgentExecutor', () => {
               prompt_id: 'p1',
             },
             tool: {} as AnyDeclarativeTool,
-            invocation: {} as AnyToolInvocation,
+            invocation: {} as unknown as AnyToolInvocation,
             response: {
               callId: 'call1',
               resultDisplay: 'file1.txt',
@@ -2765,7 +3701,7 @@ describe('LocalAgentExecutor', () => {
 
         mockModelResponse([
           {
-            name: TASK_COMPLETE_TOOL_NAME,
+            name: COMPLETE_TASK_TOOL_NAME,
             args: { finalResult: 'Done' },
             id: 'call2',
           },
@@ -2794,7 +3730,7 @@ describe('LocalAgentExecutor', () => {
               prompt_id: 'p1',
             },
             tool: {} as AnyDeclarativeTool,
-            invocation: {} as AnyToolInvocation,
+            invocation: {} as unknown as AnyToolInvocation,
             response: {
               callId: 'call1',
               resultDisplay: 'file1.txt',
@@ -2855,7 +3791,7 @@ describe('LocalAgentExecutor', () => {
 
         mockModelResponse([
           {
-            name: TASK_COMPLETE_TOOL_NAME,
+            name: COMPLETE_TASK_TOOL_NAME,
             args: { finalResult: 'Done' },
             id: 'call1',
           },
@@ -2886,7 +3822,7 @@ describe('LocalAgentExecutor', () => {
             prompt_id: 'test-prompt',
           },
           tool: {} as AnyDeclarativeTool,
-          invocation: {} as AnyToolInvocation,
+          invocation: {} as unknown as AnyToolInvocation,
           response: {
             callId: id,
             resultDisplay: 'ok',
@@ -2900,6 +3836,65 @@ describe('LocalAgentExecutor', () => {
         },
       ]);
     };
+
+    it.each([
+      { promptTokens: 100, oldBytes: 4096, rewrites: false },
+      { promptTokens: 100, oldBytes: 128 * 1024 + 4096, rewrites: true },
+      { promptTokens: Number.MAX_SAFE_INTEGER, oldBytes: 4096, rewrites: true },
+    ])(
+      'issue #30537 batches with $promptTokens prompt tokens and $oldBytes older bytes',
+      async ({ promptTokens, oldBytes, rewrites }) => {
+        const executor = await LocalAgentExecutor.create(
+          createTestDefinition(),
+          mockConfig,
+          onActivity,
+        );
+        const history: Content[] = [
+          {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: 'shell',
+                  response: { output: 'a'.repeat(oldBytes) },
+                },
+              },
+            ],
+          },
+          ...Array.from({ length: RECENT_TURNS_PROTECTED }, () => ({
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: 'shell',
+                  response: { output: 'recent' },
+                },
+              },
+            ],
+          })),
+          {
+            role: 'model',
+            parts: [{ text: 'p'.repeat(COLLAPSE_HISTORY_BYTE_THRESHOLD) }],
+          },
+        ];
+        const chat = {
+          getHistory: vi.fn().mockReturnValue(history),
+          getLastPromptTokenCount: vi.fn().mockReturnValue(promptTokens),
+          setHistory: vi.fn<(turns: Array<{ content: Content }>) => void>(),
+        } as unknown as GeminiChat;
+
+        await executor['tryCompressChat'](chat, 'prompt-id', signal);
+
+        expect(chat.setHistory).toHaveBeenCalledTimes(rewrites ? 1 : 0);
+        if (rewrites) {
+          const first = vi.mocked(chat.setHistory).mock.calls[0][0][0];
+          const turn = 'content' in first ? first.content : first;
+          expect(
+            turn.parts?.[0]?.functionResponse?.response?.['output'],
+          ).toContain('Tool output collapsed');
+        }
+      },
+    );
 
     it('should attempt to compress chat history on each turn', async () => {
       const definition = createTestDefinition();
@@ -2922,7 +3917,7 @@ describe('LocalAgentExecutor', () => {
       mockModelResponse(
         [
           {
-            name: TASK_COMPLETE_TOOL_NAME,
+            name: COMPLETE_TASK_TOOL_NAME,
             args: { finalResult: 'Done' },
             id: 'call2',
           },
@@ -2955,7 +3950,7 @@ describe('LocalAgentExecutor', () => {
       mockModelResponse(
         [
           {
-            name: TASK_COMPLETE_TOOL_NAME,
+            name: COMPLETE_TASK_TOOL_NAME,
             args: { finalResult: 'Done' },
             id: 'call1',
           },
@@ -2967,7 +3962,14 @@ describe('LocalAgentExecutor', () => {
 
       expect(mockCompress).toHaveBeenCalledTimes(1);
       expect(mockSetHistory).toHaveBeenCalledTimes(1);
-      expect(mockSetHistory).toHaveBeenCalledWith(compressedHistory);
+      // History turns are now wrapped with IDs
+      expect(mockSetHistory).toHaveBeenCalledWith(
+        expect.arrayContaining([
+          expect.objectContaining({
+            content: expect.objectContaining({ role: 'user' }),
+          }),
+        ]),
+      );
     });
 
     it('should pass hasFailedCompressionAttempt=true to compression after a failure', async () => {
@@ -2998,7 +4000,7 @@ describe('LocalAgentExecutor', () => {
       mockModelResponse(
         [
           {
-            name: TASK_COMPLETE_TOOL_NAME,
+            name: COMPLETE_TASK_TOOL_NAME,
             args: { finalResult: 'Done' },
             id: 't2',
           },
@@ -3053,7 +4055,7 @@ describe('LocalAgentExecutor', () => {
       mockModelResponse(
         [
           {
-            name: TASK_COMPLETE_TOOL_NAME,
+            name: COMPLETE_TASK_TOOL_NAME,
             args: { finalResult: 'Done' },
             id: 't3',
           },
@@ -3072,7 +4074,14 @@ describe('LocalAgentExecutor', () => {
       expect(mockCompress.mock.calls[2][5]).toBe(false);
 
       expect(mockSetHistory).toHaveBeenCalledTimes(1);
-      expect(mockSetHistory).toHaveBeenCalledWith(compressedHistory);
+      // History turns are now wrapped with IDs
+      expect(mockSetHistory).toHaveBeenCalledWith(
+        expect.arrayContaining([
+          expect.objectContaining({
+            content: expect.objectContaining({ role: 'user' }),
+          }),
+        ]),
+      );
     });
   });
 
@@ -3212,7 +4221,7 @@ describe('LocalAgentExecutor', () => {
 
       mockModelResponse([
         {
-          name: TASK_COMPLETE_TOOL_NAME,
+          name: COMPLETE_TASK_TOOL_NAME,
           args: { finalResult: 'done' },
           id: 'c1',
         },
@@ -3288,7 +4297,7 @@ describe('LocalAgentExecutor', () => {
 
       mockModelResponse([
         {
-          name: TASK_COMPLETE_TOOL_NAME,
+          name: COMPLETE_TASK_TOOL_NAME,
           args: { finalResult: 'ok' },
           id: 'c1',
         },
@@ -3306,7 +4315,7 @@ describe('LocalAgentExecutor', () => {
 
       expect(names.filter((n) => n === LS_TOOL_NAME)).toHaveLength(1);
       expect(names.filter((n) => n === 'fill')).toHaveLength(1);
-      expect(names.filter((n) => n === TASK_COMPLETE_TOOL_NAME)).toHaveLength(
+      expect(names.filter((n) => n === COMPLETE_TASK_TOOL_NAME)).toHaveLength(
         1,
       );
       // Total = ls + fill + complete_task
@@ -3337,7 +4346,7 @@ describe('LocalAgentExecutor', () => {
             prompt_id: 'test',
           },
           tool: {} as AnyDeclarativeTool,
-          invocation: {} as AnyToolInvocation,
+          invocation: {} as unknown as AnyToolInvocation,
           response: {
             callId: 'call-click',
             resultDisplay: 'Clicked',
@@ -3360,7 +4369,7 @@ describe('LocalAgentExecutor', () => {
       // Turn 2: Model completes
       mockModelResponse([
         {
-          name: TASK_COMPLETE_TOOL_NAME,
+          name: COMPLETE_TASK_TOOL_NAME,
           args: { finalResult: 'done' },
           id: 'call-done',
         },
@@ -3383,6 +4392,74 @@ describe('LocalAgentExecutor', () => {
       expect(output.terminate_reason).toBe(AgentTerminateMode.GOAL);
     });
 
+    it('should preserve all responseParts (including sibling inlineData parts for images) when forwarding tool results to chat', async () => {
+      const definition = createTestDefinition([READ_FILE_TOOL_NAME]);
+
+      // Turn 1: Model calls read_file on an image
+      mockModelResponse([
+        {
+          name: READ_FILE_TOOL_NAME,
+          args: { file_path: 'test.png' },
+          id: 'call-read-img',
+        },
+      ]);
+      const functionResponsePart: Part = {
+        functionResponse: {
+          name: READ_FILE_TOOL_NAME,
+          id: 'call-read-img',
+          response: { output: 'Binary content provided (image/png).' },
+        },
+      };
+      const inlineDataPart: Part = {
+        inlineData: {
+          mimeType: 'image/png',
+          data: 'base64imagedata',
+        },
+      };
+      mockScheduleAgentTools.mockResolvedValueOnce([
+        {
+          status: 'success',
+          request: {
+            callId: 'call-read-img',
+            name: READ_FILE_TOOL_NAME,
+            args: { file_path: 'test.png' },
+            isClientInitiated: false,
+            prompt_id: 'test',
+          },
+          tool: {} as AnyDeclarativeTool,
+          invocation: {} as unknown as AnyToolInvocation,
+          response: {
+            callId: 'call-read-img',
+            resultDisplay: 'Read image',
+            responseParts: [functionResponsePart, inlineDataPart],
+            error: undefined,
+            errorType: undefined,
+            contentLength: undefined,
+          },
+        },
+      ]);
+
+      // Turn 2: Model completes
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { finalResult: 'Image analyzed' },
+          id: 'call-done',
+        },
+      ]);
+
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+      const output = await executor.run({ goal: 'Read test.png' }, signal);
+
+      expect(output.terminate_reason).toBe(AgentTerminateMode.GOAL);
+      const { message: secondTurnMessage } = getMockMessageParams(1);
+      expect(secondTurnMessage).toEqual([functionResponsePart, inlineDataPart]);
+    });
+
     it('should always include complete_task even when all tools are instances', async () => {
       const definition = createInstanceToolDefinition(
         [new MockTool({ name: 'take_snapshot' })],
@@ -3391,7 +4468,7 @@ describe('LocalAgentExecutor', () => {
 
       mockModelResponse([
         {
-          name: TASK_COMPLETE_TOOL_NAME,
+          name: COMPLETE_TASK_TOOL_NAME,
           args: { result: 'done' },
           id: 'c1',
         },
@@ -3407,7 +4484,7 @@ describe('LocalAgentExecutor', () => {
       const declarations = getSentFunctionDeclarations();
       const names = declarations.map((d) => d.name);
 
-      expect(names).toContain(TASK_COMPLETE_TOOL_NAME);
+      expect(names).toContain(COMPLETE_TASK_TOOL_NAME);
       expect(names).toContain('take_snapshot');
       expect(declarations).toHaveLength(2);
     });
@@ -3438,7 +4515,7 @@ describe('LocalAgentExecutor', () => {
 
       mockModelResponse([
         {
-          name: TASK_COMPLETE_TOOL_NAME,
+          name: COMPLETE_TASK_TOOL_NAME,
           args: { finalResult: 'done' },
           id: 'c1',
         },
@@ -3483,7 +4560,7 @@ describe('LocalAgentExecutor', () => {
 
         mockModelResponse([
           {
-            name: TASK_COMPLETE_TOOL_NAME,
+            name: COMPLETE_TASK_TOOL_NAME,
             args: { finalResult: 'done' },
             id: 'call1',
           },
@@ -3498,40 +4575,7 @@ describe('LocalAgentExecutor', () => {
         expect(systemInstruction).toContain('<loaded_context>');
       });
 
-      it('should inject environment memory into the first message when JIT is disabled', async () => {
-        const definition = createTestDefinition();
-        const executor = await LocalAgentExecutor.create(
-          definition,
-          mockConfig,
-          onActivity,
-        );
-
-        const mockMemory = 'Project memory rule';
-        vi.spyOn(mockConfig, 'getEnvironmentMemory').mockReturnValue(
-          mockMemory,
-        );
-        vi.spyOn(mockConfig, 'isJitContextEnabled').mockReturnValue(false);
-
-        mockModelResponse([
-          {
-            name: TASK_COMPLETE_TOOL_NAME,
-            args: { finalResult: 'done' },
-            id: 'call1',
-          },
-        ]);
-
-        await executor.run({ goal: 'test' }, signal);
-
-        const { message } = getMockMessageParams(0);
-        const parts = message as Part[];
-
-        expect(parts).toBeDefined();
-        const memoryPart = parts.find((p) => p.text?.includes(mockMemory));
-        expect(memoryPart).toBeDefined();
-        expect(memoryPart?.text).toBe(mockMemory);
-      });
-
-      it('should inject session memory into the first message when JIT is enabled', async () => {
+      it('should inject session memory into the first message', async () => {
         const definition = createTestDefinition();
         const executor = await LocalAgentExecutor.create(
           definition,
@@ -3542,11 +4586,10 @@ describe('LocalAgentExecutor', () => {
         const mockMemory =
           '<loaded_context>\nExtension memory rule\n</loaded_context>';
         vi.spyOn(mockConfig, 'getSessionMemory').mockReturnValue(mockMemory);
-        vi.spyOn(mockConfig, 'isJitContextEnabled').mockReturnValue(true);
 
         mockModelResponse([
           {
-            name: TASK_COMPLETE_TOOL_NAME,
+            name: COMPLETE_TASK_TOOL_NAME,
             args: { finalResult: 'done' },
             id: 'call1',
           },
@@ -3563,6 +4606,48 @@ describe('LocalAgentExecutor', () => {
         );
         expect(memoryPart).toBeDefined();
         expect(memoryPart?.text).toContain(mockMemory);
+      });
+
+      it('should omit extension context from session memory when disabled by the agent', async () => {
+        const definition = createTestDefinition();
+        definition.includeExtensionContext = false;
+        const executor = await LocalAgentExecutor.create(
+          definition,
+          mockConfig,
+          onActivity,
+        );
+
+        const getSessionMemorySpy = vi
+          .spyOn(mockConfig, 'getSessionMemory')
+          .mockImplementation(
+            (options?: { includeExtensionContext?: boolean }) =>
+              options?.includeExtensionContext === false
+                ? '<loaded_context>\n<project_context>\nProject memory rule\n</project_context>\n</loaded_context>'
+                : '<loaded_context>\n<extension_context>\nExtension memory rule\n</extension_context>\n<project_context>\nProject memory rule\n</project_context>\n</loaded_context>',
+          );
+
+        mockModelResponse([
+          {
+            name: COMPLETE_TASK_TOOL_NAME,
+            args: { finalResult: 'done' },
+            id: 'call1',
+          },
+        ]);
+
+        await executor.run({ goal: 'test' }, signal);
+
+        expect(getSessionMemorySpy).toHaveBeenCalledWith({
+          includeExtensionContext: false,
+        });
+        const { message } = getMockMessageParams(0);
+        const parts = message as Part[];
+        const memoryPart = parts.find((p) =>
+          p.text?.includes('<loaded_context>'),
+        );
+
+        expect(memoryPart?.text).toContain('Project memory rule');
+        expect(memoryPart?.text).not.toContain('<extension_context>');
+        expect(memoryPart?.text).not.toContain('Extension memory rule');
       });
     });
   });

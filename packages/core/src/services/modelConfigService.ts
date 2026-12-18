@@ -6,6 +6,12 @@
 
 import type { GenerateContentConfig } from '@google/genai';
 import type { ModelPolicy } from '../availability/modelPolicy.js';
+import {
+  getDisplayString,
+  PREVIEW_GEMINI_3_1_MODEL,
+  isProModel,
+  getAutoModelDescription,
+} from '../config/models.js';
 
 // The primary key for the ModelConfig is the model string. However, we also
 // support a secondary key to limit the override scope, typically an agent name.
@@ -31,6 +37,9 @@ export interface ModelConfigKey {
   // Indicates whether this request originates from the primary interactive chat model.
   // Enables the default fallback configuration to `chat-base` when unknown.
   isChatModel?: boolean;
+
+  // The last stream error that triggered this retry attempt, if any.
+  lastStreamError?: unknown;
 }
 
 export interface ModelConfig {
@@ -91,8 +100,12 @@ export interface ModelResolution {
 export interface ResolutionContext {
   useGemini3_1?: boolean;
   useGemini3_1FlashLite?: boolean;
+  useLatestFlashLite?: boolean;
+  useGemini3_5Flash?: boolean;
+  useLatestFlash?: boolean;
   useCustomTools?: boolean;
   hasAccessToPreview?: boolean;
+  hasAccessToProModel?: boolean;
   requestedModel?: string;
 }
 
@@ -100,9 +113,12 @@ export interface ResolutionContext {
 export interface ResolutionCondition {
   useGemini3_1?: boolean;
   useGemini3_1FlashLite?: boolean;
+  useLatestFlashLite?: boolean;
+  useGemini3_5Flash?: boolean;
+  useLatestFlash?: boolean;
   useCustomTools?: boolean;
   hasAccessToPreview?: boolean;
-  /** Matches if the current model is in this list. */
+  hasAccessToProModel?: boolean;
   requestedModels?: string[];
 }
 
@@ -134,6 +150,82 @@ export class ModelConfigService {
 
   // TODO(12597): Process config to build a typed alias hierarchy.
   constructor(private readonly config: ModelConfigServiceConfig) {}
+
+  /**
+   * Returns a standardized list of available model options based on the resolution context.
+   * This logic is shared across the TUI and ACP mode.
+   */
+  getAvailableModelOptions(context: ResolutionContext): Array<{
+    modelId: string;
+    name: string;
+    description: string;
+    tier: string;
+  }> {
+    const definitions = this.config.modelDefinitions ?? {};
+    const shouldShowPreviewModels = context.hasAccessToPreview ?? false;
+    const useGemini31 = context.useGemini3_1 ?? false;
+    const useLatestFlash = context.useLatestFlash ?? false;
+
+    const mainOptions = Object.entries(definitions)
+      .filter(([_, m]) => {
+        if (m.isVisible !== true) return false;
+        if (m.isPreview && !shouldShowPreviewModels) return false;
+        if (m.tier !== 'auto') return false;
+        return true;
+      })
+      .map(([id, m]) => {
+        let description = m.dialogDescription ?? '';
+        if (id === 'auto') {
+          description = getAutoModelDescription(
+            shouldShowPreviewModels,
+            useGemini31,
+            useLatestFlash,
+          );
+        } else if (id === 'auto-gemini-3' && useGemini31) {
+          description = description.replace('gemini-3-pro', 'gemini-3.1-pro');
+        }
+
+        return {
+          modelId: id,
+          name: m.displayName ?? getDisplayString(id),
+          description,
+          tier: m.tier ?? 'auto',
+        };
+      });
+
+    const manualOptions = Object.entries(definitions)
+      .filter(([id, m]) => {
+        if (m.isVisible !== true) return false;
+        if (m.isPreview && !shouldShowPreviewModels) return false;
+        if (m.tier === 'auto') return false;
+        if (context.hasAccessToProModel === false && isProModel(id))
+          return false;
+        if (id === PREVIEW_GEMINI_3_1_MODEL && !useGemini31) return false;
+        return true;
+      })
+      .map(([id, m]) => {
+        const resolvedId = this.resolveModelId(id, context);
+        const titleId = this.resolveModelId(id, {
+          useGemini3_1: useGemini31,
+        });
+        return {
+          modelId: resolvedId,
+          name: m.displayName ?? getDisplayString(titleId),
+          description: m.dialogDescription ?? '',
+          tier: m.tier ?? 'custom',
+        };
+      });
+
+    // Deduplicate manual options
+    const seen = new Set<string>();
+    const uniqueManualOptions = manualOptions.filter((option) => {
+      if (seen.has(option.modelId)) return false;
+      seen.add(option.modelId);
+      return true;
+    });
+
+    return [...mainOptions, ...uniqueManualOptions];
+  }
 
   getModelDefinition(modelId: string): ModelDefinition | undefined {
     const definition = this.config.modelDefinitions?.[modelId];
@@ -167,12 +259,28 @@ export class ModelConfigService {
       switch (key) {
         case 'useGemini3_1':
           return value === context.useGemini3_1;
-        case 'useGemini3_1FlashLite':
-          return value === context.useGemini3_1FlashLite;
+        case 'useLatestFlashLite':
+        case 'useGemini3_1FlashLite': {
+          const actualValue =
+            key === 'useLatestFlashLite'
+              ? (context.useLatestFlashLite ?? context.useGemini3_1FlashLite)
+              : (context.useGemini3_1FlashLite ?? context.useLatestFlashLite);
+          return value === actualValue;
+        }
+        case 'useLatestFlash':
+        case 'useGemini3_5Flash': {
+          const actualValue =
+            key === 'useLatestFlash'
+              ? (context.useLatestFlash ?? context.useGemini3_5Flash)
+              : (context.useGemini3_5Flash ?? context.useLatestFlash);
+          return value === actualValue;
+        }
         case 'useCustomTools':
           return value === context.useCustomTools;
         case 'hasAccessToPreview':
           return value === context.hasAccessToPreview;
+        case 'hasAccessToProModel':
+          return value === context.hasAccessToProModel;
         case 'requestedModels':
           return (
             Array.isArray(value) &&
@@ -256,6 +364,10 @@ export class ModelConfigService {
 
   registerRuntimeModelOverride(override: ModelConfigOverride): void {
     this.runtimeOverrides.push(override);
+  }
+
+  clearRuntimeOverrides(): void {
+    this.runtimeOverrides.length = 0;
   }
 
   /**

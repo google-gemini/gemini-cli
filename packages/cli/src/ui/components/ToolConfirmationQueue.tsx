@@ -9,7 +9,11 @@ import { Box, Text } from 'ink';
 import { theme } from '../semantic-colors.js';
 import { useConfig } from '../contexts/ConfigContext.js';
 import { ToolConfirmationMessage } from './messages/ToolConfirmationMessage.js';
-import { ToolStatusIndicator, ToolInfo } from './messages/ToolShared.js';
+import {
+  isShellTool,
+  ToolStatusIndicator,
+  ToolInfo,
+} from './messages/ToolShared.js';
 import { useUIState } from '../contexts/UIStateContext.js';
 import type { ConfirmingToolState } from '../hooks/useConfirmingTool.js';
 import { StickyHeader } from './StickyHeader.js';
@@ -31,6 +35,16 @@ function getConfirmationHeader(
   return headers[details.type] ?? 'Action Required';
 }
 
+function getConfirmationLabel(
+  toolName: string,
+  details: SerializableConfirmationDetails | undefined,
+): string {
+  if (details?.type === 'ask_user') return 'Questions';
+  if (details?.type === 'exit_plan_mode') return 'Implementation';
+  if (isShellTool(toolName)) return 'Shell';
+  return toolName;
+}
+
 interface ToolConfirmationQueueProps {
   confirmingTool: ConfirmingToolState;
 }
@@ -45,8 +59,10 @@ export const ToolConfirmationQueue: React.FC<ToolConfirmationQueueProps> = ({
     terminalHeight,
     constrainHeight,
     availableTerminalHeight: uiAvailableHeight,
+    isEditorDialogOpen,
   } = useUIState();
   const { tool, index, total } = confirmingTool;
+  const isConfirmingToolFocused = !isEditorDialogOpen;
 
   // Safety check: ToolConfirmationMessage requires confirmationDetails
   if (!tool.confirmationDetails) return null;
@@ -58,30 +74,95 @@ export const ToolConfirmationQueue: React.FC<ToolConfirmationQueueProps> = ({
       ? Math.max(uiAvailableHeight, 4)
       : Math.floor(terminalHeight * 0.5);
 
+  const isShell = isShellTool(tool.name);
+  const isEdit = tool.confirmationDetails?.type === 'edit';
+
+  const safeMainAreaWidth = Math.max(0, Math.floor(mainAreaWidth || 0));
+  const safeContentWidth = Math.max(0, safeMainAreaWidth - 4);
+
+  if (isShell || isEdit) {
+    // Use the new simplified layout for Shell and Edit tools
+    const borderColor = theme.border.default;
+    const availableContentHeight = constrainHeight
+      ? Math.max(maxHeight - 3, 4)
+      : undefined;
+
+    const toolLabel = getConfirmationLabel(tool.name, tool.confirmationDetails);
+
+    return (
+      <Box
+        flexDirection="column"
+        width={safeMainAreaWidth}
+        minWidth={0}
+        flexShrink={0}
+        borderStyle="round"
+        borderColor={borderColor}
+        paddingX={1}
+      >
+        {/* Header Line */}
+        <Box justifyContent="space-between" marginBottom={0}>
+          <Box flexDirection="row" flexShrink={1} overflow="hidden">
+            <Text color={theme.status.warning} bold>
+              ? {toolLabel}
+              {!!tool.description && '  '}
+            </Text>
+            {!!tool.description && (
+              <Box flexShrink={1} overflow="hidden">
+                <Text color={theme.text.primary} wrap="truncate-end">
+                  {tool.description}
+                </Text>
+              </Box>
+            )}
+          </Box>
+          {total > 1 && (
+            <Text color={theme.text.secondary}>
+              {index} of {total}
+            </Text>
+          )}
+        </Box>
+
+        {/* Interactive Area */}
+        <Box flexDirection="column">
+          <ToolConfirmationMessage
+            callId={tool.callId}
+            confirmationDetails={tool.confirmationDetails}
+            config={config}
+            getPreferredEditor={getPreferredEditor}
+            terminalWidth={safeContentWidth} // Adjust for parent border/padding
+            availableTerminalHeight={availableContentHeight}
+            toolName={tool.name}
+            isFocused={isConfirmingToolFocused}
+          />
+        </Box>
+      </Box>
+    );
+  }
+
+  // Restore original logic for other tools
   const isRoutine =
     tool.confirmationDetails?.type === 'ask_user' ||
     tool.confirmationDetails?.type === 'exit_plan_mode';
   const borderColor = isRoutine ? theme.status.success : theme.status.warning;
   const hideToolIdentity = isRoutine;
 
-  // ToolConfirmationMessage needs to know the height available for its OWN content.
-  // We subtract the lines used by the Queue wrapper:
-  // - 2 lines for the rounded border
-  // - 2 lines for the Header (text + margin)
-  // - 2 lines for Tool Identity (text + margin)
   const availableContentHeight = constrainHeight
     ? Math.max(maxHeight - (hideToolIdentity ? 4 : 6), 4)
     : undefined;
 
-  const content = (
-    <Box flexDirection="column" width={mainAreaWidth} flexShrink={0}>
+  return (
+    <Box
+      flexDirection="column"
+      width={safeMainAreaWidth}
+      minWidth={0}
+      flexShrink={0}
+    >
       <StickyHeader
-        width={mainAreaWidth}
+        width={safeMainAreaWidth}
         isFirst={true}
         borderColor={borderColor}
         borderDimColor={false}
       >
-        <Box flexDirection="column" width={mainAreaWidth - 4}>
+        <Box flexDirection="column" width={safeContentWidth} minWidth={0}>
           {/* Header */}
           <Box
             marginBottom={hideToolIdentity ? 0 : 1}
@@ -112,7 +193,8 @@ export const ToolConfirmationQueue: React.FC<ToolConfirmationQueueProps> = ({
       </StickyHeader>
 
       <Box
-        width={mainAreaWidth}
+        width={safeMainAreaWidth}
+        minWidth={0}
         borderStyle="round"
         borderColor={borderColor}
         borderTop={false}
@@ -122,24 +204,21 @@ export const ToolConfirmationQueue: React.FC<ToolConfirmationQueueProps> = ({
         paddingX={1}
         flexDirection="column"
       >
-        {/* Interactive Area */}
-        {/*
-          Note: We force isFocused={true} because if this component is rendered,
-          it effectively acts as a modal over the shell/composer.
-        */}
         <ToolConfirmationMessage
           callId={tool.callId}
           confirmationDetails={tool.confirmationDetails}
           config={config}
           getPreferredEditor={getPreferredEditor}
-          terminalWidth={mainAreaWidth - 4} // Adjust for parent border/padding
+          terminalWidth={safeContentWidth} // Adjust for parent border/padding
           availableTerminalHeight={availableContentHeight}
+          toolName={tool.name}
           isFocused={true}
         />
       </Box>
       <Box
         height={1}
-        width={mainAreaWidth}
+        width={safeMainAreaWidth}
+        minWidth={0}
         borderLeft={true}
         borderRight={true}
         borderTop={false}
@@ -149,6 +228,4 @@ export const ToolConfirmationQueue: React.FC<ToolConfirmationQueueProps> = ({
       />
     </Box>
   );
-
-  return content;
 };

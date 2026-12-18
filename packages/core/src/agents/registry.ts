@@ -8,14 +8,18 @@ import * as crypto from 'node:crypto';
 import { Storage } from '../config/storage.js';
 import { CoreEvent, coreEvents } from '../utils/events.js';
 import type { AgentOverride, Config } from '../config/config.js';
-import type { AgentDefinition, LocalAgentDefinition } from './types.js';
+import {
+  type AgentDefinition,
+  type LocalAgentDefinition,
+  type AgentReloadSummary,
+} from './types.js';
 import { getAgentCardLoadOptions, getRemoteAgentTargetUrl } from './types.js';
 import { loadAgentsFromDirectory } from './agentLoader.js';
 import { CodebaseInvestigatorAgent } from './codebase-investigator.js';
 import { CliHelpAgent } from './cli-help-agent.js';
 import { GeneralistAgent } from './generalist-agent.js';
 import { BrowserAgentDefinition } from './browser/browserAgentDefinition.js';
-import { MemoryManagerAgent } from './memory-manager-agent.js';
+import { AgentTool } from './agent-tool.js';
 import { A2AAuthProviderFactory } from './auth-provider/factory.js';
 import type { AuthenticationHandler } from '@a2a-js/sdk/client';
 import { type z } from 'zod';
@@ -26,6 +30,7 @@ import {
   ModelConfigService,
 } from '../services/modelConfigService.js';
 import { PolicyDecision, PRIORITY_SUBAGENT_TOOL } from '../policy/types.js';
+import { SafeRegExp } from '../policy/safe-regex.js';
 import { A2AAgentError, AgentAuthConfigMissingError } from './a2a-errors.js';
 
 /**
@@ -37,6 +42,8 @@ export function getModelConfigAlias<TOutput extends z.ZodTypeAny>(
   return `${definition.name}-config`;
 }
 
+export const DYNAMIC_RULE_SOURCE = 'AgentRegistry (Dynamic)';
+
 /**
  * Manages the discovery, loading, validation, and registration of
  * AgentDefinitions.
@@ -47,12 +54,20 @@ export class AgentRegistry {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private readonly allDefinitions = new Map<string, AgentDefinition<any>>();
 
+  private initialized = false;
+
   constructor(private readonly config: Config) {}
 
   /**
    * Discovers and loads agents.
    */
   async initialize(): Promise<void> {
+    if (this.initialized) {
+      await this.loadAgents();
+      return;
+    }
+    this.initialized = true;
+
     coreEvents.on(CoreEvent.ModelChanged, this.onModelChanged);
 
     await this.loadAgents();
@@ -70,13 +85,53 @@ export class AgentRegistry {
   /**
    * Clears the current registry and re-scans for agents.
    */
-  async reload(): Promise<void> {
+  async reload(): Promise<AgentReloadSummary> {
+    const previousAgents = new Map(this.agents);
+    const reloadErrors: string[] = [];
+
     this.config.getA2AClientManager()?.clearCache();
     await this.config.reloadAgents();
-    this.agents.clear();
-    this.allDefinitions.clear();
-    await this.loadAgents();
+    await this.loadAgents(reloadErrors);
+
+    const currentAgents = Array.from(this.agents.values());
+    const newAgents: string[] = [];
+    const updatedAgents: string[] = [];
+    const deletedAgents: string[] = [];
+    let localCount = 0;
+    let remoteCount = 0;
+
+    for (const agent of currentAgents) {
+      if (agent.kind === 'local') {
+        localCount++;
+      } else if (agent.kind === 'remote') {
+        remoteCount++;
+      }
+
+      const prev = previousAgents.get(agent.name);
+      if (!prev) {
+        newAgents.push(agent.name);
+      } else if (agent.metadata?.hash !== prev.metadata?.hash) {
+        updatedAgents.push(agent.name);
+      }
+    }
+
+    for (const prevName of previousAgents.keys()) {
+      if (!this.agents.has(prevName)) {
+        deletedAgents.push(prevName);
+      }
+    }
+
     coreEvents.emitAgentsRefreshed();
+
+    return {
+      totalLoaded: currentAgents.length,
+      localCount,
+      remoteCount,
+      newAgents,
+      updatedAgents,
+      deletedAgents,
+      errors: reloadErrors,
+    };
   }
 
   /**
@@ -103,13 +158,82 @@ export class AgentRegistry {
     coreEvents.off(CoreEvent.ModelChanged, this.onModelChanged);
   }
 
-  private async loadAgents(): Promise<void> {
+  private async loadAgents(errors?: string[]): Promise<void> {
     this.agents.clear();
     this.allDefinitions.clear();
-    this.loadBuiltInAgents();
+
+    // Clear old dynamic rules before reloading
+    this.config.getPolicyEngine()?.removeRulesBySource(DYNAMIC_RULE_SOURCE);
 
     if (!this.config.isAgentsEnabled()) {
       return;
+    }
+
+    this.loadBuiltInAgents();
+
+    // Load project-level agents: .gemini/agents/ (relative to Project Root)
+    // Skip if the workspace is the user's home directory to avoid loading global agents twice
+    if (!this.config.storage.isWorkspaceHomeDir()) {
+      const folderTrustEnabled = this.config.getFolderTrust();
+      const isTrustedFolder = this.config.isTrustedFolder();
+
+      if (!folderTrustEnabled || isTrustedFolder) {
+        const projectAgentsDir = this.config.storage.getProjectAgentsDir();
+        const projectAgents = await loadAgentsFromDirectory(projectAgentsDir);
+        for (const error of projectAgents.errors) {
+          const msg = `Agent loading error: ${error.message}`;
+          errors?.push(msg);
+          coreEvents.emitFeedback('error', msg);
+        }
+
+        const ackService = this.config.getAcknowledgedAgentsService();
+        const projectRoot = this.config.getProjectRoot();
+        const unacknowledgedAgents: AgentDefinition[] = [];
+        const agentsToRegister: AgentDefinition[] = [];
+
+        for (const agent of projectAgents.agents) {
+          this.ensureRemoteAgentHash(agent);
+
+          if (!agent.metadata?.hash) {
+            agentsToRegister.push(agent);
+            continue;
+          }
+
+          const isAcknowledged = await ackService.isAcknowledged(
+            projectRoot,
+            agent.name,
+            agent.metadata.hash,
+          );
+
+          if (isAcknowledged) {
+            agentsToRegister.push(agent);
+          } else {
+            unacknowledgedAgents.push(agent);
+          }
+        }
+
+        if (unacknowledgedAgents.length > 0) {
+          coreEvents.emitAgentsDiscovered(unacknowledgedAgents);
+        }
+
+        await Promise.allSettled(
+          agentsToRegister.map(async (agent) => {
+            try {
+              await this.registerAgent(agent, errors);
+            } catch (e) {
+              const msg = `Error registering project agent "${agent.name}": ${e instanceof Error ? e.message : String(e)}`;
+              debugLogger.warn(`[AgentRegistry] ${msg}`, e);
+              errors?.push(msg);
+              coreEvents.emitFeedback('error', msg);
+            }
+          }),
+        );
+      } else {
+        coreEvents.emitFeedback(
+          'info',
+          'Skipping project agents due to untrusted folder. To enable, ensure that the project root is trusted.',
+        );
+      }
     }
 
     // Load user-level agents: ~/.gemini/agents/
@@ -119,105 +243,23 @@ export class AgentRegistry {
       debugLogger.warn(
         `[AgentRegistry] Error loading user agent: ${error.message}`,
       );
-      coreEvents.emitFeedback('error', `Agent loading error: ${error.message}`);
+      const msg = `Agent loading error: ${error.message}`;
+      errors?.push(msg);
+      coreEvents.emitFeedback('error', msg);
     }
     await Promise.allSettled(
       userAgents.agents.map(async (agent) => {
         try {
-          await this.registerAgent(agent);
+          this.ensureRemoteAgentHash(agent);
+          await this.registerAgent(agent, errors);
         } catch (e) {
-          debugLogger.warn(
-            `[AgentRegistry] Error registering user agent "${agent.name}":`,
-            e,
-          );
-          coreEvents.emitFeedback(
-            'error',
-            `Error registering user agent "${agent.name}": ${e instanceof Error ? e.message : String(e)}`,
-          );
+          const msg = `Error registering user agent "${agent.name}": ${e instanceof Error ? e.message : String(e)}`;
+          debugLogger.warn(`[AgentRegistry] ${msg}`, e);
+          errors?.push(msg);
+          coreEvents.emitFeedback('error', msg);
         }
       }),
     );
-
-    // Load project-level agents: .gemini/agents/ (relative to Project Root)
-    const folderTrustEnabled = this.config.getFolderTrust();
-    const isTrustedFolder = this.config.isTrustedFolder();
-
-    if (!folderTrustEnabled || isTrustedFolder) {
-      const projectAgentsDir = this.config.storage.getProjectAgentsDir();
-      const projectAgents = await loadAgentsFromDirectory(projectAgentsDir);
-      for (const error of projectAgents.errors) {
-        coreEvents.emitFeedback(
-          'error',
-          `Agent loading error: ${error.message}`,
-        );
-      }
-
-      const ackService = this.config.getAcknowledgedAgentsService();
-      const projectRoot = this.config.getProjectRoot();
-      const unacknowledgedAgents: AgentDefinition[] = [];
-      const agentsToRegister: AgentDefinition[] = [];
-
-      for (const agent of projectAgents.agents) {
-        // If it's a remote agent, use the agentCardUrl as the hash.
-        // This allows multiple remote agents in a single file to be tracked independently.
-        if (agent.kind === 'remote') {
-          if (!agent.metadata) {
-            agent.metadata = {};
-          }
-          agent.metadata.hash =
-            agent.agentCardUrl ??
-            (agent.agentCardJson
-              ? crypto
-                  .createHash('sha256')
-                  .update(agent.agentCardJson)
-                  .digest('hex')
-              : undefined);
-        }
-
-        if (!agent.metadata?.hash) {
-          agentsToRegister.push(agent);
-          continue;
-        }
-
-        const isAcknowledged = await ackService.isAcknowledged(
-          projectRoot,
-          agent.name,
-          agent.metadata.hash,
-        );
-
-        if (isAcknowledged) {
-          agentsToRegister.push(agent);
-        } else {
-          unacknowledgedAgents.push(agent);
-        }
-      }
-
-      if (unacknowledgedAgents.length > 0) {
-        coreEvents.emitAgentsDiscovered(unacknowledgedAgents);
-      }
-
-      await Promise.allSettled(
-        agentsToRegister.map(async (agent) => {
-          try {
-            await this.registerAgent(agent);
-          } catch (e) {
-            debugLogger.warn(
-              `[AgentRegistry] Error registering project agent "${agent.name}":`,
-              e,
-            );
-            coreEvents.emitFeedback(
-              'error',
-              `Error registering project agent "${agent.name}": ${e instanceof Error ? e.message : String(e)}`,
-            );
-          }
-        }),
-      );
-    } else {
-      coreEvents.emitFeedback(
-        'info',
-        'Skipping project agents due to untrusted folder. To enable, ensure that the project root is trusted.',
-      );
-    }
 
     // Load agents from extensions
     for (const extension of this.config.getExtensions()) {
@@ -225,16 +267,12 @@ export class AgentRegistry {
         await Promise.allSettled(
           extension.agents.map(async (agent) => {
             try {
-              await this.registerAgent(agent);
+              await this.registerAgent(agent, errors);
             } catch (e) {
-              debugLogger.warn(
-                `[AgentRegistry] Error registering extension agent "${agent.name}":`,
-                e,
-              );
-              coreEvents.emitFeedback(
-                'error',
-                `Error registering extension agent "${agent.name}": ${e instanceof Error ? e.message : String(e)}`,
-              );
+              const msg = `Error registering extension agent "${agent.name}": ${e instanceof Error ? e.message : String(e)}`;
+              debugLogger.warn(`[AgentRegistry] ${msg}`, e);
+              errors?.push(msg);
+              coreEvents.emitFeedback('error', msg);
             }
           }),
         );
@@ -257,24 +295,26 @@ export class AgentRegistry {
     // Tools are configured dynamically at invocation time via browserAgentFactory.
     const browserConfig = this.config.getBrowserAgentConfig();
     if (browserConfig.enabled) {
-      this.registerLocalAgent(BrowserAgentDefinition(this.config));
-    }
+      // In container sandboxes (Docker/Podman/gVisor/LXC), Chrome is not
+      // available inside the container. The browser agent can only work with
+      // sessionMode "existing" (connecting to a host Chrome instance).
+      const sandboxType = process.env['SANDBOX'];
+      const isContainerSandbox =
+        !!sandboxType &&
+        sandboxType !== 'sandbox-exec' &&
+        sandboxType !== 'sandbox:none';
+      const sessionMode =
+        browserConfig.customConfig.sessionMode ?? 'persistent';
 
-    // Register the memory manager agent as a replacement for the save_memory tool.
-    if (this.config.isMemoryManagerEnabled()) {
-      this.registerLocalAgent(MemoryManagerAgent(this.config));
-
-      // Ensure the global .gemini directory is accessible to tools.
-      // This allows the save_memory agent to read and write to it.
-      // Access control is enforced by the Policy Engine (memory-manager.toml).
-      try {
-        const globalDir = Storage.getGlobalGeminiDir();
-        this.config.getWorkspaceContext().addDirectory(globalDir);
-      } catch (e) {
-        debugLogger.warn(
-          `[AgentRegistry] Could not add global .gemini directory to workspace:`,
-          e,
+      if (isContainerSandbox && sessionMode !== 'existing') {
+        coreEvents.emitFeedback(
+          'info',
+          'Browser agent disabled in container sandbox. ' +
+            'To use it, set sessionMode to "existing" in settings and start Chrome ' +
+            'with --remote-debugging-port=9222 on the host.',
         );
+      } else {
+        this.registerLocalAgent(BrowserAgentDefinition(this.config));
       }
     }
   }
@@ -282,6 +322,9 @@ export class AgentRegistry {
   private async refreshAgents(
     scope: AgentDefinition['kind'] | 'all' = 'all',
   ): Promise<void> {
+    if (!this.config.isAgentsEnabled()) {
+      return;
+    }
     this.loadBuiltInAgents();
     await Promise.allSettled(
       Array.from(this.agents.values()).map(async (agent) => {
@@ -299,11 +342,23 @@ export class AgentRegistry {
    */
   protected async registerAgent<TOutput extends z.ZodTypeAny>(
     definition: AgentDefinition<TOutput>,
+    errors?: string[],
   ): Promise<void> {
+    const existing = this.agents.get(definition.name);
+    if (existing && existing !== definition) {
+      coreEvents.emitFeedback(
+        'warning',
+        `Duplicate agent name '${definition.name}' detected. ` +
+          `The later definition will be ignored. ` +
+          `Rename one of the agents to avoid this conflict.`,
+      );
+      return;
+    }
+
     if (definition.kind === 'local') {
       this.registerLocalAgent(definition);
     } else if (definition.kind === 'remote') {
-      await this.registerRemoteAgent(definition);
+      await this.registerRemoteAgent(definition, errors);
     }
   }
 
@@ -367,19 +422,18 @@ export class AgentRegistry {
       return;
     }
 
-    // Clean up any old dynamic policy for this tool (e.g. if we are overwriting an agent)
-    policyEngine.removeRulesForTool(definition.name, 'AgentRegistry (Dynamic)');
-
-    // Add the new dynamic policy
-    policyEngine.addRule({
-      toolName: definition.name,
-      decision:
-        definition.kind === 'local'
-          ? PolicyDecision.ALLOW
-          : PolicyDecision.ASK_USER,
-      priority: PRIORITY_SUBAGENT_TOOL,
-      source: 'AgentRegistry (Dynamic)',
-    });
+    // Only add override for remote agents. Local agents are handled by blanket allow.
+    if (definition.kind === 'remote') {
+      policyEngine.addRule({
+        toolName: AgentTool.Name,
+        argsPattern: SafeRegExp.compile(
+          `"agent_name":\\s*"${definition.name}"`,
+        ),
+        decision: PolicyDecision.ASK_USER,
+        priority: PRIORITY_SUBAGENT_TOOL + 0.1, // Higher priority to override blanket allow
+        source: DYNAMIC_RULE_SOURCE,
+      });
+    }
   }
 
   private isAgentEnabled<TOutput extends z.ZodTypeAny>(
@@ -404,6 +458,7 @@ export class AgentRegistry {
    */
   protected async registerRemoteAgent<TOutput extends z.ZodTypeAny>(
     definition: AgentDefinition<TOutput>,
+    errors?: string[],
   ): Promise<void> {
     if (definition.kind !== 'remote') {
       return;
@@ -532,17 +587,14 @@ export class AgentRegistry {
       this.addAgentPolicy(definition);
     } catch (e) {
       // Surface structured, user-friendly error messages for known failure modes.
+      let msg: string;
       if (e instanceof A2AAgentError) {
-        coreEvents.emitFeedback(
-          'error',
-          `[${definition.name}] ${e.userMessage}`,
-        );
+        msg = `[${definition.name}] ${e.userMessage}`;
       } else {
-        coreEvents.emitFeedback(
-          'error',
-          `[${definition.name}] Failed to load remote agent: ${e instanceof Error ? e.message : String(e)}`,
-        );
+        msg = `[${definition.name}] Failed to load remote agent: ${e instanceof Error ? e.message : String(e)}`;
       }
+      errors?.push(msg);
+      coreEvents.emitFeedback('error', msg);
       debugLogger.warn(
         `[AgentRegistry] Error loading A2A agent "${definition.name}":`,
         e,
@@ -588,10 +640,35 @@ export class AgentRegistry {
         return definition.promptConfig;
       },
       get toolConfig() {
-        return definition.toolConfig;
+        return overrides.tools
+          ? { tools: overrides.tools }
+          : definition.toolConfig;
       },
       get processOutput() {
         return definition.processOutput;
+      },
+      get onBeforeTurn() {
+        return definition.onBeforeTurn;
+      },
+      get workspaceDirectories() {
+        return definition.workspaceDirectories;
+      },
+      get memoryInboxAccess() {
+        return definition.memoryInboxAccess;
+      },
+      get autoMemoryExtractionWriteAccess() {
+        return definition.autoMemoryExtractionWriteAccess;
+      },
+      get includeExtensionContext() {
+        return definition.includeExtensionContext;
+      },
+      get mcpServers() {
+        return overrides.mcpServers
+          ? {
+              ...definition.mcpServers,
+              ...overrides.mcpServers,
+            }
+          : definition.mcpServers;
       },
       get runConfig() {
         return overrides.runConfig
@@ -607,19 +684,6 @@ export class AgentRegistry {
           : definition.modelConfig;
       },
     };
-
-    if (overrides.tools) {
-      merged.toolConfig = {
-        tools: overrides.tools,
-      };
-    }
-
-    if (overrides.mcpServers) {
-      merged.mcpServers = {
-        ...definition.mcpServers,
-        ...overrides.mcpServers,
-      };
-    }
 
     return merged;
   }
@@ -691,5 +755,29 @@ export class AgentRegistry {
    */
   getDiscoveredDefinition(name: string): AgentDefinition | undefined {
     return this.allDefinitions.get(name);
+  }
+
+  /**
+   * Ensures that remote agents have a content-based hash for trust verification and change detection.
+   */
+  private ensureRemoteAgentHash(agent: AgentDefinition): void {
+    if (agent.kind !== 'remote') {
+      return;
+    }
+
+    if (!agent.metadata) {
+      agent.metadata = {};
+    }
+
+    // To avoid a breaking change for existing users, we continue to use
+    // the raw URL as the hash for URL-based remote agents.
+    if (agent.agentCardUrl) {
+      agent.metadata.hash = agent.agentCardUrl;
+    } else if (agent.agentCardJson) {
+      agent.metadata.hash = crypto
+        .createHash('sha256')
+        .update(agent.agentCardJson)
+        .digest('hex');
+    }
   }
 }

@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 
 export const GEMINI_DIR = '.gemini';
 export const GOOGLE_ACCOUNTS_FILENAME = 'google_accounts.json';
+export const TRUSTED_FOLDERS_FILENAME = 'trustedFolders.json';
 
 /**
  * Returns the home directory.
@@ -34,16 +35,77 @@ export function tmpdir(): string {
 }
 
 /**
- * Replaces the home directory with a tilde.
- * @param path - The path to tildeify.
+ * Returns the per-user directory used for IDE companion discovery files.
+ *
+ * On POSIX systems where `process.getuid` is available, returns a per-user
+ * directory directly under the temporary directory (`${baseTmpDir}/gemini-ide-${uid}`).
+ * On Windows, returns `${baseTmpDir}\gemini\ide`.
+ */
+export function getIdeConnectionDir(baseTmpDir: string = tmpdir()): string {
+  if (process.getuid) {
+    return path.join(baseTmpDir, `gemini-ide-${process.getuid()}`);
+  }
+  return path.join(baseTmpDir, 'gemini', 'ide');
+}
+
+/**
+ * Replaces the home directory prefix with a tilde when it matches on a path-segment boundary.
+ * @param filePath - The path to tildeify.
  * @returns The tildeified path.
  */
-export function tildeifyPath(path: string): string {
+export function tildeifyPath(filePath: string): string {
   const homeDir = homedir();
-  if (path.startsWith(homeDir)) {
-    return path.replace(homeDir, '~');
+  if (!filePath || !homeDir) {
+    return filePath;
   }
-  return path;
+
+  if (process.platform === 'win32') {
+    const trimmedHome = homeDir.replace(/[\\/]+$/, '');
+    if (!trimmedHome || /^[a-zA-Z]:$/.test(trimmedHome)) {
+      return filePath;
+    }
+
+    const normHome = trimmedHome.replace(/\\/g, '/').toLowerCase();
+    const prefix = filePath.slice(0, trimmedHome.length);
+    if (prefix.replace(/\\/g, '/').toLowerCase() === normHome) {
+      if (filePath.length === trimmedHome.length) {
+        return '~';
+      }
+      const nextChar = filePath[trimmedHome.length];
+      if (nextChar === '\\' || nextChar === '/') {
+        return '~' + filePath.slice(trimmedHome.length);
+      }
+    }
+    return filePath;
+  }
+
+  const trimmedHome = homeDir.replace(/\/+$/, '');
+  if (!trimmedHome) {
+    return filePath;
+  }
+
+  if (process.platform === 'darwin') {
+    const normHome = trimmedHome.toLowerCase();
+    const prefix = filePath.slice(0, trimmedHome.length);
+    if (prefix.toLowerCase() === normHome) {
+      if (filePath.length === trimmedHome.length) {
+        return '~';
+      }
+      if (filePath[trimmedHome.length] === '/') {
+        return '~' + filePath.slice(trimmedHome.length);
+      }
+    }
+    return filePath;
+  }
+
+  if (filePath === trimmedHome) {
+    return '~';
+  }
+  if (filePath.startsWith(trimmedHome + '/')) {
+    return '~' + filePath.slice(trimmedHome.length);
+  }
+
+  return filePath;
 }
 
 /**
@@ -319,15 +381,38 @@ export function getProjectHash(projectRoot: string): string {
 }
 
 /**
+ * Resolves a path to an absolute path, preserving the original case of every
+ * segment. On Windows, converts backslash separators to forward slashes; on
+ * POSIX platforms, literal backslashes are valid filename characters and are
+ * preserved.
+ *
+ * Use this for paths that will be surfaced to the user (e.g. `/memory list`,
+ * `--- Context from: ... ---` headers) or used as the storage form passed
+ * through to file I/O. For comparison/dedup keys on case-insensitive
+ * filesystems use `normalizePath` instead.
+ */
+export function toAbsolutePath(p: string): string {
+  const isWindows = process.platform === 'win32';
+  const pathModule = isWindows ? path.win32 : path;
+  const resolved = pathModule.resolve(p);
+  return pathModule.sep === '\\' ? resolved.replace(/\\/g, '/') : resolved;
+}
+
+/**
  * Normalizes a path for reliable comparison across platforms.
  * - Resolves to an absolute path.
- * - Converts all path separators to forward slashes.
- * - On Windows, converts to lowercase for case-insensitivity.
+ * - On Windows, converts backslash path separators to forward slashes.
+ * - On case-insensitive platforms (Windows, macOS), converts to lowercase.
+ *
+ * Use this for comparison keys (Set/Map lookups, equality checks). For paths
+ * that will be displayed to the user or persisted as identifiers, use
+ * `toAbsolutePath` instead so the original casing is preserved.
  */
 export function normalizePath(p: string): string {
-  const resolved = path.resolve(p);
-  const normalized = resolved.replace(/\\/g, '/');
-  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+  const absolute = toAbsolutePath(p);
+  const platform = process.platform;
+  const isCaseInsensitive = platform === 'win32' || platform === 'darwin';
+  return isCaseInsensitive ? absolute.toLowerCase() : absolute;
 }
 
 /**
@@ -337,11 +422,34 @@ export function normalizePath(p: string): string {
  * @returns True if childPath is a subpath of parentPath, false otherwise.
  */
 export function isSubpath(parentPath: string, childPath: string): boolean {
-  const isWindows = process.platform === 'win32';
+  const platform = process.platform;
+  const isWindows = platform === 'win32';
+  const isDarwin = platform === 'darwin';
   const pathModule = isWindows ? path.win32 : path;
 
-  // On Windows, path.relative is case-insensitive. On POSIX, it's case-sensitive.
-  const relative = pathModule.relative(parentPath, childPath);
+  // Resolve both paths to absolute to ensure consistent comparison,
+  // especially when mixing relative and absolute paths or when casing differs.
+  let p = pathModule.resolve(parentPath);
+  let c = pathModule.resolve(childPath);
+
+  if (isWindows && (p.includes('~') || c.includes('~'))) {
+    try {
+      p = resolveToRealPath(p);
+      c = resolveToRealPath(c);
+    } catch {
+      // Ignore resolution errors if any
+    }
+  }
+
+  // On Windows, path.relative is case-insensitive.
+  // On POSIX (including Darwin), path.relative is case-sensitive.
+  // We want it to be case-insensitive on Darwin to match user expectation and sandbox policy.
+  if (isDarwin) {
+    p = p.toLowerCase();
+    c = c.toLowerCase();
+  }
+
+  const relative = pathModule.relative(p, c);
 
   return (
     !relative.startsWith(`..${pathModule.sep}`) &&
@@ -351,15 +459,51 @@ export function isSubpath(parentPath: string, childPath: string): boolean {
 }
 
 /**
+ * Type guard to verify a value is a string and does not contain null bytes.
+ */
+export function isValidPathString(p: unknown): p is string {
+  return typeof p === 'string' && !p.includes('\0');
+}
+
+/**
+ * Asserts that a value is a valid path string, throwing an Error otherwise.
+ */
+export function assertValidPathString(p: unknown): asserts p is string {
+  if (!isValidPathString(p)) {
+    throw new Error(`Invalid path: ${String(p)}`);
+  }
+}
+
+/**
+ * Strips Windows extended-length path prefixes (\\?\ and \\?\UNC\) from a path.
+ * Converts \\?\UNC\server\share to \\server\share, and \\?\C:\path to C:\path.
+ */
+export function stripExtendedLengthPrefix(p: string): string {
+  if (typeof p !== 'string') return p;
+  if (
+    /^\\\\[?][\\/](?:UNC|unc)[\\/]/.test(p) ||
+    /^\/\/[?][\\/](?:UNC|unc)[\\/]/.test(p)
+  ) {
+    return '\\\\' + p.slice(8);
+  }
+  if (/^\\\\[?][\\/]/.test(p) || /^\/\/[?][\\/]/.test(p)) {
+    return p.slice(4);
+  }
+  return p;
+}
+
+/**
  * Resolves a path to its real path, sanitizing it first.
  * - Removes 'file://' protocol if present.
  * - Decodes URI components (e.g. %20 -> space).
  * - Resolves symbolic links using fs.realpathSync.
+ * - Strips Windows extended-length path prefixes (\\?\ and \\?\UNC\).
  *
  * @param pathStr The path string to resolve.
  * @returns The resolved real path.
  */
 export function resolveToRealPath(pathStr: string): string {
+  assertValidPathString(pathStr);
   let resolvedPath = pathStr;
 
   try {
@@ -368,11 +512,12 @@ export function resolveToRealPath(pathStr: string): string {
     }
 
     resolvedPath = decodeURIComponent(resolvedPath);
-  } catch (_e) {
+  } catch {
     // Ignore error (e.g. malformed URI), keep path from previous step
   }
 
-  return robustRealpath(path.resolve(resolvedPath));
+  const result = robustRealpath(path.resolve(resolvedPath));
+  return stripExtendedLengthPrefix(result);
 }
 
 function robustRealpath(p: string, visited = new Set<string>()): string {
@@ -382,13 +527,29 @@ function robustRealpath(p: string, visited = new Set<string>()): string {
   }
   visited.add(key);
   try {
-    return fs.realpathSync(p);
+    const realpathFn =
+      process.platform === 'win32' && fs.realpathSync.native
+        ? fs.realpathSync.native
+        : fs.realpathSync;
+    let resolved = realpathFn(p);
+    if (process.platform === 'win32' && typeof resolved === 'string') {
+      const upper = resolved.toUpperCase();
+      if (upper.startsWith('\\\\?\\UNC\\')) {
+        resolved = '\\\\' + resolved.slice(8);
+      } else if (upper.startsWith('\\\\?\\')) {
+        resolved = resolved.slice(4);
+      }
+    }
+    return resolved;
   } catch (e: unknown) {
     if (
       e &&
       typeof e === 'object' &&
       'code' in e &&
-      (e.code === 'ENOENT' || e.code === 'EISDIR')
+      (e.code === 'ENOENT' ||
+        e.code === 'EISDIR' ||
+        e.code === 'ENAMETOOLONG' ||
+        e.code === 'ENOTDIR')
     ) {
       try {
         const stat = fs.lstatSync(p);
@@ -405,7 +566,10 @@ function robustRealpath(p: string, visited = new Set<string>()): string {
             lstatError &&
             typeof lstatError === 'object' &&
             'code' in lstatError &&
-            (lstatError.code === 'ENOENT' || lstatError.code === 'EISDIR')
+            (lstatError.code === 'ENOENT' ||
+              lstatError.code === 'EISDIR' ||
+              lstatError.code === 'ENAMETOOLONG' ||
+              lstatError.code === 'ENOTDIR')
           )
         ) {
           throw lstatError;
@@ -417,4 +581,234 @@ function robustRealpath(p: string, visited = new Set<string>()): string {
     }
     throw e;
   }
+}
+
+/**
+ * Deduplicates an array of paths and ensures all paths are absolute.
+ */
+export function deduplicateAbsolutePaths(paths?: string[] | null): string[] {
+  if (!paths || paths.length === 0) return [];
+
+  const uniquePathsMap = new Map<string, string>();
+  for (const p of paths) {
+    if (!path.isAbsolute(p)) {
+      throw new Error(`Path must be absolute: ${p}`);
+    }
+
+    const key = toPathKey(p);
+    if (!uniquePathsMap.has(key)) {
+      uniquePathsMap.set(key, p);
+    }
+  }
+
+  return Array.from(uniquePathsMap.values());
+}
+
+/**
+ * Returns a stable string key for a path to be used in comparisons or Map lookups.
+ */
+export function toPathKey(p: string): string {
+  // Normalize path segments
+  let norm = path.normalize(p);
+
+  // Strip trailing path separators (except for root paths)
+  if (norm.length > 1 && (norm.endsWith('/') || norm.endsWith(path.sep))) {
+    // On Windows, don't strip the slash from a drive root (e.g., "C:\\")
+    if (!/^[a-zA-Z]:[\\/]$/.test(norm)) {
+      norm = norm.slice(0, -1);
+    }
+  }
+
+  // Convert to lowercase on case-insensitive platforms
+  const platform = process.platform;
+  const isCaseInsensitive = platform === 'win32' || platform === 'darwin';
+  return isCaseInsensitive ? norm.toLowerCase() : norm;
+}
+
+/**
+ * Verifies if a path is a trusted system directory.
+ */
+export function isTrustedSystemPath(filePath: string): boolean {
+  const normPath = normalizePath(filePath);
+
+  // 1. Explicitly reject paths in current working directory to prevent RCE
+  // Exclude root directories to avoid inadvertently rejecting all system paths.
+  // Bypass this restriction in secure, hermetic environments (e.g., Bazel/Blaze).
+  const isHermeticEnv =
+    !!process.env['TEST_SRCDIR'] ||
+    !!process.env['TEST_WORKSPACE'] ||
+    !!process.env['BAZEL_TEST'] ||
+    !!process.env['RUNFILES_DIR'];
+
+  const normCwd = normalizePath(process.cwd());
+  const isRoot = normCwd === '/' || /^[a-zA-Z]:[\\/]?$/.test(normCwd);
+  if (!isRoot && isSubpath(normCwd, normPath)) {
+    return isHermeticEnv;
+  }
+
+  // 2. Allow standard system directories
+  const platform = process.platform;
+  if (platform === 'win32') {
+    const trustedPrefixes = [
+      process.env['SystemRoot'] || 'C:\\Windows',
+      process.env['ProgramFiles'] || 'C:\\Program Files',
+      process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)',
+    ].map((p) => normalizePath(p));
+
+    return trustedPrefixes.some(
+      (prefix) => normPath === prefix || normPath.startsWith(prefix + '/'),
+    );
+  } else if (platform === 'android') {
+    let termuxPrefix = '/data/data/com.termux/files/usr';
+    const envPrefix = process.env['PREFIX'];
+    if (envPrefix && path.posix.isAbsolute(envPrefix)) {
+      const resolvedPrefix = path.posix.normalize(envPrefix);
+      if (
+        /^\/data\/(?:data|user\/\d+)\/com\.termux\/files\/usr(?:\/|$)/.test(
+          resolvedPrefix,
+        )
+      ) {
+        termuxPrefix = resolvedPrefix;
+      }
+    }
+    const trustedPrefixes = [
+      path.posix.join(termuxPrefix, 'bin'),
+      '/data/data/com.termux/files/usr/bin',
+      '/system/bin',
+      '/system/xbin',
+      '/bin',
+      '/usr/bin',
+    ].map((p) => normalizePath(p));
+
+    return trustedPrefixes.some(
+      (prefix) => normPath === prefix || normPath.startsWith(prefix + '/'),
+    );
+  } else {
+    const trustedPrefixes = [
+      '/usr/bin',
+      '/bin',
+      '/usr/local/bin',
+      '/opt/homebrew/bin',
+      '/opt/homebrew/Cellar',
+      '/usr/local/Cellar',
+      '/usr/sbin',
+      '/sbin',
+      // 1P internal hermetic execution paths
+      '/google/bin',
+      '/google/src/cloud',
+    ].map((p) => normalizePath(p));
+
+    return trustedPrefixes.some(
+      (prefix) => normPath === prefix || normPath.startsWith(prefix + '/'),
+    );
+  }
+}
+
+/**
+ * Defensively resolves and sanitizes a file path generated by the LLM,
+ * stripping user-facing reference prefixes if necessary.
+ */
+export function resolveDefensiveToolPath(
+  filePath: string,
+  targetDir: string,
+): string {
+  const cleanPath = filePath.replace(/\0/g, '');
+
+  try {
+    const literalPath = path.resolve(targetDir, cleanPath);
+
+    // If the file literally exists on disk as-is, return the resolved literal path immediately
+    if (fs.existsSync(literalPath)) {
+      return cleanPath;
+    }
+
+    // If the model supplied a leading @ prefix and the literal path doesn't exist:
+    if (cleanPath.startsWith('@') && cleanPath.length > 1) {
+      if (cleanPath.startsWith('@/') || cleanPath.startsWith('@\\')) {
+        const stripped = cleanPath.substring(1).replace(/^[\\/]+/, '');
+        return stripped.length > 0 ? stripped : cleanPath;
+      }
+
+      const strippedPath = cleanPath.substring(1).replace(/^[\\/]+/, '');
+
+      // Check if a literal directory/file starting with '@' exists for the first segment.
+      // If it does, we should preserve the '@' prefix.
+      const parts = strippedPath.split(/[\\/]/);
+      const firstSegment = parts[0];
+      if (firstSegment) {
+        const literalFirstSegment = path.resolve(targetDir, '@' + firstSegment);
+        if (fs.existsSync(literalFirstSegment)) {
+          return cleanPath;
+        }
+
+        // Otherwise, strip the '@' prefix to resolve to the standard directory name,
+        // preventing the accidental creation of literal '@'-prefixed directories (e.g. '@src', '@policies')
+        // when creating new files or directories.
+        return strippedPath;
+      }
+    }
+  } catch {
+    // Fallback to original path if any filesystem or resolution error occurs
+  }
+
+  // Fallback: return the original path
+  return cleanPath;
+}
+
+/**
+ * Trims trailing spaces and dots from a string without using regular expressions
+ * to completely eliminate any potential ReDoS (Regular Expression Denial of Service) risk.
+ */
+export function trimTrailingSpacesAndDots(str: string): string {
+  let end = str.length - 1;
+  while (end >= 0 && (str[end] === ' ' || str[end] === '.')) {
+    end--;
+  }
+  return str.slice(0, end + 1);
+}
+
+const GIT_SFN_REGEX = /^(git|gi[0-9a-f]{4})~\d+$/;
+const ENV_SFN_REGEX = /^(env|en[0-9a-f]{4})~\d+(\..+)?$/i;
+const NODE_MODULES_SFN_REGEX = /^(node_m|no[0-9a-f]{4})~\d+$/;
+const GHA_CREDS_SFN_REGEX = /^(gha-cr|gh[0-9a-f]{4})~\d+\.jso(n)?$/;
+
+const SAFE_ENV_TEMPLATES = new Set([
+  '.env.example',
+  '.env.sample',
+  '.env.template',
+  '.env.dist',
+]);
+
+/**
+ * Checks if a path string contains any blocked segments (.git, .env, node_modules, gha-creds-*.json)
+ * including case-insensitive matches and NTFS 8.3 short names.
+ */
+export function hasBlockedPathSegment(p: string): boolean {
+  // Split by both forward and backward slashes to be platform-agnostic
+  const segments = p.split(/[/\\]/);
+  for (const segment of segments) {
+    const clean = trimTrailingSpacesAndDots(
+      segment.split(':')[0],
+    ).toLowerCase();
+    const isEnvFile =
+      clean === '.env' ||
+      (clean.startsWith('.env.') && !SAFE_ENV_TEMPLATES.has(clean));
+    if (
+      clean === '.git' ||
+      isEnvFile ||
+      clean === 'node_modules' ||
+      GIT_SFN_REGEX.test(clean) ||
+      ENV_SFN_REGEX.test(clean) ||
+      NODE_MODULES_SFN_REGEX.test(clean)
+    ) {
+      return true;
+    }
+    if (
+      (clean.startsWith('gha-creds-') && clean.endsWith('.json')) ||
+      GHA_CREDS_SFN_REGEX.test(clean)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }

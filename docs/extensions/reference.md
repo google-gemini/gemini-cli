@@ -33,6 +33,9 @@ gemini extensions install <source> [--ref <ref>] [--auto-update] [--pre-release]
 - `--consent`: Acknowledge security risks and skip the confirmation prompt.
 - `--skip-settings`: Skip the configuration on install process.
 
+If you use `--consent`, Gemini CLI skips the confirmation prompt and doesn't
+show the details of what the extension adds.
+
 ### Uninstall an extension
 
 To uninstall one or more extensions, use the `uninstall` command:
@@ -79,6 +82,27 @@ To update all installed extensions at once:
 gemini extensions update --all
 ```
 
+When an update changes what the extension adds, Gemini CLI asks for your consent
+again before it installs the update. It asks again when any of these change:
+
+- Hooks
+- Context files, such as `GEMINI.md`, and the files that they import
+- Agent skills
+- Sub-agents
+- Custom commands
+- Policy files
+- MCP server entries
+- Settings and the plan directory in `gemini-extension.json`
+- Any other file in the extension folder, such as a script or a module that a
+  hook or MCP server loads
+
+Gemini CLI doesn't ask again when an update only changes the `version` in
+`gemini-extension.json`. It also ignores `.git` folders and the files that it
+writes in the extension folder: `.gemini-extension-install.json` and `.env`.
+
+The prompt names what changed since the installed version. If you decline, the
+installed version stays as it is.
+
 ### Create an extension from a template
 
 Create a new extension directory using a built-in template.
@@ -88,12 +112,12 @@ gemini extensions new <path> [template]
 ```
 
 - `<path>`: The directory to create.
-- `[template]`: The template to use (e.g., `mcp-server`, `context`,
+- `[template]`: The template to use (for example, `mcp-server`, `context`,
   `custom-commands`).
 
 ### Link a local extension
 
-Create a symbolic link between your development directory and the Gemini CLI
+Create a symbolic link between your development directory and Gemini CLI
 extensions directory. This lets you test changes immediately without
 reinstalling.
 
@@ -210,6 +234,22 @@ To update an extension's settings:
 gemini extensions config <name> [setting] [--scope <scope>]
 ```
 
+#### Environment variable sanitization
+
+For security reasons, sensitive environment variables are filtered out and not
+passed to extensions or MCP servers by default.
+
+Extensions **will not** inherit the user's full shell environment variables.
+They will only have access to:
+
+1. Standard safe variables (e.g., `HOME`, `PATH`, `TMPDIR`).
+2. Variables explicitly declared and requested in the `gemini-extension.json`
+   manifest via the `settings` array (using the `envVar` property).
+
+If your extension requires specific environment variables (like an API key,
+custom host, or config path), you **must** declare them in the `settings` array
+so the CLI can allowlist them for use within the extension.
+
 ### Custom commands
 
 Provide [custom commands](../cli/custom-commands.md) by placing TOML files in a
@@ -244,7 +284,7 @@ agent definition files (`.md`) to an `agents/` directory in your extension root.
 
 ### <a id="policy-engine"></a>Policy Engine
 
-Extensions can contribute policy rules and safety checkers to the Gemini CLI
+Extensions can contribute policy rules and safety checkers to Gemini CLI
 [Policy Engine](../reference/policy-engine.md). These rules are defined in
 `.toml` files and take effect when the extension is activated.
 
@@ -324,13 +364,14 @@ defined in the `themes` array in `gemini-extension.json`.
 Custom themes provided by extensions can be selected using the `/theme` command
 or by setting the `ui.theme` property in your `settings.json` file. Note that
 when referring to a theme from an extension, the extension name is appended to
-the theme name in parentheses, e.g., `shades-of-green (my-green-extension)`.
+the theme name in parentheses, for example,
+`shades-of-green (my-green-extension)`.
 
 ### Conflict resolution
 
 Extension commands have the lowest precedence. If an extension command name
 conflicts with a user or project command, the extension command is prefixed with
-the extension name (e.g., `/gcp.deploy`) using a dot separator.
+the extension name (for example, `/gcp.deploy`) using a dot separator.
 
 ## Variables
 

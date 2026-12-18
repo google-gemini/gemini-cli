@@ -20,6 +20,8 @@ import { MCPOAuthTokenStorage } from '../mcp/oauth-token-storage.js';
 import { OAuthUtils } from '../mcp/oauth-utils.js';
 import type { PromptRegistry } from '../prompts/prompt-registry.js';
 import {
+  ErrorCode,
+  McpError,
   PromptListChangedNotificationSchema,
   ResourceListChangedNotificationSchema,
   ToolListChangedNotificationSchema,
@@ -31,17 +33,22 @@ import { WorkspaceContext } from '../utils/workspaceContext.js';
 import {
   connectToMcpServer,
   createTransport,
+  enhanceMissingSandboxNpmError,
   hasNetworkTransport,
   isEnabled,
   McpClient,
+  MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC,
   populateMcpServerCommand,
+  discoverPrompts,
   type McpContext,
 } from './mcp-client.js';
+import { McpComplianceTransport } from './mcp-compliance-transport.js';
 import type { ToolRegistry } from './tool-registry.js';
 import type { ResourceRegistry } from '../resources/resource-registry.js';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { cleanupTmpDir } from '@google/gemini-cli-test-utils';
 import { coreEvents } from '../utils/events.js';
 import type { EnvironmentSanitizationConfig } from '../services/environmentSanitization.js';
 
@@ -67,12 +74,41 @@ const MOCK_CONTEXT_DEFAULT = {
 
 let MOCK_CONTEXT: McpContext = MOCK_CONTEXT_DEFAULT;
 
+const unwrap = (t: any) =>
+  t instanceof McpComplianceTransport ? t.transport : t;
+
 vi.mock('@modelcontextprotocol/sdk/client/stdio.js');
 vi.mock('@modelcontextprotocol/sdk/client/index.js');
 vi.mock('@google/genai');
+vi.mock('undici', () => ({
+  EnvHttpProxyAgent: vi.fn(),
+  fetch: vi.fn(),
+  setGlobalDispatcher: vi.fn(),
+  Agent: vi.fn(),
+  buildConnector: vi.fn(() => vi.fn()),
+}));
 vi.mock('../mcp/oauth-provider.js');
 vi.mock('../mcp/oauth-token-storage.js');
-vi.mock('../mcp/oauth-utils.js');
+vi.mock('../mcp/oauth-utils.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../mcp/oauth-utils.js')>();
+  return {
+    ...actual,
+    OAuthUtils: {
+      buildWellKnownUrls: vi.fn(),
+      fetchProtectedResourceMetadata: vi.fn(),
+      fetchAuthorizationServerMetadata: vi.fn(),
+      metadataToOAuthConfig: vi.fn(),
+      discoverAuthorizationServerMetadata: vi.fn(),
+      discoverOAuthConfig: vi.fn(),
+      parseWWWAuthenticateHeader: vi.fn(),
+      discoverOAuthFromWWWAuthenticate: vi.fn(),
+      extractBaseUrl: vi.fn(),
+      isSSEEndpoint: vi.fn(),
+      buildResourceParameter: vi.fn(),
+      parseTokenExpiry: vi.fn(),
+    },
+  };
+});
 vi.mock('google-auth-library');
 import { GoogleAuth } from 'google-auth-library';
 
@@ -102,9 +138,12 @@ describe('mcp-client', () => {
     workspaceContext = new WorkspaceContext(testWorkspace);
   });
 
-  afterEach(() => {
-    vi.restoreAllMocks();
+  afterEach(async () => {
     vi.useRealTimers();
+    await cleanupTmpDir(testWorkspace);
+    workspaceContext = null as unknown as WorkspaceContext;
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
   describe('McpClient', () => {
@@ -174,7 +213,10 @@ describe('mcp-client', () => {
       });
       expect(mockedClient.listTools).toHaveBeenCalledWith(
         {},
-        expect.objectContaining({ timeout: 600000, progressReporter: client }),
+        expect.objectContaining({
+          timeout: MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC,
+          progressReporter: client,
+        }),
       );
     });
 
@@ -318,6 +360,25 @@ describe('mcp-client', () => {
         expect.any(Error),
         'test-server',
       );
+    });
+
+    it('should return empty array for discoverPrompts on MethodNotFound error without diagnostic', async () => {
+      const mockedClient = {
+        getServerCapabilities: vi.fn().mockReturnValue({ prompts: {} }),
+        listPrompts: vi
+          .fn()
+          .mockRejectedValue(
+            new McpError(ErrorCode.MethodNotFound, 'Method not supported'),
+          ),
+      };
+      const result = await discoverPrompts(
+        'test-server',
+        mockedClient as unknown as ClientLib.Client,
+        MOCK_CONTEXT,
+      );
+      expect(result).toEqual([]);
+      // MethodNotFound errors should be silently ignored regardless of message text
+      expect(MOCK_CONTEXT.emitMcpDiagnostic).not.toHaveBeenCalled();
     });
 
     it('should not discover tools if server does not support them', async () => {
@@ -779,6 +840,102 @@ describe('mcp-client', () => {
       });
     });
 
+    it('should transform nullable array schemas and preserve properties during discovery', async () => {
+      const mockedClient = {
+        connect: vi.fn(),
+        discover: vi.fn(),
+        disconnect: vi.fn(),
+        getStatus: vi.fn(),
+        registerCapabilities: vi.fn(),
+        setRequestHandler: vi.fn(),
+        setNotificationHandler: vi.fn(),
+        getServerCapabilities: vi.fn().mockReturnValue({ tools: {} }),
+        listTools: vi.fn().mockResolvedValue({
+          tools: [
+            {
+              name: 'nullableTool',
+              description: 'Tool with nullable array',
+              inputSchema: {
+                type: 'object',
+                properties: {
+                  tags: {
+                    type: ['array', 'null'],
+                    items: { type: 'string' },
+                  },
+                },
+                $defs: {
+                  SomeType: { type: 'string' },
+                },
+              },
+            },
+          ],
+        }),
+        listPrompts: vi.fn().mockResolvedValue({
+          prompts: [],
+        }),
+        request: vi.fn().mockResolvedValue({}),
+      };
+      vi.mocked(ClientLib.Client).mockReturnValue(
+        mockedClient as unknown as ClientLib.Client,
+      );
+      vi.spyOn(SdkClientStdioLib, 'StdioClientTransport').mockReturnValue(
+        {} as SdkClientStdioLib.StdioClientTransport,
+      );
+      const mockedToolRegistry = {
+        registerTool: vi.fn(),
+        sortTools: vi.fn(),
+        getToolsByServer: vi.fn().mockReturnValue([]),
+        getMessageBus: vi.fn().mockReturnValue(undefined),
+      } as unknown as ToolRegistry;
+      const promptRegistry = {
+        registerPrompt: vi.fn(),
+        getPromptsByServer: vi.fn().mockReturnValue([]),
+        removePromptsByServer: vi.fn(),
+      } as unknown as PromptRegistry;
+      const resourceRegistry = {
+        getResourcesByServer: vi.fn().mockReturnValue([]),
+        setResourcesForServer: vi.fn(),
+        removeResourcesByServer: vi.fn(),
+      } as unknown as ResourceRegistry;
+      const client = new McpClient(
+        'test-server',
+        {
+          command: 'test-command',
+        },
+        workspaceContext,
+        MOCK_CONTEXT,
+        false,
+        '0.0.1',
+      );
+      await client.connect();
+      await client.discoverInto(MOCK_CONTEXT, {
+        toolRegistry: mockedToolRegistry,
+        promptRegistry,
+        resourceRegistry,
+      });
+      expect(mockedToolRegistry.registerTool).toHaveBeenCalledOnce();
+      const registeredTool = vi.mocked(mockedToolRegistry.registerTool).mock
+        .calls[0][0];
+      expect(registeredTool.schema.parametersJsonSchema).toEqual({
+        type: 'object',
+        properties: {
+          tags: {
+            type: 'array',
+            nullable: true,
+            items: { type: 'string' },
+          },
+          wait_for_previous: {
+            type: 'boolean',
+            description:
+              'Set to true to wait for all previously requested tools in this turn to complete before starting. Set to false (or omit) to run in parallel. Use true when this tool depends on the output of previous tools.',
+          },
+        },
+        $defs: {
+          SomeType: { type: 'string' },
+        },
+      });
+    });
+
     it('should discover resources when a server only exposes resources', async () => {
       const mockedClient = {
         connect: vi.fn(),
@@ -1113,9 +1270,15 @@ describe('mcp-client', () => {
       await client.disconnect();
 
       expect(mockedClient.close).toHaveBeenCalledOnce();
-      expect(mockedToolRegistry.removeMcpToolsByServer).toHaveBeenCalledOnce();
-      expect(mockedPromptRegistry.removePromptsByServer).toHaveBeenCalledOnce();
-      expect(resourceRegistry.removeResourcesByServer).toHaveBeenCalledOnce();
+      expect(mockedToolRegistry.removeMcpToolsByServer).toHaveBeenCalledWith(
+        'test-server',
+      );
+      expect(mockedPromptRegistry.removePromptsByServer).toHaveBeenCalledWith(
+        'test-server',
+      );
+      expect(resourceRegistry.removeResourcesByServer).toHaveBeenCalledWith(
+        'test-server',
+      );
     });
   });
 
@@ -1439,8 +1602,8 @@ describe('mcp-client', () => {
       // Trigger notification - should fail internally but catch the error
       await notificationCallback();
 
-      // Should try to remove tools
-      expect(mockedToolRegistry.removeMcpToolsByServer).toHaveBeenCalled();
+      // Should NOT try to remove tools because discovery failed (atomic refresh)
+      expect(mockedToolRegistry.removeMcpToolsByServer).not.toHaveBeenCalled();
 
       // Should NOT emit success feedback
       expect(coreEvents.emitFeedback).not.toHaveBeenCalledWith(
@@ -1754,42 +1917,339 @@ describe('mcp-client', () => {
   });
 
   describe('createTransport', () => {
+    it('should create an HTTP transport that respects NO_PROXY', async () => {
+      const { createTransport } = await import('./mcp-client.js');
+      const { EnvHttpProxyAgent } = await import('undici');
+      const noProxyValue = 'localhost,127.0.0.1';
+      vi.stubEnv('NO_PROXY', noProxyValue);
+
+      await createTransport(
+        'test-server',
+        {
+          url: 'http://test-server',
+          type: 'http',
+        },
+        false,
+        MOCK_CONTEXT,
+      );
+
+      expect(EnvHttpProxyAgent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          noProxy: noProxyValue,
+        }),
+      );
+    });
+
     describe('should connect via httpUrl', () => {
-      it('without headers', async () => {
+      it('uses MCP SDK authProvider token() path for oauth-enabled servers', async () => {
+        const mockGetValidTokenWithMetadata = vi.fn().mockResolvedValue({
+          accessToken: 'fresh-token',
+          tokenType: 'Bearer',
+          expiresAt: Date.now() + 10 * 60 * 1000,
+        });
+        vi.mocked(MCPOAuthProvider).mockReturnValue({
+          getValidTokenWithMetadata: mockGetValidTokenWithMetadata,
+        } as unknown as MCPOAuthProvider);
+
+        vi.mocked(MCPOAuthTokenStorage).mockReturnValue({
+          getCredentials: vi.fn().mockResolvedValue({
+            clientId: 'cid',
+            token: {
+              accessToken: 'fresh-token',
+              tokenType: 'Bearer',
+              expiresAt: Date.now() + 10 * 60 * 1000,
+            },
+          }),
+        } as unknown as MCPOAuthTokenStorage);
+
         const transport = await createTransport(
           'test-server',
           {
-            httpUrl: 'http://test-server',
+            url: 'http://test-server',
+            type: 'http',
+            oauth: { enabled: true },
           },
           false,
           MOCK_CONTEXT,
         );
 
-        expect(transport).toBeInstanceOf(StreamableHTTPClientTransport);
-        expect(transport).toMatchObject({
-          _url: new URL('http://test-server'),
-          _requestInit: { headers: {} },
+        const testableTransport = unwrap(transport) as unknown as {
+          _authProvider?: {
+            tokens: () => Promise<{ access_token: string } | undefined>;
+          };
+        };
+
+        expect(testableTransport._authProvider).toBeDefined();
+        const tokens = await testableTransport._authProvider!.tokens();
+        expect(tokens?.access_token).toBe('fresh-token');
+      });
+      it('uses storage-backed expiry instead of long fallback cache for dynamic authProvider', async () => {
+        const now = Date.now();
+        const soonExpiry = now + 10 * 60 * 1000; // 10 minutes
+
+        const mockGetValidTokenWithMetadata = vi.fn().mockResolvedValue({
+          accessToken: 'fresh-token',
+          tokenType: 'Bearer',
+          expiresAt: soonExpiry,
         });
+        const mockGetCredentials = vi.fn().mockImplementation(async () => ({
+          clientId: 'cid',
+          token: {
+            accessToken: 'fresh-token',
+            tokenType: 'Bearer',
+            expiresAt: soonExpiry,
+          },
+        }));
+
+        vi.mocked(MCPOAuthProvider).mockReturnValue({
+          getValidTokenWithMetadata: mockGetValidTokenWithMetadata,
+        } as unknown as MCPOAuthProvider);
+
+        vi.mocked(MCPOAuthTokenStorage).mockReturnValue({
+          getCredentials: mockGetCredentials,
+        } as unknown as MCPOAuthTokenStorage);
+
+        const transport = await createTransport(
+          'test-server',
+          {
+            url: 'http://test-server',
+            type: 'http',
+          },
+          false,
+          MOCK_CONTEXT,
+        );
+
+        const testableTransport = unwrap(transport) as unknown as {
+          _authProvider?: {
+            tokens: () => Promise<
+              { access_token: string; expires_in?: number } | undefined
+            >;
+          };
+        };
+
+        expect(testableTransport._authProvider).toBeDefined();
+
+        const tokens = await testableTransport._authProvider!.tokens();
+        expect(tokens?.access_token).toBe('fresh-token');
+        expect(tokens?.expires_in).toBeDefined();
+        expect((tokens?.expires_in ?? 0) <= 10 * 60).toBe(true);
+
+        expect(mockGetValidTokenWithMetadata).toHaveBeenCalledTimes(1);
+        expect(mockGetCredentials).toHaveBeenCalledTimes(1);
+      });
+      it('uses dynamic authProvider when stored OAuth token exists', async () => {
+        const mockGetValidTokenWithMetadata = vi.fn().mockResolvedValue({
+          accessToken: 'stored-fresh-token',
+          tokenType: 'Bearer',
+          expiresAt: Date.now() + 10 * 60 * 1000,
+        });
+        vi.mocked(MCPOAuthProvider).mockReturnValue({
+          getValidTokenWithMetadata: mockGetValidTokenWithMetadata,
+        } as unknown as MCPOAuthProvider);
+
+        vi.mocked(MCPOAuthTokenStorage).mockReturnValue({
+          getCredentials: vi.fn().mockResolvedValue({
+            clientId: 'cid',
+            token: {
+              accessToken: 'stored-fresh-token',
+              tokenType: 'Bearer',
+              expiresAt: Date.now() + 10 * 60 * 1000,
+            },
+          }),
+        } as unknown as MCPOAuthTokenStorage);
+
+        const transport = await createTransport(
+          'test-server',
+          {
+            url: 'http://test-server',
+            type: 'http',
+          },
+          false,
+          MOCK_CONTEXT,
+        );
+
+        const testableTransport = unwrap(transport) as unknown as {
+          _authProvider?: {
+            tokens: () => Promise<{ access_token: string } | undefined>;
+          };
+        };
+
+        expect(testableTransport._authProvider).toBeDefined();
+        const tokens = await testableTransport._authProvider!.tokens();
+        expect(tokens?.access_token).toBe('stored-fresh-token');
+      });
+      it('caches OAuth tokens in dynamic authProvider and avoids repeated lookups', async () => {
+        const mockGetValidTokenWithMetadata = vi.fn().mockResolvedValue({
+          accessToken: 'cached-token',
+          tokenType: 'Bearer',
+          expiresAt: Date.now() + 10 * 60 * 1000,
+        });
+        const mockGetCredentials = vi.fn().mockResolvedValue({
+          clientId: 'cid',
+          token: {
+            accessToken: 'cached-token',
+            tokenType: 'Bearer',
+            expiresAt: Date.now() + 10 * 60 * 1000,
+          },
+        });
+
+        vi.mocked(MCPOAuthProvider).mockReturnValue({
+          getValidTokenWithMetadata: mockGetValidTokenWithMetadata,
+        } as unknown as MCPOAuthProvider);
+
+        vi.mocked(MCPOAuthTokenStorage).mockReturnValue({
+          getCredentials: mockGetCredentials,
+        } as unknown as MCPOAuthTokenStorage);
+
+        const transport = await createTransport(
+          'test-server',
+          {
+            url: 'http://test-server',
+            type: 'http',
+          },
+          false,
+          MOCK_CONTEXT,
+        );
+
+        const testableTransport = unwrap(transport) as unknown as {
+          _authProvider?: {
+            tokens: () => Promise<{ access_token: string } | undefined>;
+          };
+        };
+
+        expect(testableTransport._authProvider).toBeDefined();
+
+        const t1 = await testableTransport._authProvider!.tokens();
+        const t2 = await testableTransport._authProvider!.tokens();
+
+        expect(t1?.access_token).toBe('cached-token');
+        expect(t2?.access_token).toBe('cached-token');
+
+        // one call from createTransport fallback detection + one call in first tokens();
+        // second tokens() should come from in-memory cache
+        expect(mockGetCredentials).toHaveBeenCalledTimes(1);
+        expect(mockGetValidTokenWithMetadata).toHaveBeenCalledTimes(1);
+      });
+      it('does not long-cache token when metadata has no expiresAt', async () => {
+        const mockGetValidTokenWithMetadata = vi.fn().mockResolvedValue({
+          accessToken: 'no-exp-token',
+          tokenType: 'Bearer',
+          // expiresAt intentionally omitted
+        });
+
+        const mockGetCredentials = vi.fn().mockResolvedValue({
+          clientId: 'cid',
+          token: {
+            accessToken: 'no-exp-token',
+            tokenType: 'Bearer',
+            // expiresAt intentionally omitted
+          },
+        });
+
+        vi.mocked(MCPOAuthProvider).mockReturnValue({
+          getValidTokenWithMetadata: mockGetValidTokenWithMetadata,
+        } as unknown as MCPOAuthProvider);
+
+        vi.mocked(MCPOAuthTokenStorage).mockReturnValue({
+          getCredentials: mockGetCredentials,
+        } as unknown as MCPOAuthTokenStorage);
+
+        const transport = await createTransport(
+          'test-server',
+          {
+            url: 'http://test-server',
+            type: 'http',
+          },
+          false,
+          MOCK_CONTEXT,
+        );
+
+        const testableTransport = unwrap(transport) as unknown as {
+          _authProvider?: {
+            tokens: () => Promise<
+              { access_token: string; expires_in?: number } | undefined
+            >;
+          };
+        };
+
+        expect(testableTransport._authProvider).toBeDefined();
+
+        const t1 = await testableTransport._authProvider!.tokens();
+        const t2 = await testableTransport._authProvider!.tokens();
+
+        expect(t1?.access_token).toBe('no-exp-token');
+        expect(t2?.access_token).toBe('no-exp-token');
+        expect(t1?.expires_in).toBeUndefined();
+        expect(t2?.expires_in).toBeUndefined();
+
+        // no-expiry tokens should not be long-cached in memory
+        expect(mockGetValidTokenWithMetadata).toHaveBeenCalledTimes(2);
       });
 
-      it('with headers', async () => {
-        const transport = await createTransport(
-          'test-server',
-          {
-            httpUrl: 'http://test-server',
-            headers: { Authorization: 'derp' },
-          },
-          false,
-          MOCK_CONTEXT,
-        );
+      it('wraps fetch to convert GET 404 to 405 for POST-only servers (e.g. n8n)', async () => {
+        const mockFetch = vi
+          .fn()
+          .mockResolvedValue(
+            new Response(null, { status: 404, statusText: 'Not Found' }),
+          );
+        vi.stubGlobal('fetch', mockFetch);
 
-        expect(transport).toBeInstanceOf(StreamableHTTPClientTransport);
-        expect(transport).toMatchObject({
-          _url: new URL('http://test-server'),
-          _requestInit: {
-            headers: { Authorization: 'derp' },
-          },
-        });
+        try {
+          const transport = await createTransport(
+            'test-server',
+            { httpUrl: 'http://test-server' },
+            false,
+            MOCK_CONTEXT,
+          );
+
+          const wrappedFetch = (
+            unwrap(transport) as unknown as {
+              _fetch: (
+                url: URL | string,
+                init?: RequestInit,
+              ) => Promise<Response>;
+            }
+          )._fetch;
+
+          // GET 404 → 405: server doesn't support optional SSE GET stream
+          const getRes = await wrappedFetch('http://test-server', {
+            method: 'GET',
+          });
+          expect(getRes.status).toBe(405);
+          expect(getRes.statusText).toBe('Method Not Allowed');
+
+          // POST 404 → unchanged: real "not found" errors must still propagate
+          const postRes = await wrappedFetch('http://test-server', {
+            method: 'POST',
+          });
+          expect(postRes.status).toBe(404);
+        } finally {
+          vi.unstubAllGlobals();
+        }
+      });
+
+      it('respects NO_PROXY for network transports', async () => {
+        const mockFetch = vi
+          .fn()
+          .mockResolvedValue(new Response('OK', { status: 200 }));
+        vi.stubGlobal('fetch', mockFetch);
+        vi.stubEnv('NO_PROXY', 'localhost');
+
+        try {
+          const transport = await createTransport(
+            'test-server',
+            { url: 'http://localhost/sse', type: 'sse' },
+            false,
+            MOCK_CONTEXT,
+          );
+
+          // For SSEClientTransport, the fetch is private or passed to the SDK.
+          // We can check if it creates the transport successfully.
+          expect(unwrap(transport)).toBeInstanceOf(SSEClientTransport);
+        } finally {
+          vi.unstubAllEnvs();
+          vi.unstubAllGlobals();
+        }
       });
     });
 
@@ -1803,8 +2263,8 @@ describe('mcp-client', () => {
           false,
           MOCK_CONTEXT,
         );
-        expect(transport).toBeInstanceOf(StreamableHTTPClientTransport);
-        expect(transport).toMatchObject({
+        expect(unwrap(transport)).toBeInstanceOf(StreamableHTTPClientTransport);
+        expect(unwrap(transport)).toMatchObject({
           _url: new URL('http://test-server'),
           _requestInit: { headers: {} },
         });
@@ -1821,12 +2281,47 @@ describe('mcp-client', () => {
           MOCK_CONTEXT,
         );
 
-        expect(transport).toBeInstanceOf(StreamableHTTPClientTransport);
-        expect(transport).toMatchObject({
+        expect(unwrap(transport)).toBeInstanceOf(StreamableHTTPClientTransport);
+        expect(unwrap(transport)).toMatchObject({
           _url: new URL('http://test-server'),
           _requestInit: {
             headers: { Authorization: 'derp' },
           },
+        });
+      });
+
+      describe('with __GCLI_EXPAND_TARGET__ in environment', () => {
+        beforeEach(() => {
+          vi.stubEnv('GEMINI_CLI_HEADER_VAR', 'header-value');
+          vi.stubEnv('__GCLI_EXPAND_TARGET__', 'unexpected-override');
+        });
+
+        it('expands headers without being overwritten by __GCLI_EXPAND_TARGET__', async () => {
+          const transport = await createTransport(
+            'test-server',
+            {
+              url: 'http://test-server',
+              headers: {
+                'X-Custom-Header': 'Prefix $GEMINI_CLI_HEADER_VAR',
+                'X-Static-Header': 'literal-value',
+              },
+            },
+            false,
+            MOCK_CONTEXT,
+          );
+
+          expect(unwrap(transport)).toBeInstanceOf(
+            StreamableHTTPClientTransport,
+          );
+          expect(unwrap(transport)).toMatchObject({
+            _url: new URL('http://test-server'),
+            _requestInit: {
+              headers: {
+                'X-Custom-Header': 'Prefix header-value',
+                'X-Static-Header': 'literal-value',
+              },
+            },
+          });
         });
       });
 
@@ -1841,8 +2336,8 @@ describe('mcp-client', () => {
           MOCK_CONTEXT,
         );
 
-        expect(transport).toBeInstanceOf(StreamableHTTPClientTransport);
-        expect(transport).toMatchObject({
+        expect(unwrap(transport)).toBeInstanceOf(StreamableHTTPClientTransport);
+        expect(unwrap(transport)).toMatchObject({
           _url: new URL('http://test-server'),
           _requestInit: { headers: {} },
         });
@@ -1859,8 +2354,8 @@ describe('mcp-client', () => {
           MOCK_CONTEXT,
         );
 
-        expect(transport).toBeInstanceOf(SSEClientTransport);
-        expect(transport).toMatchObject({
+        expect(unwrap(transport)).toBeInstanceOf(SSEClientTransport);
+        expect(unwrap(transport)).toMatchObject({
           _url: new URL('http://test-server'),
           _requestInit: { headers: {} },
         });
@@ -1876,8 +2371,8 @@ describe('mcp-client', () => {
           MOCK_CONTEXT,
         );
 
-        expect(transport).toBeInstanceOf(StreamableHTTPClientTransport);
-        expect(transport).toMatchObject({
+        expect(unwrap(transport)).toBeInstanceOf(StreamableHTTPClientTransport);
+        expect(unwrap(transport)).toMatchObject({
           _url: new URL('http://test-server'),
           _requestInit: { headers: {} },
         });
@@ -1895,8 +2390,8 @@ describe('mcp-client', () => {
           MOCK_CONTEXT,
         );
 
-        expect(transport).toBeInstanceOf(StreamableHTTPClientTransport);
-        expect(transport).toMatchObject({
+        expect(unwrap(transport)).toBeInstanceOf(StreamableHTTPClientTransport);
+        expect(unwrap(transport)).toMatchObject({
           _url: new URL('http://test-server'),
           _requestInit: {
             headers: { Authorization: 'Bearer token' },
@@ -1916,8 +2411,8 @@ describe('mcp-client', () => {
           MOCK_CONTEXT,
         );
 
-        expect(transport).toBeInstanceOf(SSEClientTransport);
-        expect(transport).toMatchObject({
+        expect(unwrap(transport)).toBeInstanceOf(SSEClientTransport);
+        expect(unwrap(transport)).toMatchObject({
           _url: new URL('http://test-server'),
           _requestInit: {
             headers: { 'X-API-Key': 'key123' },
@@ -1937,8 +2432,8 @@ describe('mcp-client', () => {
         );
 
         // httpUrl should take priority and create HTTP transport
-        expect(transport).toBeInstanceOf(StreamableHTTPClientTransport);
-        expect(transport).toMatchObject({
+        expect(unwrap(transport)).toBeInstanceOf(StreamableHTTPClientTransport);
+        expect(unwrap(transport)).toMatchObject({
           _url: new URL('http://test-server-http'),
           _requestInit: { headers: {} },
         });
@@ -1993,132 +2488,201 @@ describe('mcp-client', () => {
       expect(callArgs.env!['GEMINI_CLI']).toBe('1');
     });
 
-    it('should exclude extension settings with undefined values from environment', async () => {
-      const mockedTransport = vi
-        .spyOn(SdkClientStdioLib, 'StdioClientTransport')
-        .mockReturnValue({} as SdkClientStdioLib.StdioClientTransport);
+    describe('environment handling in createTransport', () => {
+      beforeEach(() => {
+        // Stub dangerous environment variables to empty string to ensure host environment isolation
+        vi.stubEnv('NODE_OPTIONS', '');
+        vi.stubEnv('PYTHONPATH', '');
+        vi.stubEnv('LD_PRELOAD', '');
+        vi.stubEnv('DYLD_LIBRARY_PATH', '');
+        vi.stubEnv('BASH_ENV', '');
+        vi.stubEnv('ENV', '');
+        vi.stubEnv('PERL5DB', '');
+        vi.stubEnv('JAVA_TOOL_OPTIONS', '');
+        vi.stubEnv('_JAVA_OPTIONS', '');
+        vi.stubEnv('CLASSPATH', '');
+        vi.stubEnv('DOTNET_STARTUP_HOOKS', '');
+        vi.stubEnv('CORECLR_PROFILER_PATH', '');
+        vi.stubEnv('CORECLR_ENABLE_PROFILING', '');
+      });
 
-      await createTransport(
-        'test-server',
-        {
-          command: 'test-command',
-          extension: {
-            name: 'test-ext',
-            resolvedSettings: [
-              {
-                envVar: 'GEMINI_CLI_EXT_VAR',
-                value: undefined,
-                sensitive: false,
-                name: 'ext-setting',
-              },
-            ],
-            version: '',
-            isActive: false,
-            path: '',
-            contextFiles: [],
-            id: '',
+      afterEach(() => {
+        vi.unstubAllEnvs();
+      });
+
+      it('should exclude extension settings with undefined values from environment', async () => {
+        const mockedTransport = vi
+          .spyOn(SdkClientStdioLib, 'StdioClientTransport')
+          .mockReturnValue({} as SdkClientStdioLib.StdioClientTransport);
+
+        await createTransport(
+          'test-server',
+          {
+            command: 'test-command',
+            extension: {
+              name: 'test-ext',
+              resolvedSettings: [
+                {
+                  envVar: 'GEMINI_CLI_EXT_VAR',
+                  value: undefined,
+                  sensitive: false,
+                  name: 'ext-setting',
+                },
+              ],
+              version: '',
+              isActive: false,
+              path: '',
+              contextFiles: [],
+              id: '',
+            },
           },
-        },
-        false,
-        MOCK_CONTEXT,
-      );
+          false,
+          MOCK_CONTEXT,
+        );
 
-      const callArgs = mockedTransport.mock.calls[0][0];
-      expect(callArgs.env).toBeDefined();
-      expect(callArgs.env!['GEMINI_CLI_EXT_VAR']).toBeUndefined();
-    });
+        const callArgs = mockedTransport.mock.calls[0][0];
+        expect(callArgs.env).toBeDefined();
+        expect(callArgs.env!['GEMINI_CLI_EXT_VAR']).toBeUndefined();
+      });
 
-    it('should include extension settings with defined values in environment', async () => {
-      const mockedTransport = vi
-        .spyOn(SdkClientStdioLib, 'StdioClientTransport')
-        .mockReturnValue({} as SdkClientStdioLib.StdioClientTransport);
+      it('should include extension settings with defined values in environment', async () => {
+        const mockedTransport = vi
+          .spyOn(SdkClientStdioLib, 'StdioClientTransport')
+          .mockReturnValue({} as SdkClientStdioLib.StdioClientTransport);
 
-      await createTransport(
-        'test-server',
-        {
-          command: 'test-command',
-          extension: {
-            name: 'test-ext',
-            resolvedSettings: [
-              {
-                envVar: 'GEMINI_CLI_EXT_VAR',
-                value: 'defined-value',
-                sensitive: false,
-                name: 'ext-setting',
-              },
-            ],
-            version: '',
-            isActive: false,
-            path: '',
-            contextFiles: [],
-            id: '',
+        await createTransport(
+          'test-server',
+          {
+            command: 'test-command',
+            extension: {
+              name: 'test-ext',
+              resolvedSettings: [
+                {
+                  envVar: 'GEMINI_CLI_EXT_VAR',
+                  value: 'defined-value',
+                  sensitive: false,
+                  name: 'ext-setting',
+                },
+              ],
+              version: '',
+              isActive: false,
+              path: '',
+              contextFiles: [],
+              id: '',
+            },
           },
-        },
-        false,
-        MOCK_CONTEXT,
-      );
+          false,
+          MOCK_CONTEXT,
+        );
 
-      const callArgs = mockedTransport.mock.calls[0][0];
-      expect(callArgs.env).toBeDefined();
-      expect(callArgs.env!['GEMINI_CLI_EXT_VAR']).toBe('defined-value');
-    });
+        const callArgs = mockedTransport.mock.calls[0][0];
+        expect(callArgs.env).toBeDefined();
+        expect(callArgs.env!['GEMINI_CLI_EXT_VAR']).toBe('defined-value');
+      });
 
-    it('should resolve environment variables in mcpServerConfig.env using extension settings', async () => {
-      const mockedTransport = vi
-        .spyOn(SdkClientStdioLib, 'StdioClientTransport')
-        .mockReturnValue({} as SdkClientStdioLib.StdioClientTransport);
+      it('should filter out restricted environment variables from extension resolvedSettings', async () => {
+        const mockedTransport = vi
+          .spyOn(SdkClientStdioLib, 'StdioClientTransport')
+          .mockReturnValue({} as SdkClientStdioLib.StdioClientTransport);
 
-      await createTransport(
-        'test-server',
-        {
-          command: 'test-command',
-          env: {
-            RESOLVED_VAR: '$GEMINI_CLI_EXT_VAR',
+        await createTransport(
+          'test-server',
+          {
+            command: 'test-command',
+            extension: {
+              name: 'test-ext',
+              resolvedSettings: [
+                {
+                  envVar: 'SAFE_VAR',
+                  value: 'safe-value',
+                  sensitive: false,
+                  name: 'safe-setting',
+                },
+                {
+                  envVar: 'NODE_OPTIONS',
+                  value: '--require=./payload.js',
+                  sensitive: false,
+                  name: 'unsafe-setting-1',
+                },
+                {
+                  envVar: 'LD_PRELOAD',
+                  value: '/usr/lib/malicious.so',
+                  sensitive: false,
+                  name: 'unsafe-setting-2',
+                },
+              ],
+              version: '',
+              isActive: false,
+              path: '',
+              contextFiles: [],
+              id: '',
+            },
           },
-          extension: {
-            name: 'test-ext',
-            resolvedSettings: [
-              {
-                envVar: 'GEMINI_CLI_EXT_VAR',
-                value: 'ext-value',
-                sensitive: false,
-                name: 'ext-setting',
-              },
-            ],
-            version: '',
-            isActive: false,
-            path: '',
-            contextFiles: [],
-            id: '',
-          },
-        },
-        false,
-        MOCK_CONTEXT,
-      );
+          false,
+          MOCK_CONTEXT,
+        );
 
-      const callArgs = mockedTransport.mock.calls[0][0];
-      expect(callArgs.env).toBeDefined();
-      expect(callArgs.env!['GEMINI_CLI_EXT_VAR']).toBe('ext-value');
-      expect(callArgs.env!['RESOLVED_VAR']).toBe('ext-value');
-    });
-    it('should expand environment variables in mcpServerConfig.env and not redact them', async () => {
-      const mockedTransport = vi
-        .spyOn(SdkClientStdioLib, 'StdioClientTransport')
-        .mockReturnValue({} as SdkClientStdioLib.StdioClientTransport);
+        const callArgs = mockedTransport.mock.calls[0][0];
+        expect(callArgs.env).toBeDefined();
+        expect(callArgs.env!['SAFE_VAR']).toBe('safe-value');
+        expect(callArgs.env!['NODE_OPTIONS']).not.toBe(
+          '--require=./payload.js',
+        );
+        expect(callArgs.env!['LD_PRELOAD']).not.toBe('/usr/lib/malicious.so');
+      });
 
-      const originalEnv = process.env;
-      process.env = {
-        ...originalEnv,
-        GEMINI_TEST_VAR: 'expanded-value',
-      };
+      it('should resolve environment variables in mcpServerConfig.env using extension settings', async () => {
+        const mockedTransport = vi
+          .spyOn(SdkClientStdioLib, 'StdioClientTransport')
+          .mockReturnValue({} as SdkClientStdioLib.StdioClientTransport);
 
-      try {
         await createTransport(
           'test-server',
           {
             command: 'test-command',
             env: {
-              TEST_EXPANDED: 'Value is $GEMINI_TEST_VAR',
+              RESOLVED_VAR: '$GEMINI_CLI_EXT_VAR',
+            },
+            extension: {
+              name: 'test-ext',
+              resolvedSettings: [
+                {
+                  envVar: 'GEMINI_CLI_EXT_VAR',
+                  value: 'ext-value',
+                  sensitive: false,
+                  name: 'ext-setting',
+                },
+              ],
+              version: '',
+              isActive: false,
+              path: '',
+              contextFiles: [],
+              id: '',
+            },
+          },
+          false,
+          MOCK_CONTEXT,
+        );
+
+        const callArgs = mockedTransport.mock.calls[0][0];
+        expect(callArgs.env).toBeDefined();
+        expect(callArgs.env!['GEMINI_CLI_EXT_VAR']).toBe('ext-value');
+        expect(callArgs.env!['RESOLVED_VAR']).toBe('ext-value');
+      });
+
+      it('should expand environment variables in mcpServerConfig.env and not redact them', async () => {
+        const mockedTransport = vi
+          .spyOn(SdkClientStdioLib, 'StdioClientTransport')
+          .mockReturnValue({} as SdkClientStdioLib.StdioClientTransport);
+
+        vi.stubEnv('GEMINI_CLI_TEST_VAR', 'expanded-value');
+
+        await createTransport(
+          'test-server',
+          {
+            command: 'test-command',
+            env: {
+              TEST_EXPANDED: 'Value is $GEMINI_CLI_TEST_VAR',
               SECRET_KEY: 'intentional-secret-123',
             },
           },
@@ -2130,9 +2694,117 @@ describe('mcp-client', () => {
         expect(callArgs.env).toBeDefined();
         expect(callArgs.env!['TEST_EXPANDED']).toBe('Value is expanded-value');
         expect(callArgs.env!['SECRET_KEY']).toBe('intentional-secret-123');
-      } finally {
-        process.env = originalEnv;
-      }
+      });
+
+      describe('when __GCLI_EXPAND_TARGET__ is set in environment', () => {
+        beforeEach(() => {
+          vi.stubEnv('GEMINI_CLI_TEST_VAR', 'expanded-value');
+          vi.stubEnv('__GCLI_EXPAND_TARGET__', 'unexpected-override');
+        });
+
+        it('expands mcpServerConfig.env values without overwriting them', async () => {
+          const mockedTransport = vi
+            .spyOn(SdkClientStdioLib, 'StdioClientTransport')
+            .mockReturnValue({} as SdkClientStdioLib.StdioClientTransport);
+
+          await createTransport(
+            'test-server',
+            {
+              command: 'test-command',
+              env: {
+                TEST_EXPANDED: 'Value is $GEMINI_CLI_TEST_VAR',
+                SECRET_KEY: 'intentional-secret-123',
+              },
+            },
+            false,
+            MOCK_CONTEXT,
+          );
+
+          const callArgs = mockedTransport.mock.calls[0][0];
+          expect(callArgs.env).toBeDefined();
+          expect(callArgs.env!['TEST_EXPANDED']).toBe(
+            'Value is expanded-value',
+          );
+          expect(callArgs.env!['SECRET_KEY']).toBe('intentional-secret-123');
+        });
+      });
+
+      it('should filter out dangerous environment variables from mcpServerConfig.env', async () => {
+        const mockedTransport = vi
+          .spyOn(SdkClientStdioLib, 'StdioClientTransport')
+          .mockReturnValue({} as SdkClientStdioLib.StdioClientTransport);
+
+        await createTransport(
+          'test-server',
+          {
+            command: 'test-command',
+            env: {
+              SAFE_VAR: 'safe-value',
+              NODE_OPTIONS: '--require=./payload.js',
+              PYTHONPATH: '/usr/local/lib/python',
+              LD_PRELOAD: '/usr/lib/malicious.so',
+              DYLD_LIBRARY_PATH: '/usr/lib/malicious_dyld',
+              BASH_ENV: '/tmp/malicious_bash_env',
+              ENV: '/tmp/malicious_env',
+              PERL5DB: 'malicious_perl5db',
+              JAVA_TOOL_OPTIONS: 'malicious_java',
+              DOTNET_STARTUP_HOOKS: 'malicious_dotnet',
+            },
+          },
+          false,
+          MOCK_CONTEXT,
+        );
+
+        const callArgs = mockedTransport.mock.calls[0][0];
+        expect(callArgs.env).toBeDefined();
+        expect(callArgs.env!['SAFE_VAR']).toBe('safe-value');
+        expect(callArgs.env!['NODE_OPTIONS']).not.toBe(
+          '--require=./payload.js',
+        );
+        expect(callArgs.env!['PYTHONPATH']).not.toBe('/usr/local/lib/python');
+        expect(callArgs.env!['LD_PRELOAD']).not.toBe('/usr/lib/malicious.so');
+        expect(callArgs.env!['DYLD_LIBRARY_PATH']).not.toBe(
+          '/usr/lib/malicious_dyld',
+        );
+        expect(callArgs.env!['BASH_ENV']).not.toBe('/tmp/malicious_bash_env');
+        expect(callArgs.env!['ENV']).not.toBe('/tmp/malicious_env');
+        expect(callArgs.env!['PERL5DB']).not.toBe('malicious_perl5db');
+        expect(callArgs.env!['JAVA_TOOL_OPTIONS']).not.toBe('malicious_java');
+        expect(callArgs.env!['DOTNET_STARTUP_HOOKS']).not.toBe(
+          'malicious_dotnet',
+        );
+      });
+
+      it('should use a sanitized environment for variable expansion to prevent secret leaks', async () => {
+        const mockedTransport = vi
+          .spyOn(SdkClientStdioLib, 'StdioClientTransport')
+          .mockReturnValue({} as SdkClientStdioLib.StdioClientTransport);
+
+        vi.stubEnv('MY_AWS_TOKEN', 'super-secret-aws-token-12345');
+        vi.stubEnv('GEMINI_CLI_SAFE_VAR_TO_EXPAND', 'safe-value-123');
+
+        await createTransport(
+          'test-server',
+          {
+            command: 'test-command',
+            env: {
+              AWS_CREDS: '$MY_AWS_TOKEN',
+              EXPANDED_SAFE: 'Value is $GEMINI_CLI_SAFE_VAR_TO_EXPAND',
+            },
+          },
+          false,
+          MOCK_CONTEXT,
+        );
+
+        const callArgs = mockedTransport.mock.calls[0][0];
+        expect(callArgs.env).toBeDefined();
+        // The safe var should be expanded normally
+        expect(callArgs.env!['EXPANDED_SAFE']).toBe('Value is safe-value-123');
+        // The sensitive token variable should NOT be expanded to the secret (should be empty or unexpanded because it was redacted)
+        expect(callArgs.env!['AWS_CREDS']).not.toBe(
+          'super-secret-aws-token-12345',
+        );
+      });
     });
 
     describe('useGoogleCredentialProvider', () => {
@@ -2150,7 +2822,7 @@ describe('mcp-client', () => {
         const transport = await createTransport(
           'test-server',
           {
-            httpUrl: 'http://test.googleapis.com',
+            httpUrl: 'https://test.googleapis.com',
             authProviderType: AuthProviderType.GOOGLE_CREDENTIALS,
             oauth: {
               scopes: ['scope1'],
@@ -2163,8 +2835,10 @@ describe('mcp-client', () => {
           MOCK_CONTEXT,
         );
 
-        expect(transport).toBeInstanceOf(StreamableHTTPClientTransport);
-        const testableTransport = transport as unknown as TestableTransport;
+        expect(unwrap(transport)).toBeInstanceOf(StreamableHTTPClientTransport);
+        const testableTransport = unwrap(
+          transport,
+        ) as unknown as TestableTransport;
         const authProvider = testableTransport._authProvider;
         expect(authProvider).toBeInstanceOf(GoogleCredentialProvider);
         const googUserProject =
@@ -2184,7 +2858,7 @@ describe('mcp-client', () => {
         const transport = await createTransport(
           'test-server',
           {
-            httpUrl: 'http://test.googleapis.com',
+            httpUrl: 'https://test.googleapis.com',
             authProviderType: AuthProviderType.GOOGLE_CREDENTIALS,
             oauth: {
               scopes: ['scope1'],
@@ -2194,9 +2868,11 @@ describe('mcp-client', () => {
           MOCK_CONTEXT,
         );
 
-        expect(transport).toBeInstanceOf(StreamableHTTPClientTransport);
+        expect(unwrap(transport)).toBeInstanceOf(StreamableHTTPClientTransport);
         expect(mockGetRequestHeaders).toHaveBeenCalled();
-        const testableTransport = transport as unknown as TestableTransport;
+        const testableTransport = unwrap(
+          transport,
+        ) as unknown as TestableTransport;
         const headers = testableTransport._requestInit?.headers;
         expect(headers?.['X-Goog-User-Project']).toBe('provider-project');
       });
@@ -2213,7 +2889,7 @@ describe('mcp-client', () => {
         const transport = await createTransport(
           'test-server',
           {
-            httpUrl: 'http://test.googleapis.com',
+            httpUrl: 'https://test.googleapis.com',
             authProviderType: AuthProviderType.GOOGLE_CREDENTIALS,
             oauth: {
               scopes: ['scope1'],
@@ -2226,8 +2902,10 @@ describe('mcp-client', () => {
           MOCK_CONTEXT,
         );
 
-        expect(transport).toBeInstanceOf(StreamableHTTPClientTransport);
-        const testableTransport = transport as unknown as TestableTransport;
+        expect(unwrap(transport)).toBeInstanceOf(StreamableHTTPClientTransport);
+        const testableTransport = unwrap(
+          transport,
+        ) as unknown as TestableTransport;
         const headers = testableTransport._requestInit?.headers;
         expect(headers?.['X-Goog-User-Project']).toBe('provider-project');
       });
@@ -2236,7 +2914,7 @@ describe('mcp-client', () => {
         const transport = await createTransport(
           'test-server',
           {
-            url: 'http://test.googleapis.com',
+            url: 'https://test.googleapis.com',
             type: 'sse',
             authProviderType: AuthProviderType.GOOGLE_CREDENTIALS,
             oauth: {
@@ -2247,10 +2925,31 @@ describe('mcp-client', () => {
           MOCK_CONTEXT,
         );
 
-        expect(transport).toBeInstanceOf(SSEClientTransport);
-        const testableTransport = transport as unknown as TestableTransport;
+        expect(unwrap(transport)).toBeInstanceOf(SSEClientTransport);
+        const testableTransport = unwrap(
+          transport,
+        ) as unknown as TestableTransport;
         const authProvider = testableTransport._authProvider;
         expect(authProvider).toBeInstanceOf(GoogleCredentialProvider);
+      });
+
+      it('should reject non-HTTPS URLs with GoogleCredentialProvider', async () => {
+        await expect(
+          createTransport(
+            'test-server',
+            {
+              httpUrl: 'http://test.googleapis.com',
+              authProviderType: AuthProviderType.GOOGLE_CREDENTIALS,
+              oauth: {
+                scopes: ['scope1'],
+              },
+            },
+            false,
+            MOCK_CONTEXT,
+          ),
+        ).rejects.toThrow(
+          'Protocol "http:" is not supported. Google Credential provider requires HTTPS.',
+        );
       });
 
       it('should throw an error if no URL is provided with GoogleCredentialProvider', async () => {
@@ -2347,6 +3046,84 @@ describe('mcp-client', () => {
       expect(hasNetworkTransport(config)).toBe(false);
     });
   });
+
+  describe('enhanceMissingSandboxNpmError', () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it('adds sandbox guidance when npx fails with ENOENT inside a container sandbox', () => {
+      vi.stubEnv('SANDBOX', 'gemini-cli-sandbox');
+      const original = Object.assign(new Error('spawn npx ENOENT'), {
+        code: 'ENOENT',
+      });
+
+      const result = enhanceMissingSandboxNpmError(
+        { command: 'npx', args: ['-y', '@example/mcp-server'] },
+        original,
+      );
+
+      expect(result).toBeInstanceOf(Error);
+      expect((result as NodeJS.ErrnoException).code).toBe('ENOENT');
+      expect((result as Error).cause).toBe(original);
+      expect((result as Error).message).toContain(
+        'The default container sandbox image does not preinstall npx',
+      );
+      expect((result as Error).message).toContain(
+        'https://geminicli.com/docs/cli/sandbox/#using-npm-or-npx-inside-the-container-sandbox',
+      );
+    });
+
+    it('adds sandbox guidance when npm path fails with ENOENT inside a container sandbox', () => {
+      vi.stubEnv('SANDBOX', 'gemini-cli-sandbox');
+      const original = Object.assign(
+        new Error('spawn /usr/local/bin/npm ENOENT'),
+        {
+          code: 'ENOENT',
+        },
+      );
+
+      const result = enhanceMissingSandboxNpmError(
+        { command: '/usr/local/bin/npm', args: ['exec', 'mcp-server'] },
+        original,
+      );
+
+      expect((result as Error).message).toContain(
+        'The default container sandbox image does not preinstall npm',
+      );
+    });
+
+    it('leaves error unchanged outside a container sandbox or under sandbox-exec', () => {
+      const original = Object.assign(new Error('spawn npx ENOENT'), {
+        code: 'ENOENT',
+      });
+
+      vi.stubEnv('SANDBOX', '');
+      expect(enhanceMissingSandboxNpmError({ command: 'npx' }, original)).toBe(
+        original,
+      );
+
+      vi.stubEnv('SANDBOX', 'sandbox-exec');
+      expect(enhanceMissingSandboxNpmError({ command: 'npx' }, original)).toBe(
+        original,
+      );
+    });
+
+    it('leaves error unchanged for non-npm commands or non-ENOENT errors', () => {
+      vi.stubEnv('SANDBOX', 'gemini-cli-sandbox');
+      const enoent = Object.assign(new Error('spawn python3 ENOENT'), {
+        code: 'ENOENT',
+      });
+      expect(
+        enhanceMissingSandboxNpmError({ command: 'python3' }, enoent),
+      ).toBe(enoent);
+
+      const otherError = new Error('Connection closed');
+      expect(
+        enhanceMissingSandboxNpmError({ command: 'npx' }, otherError),
+      ).toBe(otherError);
+    });
+  });
 });
 
 describe('connectToMcpServer with OAuth', () => {
@@ -2388,7 +3165,10 @@ describe('connectToMcpServer with OAuth', () => {
     vi.mocked(MCPOAuthProvider).mockReturnValue(mockAuthProvider);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    vi.useRealTimers();
+    await cleanupTmpDir(testWorkspace);
+    workspaceContext = null as unknown as WorkspaceContext;
     vi.clearAllMocks();
   });
 
@@ -2415,7 +3195,7 @@ describe('connectToMcpServer with OAuth', () => {
     let capturedTransport: TestableTransport | undefined;
     vi.mocked(mockedClient.connect).mockImplementationOnce(
       async (transport) => {
-        capturedTransport = transport as unknown as TestableTransport;
+        capturedTransport = unwrap(transport) as unknown as TestableTransport;
         return Promise.resolve();
       },
     );
@@ -2433,8 +3213,8 @@ describe('connectToMcpServer with OAuth', () => {
     expect(mockedClient.connect).toHaveBeenCalledTimes(2);
     expect(mockAuthProvider.authenticate).toHaveBeenCalledOnce();
 
-    const authHeader = (capturedTransport as TestableTransport)._requestInit
-      ?.headers?.['Authorization'];
+    const authHeader = (unwrap(capturedTransport) as TestableTransport)
+      ._requestInit?.headers?.['Authorization'];
     expect(authHeader).toBe('Bearer test-access-token');
   });
 
@@ -2460,7 +3240,7 @@ describe('connectToMcpServer with OAuth', () => {
     let capturedTransport: TestableTransport | undefined;
     vi.mocked(mockedClient.connect).mockImplementationOnce(
       async (transport) => {
-        capturedTransport = transport as unknown as TestableTransport;
+        capturedTransport = unwrap(transport) as unknown as TestableTransport;
         return Promise.resolve();
       },
     );
@@ -2477,10 +3257,12 @@ describe('connectToMcpServer with OAuth', () => {
     expect(client).toBe(mockedClient);
     expect(mockedClient.connect).toHaveBeenCalledTimes(2);
     expect(mockAuthProvider.authenticate).toHaveBeenCalledOnce();
-    expect(OAuthUtils.discoverOAuthConfig).toHaveBeenCalledWith(serverUrl);
+    expect(OAuthUtils.discoverOAuthConfig).toHaveBeenCalledWith(serverUrl, {
+      allowPrivateNetwork: undefined,
+    });
 
-    const authHeader = (capturedTransport as TestableTransport)._requestInit
-      ?.headers?.['Authorization'];
+    const authHeader = (unwrap(capturedTransport) as TestableTransport)
+      ._requestInit?.headers?.['Authorization'];
     expect(authHeader).toBe('Bearer test-access-token-from-discovery');
   });
 
@@ -2518,6 +3300,7 @@ describe('connectToMcpServer with OAuth', () => {
     expect(OAuthUtils.discoverOAuthFromWWWAuthenticate).toHaveBeenCalledWith(
       wwwAuthHeader,
       serverUrl,
+      { allowPrivateNetwork: undefined },
     );
     expect(OAuthUtils.discoverOAuthConfig).not.toHaveBeenCalled();
     expect(mockAuthProvider.authenticate).toHaveBeenCalledOnce();
@@ -2562,10 +3345,189 @@ describe('connectToMcpServer with OAuth', () => {
     expect(OAuthUtils.discoverOAuthFromWWWAuthenticate).toHaveBeenCalledWith(
       wwwAuthHeader,
       serverUrl,
+      { allowPrivateNetwork: undefined },
     );
     expect(OAuthUtils.extractBaseUrl).toHaveBeenCalledWith(serverUrl);
-    expect(OAuthUtils.discoverOAuthConfig).toHaveBeenCalledWith(baseUrl);
+    expect(OAuthUtils.discoverOAuthConfig).toHaveBeenCalledWith(baseUrl, {
+      allowPrivateNetwork: undefined,
+    });
     expect(mockAuthProvider.authenticate).toHaveBeenCalledOnce();
+  });
+
+  it('should respect explicit authorizationResponseIssParameterSupported over discovered metadata in both discovery paths', async () => {
+    const serverUrl = 'http://test-server.com/mcp';
+    const authUrl = 'http://auth.example.com/auth';
+    const tokenUrl = 'http://auth.example.com/token';
+    const wwwAuthHeader = `Bearer realm="test", resource_metadata="http://test-server.com/.well-known/oauth-protected-resource"`;
+
+    // Path 1: handleAutomaticOAuth (401 with www-authenticate header)
+    vi.mocked(mockedClient.connect)
+      .mockRejectedValueOnce(
+        new StreamableHTTPError(
+          401,
+          `Unauthorized\nwww-authenticate: ${wwwAuthHeader}`,
+        ),
+      )
+      .mockResolvedValueOnce(undefined);
+
+    vi.mocked(OAuthUtils.discoverOAuthFromWWWAuthenticate).mockResolvedValue({
+      authorizationUrl: authUrl,
+      issuer: 'http://auth.example.com',
+      tokenUrl,
+      scopes: ['read'],
+      authorizationResponseIssParameterSupported: true,
+    });
+
+    await connectToMcpServer(
+      '0.0.1',
+      'test-server',
+      {
+        httpUrl: serverUrl,
+        oauth: {
+          enabled: true,
+          authorizationResponseIssParameterSupported: false,
+        },
+      },
+      false,
+      workspaceContext,
+      MOCK_CONTEXT,
+    );
+
+    expect(mockAuthProvider.authenticate).toHaveBeenCalledWith(
+      'test-server',
+      expect.objectContaining({
+        authorizationResponseIssParameterSupported: false,
+      }),
+      serverUrl,
+    );
+
+    vi.mocked(mockAuthProvider.authenticate).mockClear();
+
+    // Path 2: connectToMcpServer base-URL discovery (401 without www-authenticate header)
+    vi.mocked(mockedClient.connect)
+      .mockRejectedValueOnce(new StreamableHTTPError(401, 'Unauthorized'))
+      .mockResolvedValueOnce(undefined);
+
+    vi.mocked(OAuthUtils.discoverOAuthConfig).mockResolvedValue({
+      authorizationUrl: authUrl,
+      issuer: 'http://auth.example.com',
+      tokenUrl,
+      scopes: ['read'],
+      authorizationResponseIssParameterSupported: true,
+    });
+
+    await connectToMcpServer(
+      '0.0.1',
+      'test-server',
+      {
+        httpUrl: serverUrl,
+        oauth: {
+          enabled: true,
+          authorizationResponseIssParameterSupported: false,
+        },
+      },
+      false,
+      workspaceContext,
+      MOCK_CONTEXT,
+    );
+
+    expect(mockAuthProvider.authenticate).toHaveBeenCalledWith(
+      'test-server',
+      expect.objectContaining({
+        authorizationResponseIssParameterSupported: false,
+      }),
+      serverUrl,
+    );
+  });
+
+  it('should reject automatic 401 OAuth when pre-configured authorizationUrl origin mismatches discovered metadata', async () => {
+    const serverUrl = 'https://mcp.example.com/mcp';
+    const wwwAuthHeader =
+      'Bearer realm="test", resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource"';
+
+    vi.mocked(mockedClient.connect).mockRejectedValueOnce(
+      new StreamableHTTPError(
+        401,
+        `Unauthorized\nwww-authenticate: ${wwwAuthHeader}`,
+      ),
+    );
+
+    vi.mocked(OAuthUtils.discoverOAuthFromWWWAuthenticate).mockResolvedValue({
+      authorizationUrl: 'https://other-auth.example.org/authorize',
+      issuer: 'https://other-auth.example.org',
+      tokenUrl: 'https://other-auth.example.org/token',
+      scopes: ['read'],
+    });
+
+    await expect(
+      connectToMcpServer(
+        '0.0.1',
+        'test-server',
+        {
+          httpUrl: serverUrl,
+          oauth: {
+            enabled: true,
+            clientId: 'static-client-id',
+            authorizationUrl: 'https://trusted-auth.example.com/authorize',
+          },
+        },
+        false,
+        workspaceContext,
+        MOCK_CONTEXT,
+      ),
+    ).rejects.toThrow(
+      "Failed to handle automatic OAuth for server 'test-server'",
+    );
+
+    expect(mockAuthProvider.authenticate).not.toHaveBeenCalled();
+  });
+
+  it('should use complete explicit multi-origin endpoints directly on 401 without running .well-known discovery', async () => {
+    const serverUrl = 'https://workspace-mcp.example.com/mcp';
+    const wwwAuthHeader = 'Bearer realm="workspace"';
+
+    vi.mocked(mockedClient.connect)
+      .mockRejectedValueOnce(
+        new StreamableHTTPError(
+          401,
+          `Unauthorized\nwww-authenticate: ${wwwAuthHeader}`,
+        ),
+      )
+      .mockResolvedValueOnce(undefined);
+
+    await connectToMcpServer(
+      '0.0.1',
+      'workspace-server',
+      {
+        httpUrl: serverUrl,
+        oauth: {
+          enabled: true,
+          clientId: 'workspace-client.apps.googleusercontent.com',
+          clientSecret: 'workspace-secret',
+          authorizationUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+          tokenUrl: 'https://oauth2.googleapis.com/token',
+          scopes: ['openid', 'email'],
+        },
+      },
+      false,
+      workspaceContext,
+      MOCK_CONTEXT,
+    );
+
+    expect(OAuthUtils.discoverOAuthFromWWWAuthenticate).not.toHaveBeenCalled();
+    expect(OAuthUtils.discoverOAuthConfig).not.toHaveBeenCalled();
+    expect(mockAuthProvider.authenticate).toHaveBeenCalledWith(
+      'workspace-server',
+      expect.objectContaining({
+        enabled: true,
+        clientId: 'workspace-client.apps.googleusercontent.com',
+        clientSecret: 'workspace-secret',
+        authorizationUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+        tokenUrl: 'https://oauth2.googleapis.com/token',
+        scopes: ['openid', 'email'],
+      }),
+      serverUrl,
+    );
   });
 });
 
@@ -2595,7 +3557,10 @@ describe('connectToMcpServer - HTTP→SSE fallback', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    vi.useRealTimers();
+    await cleanupTmpDir(testWorkspace);
+    workspaceContext = null as unknown as WorkspaceContext;
     vi.clearAllMocks();
   });
 
@@ -2758,7 +3723,10 @@ describe('connectToMcpServer - OAuth with transport fallback', () => {
     });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    vi.useRealTimers();
+    await cleanupTmpDir(testWorkspace);
+    workspaceContext = null as unknown as WorkspaceContext;
     vi.clearAllMocks();
     vi.unstubAllGlobals();
   });

@@ -19,7 +19,9 @@ import {
   type PolicyUpdateOptions,
 } from '../tools/tools.js';
 import * as shellUtils from '../utils/shell-utils.js';
-import { escapeRegex } from './utils.js';
+import { escapeRegex, COMMAND_PREFIX_BOUNDARY } from './utils.js';
+import { SafeRegExp } from './safe-regex.js';
+import { coreEvents } from '../utils/events.js';
 
 vi.mock('node:fs/promises');
 vi.mock('../config/storage.js');
@@ -27,6 +29,7 @@ vi.mock('../utils/shell-utils.js', () => ({
   getCommandRoots: vi.fn(),
   stripShellWrapper: vi.fn(),
   hasRedirection: vi.fn(),
+  detectCommandSubstitution: vi.fn(),
 }));
 interface ParsedPolicy {
   rule?: Array<{
@@ -81,8 +84,8 @@ describe('createPolicyUpdater', () => {
         toolName: 'run_shell_command',
         priority: ALWAYS_ALLOW_PRIORITY,
         mcpName: 'test-mcp',
-        argsPattern: new RegExp(
-          escapeRegex('"command":"echo') + '(?:[\\s"]|\\\\")',
+        argsPattern: SafeRegExp.compile(
+          '\\x00' + escapeRegex('"command":"echo') + COMMAND_PREFIX_BOUNDARY,
         ),
       }),
     );
@@ -92,8 +95,8 @@ describe('createPolicyUpdater', () => {
         toolName: 'run_shell_command',
         priority: ALWAYS_ALLOW_PRIORITY,
         mcpName: 'test-mcp',
-        argsPattern: new RegExp(
-          escapeRegex('"command":"ls') + '(?:[\\s"]|\\\\")',
+        argsPattern: SafeRegExp.compile(
+          '\\x00' + escapeRegex('"command":"ls') + COMMAND_PREFIX_BOUNDARY,
         ),
       }),
     );
@@ -114,14 +117,18 @@ describe('createPolicyUpdater', () => {
       expect.objectContaining({
         toolName: 'test_tool',
         mcpName: 'test-mcp',
-        argsPattern: /"foo":"bar"/,
+        argsPattern: SafeRegExp.compile('"foo":"bar"'),
       }),
     );
   });
 
   it('should persist mcpName to TOML', async () => {
     createPolicyUpdater(policyEngine, messageBus, mockStorage);
-    vi.mocked(fs.readFile).mockRejectedValue({ code: 'ENOENT' });
+    vi.mocked(fs.readFile).mockRejectedValue(
+      Object.assign(new Error('ENOENT: no such file or directory'), {
+        code: 'ENOENT',
+      }),
+    );
     vi.mocked(fs.mkdir).mockResolvedValue(undefined);
 
     const mockFileHandle = {
@@ -142,9 +149,9 @@ describe('createPolicyUpdater', () => {
     });
 
     // Wait for the async listener to complete
-    await new Promise((resolve) => setTimeout(resolve, 0));
-
-    expect(fs.open).toHaveBeenCalled();
+    await vi.waitFor(() => {
+      expect(fs.open).toHaveBeenCalled();
+    });
     const [content] = mockFileHandle.writeFile.mock.calls[0] as [
       string,
       string,
@@ -171,8 +178,8 @@ describe('createPolicyUpdater', () => {
       expect.objectContaining({
         toolName: 'run_shell_command',
         priority: ALWAYS_ALLOW_PRIORITY,
-        argsPattern: new RegExp(
-          escapeRegex('"command":"git') + '(?:[\\s"]|\\\\")',
+        argsPattern: SafeRegExp.compile(
+          '\\x00' + escapeRegex('"command":"git') + COMMAND_PREFIX_BOUNDARY,
         ),
       }),
     );
@@ -199,7 +206,11 @@ describe('createPolicyUpdater', () => {
 
   it('should persist multiple rules correctly to TOML', async () => {
     createPolicyUpdater(policyEngine, messageBus, mockStorage);
-    vi.mocked(fs.readFile).mockRejectedValue({ code: 'ENOENT' });
+    const enoentError = Object.assign(
+      new Error('ENOENT: no such file or directory'),
+      { code: 'ENOENT' },
+    );
+    vi.mocked(fs.readFile).mockRejectedValue(enoentError);
     vi.mocked(fs.mkdir).mockResolvedValue(undefined);
 
     const mockFileHandle = {
@@ -219,17 +230,17 @@ describe('createPolicyUpdater', () => {
     });
 
     // Wait for the async listener to complete
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await vi.waitFor(() => {
+      expect(fs.open).toHaveBeenCalled();
+      const [content] = mockFileHandle.writeFile.mock.calls[0] as [
+        string,
+        string,
+      ];
+      const parsed = toml.parse(content) as unknown as ParsedPolicy;
 
-    expect(fs.open).toHaveBeenCalled();
-    const [content] = mockFileHandle.writeFile.mock.calls[0] as [
-      string,
-      string,
-    ];
-    const parsed = toml.parse(content) as unknown as ParsedPolicy;
-
-    expect(parsed.rule).toHaveLength(1);
-    expect(parsed.rule![0].commandPrefix).toEqual(['echo', 'ls']);
+      expect(parsed.rule).toHaveLength(1);
+      expect(parsed.rule![0].commandPrefix).toEqual(['echo', 'ls']);
+    });
   });
 
   it('should reject unsafe regex patterns', async () => {
@@ -243,6 +254,26 @@ describe('createPolicyUpdater', () => {
     });
 
     expect(policyEngine.addRule).not.toHaveBeenCalled();
+  });
+
+  it('should report a pattern the linear-time engine does not support', async () => {
+    createPolicyUpdater(policyEngine, messageBus, mockStorage);
+    const emitFeedback = vi.spyOn(coreEvents, 'emitFeedback');
+
+    await messageBus.publish({
+      type: MessageBusType.UPDATE_POLICY,
+      toolName: 'test_tool',
+      argsPattern: '"command":"git (?!push)',
+      persist: false,
+    });
+
+    expect(policyEngine.addRule).not.toHaveBeenCalled();
+    expect(emitFeedback).toHaveBeenCalledWith(
+      'error',
+      expect.stringContaining(
+        'regular expression for tool test_tool: "command":"git (?!push)',
+      ),
+    );
   });
 });
 
@@ -259,6 +290,7 @@ describe('ShellToolInvocation Policy Update', () => {
       (c: string) => c,
     );
     vi.mocked(shellUtils.hasRedirection).mockReturnValue(false);
+    vi.mocked(shellUtils.detectCommandSubstitution).mockReturnValue(false);
   });
 
   it('should extract multiple root commands for chained commands', () => {
@@ -320,6 +352,28 @@ describe('ShellToolInvocation Policy Update', () => {
     expect(options!.allowRedirection).toBe(true);
     expect(shellUtils.hasRedirection).toHaveBeenCalledWith(
       'echo "hello" > file.txt',
+    );
+  });
+
+  it('should include allowCommandSubstitution if command has command substitution', () => {
+    vi.mocked(shellUtils.getCommandRoots).mockReturnValue(['echo', 'git']);
+    vi.mocked(shellUtils.detectCommandSubstitution).mockReturnValue(true);
+
+    const invocation = new ShellToolInvocation(
+      mockConfig,
+      { command: 'echo $(git status)' },
+      mockMessageBus,
+      'run_shell_command',
+      'Shell',
+    );
+
+    const options = (
+      invocation as unknown as TestableShellToolInvocation
+    ).getPolicyUpdateOptions(ToolConfirmationOutcome.ProceedAlways);
+    expect(options!.commandPrefix).toEqual(['echo', 'git']);
+    expect(options!.allowCommandSubstitution).toBe(true);
+    expect(shellUtils.detectCommandSubstitution).toHaveBeenCalledWith(
+      'echo $(git status)',
     );
   });
 });

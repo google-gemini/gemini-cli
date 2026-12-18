@@ -6,6 +6,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
+import nodeFs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { FileDiscoveryService } from './fileDiscoveryService.js';
@@ -26,12 +27,18 @@ describe('FileDiscoveryService', () => {
     testRootDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'file-discovery-test-'),
     );
+    try {
+      testRootDir = await fs.realpath(testRootDir);
+    } catch {
+      // Fallback
+    }
     projectRoot = path.join(testRootDir, 'project');
     await fs.mkdir(projectRoot, { recursive: true });
   });
 
   afterEach(async () => {
     await fs.rm(testRootDir, { recursive: true, force: true });
+    vi.restoreAllMocks();
   });
 
   describe('initialization', () => {
@@ -221,7 +228,7 @@ describe('FileDiscoveryService', () => {
     });
   });
 
-  describe('shouldGitIgnoreFile & shouldGeminiIgnoreFile', () => {
+  describe('shouldIgnoreFile & shouldIgnoreDirectory', () => {
     beforeEach(async () => {
       await fs.mkdir(path.join(projectRoot, '.git'));
       await createTestFile('.gitignore', 'node_modules/');
@@ -236,6 +243,68 @@ describe('FileDiscoveryService', () => {
           path.join(projectRoot, 'node_modules/package/index.js'),
         ),
       ).toBe(true);
+    });
+
+    it('should return true for git-ignored directories', () => {
+      const service = new FileDiscoveryService(projectRoot);
+      expect(
+        service.shouldIgnoreDirectory(path.join(projectRoot, 'node_modules')),
+      ).toBe(true);
+    });
+
+    it('should return true for wildcard directory patterns (e.g. dir/**)', async () => {
+      await createTestFile('.gitignore', 'build/**\ntemp/**');
+      const service = new FileDiscoveryService(projectRoot);
+
+      expect(
+        service.shouldIgnoreDirectory(path.join(projectRoot, 'build')),
+      ).toBe(true);
+      expect(
+        service.shouldIgnoreDirectory(path.join(projectRoot, 'temp')),
+      ).toBe(true);
+      expect(
+        service.shouldIgnoreFile(path.join(projectRoot, 'build/output.js')),
+      ).toBe(true);
+    });
+
+    it('should not falsely ignore nested directories for root wildcard patterns (e.g. build/** should not ignore src/build)', async () => {
+      await createTestFile('.gitignore', 'build/**');
+      const service = new FileDiscoveryService(projectRoot);
+
+      expect(
+        service.shouldIgnoreDirectory(path.join(projectRoot, 'build')),
+      ).toBe(true);
+      expect(
+        service.shouldIgnoreDirectory(path.join(projectRoot, 'src/build')),
+      ).toBe(false);
+      expect(
+        service.shouldIgnoreFile(path.join(projectRoot, 'src/build/index.ts')),
+      ).toBe(false);
+    });
+
+    it('should not ignore directory and file re-included by nested .gitignore under dir/** pattern (#29826)', async () => {
+      await createTestFile('.gitignore', 'logs/**');
+      await createTestFile('logs/.gitignore', '!keep.txt');
+      await createTestFile('logs/keep.txt', 'important');
+      await createTestFile('logs/a.txt', 'discard');
+
+      const service = new FileDiscoveryService(projectRoot);
+
+      expect(
+        service.shouldIgnoreDirectory(path.join(projectRoot, 'logs')),
+      ).toBe(false);
+      expect(
+        service.shouldIgnoreFile(path.join(projectRoot, 'logs/keep.txt')),
+      ).toBe(false);
+      expect(
+        service.shouldIgnoreFile(path.join(projectRoot, 'logs/a.txt')),
+      ).toBe(true);
+
+      const filtered = service.filterFiles([
+        path.join(projectRoot, 'logs/keep.txt'),
+        path.join(projectRoot, 'logs/a.txt'),
+      ]);
+      expect(filtered).toEqual([path.join(projectRoot, 'logs/keep.txt')]);
     });
 
     it('should return false for non-git-ignored files', () => {
@@ -293,6 +362,7 @@ describe('FileDiscoveryService', () => {
       ]);
     });
   });
+
   describe('precedence (.geminiignore over .gitignore)', () => {
     beforeEach(async () => {
       await fs.mkdir(path.join(projectRoot, '.git'));
@@ -322,6 +392,26 @@ describe('FileDiscoveryService', () => {
 
       const filtered = service.filterFiles(files);
       expect(filtered).toEqual(files);
+    });
+
+    it('should allow .geminiignore to un-ignore files inside wildcard directories in .gitignore (e.g. build/** and !build/important.js)', async () => {
+      await createTestFile('.gitignore', 'build/**');
+      await createTestFile(GEMINI_IGNORE_FILE_NAME, '!build/important.js');
+
+      const service = new FileDiscoveryService(projectRoot);
+      const files = [
+        path.join(projectRoot, 'build/output.js'),
+        path.join(projectRoot, 'build/important.js'),
+      ];
+
+      const filtered = service.filterFiles(files);
+      expect(filtered).toEqual([path.join(projectRoot, 'build/important.js')]);
+      expect(
+        service.shouldIgnoreFile(path.join(projectRoot, 'build/important.js')),
+      ).toBe(false);
+      expect(
+        service.shouldIgnoreFile(path.join(projectRoot, 'build/output.js')),
+      ).toBe(true);
     });
 
     it('should extend ignore rules in .geminiignore', async () => {
@@ -493,6 +583,290 @@ describe('FileDiscoveryService', () => {
       const service = new FileDiscoveryService(projectRoot);
       const paths = service.getAllIgnoreFilePaths();
       expect(paths[0]).toBe(path.join(projectRoot, '.gitignore'));
+    });
+
+    it('should exclude directories from getIgnoreFilePaths (#19868)', async () => {
+      // Create a directory that shares a name with a customIgnoreFilePaths entry
+      await fs.mkdir(path.join(projectRoot, 'node_modules'), {
+        recursive: true,
+      });
+
+      const service = new FileDiscoveryService(projectRoot, {
+        customIgnoreFilePaths: ['node_modules'],
+      });
+      const paths = service.getIgnoreFilePaths();
+
+      // node_modules/ is a directory, not a file — it should be excluded
+      expect(paths).not.toContain(path.join(projectRoot, 'node_modules'));
+    });
+
+    it('should exclude directories from getAllIgnoreFilePaths (#19868)', async () => {
+      await fs.mkdir(path.join(projectRoot, 'node_modules'), {
+        recursive: true,
+      });
+
+      const service = new FileDiscoveryService(projectRoot, {
+        customIgnoreFilePaths: ['node_modules'],
+      });
+      const paths = service.getAllIgnoreFilePaths();
+
+      expect(paths).not.toContain(path.join(projectRoot, 'node_modules'));
+      // .gitignore should still be present
+      expect(paths).toContain(path.join(projectRoot, '.gitignore'));
+    });
+
+    it('should not crash when customIgnoreFilePaths contains directory names (#19868)', async () => {
+      await fs.mkdir(path.join(projectRoot, 'node_modules'), {
+        recursive: true,
+      });
+      await fs.mkdir(path.join(projectRoot, 'temp'), { recursive: true });
+
+      // This is the exact user scenario from issue #19868
+      expect(() => {
+        new FileDiscoveryService(projectRoot, {
+          customIgnoreFilePaths: ['node_modules/', 'temp/', 'cache/'],
+        });
+      }).not.toThrow();
+    });
+  });
+
+  describe('getIgnoredPaths', () => {
+    beforeEach(async () => {
+      await fs.mkdir(path.join(projectRoot, '.git'));
+    });
+
+    it('should return all ignored paths that exist on disk', async () => {
+      await createTestFile(
+        '.gitignore',
+        'ignored-dir/\nignored-file.txt\n*.log',
+      );
+      await createTestFile('ignored-dir/inside.txt');
+      await createTestFile('ignored-file.txt');
+      await createTestFile('keep.log');
+      await createTestFile('src/index.ts');
+      await createTestFile(GEMINI_IGNORE_FILE_NAME, 'secrets/');
+      await createTestFile('secrets/passwords.txt');
+
+      const service = new FileDiscoveryService(projectRoot);
+      const ignoredPaths = await service.getIgnoredPaths();
+
+      const expectedPaths = [
+        path.join(projectRoot, '.git'),
+        path.join(projectRoot, 'ignored-dir'),
+        path.join(projectRoot, 'ignored-file.txt'),
+        path.join(projectRoot, 'keep.log'),
+        path.join(projectRoot, 'secrets'),
+      ].sort();
+
+      expect(ignoredPaths.sort()).toEqual(expectedPaths);
+    });
+
+    it('should optimize by not traversing into ignored directories', async () => {
+      await createTestFile('.gitignore', 'ignored-dir/');
+      const ignoredDir = path.join(projectRoot, 'ignored-dir');
+      await fs.mkdir(ignoredDir);
+      await createTestFile('ignored-dir/large-file-1.txt');
+
+      const service = new FileDiscoveryService(projectRoot);
+      const ignoredPaths = await service.getIgnoredPaths();
+
+      expect(ignoredPaths.sort()).toEqual(
+        [path.join(projectRoot, '.git'), ignoredDir].sort(),
+      );
+    });
+
+    it('should optimize by not traversing into wildcard ignored directories (e.g. dir/**)', async () => {
+      await createTestFile('.gitignore', 'node_modules/**\nbuild/**');
+      const nodeModulesDir = path.join(projectRoot, 'node_modules');
+      await fs.mkdir(nodeModulesDir);
+      await createTestFile('node_modules/dummy.txt');
+
+      const service = new FileDiscoveryService(projectRoot);
+      expect(service.shouldIgnoreDirectory(nodeModulesDir)).toBe(true);
+
+      const ignoredPaths = await service.getIgnoredPaths();
+      expect(ignoredPaths.sort()).toEqual(
+        [path.join(projectRoot, '.git'), nodeModulesDir].sort(),
+      );
+    });
+
+    it('should handle un-ignore patterns correctly', async () => {
+      await createTestFile(
+        '.gitignore',
+        'ignored-dir/*\n!ignored-dir/keep.txt',
+      );
+      await createTestFile('ignored-dir/ignored.txt');
+      await createTestFile('ignored-dir/keep.txt');
+
+      const service = new FileDiscoveryService(projectRoot);
+      const ignoredPaths = await service.getIgnoredPaths();
+
+      expect(ignoredPaths).toContain(
+        path.join(projectRoot, 'ignored-dir/ignored.txt'),
+      );
+      expect(ignoredPaths).not.toContain(
+        path.join(projectRoot, 'ignored-dir/keep.txt'),
+      );
+      expect(ignoredPaths).not.toContain(path.join(projectRoot, 'ignored-dir'));
+    });
+
+    it('should respect FilterFilesOptions when provided', async () => {
+      await createTestFile('.gitignore', 'ignored-by-git.txt');
+      await createTestFile(GEMINI_IGNORE_FILE_NAME, 'ignored-by-gemini.txt');
+      await createTestFile('ignored-by-git.txt');
+      await createTestFile('ignored-by-gemini.txt');
+
+      const service = new FileDiscoveryService(projectRoot);
+
+      const onlyGemini = await service.getIgnoredPaths({
+        respectGitIgnore: false,
+        respectGeminiIgnore: true,
+      });
+      expect(onlyGemini).toContain(
+        path.join(projectRoot, 'ignored-by-gemini.txt'),
+      );
+      expect(onlyGemini).not.toContain(
+        path.join(projectRoot, 'ignored-by-git.txt'),
+      );
+
+      const onlyGit = await service.getIgnoredPaths({
+        respectGitIgnore: true,
+        respectGeminiIgnore: false,
+      });
+      expect(onlyGit).toContain(path.join(projectRoot, 'ignored-by-git.txt'));
+      expect(onlyGit).not.toContain(
+        path.join(projectRoot, 'ignored-by-gemini.txt'),
+      );
+    });
+  });
+
+  describe('caching and clearCache', () => {
+    it('should hit symlinkCache on repeated queries without calling lstatSync again', async () => {
+      await createTestFile('test.txt', 'hello');
+      const service = new FileDiscoveryService(projectRoot);
+
+      // First query populates symlinkCache
+      service.shouldIgnoreFile('test.txt');
+
+      const lstatSpy = vi.spyOn(nodeFs, 'lstatSync');
+      service.shouldIgnoreFile('test.txt');
+
+      expect(lstatSpy).not.toHaveBeenCalled();
+    });
+
+    it('should populate symlinkCache when isSymbolicLink option is provided', async () => {
+      await createTestFile('manual.txt', 'hello');
+      const service = new FileDiscoveryService(projectRoot);
+
+      // Query with explicit isSymbolicLink option
+      service.shouldIgnoreFile('manual.txt', { isSymbolicLink: false });
+
+      const lstatSpy = vi.spyOn(nodeFs, 'lstatSync');
+      // Subsequent query without options should hit symlinkCache
+      service.shouldIgnoreFile('manual.txt');
+
+      expect(lstatSpy).not.toHaveBeenCalled();
+    });
+
+    it('should hit realPathCache on repeated queries for symlinks', async () => {
+      const target = await createTestFile('target.txt', 'content');
+      const linkPath = path.join(projectRoot, 'link.txt');
+      await fs.symlink(target, linkPath);
+
+      const service = new FileDiscoveryService(projectRoot);
+      // First call resolves real path and populates realPathCache
+      service.shouldIgnoreFile('link.txt');
+
+      const realpathSpy = vi.spyOn(nodeFs, 'realpathSync');
+      service.shouldIgnoreFile('link.txt');
+
+      expect(realpathSpy).not.toHaveBeenCalled();
+    });
+
+    it('should clear caches and invalidate git ignore rules on clearCache()', async () => {
+      await fs.mkdir(path.join(projectRoot, '.git'));
+      await createTestFile('.gitignore', '*.tmp');
+      await createTestFile('cached.txt', 'content');
+
+      const service = new FileDiscoveryService(projectRoot);
+      expect(service.shouldIgnoreFile('test.tmp')).toBe(true);
+      expect(service.shouldIgnoreFile('test.log')).toBe(false);
+      service.shouldIgnoreFile('cached.txt');
+
+      // Update .gitignore on disk
+      await createTestFile('.gitignore', '*.log');
+
+      // Before clearCache, cached gitignore rules and symlinkCache are used
+      expect(service.shouldIgnoreFile('test.tmp')).toBe(true);
+      expect(service.shouldIgnoreFile('test.log')).toBe(false);
+
+      // Call clearCache()
+      service.clearCache();
+
+      // Git ignore rules are reloaded
+      expect(service.shouldIgnoreFile('test.tmp')).toBe(false);
+      expect(service.shouldIgnoreFile('test.log')).toBe(true);
+
+      // symlinkCache is cleared, requiring fresh lstatSync
+      const lstatSpy = vi.spyOn(nodeFs, 'lstatSync');
+      service.shouldIgnoreFile('cached.txt');
+      expect(lstatSpy).toHaveBeenCalled();
+    });
+
+    it('should reload .geminiignore and custom ignore files when clearCache() is called', async () => {
+      await fs.mkdir(path.join(projectRoot, '.git'));
+      await createTestFile(GEMINI_IGNORE_FILE_NAME, 'gemini-temp/');
+      const customIgnoreName = 'my-custom.ignore';
+      await createTestFile(customIgnoreName, 'custom-temp/');
+
+      const service = new FileDiscoveryService(projectRoot, {
+        customIgnoreFilePaths: [customIgnoreName],
+      });
+
+      expect(service.shouldIgnoreFile('gemini-temp/file.txt')).toBe(true);
+      expect(service.shouldIgnoreFile('gemini-new/file.txt')).toBe(false);
+      expect(service.shouldIgnoreFile('custom-temp/file.txt')).toBe(true);
+      expect(service.shouldIgnoreFile('custom-new/file.txt')).toBe(false);
+
+      // Modify .geminiignore and custom ignore file on disk
+      await createTestFile(GEMINI_IGNORE_FILE_NAME, 'gemini-new/');
+      await createTestFile(customIgnoreName, 'custom-new/');
+
+      // Before clearCache, old in-memory rules are used
+      expect(service.shouldIgnoreFile('gemini-temp/file.txt')).toBe(true);
+      expect(service.shouldIgnoreFile('gemini-new/file.txt')).toBe(false);
+      expect(service.shouldIgnoreFile('custom-temp/file.txt')).toBe(true);
+      expect(service.shouldIgnoreFile('custom-new/file.txt')).toBe(false);
+
+      // After clearCache, new rules from disk are reloaded
+      service.clearCache();
+
+      expect(service.shouldIgnoreFile('gemini-temp/file.txt')).toBe(false);
+      expect(service.shouldIgnoreFile('gemini-new/file.txt')).toBe(true);
+      expect(service.shouldIgnoreFile('custom-temp/file.txt')).toBe(false);
+      expect(service.shouldIgnoreFile('custom-new/file.txt')).toBe(true);
+    });
+
+    it('should not cache false for non-existent paths, preventing negative existence caching hazards', async () => {
+      const service = new FileDiscoveryService(projectRoot);
+
+      // Check a path that does not exist on disk yet
+      const linkRelPath = 'deferred_symlink.txt';
+      expect(service.shouldIgnoreFile(linkRelPath)).toBe(false);
+
+      // Now create an outside file and create a symlink to it
+      const outsideDir = path.join(testRootDir, 'outside');
+      await fs.mkdir(outsideDir, { recursive: true });
+      const outsideFile = path.join(outsideDir, 'outside.txt');
+      await fs.writeFile(outsideFile, 'secret outside data');
+
+      const linkAbsPath = path.join(projectRoot, linkRelPath);
+      await fs.symlink(outsideFile, linkAbsPath);
+
+      // Query again WITHOUT calling clearCache()
+      // Because false was not cached when the path did not exist,
+      // it correctly queries lstat, discovers the symlink escaping project root, and ignores it
+      expect(service.shouldIgnoreFile(linkRelPath)).toBe(true);
     });
   });
 });

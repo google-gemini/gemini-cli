@@ -23,6 +23,7 @@ export {
   resolveTelemetrySettings,
   parseBooleanEnvFlag,
   parseTelemetryTargetValue,
+  parseOtlpHeaders,
 } from './config.js';
 export {
   GcpTraceExporter,
@@ -92,7 +93,14 @@ export {
   startGlobalMemoryMonitoring,
   stopGlobalMemoryMonitoring,
 } from './memory-monitor.js';
+export { captureHeapSnapshot } from './heap-snapshot.js';
 export type { MemorySnapshot, ProcessMetrics } from './memory-monitor.js';
+export {
+  EventLoopMonitor,
+  startGlobalEventLoopMonitoring,
+  stopGlobalEventLoopMonitoring,
+  getEventLoopMonitor,
+} from './event-loop-monitor.js';
 export { HighWaterMarkTracker } from './high-water-mark-tracker.js';
 export { RateLimiter } from './rate-limiter.js';
 export { ActivityType } from './activity-types.js';
@@ -133,6 +141,7 @@ export {
   recordStartupPerformance,
   recordMemoryUsage,
   recordCpuUsage,
+  recordEventLoopDelay,
   recordToolQueueDepth,
   recordToolExecutionBreakdown,
   recordTokenEfficiency,

@@ -22,7 +22,9 @@ import { ExtensionManager } from './extension-manager.js';
 import { themeManager, DEFAULT_THEME } from '../ui/themes/theme-manager.js';
 import {
   GEMINI_DIR,
+  IntegrityDataStatus,
   type Config,
+  type IExtensionIntegrity,
   tmpdir,
   NoopSandboxManager,
 } from '@google/gemini-cli-core';
@@ -52,6 +54,12 @@ describe('ExtensionManager theme loading', () => {
     fs.rmSync(userExtensionsDir, { recursive: true, force: true });
     fs.mkdirSync(userExtensionsDir, { recursive: true });
 
+    const integrityManager: IExtensionIntegrity = {
+      verify: vi.fn().mockResolvedValue(IntegrityDataStatus.VERIFIED),
+      store: vi.fn().mockResolvedValue(undefined),
+      remove: vi.fn().mockResolvedValue(undefined),
+    };
+
     extensionManager = new ExtensionManager({
       settings: createTestMergedSettings({
         experimental: { extensionConfig: true },
@@ -62,6 +70,7 @@ describe('ExtensionManager theme loading', () => {
       requestSetting: async () => '',
       workspaceDir: tempHomeDir,
       enabledExtensionOverrides: [],
+      integrityManager,
     });
     vi.clearAllMocks();
     themeManager.clearExtensionThemes();
@@ -109,6 +118,7 @@ describe('ExtensionManager theme loading', () => {
       getFileExclusions: () => ({
         isIgnored: () => false,
       }),
+      getMemoryContextManager: () => undefined,
       getGeminiMdFilePaths: () => [],
       getMcpServers: () => ({}),
       getAllowedMcpServers: () => [],
@@ -185,6 +195,7 @@ describe('ExtensionManager theme loading', () => {
       getWorkspaceContext: () => ({
         getDirectories: () => [],
       }),
+      getMemoryContextManager: () => undefined,
       getDebugMode: () => false,
       getFileService: () => ({
         findFiles: async () => [],
@@ -199,6 +210,7 @@ describe('ExtensionManager theme loading', () => {
         respectGeminiIgnore: true,
       }),
       getDiscoveryMaxDirs: () => 200,
+      getMemoryBoundaryMarkers: () => ['.git'],
       getMcpClientManager: () => ({
         getMcpInstructions: () => '',
         startExtension: vi.fn().mockResolvedValue(undefined),

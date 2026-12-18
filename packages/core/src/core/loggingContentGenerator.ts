@@ -168,6 +168,13 @@ export class LoggingContentGenerator implements ContentGenerator {
     return this.wrapped.paidTier;
   }
 
+  private shouldRecordPromptPayloads(): boolean {
+    return (
+      Boolean(this.config.getTelemetryLogPromptsEnabled?.()) &&
+      Boolean(this.config.getTelemetryTracesEnabled?.())
+    );
+  }
+
   private logApiRequest(
     contents: Content[],
     model: string,
@@ -176,14 +183,16 @@ export class LoggingContentGenerator implements ContentGenerator {
     generationConfig?: GenerateContentConfig,
     serverDetails?: ServerDetails,
   ): void {
-    const requestText = JSON.stringify(contents);
+    const requestText = this.config.getTelemetryLogPromptsEnabled?.()
+      ? safeJsonStringify(contents)
+      : undefined;
     logApiRequest(
       this.config,
       new ApiRequestEvent(
         model,
         {
           prompt_id: promptId,
-          contents,
+          contents: this.shouldRecordPromptPayloads() ? contents : [],
           generate_content_config: generationConfig,
           server: serverDetails,
         },
@@ -244,7 +253,7 @@ export class LoggingContentGenerator implements ContentGenerator {
       durationMs,
       {
         prompt_id,
-        contents: requestContents,
+        contents: this.shouldRecordPromptPayloads() ? requestContents : [],
         generate_content_config: generationConfig,
         server: serverDetails,
       },
@@ -276,8 +285,10 @@ export class LoggingContentGenerator implements ContentGenerator {
   }
 
   private _fixGaxiosErrorData(error: unknown): void {
-    // Fix for raw ASCII buffer strings appearing in dev with the latest
-    // Gaxios updates.
+    // Fix for raw buffer data appearing in Gaxios errors.
+    // Gaxios may return the response body as a Uint8Array, a Buffer, or
+    // a string of comma-separated byte values (e.g. "72,101,108,108,111").
+    // All three forms need to be decoded as UTF-8.
     if (
       typeof error === 'object' &&
       error !== null &&
@@ -288,13 +299,22 @@ export class LoggingContentGenerator implements ContentGenerator {
     ) {
       const response = error.response as { data: unknown };
       const data = response.data;
-      if (typeof data === 'string' && data.includes(',')) {
+
+      if (data instanceof Uint8Array) {
+        // Gaxios returned raw bytes directly
+        response.data = new TextDecoder().decode(data);
+      } else if (typeof data === 'string' && data.includes(',')) {
+        // Gaxios returned bytes as a comma-separated string
         try {
-          const charCodes = data.split(',').map(Number);
-          if (charCodes.every((code) => !isNaN(code))) {
-            response.data = String.fromCharCode(...charCodes);
+          const byteValues = data.split(',').map(Number);
+          if (
+            byteValues.every((b) => Number.isInteger(b) && b >= 0 && b <= 255)
+          ) {
+            response.data = new TextDecoder().decode(
+              new Uint8Array(byteValues),
+            );
           }
-        } catch (_e) {
+        } catch {
           // If parsing fails, just leave it alone
         }
       }
@@ -326,7 +346,7 @@ export class LoggingContentGenerator implements ContentGenerator {
         durationMs,
         {
           prompt_id,
-          contents: requestContents,
+          contents: this.shouldRecordPromptPayloads() ? requestContents : [],
           generate_content_config: generationConfig,
           server: serverDetails,
         },
@@ -350,6 +370,8 @@ export class LoggingContentGenerator implements ContentGenerator {
       {
         operation: GeminiCliOperation.LLMCall,
         logPrompts: this.config.getTelemetryLogPromptsEnabled(),
+        tracesEnabled: this.config.getTelemetryTracesEnabled(),
+        sessionId: this.config.getSessionId(),
         attributes: {
           [GEN_AI_REQUEST_MODEL]: req.model,
           [GEN_AI_PROMPT_NAME]: userPromptId,
@@ -395,13 +417,15 @@ export class LoggingContentGenerator implements ContentGenerator {
             response.responseId,
             response.candidates,
             response.usageMetadata,
-            JSON.stringify({
-              candidates: response.candidates,
-              usageMetadata: response.usageMetadata,
-              responseId: response.responseId,
-              modelVersion: response.modelVersion,
-              promptFeedback: response.promptFeedback,
-            }),
+            this.config.getTelemetryLogPromptsEnabled?.()
+              ? safeJsonStringify({
+                  candidates: response.candidates,
+                  usageMetadata: response.usageMetadata,
+                  responseId: response.responseId,
+                  modelVersion: response.modelVersion,
+                  promptFeedback: response.promptFeedback,
+                })
+              : undefined,
             req.config,
             serverDetails,
           );
@@ -440,6 +464,8 @@ export class LoggingContentGenerator implements ContentGenerator {
       {
         operation: GeminiCliOperation.LLMCall,
         logPrompts: this.config.getTelemetryLogPromptsEnabled(),
+        tracesEnabled: this.config.getTelemetryTracesEnabled(),
+        sessionId: this.config.getSessionId(),
         attributes: {
           [GEN_AI_REQUEST_MODEL]: req.model,
           [GEN_AI_PROMPT_NAME]: userPromptId,
@@ -542,15 +568,17 @@ export class LoggingContentGenerator implements ContentGenerator {
         responses[0]?.responseId,
         responses.flatMap((response) => response.candidates || []),
         lastUsageMetadata,
-        JSON.stringify(
-          responses.map((r) => ({
-            candidates: r.candidates,
-            usageMetadata: r.usageMetadata,
-            responseId: r.responseId,
-            modelVersion: r.modelVersion,
-            promptFeedback: r.promptFeedback,
-          })),
-        ),
+        this.config.getTelemetryLogPromptsEnabled?.()
+          ? safeJsonStringify(
+              responses.map((r) => ({
+                candidates: r.candidates,
+                usageMetadata: r.usageMetadata,
+                responseId: r.responseId,
+                modelVersion: r.modelVersion,
+                promptFeedback: r.promptFeedback,
+              })),
+            )
+          : undefined,
         req.config,
         serverDetails,
       );
@@ -594,6 +622,8 @@ export class LoggingContentGenerator implements ContentGenerator {
       {
         operation: GeminiCliOperation.LLMCall,
         logPrompts: this.config.getTelemetryLogPromptsEnabled(),
+        tracesEnabled: this.config.getTelemetryTracesEnabled(),
+        sessionId: this.config.getSessionId(),
         attributes: {
           [GEN_AI_REQUEST_MODEL]: req.model,
         },

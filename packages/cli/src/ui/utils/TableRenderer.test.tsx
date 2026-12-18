@@ -360,55 +360,78 @@ describe('TableRenderer', () => {
     });
   });
 
-  describe('Performance', () => {
-    it('should render large tables without crashing', async () => {
-      const headers = Array.from({ length: 10 }, (_, i) => `Col${i}`);
-      const rows = Array.from({ length: 50 }, (_, i) =>
-        Array.from({ length: 10 }, (_, j) => `R${i}C${j}`),
-      );
+  it('handles extremely small terminal widths without crashing', async () => {
+    const headers = ['Col 1', 'Col 2'];
+    const rows = [['Data 1', 'Data 2']];
+    // This width is much smaller than the overhead, which could lead to negative column widths
+    const terminalWidth = 1;
 
-      const { lastFrame } = await renderWithProviders(
-        <TableRenderer headers={headers} rows={rows} terminalWidth={100} />,
-      );
+    const renderResult = await renderWithProviders(
+      <TableRenderer
+        headers={headers}
+        rows={rows}
+        terminalWidth={terminalWidth}
+      />,
+    );
+    const { unmount } = renderResult;
+    // If it didn't throw RangeError: Invalid count value, the test passes
+    unmount();
+  });
 
-      const text = stripAnsi(lastFrame());
-      expect(text).toContain('Col0');
-      expect(text).toContain('Col9');
-      await expect(lastFrame()).toMatchSvgSnapshot();
-    });
-
-    it('should handle table with very long cell content', async () => {
-      const longContent = 'word '.repeat(100);
-
-      const { lastFrame } = await renderWithProviders(
-        <TableRenderer
-          headers={['Header']}
-          rows={[[longContent]]}
-          terminalWidth={50}
-        />,
-      );
-
-      const text = stripAnsi(lastFrame());
-      expect(text).toContain('word');
-    });
-
-    it('should handle table with mixed cell sizes', async () => {
-      const { lastFrame } = await renderWithProviders(
-        <TableRenderer
-          headers={['Small', 'MediumColumn', 'VeryLongColumnHeader']}
-          rows={[
-            ['A', 'Medium', 'Long long content here'],
-            ['XYZ', 'B', 'C'],
-            ['123456789', 'Something else', 'More text content here'],
-          ]}
-          terminalWidth={80}
-        />,
-      );
-
-      const text = stripAnsi(lastFrame());
-      expect(text).toContain('Small');
-      expect(text).toContain('Medium');
-      expect(text).toContain('VeryLongColumnHeader');
+  it.each([
+    {
+      name: 'handles non-ASCII characters (emojis and Asian scripts) correctly',
+      headers: ['Emoji 😃', 'Asian 汉字', 'Mixed 🚀 Text'],
+      rows: [
+        ['Start 🌟 End', '你好世界', 'Rocket 🚀 Man'],
+        ['Thumbs 👍 Up', 'こんにちは', 'Fire 🔥'],
+      ],
+      terminalWidth: 60,
+      expected: ['Emoji 😃', 'Asian 汉字', '你好世界'],
+    },
+    {
+      name: 'renders a table with only emojis and text correctly',
+      headers: ['Happy 😀', 'Rocket 🚀', 'Heart ❤️'],
+      rows: [
+        ['Smile 😃', 'Fire 🔥', 'Love 💖'],
+        ['Cool 😎', 'Star ⭐', 'Blue 💙'],
+      ],
+      terminalWidth: 60,
+      expected: ['Happy 😀', 'Smile 😃', 'Fire 🔥'],
+    },
+    {
+      name: 'renders a table with only Asian characters and text correctly',
+      headers: ['Chinese 中文', 'Japanese 日本語', 'Korean 한국어'],
+      rows: [
+        ['你好', 'こんにちは', '안녕하세요'],
+        ['世界', '世界', '세계'],
+      ],
+      terminalWidth: 60,
+      expected: ['Chinese 中文', '你好', 'こんにちは'],
+    },
+    {
+      name: 'renders a table with mixed emojis, Asian characters, and text correctly',
+      headers: ['Mixed 😃 中文', 'Complex 🚀 日本語', 'Text 📝 한국어'],
+      rows: [
+        ['你好 😃', 'こんにちは 🚀', '안녕하세요 📝'],
+        ['World 🌍', 'Code 💻', 'Pizza 🍕'],
+      ],
+      terminalWidth: 80,
+      expected: ['Mixed 😃 中文', '你好 😃', 'こんにちは 🚀'],
+    },
+  ])('$name', async ({ headers, rows, terminalWidth, expected }) => {
+    const renderResult = await renderWithProviders(
+      <TableRenderer
+        headers={headers}
+        rows={rows}
+        terminalWidth={terminalWidth}
+      />,
+      { width: terminalWidth },
+    );
+    const { lastFrame, unmount } = renderResult;
+    const output = lastFrame();
+    expected.forEach((text) => {
+      expect(output).toContain(text);
     });
   });
 

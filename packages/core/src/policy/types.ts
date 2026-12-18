@@ -6,6 +6,7 @@
 
 import type { SafetyCheckInput } from '../safety/protocol.js';
 import type { SandboxManager } from '../services/sandboxManager.js';
+import type { SafeRegExp } from './safe-regex.js';
 
 export enum PolicyDecision {
   ALLOW = 'allow',
@@ -51,6 +52,18 @@ export enum ApprovalMode {
   YOLO = 'yolo',
   PLAN = 'plan',
 }
+
+/**
+ * The order of permissiveness for approval modes.
+ * Tools allowed in a less permissive mode should also be allowed
+ * in more permissive modes.
+ */
+export const MODES_BY_PERMISSIVENESS = [
+  ApprovalMode.PLAN,
+  ApprovalMode.DEFAULT,
+  ApprovalMode.AUTO_EDIT,
+  ApprovalMode.YOLO,
+];
 
 /**
  * Configuration for the built-in allowed-path checker.
@@ -127,8 +140,11 @@ export interface PolicyRule {
   /**
    * Pattern to match against tool arguments.
    * Can be used for more fine-grained control.
+   *
+   * Must be created with `SafeRegExp.compile()`, which uses a linear-time
+   * engine. A native `RegExp` is not accepted.
    */
-  argsPattern?: RegExp;
+  argsPattern?: SafeRegExp;
 
   /**
    * Metadata annotations provided by the tool (e.g. readOnlyHint).
@@ -168,6 +184,15 @@ export interface PolicyRule {
   allowRedirection?: boolean;
 
   /**
+   * If true, explicitly allows command substitution for shell commands matched by
+   * this rule. By default (when false or omitted), ALLOW is downgraded to
+   * ASK_USER when command substitution is detected, even if inner subcommands
+   * are allowed.
+   * Only applies when decision is ALLOW.
+   */
+  allowCommandSubstitution?: boolean;
+
+  /**
    * Effect of the rule's source.
    * e.g. "my-policies.toml", "Settings (MCP Trusted)", etc.
    */
@@ -195,8 +220,11 @@ export interface SafetyCheckerRule {
   /**
    * Pattern to match against tool arguments.
    * Can be used for more fine-grained control.
+   *
+   * Must be created with `SafeRegExp.compile()`, which uses a linear-time
+   * engine. A native `RegExp` is not accepted.
    */
-  argsPattern?: RegExp;
+  argsPattern?: SafeRegExp;
 
   /**
    * Metadata annotations provided by the tool (e.g. readOnlyHint).
@@ -315,16 +343,24 @@ export interface PolicyEngineConfig {
    * The sandbox manager instance.
    */
   sandboxManager?: SandboxManager;
+
+  /**
+   * Callback or boolean indicating whether the current workspace is trusted.
+   */
+  isTrustedFolder?: () => boolean;
 }
 
 export interface PolicySettings {
   mcp?: {
     excluded?: string[];
     allowed?: string[];
+    autoAllowInHeadless?: boolean;
   };
   tools?: {
+    core?: string[];
     exclude?: string[];
     allowed?: string[];
+    confirmationRequired?: string[];
   };
   mcpServers?: Record<string, { trust?: boolean }>;
   // User provided policies that will replace the USER level policies in ~/.gemini/policies
@@ -342,9 +378,11 @@ export interface CheckResult {
 
 /**
  * Priority for subagent tools (registered dynamically).
- * Effective priority matching Tier 1 (Default) read-only tools.
+ * Effective priority matching Tier 1 (Default) at priority 30.
+ * This ensures they are blocked by Plan Mode (priority 40) while
+ * remaining above directive write tools (priority 10).
  */
-export const PRIORITY_SUBAGENT_TOOL = 1.05;
+export const PRIORITY_SUBAGENT_TOOL = 1.03;
 
 /**
  * The fractional priority of "Always allow" rules (e.g., 950/1000).

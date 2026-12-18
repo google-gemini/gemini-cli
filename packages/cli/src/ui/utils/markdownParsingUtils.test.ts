@@ -128,6 +128,36 @@ describe('parsingUtils', () => {
       );
     });
 
+    it('should handle inline code that contains backticks inside a longer fence', () => {
+      const input = 'Run ``echo `id` now`` today';
+      const output = parseMarkdownToANSI(input);
+      expect(output).toBe(
+        `${primary('Run ')}${accent('echo `id` now')}${primary(' today')}`,
+      );
+    });
+
+    it('should remove one space of padding from each side of inline code', () => {
+      const input = 'Run `` `id` `` today';
+      const output = parseMarkdownToANSI(input);
+      expect(output).toBe(
+        `${primary('Run ')}${accent('`id`')}${primary(' today')}`,
+      );
+    });
+
+    it('should keep inline code that only contains spaces', () => {
+      const input = 'Space `   ` here';
+      const output = parseMarkdownToANSI(input);
+      expect(output).toBe(
+        `${primary('Space ')}${accent('   ')}${primary(' here')}`,
+      );
+    });
+
+    it('should leave backtick runs without a matching closing run as text', () => {
+      const input = 'Odd ``a` text';
+      const output = parseMarkdownToANSI(input);
+      expect(output).toBe(primary('Odd ``a` text'));
+    });
+
     it('should handle links', () => {
       const input = 'Check [this link](https://example.com)';
       const output = parseMarkdownToANSI(input);
@@ -221,6 +251,61 @@ describe('parsingUtils', () => {
           `${primary('Bold with ')}${accent('code')}${primary(' inside')}`,
         ),
       );
+    });
+
+    describe('LaTeX conversion (issue #25656)', () => {
+      it('converts LaTeX in plain text (no markdown tokens)', () => {
+        const input = 'No cycles $\\to$ no deadlock';
+        const output = parseMarkdownToANSI(input);
+        expect(output).toBe(primary('No cycles → no deadlock'));
+      });
+
+      it('converts LaTeX in the set example from the issue', () => {
+        const input = 'Processes $\\{P_0, \\dots, P_n\\}$';
+        const output = parseMarkdownToANSI(input);
+        expect(output).toBe(primary('Processes {P₀, …, Pₙ}'));
+      });
+
+      it('preserves LaTeX inside inline code', () => {
+        // Content between backticks must be rendered verbatim — conversion
+        // must NOT be applied inside code spans, even when the code contains
+        // `$...$` that would otherwise be stripped.
+        const input = 'use `$\\to$` for an arrow';
+        const output = parseMarkdownToANSI(input);
+        expect(output).toBe(
+          `${primary('use ')}${accent('$\\to$')}${primary(' for an arrow')}`,
+        );
+      });
+
+      it('preserves LaTeX inside inline code with a longer fence', () => {
+        const input = 'use ``a`b $\\to$`` here';
+        const output = parseMarkdownToANSI(input);
+        expect(output).toBe(
+          `${primary('use ')}${accent('a`b $\\to$')}${primary(' here')}`,
+        );
+      });
+
+      it('converts LaTeX in slices around markdown tokens', () => {
+        const input = '$\\alpha$ is **bold** and $\\beta$ is plain';
+        const output = parseMarkdownToANSI(input);
+        expect(output).toBe(
+          `${primary('α is ')}${chalk.bold(primary('bold'))}${primary(
+            ' and β is plain',
+          )}`,
+        );
+      });
+
+      it('leaves Windows paths alone', () => {
+        const input = 'Path: C:\\Users\\foo';
+        const output = parseMarkdownToANSI(input);
+        expect(output).toBe(primary('Path: C:\\Users\\foo'));
+      });
+
+      it('leaves currency amounts alone', () => {
+        const input = 'It costs $5.99 total';
+        const output = parseMarkdownToANSI(input);
+        expect(output).toBe(primary('It costs $5.99 total'));
+      });
     });
   });
 });
