@@ -129,8 +129,11 @@ async function addMcpServer(
       break;
   }
 
-  const existingSettings = settings.forScope(settingsScope).settings;
-  const mcpServers = existingSettings.mcpServers || {};
+  const scopeSettings = settings.forScope(settingsScope);
+  const mcpServers = { ...(scopeSettings.settings.mcpServers ?? {}) };
+  const originalMcpServers = {
+    ...(scopeSettings.originalSettings?.mcpServers ?? {}),
+  };
 
   const isExistingServer = !!mcpServers[name];
   if (isExistingServer) {
@@ -139,9 +142,16 @@ async function addMcpServer(
     );
   }
 
-  mcpServers[name] = newServer as MCPServerConfig;
+  const serverConfig = newServer as MCPServerConfig;
+  mcpServers[name] = serverConfig;
+  originalMcpServers[name] = serverConfig;
 
-  settings.setValue(settingsScope, 'mcpServers', mcpServers);
+  settings.setValue(
+    settingsScope,
+    'mcpServers',
+    mcpServers,
+    originalMcpServers,
+  );
 
   if (isExistingServer) {
     debugLogger.log(`MCP server "${name}" updated in ${scope} settings.`);

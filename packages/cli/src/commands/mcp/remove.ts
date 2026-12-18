@@ -44,17 +44,27 @@ async function removeMcpServer(
     }
   }
 
-  const existingSettings = settings.forScope(settingsScope).settings;
-  const mcpServers = existingSettings.mcpServers || {};
+  const scopeSettings = settings.forScope(settingsScope);
+  const mcpServers = { ...(scopeSettings.settings.mcpServers ?? {}) };
 
   if (!mcpServers[name]) {
     debugLogger.log(`Server "${name}" not found in ${scope} settings.`);
     return;
   }
 
-  delete mcpServers[name];
+  const originalMcpServers = {
+    ...(scopeSettings.originalSettings?.mcpServers ?? {}),
+  };
 
-  settings.setValue(settingsScope, 'mcpServers', mcpServers);
+  delete mcpServers[name];
+  delete originalMcpServers[name];
+
+  settings.setValue(
+    settingsScope,
+    'mcpServers',
+    mcpServers,
+    originalMcpServers,
+  );
 
   debugLogger.log(`Server "${name}" removed from ${scope} settings.`);
 }
