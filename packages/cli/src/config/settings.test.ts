@@ -63,6 +63,7 @@ import { isWorkspaceTrusted } from './trustedFolders.js';
 // These imports will get the versions from the vi.mock('./settings.js', ...) factory.
 import {
   loadSettings,
+  mergeSettings,
   USER_SETTINGS_PATH, // This IS the mocked path.
   getSystemSettingsPath,
   getSystemDefaultsPath,
@@ -674,6 +675,99 @@ describe('Settings Loading and Merging', () => {
           }),
         }),
       );
+    });
+
+    it('should preserve schema defaults and emit warnings when object sections are set to null', () => {
+      (mockFsExistsSync as Mock).mockImplementation(
+        (p: fs.PathLike) =>
+          path.normalize(p.toString()) === path.normalize(USER_SETTINGS_PATH),
+      );
+      (fs.readFileSync as Mock).mockImplementation(
+        (p: fs.PathOrFileDescriptor) => {
+          if (
+            path.normalize(p.toString()) === path.normalize(USER_SETTINGS_PATH)
+          ) {
+            return JSON.stringify({
+              advanced: null,
+              hooksConfig: null,
+              security: { auth: null, enablePermanentToolApproval: true },
+              privacy: { usageStatisticsEnabled: false },
+            });
+          }
+          return '{}';
+        },
+      );
+
+      const settings = loadSettings(MOCK_WORKSPACE_DIR);
+
+      expect(settings.errors).toHaveLength(1);
+      expect(settings.errors[0]?.severity).toBe('warning');
+      expect(settings.errors[0]?.message).toContain(
+        'Expected object, received null',
+      );
+      expect(settings.merged.advanced).toEqual(
+        expect.objectContaining({
+          autoConfigureMemory: true,
+          ignoreLocalEnv: false,
+        }),
+      );
+      expect(settings.merged.advanced.dnsResolutionOrder).toBeUndefined();
+      expect(settings.merged.hooksConfig).toEqual(
+        expect.objectContaining({
+          enabled: true,
+          disabled: [],
+        }),
+      );
+      expect(settings.merged.security.auth).toEqual({});
+      expect(settings.merged.security.auth.selectedType).toBeUndefined();
+      expect(settings.merged.security.enablePermanentToolApproval).toBe(true);
+      expect(settings.merged.privacy.usageStatisticsEnabled).toBe(false);
+      expect(settings.user.settings.advanced).toBeUndefined();
+      expect(settings.user.settings.hooksConfig).toBeUndefined();
+      expect(settings.user.originalSettings.advanced).toBeNull();
+    });
+
+    it('should not let null or primitive values on schema object sections overwrite lower-precedence layers or crash mergeSettings', () => {
+      (mockFsExistsSync as Mock).mockReturnValue(true);
+      const systemDefaultsContent = {
+        advanced: { autoConfigureMemory: false },
+        hooksConfig: { enabled: false },
+      };
+      const userSettingsContent = {
+        advanced: 'invalid',
+        hooksConfig: null,
+        telemetry: false,
+      };
+      (fs.readFileSync as Mock).mockImplementation(
+        (p: fs.PathOrFileDescriptor) => {
+          const normalized = path.normalize(p.toString());
+          if (normalized === path.normalize(getSystemDefaultsPath())) {
+            return JSON.stringify(systemDefaultsContent);
+          }
+          if (normalized === path.normalize(USER_SETTINGS_PATH)) {
+            return JSON.stringify(userSettingsContent);
+          }
+          return '{}';
+        },
+      );
+
+      const settings = loadSettings(MOCK_WORKSPACE_DIR);
+
+      expect(settings.errors).toHaveLength(1);
+      expect(settings.errors[0]?.severity).toBe('warning');
+      expect(settings.merged.advanced.autoConfigureMemory).toBe(false);
+      expect(settings.merged.hooksConfig.enabled).toBe(false);
+      expect(settings.merged.telemetry).toBe(false);
+
+      const mergedDirect = mergeSettings(
+        {},
+        systemDefaultsContent as Settings,
+        { advanced: null, hooksConfig: null } as unknown as Settings,
+        {},
+        true,
+      );
+      expect(mergedDirect.advanced.autoConfigureMemory).toBe(false);
+      expect(mergedDirect.hooksConfig.enabled).toBe(false);
     });
 
     it('should use system folderTrust over user setting', () => {
