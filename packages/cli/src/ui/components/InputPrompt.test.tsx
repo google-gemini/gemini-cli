@@ -2728,6 +2728,134 @@ describe('InputPrompt', () => {
 
       unmount();
     });
+
+    it('should allow submission when unsafe paste window expires even if timeout has not fired', async () => {
+      props.buffer.text = 'pasted text';
+
+      const { stdin, unmount } = await renderWithProviders(
+        <TestInputPrompt {...props} />,
+      );
+      await act(async () => {
+        await vi.runAllTimersAsync();
+      });
+
+      const baseTime = Date.now();
+      vi.setSystemTime(baseTime);
+
+      // Simulate an unsafe bracketed paste (schedules 40ms timeout)
+      await act(async () => {
+        stdin.write('\x1b[200~pasted text\x1b[201~');
+      });
+
+      // Advance wall-clock time past the 40ms window without firing timers
+      // (simulates a busy event loop delaying the timeout callback / re-render)
+      vi.setSystemTime(baseTime + 200);
+
+      await act(async () => {
+        stdin.write('\r');
+      });
+
+      expect(props.onSubmit).toHaveBeenCalledWith('pasted text');
+      expect(props.buffer.newline).not.toHaveBeenCalled();
+
+      unmount();
+    });
+
+    it('should allow perfect match submission when unsafe paste window expires even if timeout has not fired', async () => {
+      mockedUseCommandCompletion.mockReturnValue({
+        ...mockCommandCompletion,
+        isPerfectMatch: true,
+        completionMode: CompletionMode.AT,
+      });
+      props.buffer.text = '@file.txt';
+
+      const { stdin, unmount } = await renderWithProviders(
+        <TestInputPrompt {...props} />,
+      );
+      await act(async () => {
+        await vi.runAllTimersAsync();
+      });
+
+      const baseTime = Date.now();
+      vi.setSystemTime(baseTime);
+
+      await act(async () => {
+        stdin.write('\x1b[200~@file.txt\x1b[201~');
+      });
+
+      // Advance wall-clock time past the 40ms window without firing timers
+      vi.setSystemTime(baseTime + 200);
+
+      await act(async () => {
+        stdin.write('\r');
+      });
+
+      expect(props.onSubmit).toHaveBeenCalledWith('@file.txt');
+      expect(props.buffer.newline).not.toHaveBeenCalled();
+
+      unmount();
+    });
+
+    it('should still insert newline within 40ms and submit at exact 40ms boundary without timer firing', async () => {
+      props.buffer.text = 'pasted text';
+
+      const { stdin, unmount } = await renderWithProviders(
+        <TestInputPrompt {...props} />,
+      );
+      await act(async () => {
+        await vi.runAllTimersAsync();
+      });
+
+      const baseTime = Date.now();
+      vi.setSystemTime(baseTime);
+
+      await act(async () => {
+        stdin.write('\x1b[200~pasted text\x1b[201~');
+      });
+
+      // 39ms elapsed: still inside unsafe paste window
+      vi.setSystemTime(baseTime + 39);
+      await act(async () => {
+        stdin.write('\r');
+      });
+
+      expect(props.onSubmit).not.toHaveBeenCalled();
+      expect(props.buffer.newline).toHaveBeenCalledTimes(1);
+
+      vi.mocked(props.buffer.newline).mockClear();
+
+      // 40ms elapsed: window has expired even though timer has not fired
+      vi.setSystemTime(baseTime + 40);
+      await act(async () => {
+        stdin.write('\r');
+      });
+
+      expect(props.onSubmit).toHaveBeenCalledWith('pasted text');
+      expect(props.buffer.newline).not.toHaveBeenCalled();
+
+      unmount();
+    });
+
+    it('should prevent auto-submission when unsafe paste and Enter arrive in the same tick', async () => {
+      props.buffer.text = 'existing text';
+
+      const { stdin, unmount } = await renderWithProviders(
+        <TestInputPrompt {...props} />,
+      );
+      await act(async () => {
+        await vi.runAllTimersAsync();
+      });
+
+      // Send paste and Enter in a single chunk (same event-loop tick before re-render)
+      await act(async () => {
+        stdin.write('\x1b[200~pasted\x1b[201~\r');
+      });
+
+      expect(props.onSubmit).not.toHaveBeenCalled();
+      expect(props.buffer.newline).toHaveBeenCalled();
+
+      unmount();
+    });
   });
 
   describe('enhanced input UX - keyboard shortcuts', () => {
