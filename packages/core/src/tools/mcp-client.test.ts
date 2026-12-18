@@ -381,6 +381,288 @@ describe('mcp-client', () => {
       expect(MOCK_CONTEXT.emitMcpDiagnostic).not.toHaveBeenCalled();
     });
 
+    it('should paginate prompts/list across all pages using nextCursor', async () => {
+      const getPromptResult = {
+        messages: [
+          {
+            role: 'user',
+            content: { type: 'text', text: 'invoked second page prompt' },
+          },
+        ],
+      };
+      const mockedClient = {
+        getServerCapabilities: vi.fn().mockReturnValue({ prompts: {} }),
+        getPrompt: vi.fn().mockResolvedValue(getPromptResult),
+        listPrompts: vi
+          .fn()
+          .mockImplementation(async (params?: { cursor?: string }) => {
+            if (!params?.cursor) {
+              return {
+                prompts: [
+                  { name: 'first_page_prompt', description: 'First page' },
+                ],
+                nextCursor: 'cursor-page-2',
+              };
+            }
+            if (params.cursor === 'cursor-page-2') {
+              return {
+                prompts: [
+                  { name: 'second_page_prompt', description: 'Second page' },
+                ],
+                nextCursor: 'cursor-page-3',
+              };
+            }
+            if (params.cursor === 'cursor-page-3') {
+              return {
+                prompts: [
+                  { name: 'third_page_prompt', description: 'Third page' },
+                ],
+              };
+            }
+            throw new Error(`Unexpected cursor: ${params.cursor}`);
+          }),
+      };
+
+      const abortController = new AbortController();
+      const options = { signal: abortController.signal };
+
+      const result = await discoverPrompts(
+        'test-server',
+        mockedClient as unknown as ClientLib.Client,
+        MOCK_CONTEXT,
+        options,
+      );
+
+      expect(mockedClient.listPrompts).toHaveBeenCalledTimes(3);
+      expect(mockedClient.listPrompts).toHaveBeenNthCalledWith(1, {}, options);
+      expect(mockedClient.listPrompts).toHaveBeenNthCalledWith(
+        2,
+        { cursor: 'cursor-page-2' },
+        options,
+      );
+      expect(mockedClient.listPrompts).toHaveBeenNthCalledWith(
+        3,
+        { cursor: 'cursor-page-3' },
+        options,
+      );
+
+      expect(result.map((p) => p.name)).toEqual([
+        'first_page_prompt',
+        'second_page_prompt',
+        'third_page_prompt',
+      ]);
+      expect(result.every((p) => p.serverName === 'test-server')).toBe(true);
+
+      const invokeResponse = await result[1].invoke({ topic: 'mcp' });
+      expect(invokeResponse).toEqual(getPromptResult);
+      expect(mockedClient.getPrompt).toHaveBeenCalledWith({
+        name: 'second_page_prompt',
+        arguments: { topic: 'mcp' },
+      });
+    });
+
+    it('should handle empty intermediate prompt pages and stop on empty nextCursor', async () => {
+      const mockedClient = {
+        getServerCapabilities: vi.fn().mockReturnValue({ prompts: {} }),
+        listPrompts: vi
+          .fn()
+          .mockResolvedValueOnce({
+            prompts: [],
+            nextCursor: 'cursor-2',
+          })
+          .mockResolvedValueOnce({
+            prompts: [{ name: 'delayed_prompt' }],
+            nextCursor: '',
+          }),
+      };
+
+      const result = await discoverPrompts(
+        'test-server',
+        mockedClient as unknown as ClientLib.Client,
+        MOCK_CONTEXT,
+      );
+
+      expect(mockedClient.listPrompts).toHaveBeenCalledTimes(2);
+      expect(mockedClient.listPrompts).toHaveBeenNthCalledWith(
+        1,
+        {},
+        undefined,
+      );
+      expect(mockedClient.listPrompts).toHaveBeenNthCalledWith(
+        2,
+        { cursor: 'cursor-2' },
+        undefined,
+      );
+      expect(result.map((p) => p.name)).toEqual(['delayed_prompt']);
+    });
+
+    it('should stop pagination if server returns a duplicate nextCursor', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const mockedClient = {
+        getServerCapabilities: vi.fn().mockReturnValue({ prompts: {} }),
+        listPrompts: vi
+          .fn()
+          .mockResolvedValueOnce({
+            prompts: [{ name: 'first_page_prompt' }],
+            nextCursor: 'repeated-cursor',
+          })
+          .mockResolvedValueOnce({
+            prompts: [{ name: 'second_page_prompt' }],
+            nextCursor: 'repeated-cursor',
+          }),
+      };
+
+      const result = await discoverPrompts(
+        'test-server',
+        mockedClient as unknown as ClientLib.Client,
+        MOCK_CONTEXT,
+      );
+
+      expect(mockedClient.listPrompts).toHaveBeenCalledTimes(2);
+      expect(result.map((p) => p.name)).toEqual([
+        'first_page_prompt',
+        'second_page_prompt',
+      ]);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('returned a duplicate cursor'),
+      );
+      warnSpy.mockRestore();
+    });
+
+    it('should propagate errors from subsequent prompts/list pages and emit diagnostic', async () => {
+      const mockedClient = {
+        getServerCapabilities: vi.fn().mockReturnValue({ prompts: {} }),
+        listPrompts: vi
+          .fn()
+          .mockResolvedValueOnce({
+            prompts: [{ name: 'first_page_prompt' }],
+            nextCursor: 'cursor-page-2',
+          })
+          .mockRejectedValueOnce(new Error('Second page failure')),
+      };
+
+      await expect(
+        discoverPrompts(
+          'test-server',
+          mockedClient as unknown as ClientLib.Client,
+          MOCK_CONTEXT,
+        ),
+      ).rejects.toThrow('Second page failure');
+
+      expect(mockedClient.listPrompts).toHaveBeenCalledTimes(2);
+      expect(MOCK_CONTEXT.emitMcpDiagnostic).toHaveBeenCalledWith(
+        'error',
+        'Error discovering prompts from test-server: Second page failure',
+        expect.any(Error),
+        'test-server',
+      );
+    });
+
+    it('should register prompts from all pages during McpClient.discoverInto and prompt refresh', async () => {
+      let promptListHandler:
+        | ((notification: unknown) => Promise<void> | void)
+        | undefined;
+      let generation = 1;
+      const mockedClient = {
+        connect: vi.fn(),
+        discover: vi.fn(),
+        disconnect: vi.fn(),
+        getStatus: vi.fn(),
+        registerCapabilities: vi.fn(),
+        setRequestHandler: vi.fn(),
+        setNotificationHandler: vi.fn((schema, handler) => {
+          if (schema === PromptListChangedNotificationSchema) {
+            promptListHandler = handler;
+          }
+        }),
+        getServerCapabilities: vi
+          .fn()
+          .mockReturnValue({ prompts: { listChanged: true } }),
+        listPrompts: vi
+          .fn()
+          .mockImplementation(async (params?: { cursor?: string }) => {
+            if (!params?.cursor) {
+              return {
+                prompts: [{ name: `gen${generation}_page1_prompt` }],
+                nextCursor: 'page-2',
+              };
+            }
+            return {
+              prompts: [{ name: `gen${generation}_page2_prompt` }],
+            };
+          }),
+        request: vi.fn().mockResolvedValue({}),
+      } as unknown as ClientLib.Client;
+
+      vi.mocked(ClientLib.Client).mockReturnValue(mockedClient);
+      vi.spyOn(SdkClientStdioLib, 'StdioClientTransport').mockReturnValue(
+        {} as SdkClientStdioLib.StdioClientTransport,
+      );
+
+      const mockedToolRegistry = {
+        registerTool: vi.fn(),
+        sortTools: vi.fn(),
+        getToolsByServer: vi.fn().mockReturnValue([]),
+        getMessageBus: vi.fn().mockReturnValue(undefined),
+      } as unknown as ToolRegistry;
+      const promptRegistry = {
+        registerPrompt: vi.fn(),
+        getPromptsByServer: vi.fn().mockReturnValue([]),
+        removePromptsByServer: vi.fn(),
+      } as unknown as PromptRegistry;
+      const resourceRegistry = {
+        getResourcesByServer: vi.fn().mockReturnValue([]),
+        setResourcesForServer: vi.fn(),
+        removeResourcesByServer: vi.fn(),
+      } as unknown as ResourceRegistry;
+
+      const client = new McpClient(
+        'test-server',
+        { command: 'test-command' },
+        workspaceContext,
+        MOCK_CONTEXT,
+        false,
+        '0.0.1',
+      );
+
+      await client.connect();
+      await client.discoverInto(MOCK_CONTEXT, {
+        toolRegistry: mockedToolRegistry,
+        promptRegistry,
+        resourceRegistry,
+      });
+
+      expect(promptRegistry.registerPrompt).toHaveBeenCalledTimes(2);
+      expect(promptRegistry.registerPrompt).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ name: 'gen1_page1_prompt' }),
+      );
+      expect(promptRegistry.registerPrompt).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ name: 'gen1_page2_prompt' }),
+      );
+
+      generation = 2;
+      vi.mocked(promptRegistry.registerPrompt).mockClear();
+
+      await promptListHandler?.({
+        method: 'notifications/prompts/list_changed',
+      });
+
+      expect(promptRegistry.removePromptsByServer).toHaveBeenCalledWith(
+        'test-server',
+      );
+      expect(promptRegistry.registerPrompt).toHaveBeenCalledTimes(2);
+      expect(promptRegistry.registerPrompt).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ name: 'gen2_page1_prompt' }),
+      );
+      expect(promptRegistry.registerPrompt).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ name: 'gen2_page2_prompt' }),
+      );
+    });
+
     it('should not discover tools if server does not support them', async () => {
       const mockedClient = {
         connect: vi.fn(),
