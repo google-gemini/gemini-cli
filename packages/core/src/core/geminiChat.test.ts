@@ -7383,8 +7383,8 @@ describe('GeminiChat', () => {
         // consume stream
       }
 
-      const lastCall =
-        vi.mocked(mockContentGenerator.generateContentStream).mock.calls[0];
+      const lastCall = vi.mocked(mockContentGenerator.generateContentStream)
+        .mock.calls[0];
       const callConfig = lastCall?.[0]?.config;
 
       let totalFunctions = 0;
@@ -7427,8 +7427,8 @@ describe('GeminiChat', () => {
         // consume stream
       }
 
-      const lastCall =
-        vi.mocked(mockContentGenerator.generateContentStream).mock.calls[0];
+      const lastCall = vi.mocked(mockContentGenerator.generateContentStream)
+        .mock.calls[0];
       const callConfig = lastCall?.[0]?.config;
 
       let totalFunctions = 0;

@@ -752,7 +752,8 @@ export class ToolRegistry {
     limit: number,
   ): AnyDeclarativeTool[] {
     const builtIn = tools.filter(
-      (t) => !(t instanceof DiscoveredTool) && !(t instanceof DiscoveredMCPTool),
+      (t) =>
+        !(t instanceof DiscoveredTool) && !(t instanceof DiscoveredMCPTool),
     );
     const discovered = tools.filter((t) => t instanceof DiscoveredTool);
     const mcp = tools.filter(

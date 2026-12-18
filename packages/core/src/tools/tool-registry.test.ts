@@ -773,9 +773,7 @@ describe('ToolRegistry', () => {
 
       // Verify all 30 built-in tools are present
       for (let i = 0; i < 30; i++) {
-        expect(
-          declarations.some((d) => d.name === `builtin_${i}`),
-        ).toBe(true);
+        expect(declarations.some((d) => d.name === `builtin_${i}`)).toBe(true);
       }
 
       // 128 total - 30 built-in = 98 MCP slots. 98 / 2 = 49 per server.
