@@ -287,6 +287,29 @@ describe('ToolRegistry', () => {
 
       expect(getSchemaSpy).toHaveBeenCalledWith(modelId);
     });
+
+    it('should retain distinct tools when long MCP names share prefix and suffix (#28970)', () => {
+      const serverName = 'atlassian-rovo-mcp-server-cloud';
+      const createTool = createMCPTool(
+        serverName,
+        'createConfluencePageWithAttachmentsAndPermissions',
+        'Create page',
+      );
+      const deleteTool = createMCPTool(
+        serverName,
+        'deleteConfluencePageWithAttachmentsAndPermissions',
+        'Delete page',
+      );
+
+      toolRegistry.registerTool(createTool);
+      toolRegistry.registerTool(deleteTool);
+
+      const registered = toolRegistry.getToolsByServer(serverName);
+      expect(registered).toHaveLength(2);
+      expect(createTool.name).not.toBe(deleteTool.name);
+      expect(toolRegistry.getTool(createTool.name)).toBe(createTool);
+      expect(toolRegistry.getTool(deleteTool.name)).toBe(deleteTool);
+    });
   });
 
   describe('removeMcpToolsByServer', () => {
