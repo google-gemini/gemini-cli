@@ -402,6 +402,9 @@ export class ShellExecutionService {
   private static activeChildProcesses = new Map<number, ActiveChildProcess>();
   private static backgroundLogPids = new Set<number>();
   private static backgroundLogStreams = new Map<number, fs.WriteStream>();
+  /** The selected path keeps retained logs from colliding on PID reuse. */
+  private static backgroundLogPaths = new Map<number, string>();
+  private static backgroundLogSequence = 0;
   private static backgroundTempDirs = new Map<number, string>();
   private static backgroundProcessHistory = new Map<
     string, // sessionId
@@ -430,7 +433,18 @@ export class ShellExecutionService {
   }
 
   static getLogFilePath(pid: number): string {
-    return path.join(this.getLogDir(), `background-${pid}.log`);
+    return (
+      this.backgroundLogPaths.get(pid) ??
+      path.join(this.getLogDir(), `background-${pid}.log`)
+    );
+  }
+
+  private static allocateBackgroundLogPath(pid: number): string {
+    const defaultPath = path.join(this.getLogDir(), `background-${pid}.log`);
+    if (!fs.existsSync(defaultPath)) return defaultPath;
+
+    const suffix = `${Date.now()}-${++this.backgroundLogSequence}`;
+    return path.join(this.getLogDir(), `background-${pid}-${suffix}.log`);
   }
 
   private static syncBackgroundLog(pid: number, content: string): void {
@@ -459,6 +473,8 @@ export class ShellExecutionService {
     }
 
     this.backgroundLogPids.delete(pid);
+    // Keep the selected path after process exit so read_background_output and
+    // completion messages can still access the retained log.
     await rmPromise;
   }
 
@@ -2008,6 +2024,9 @@ export class ShellExecutionService {
       const oldestPid = history.keys().next().value;
       if (oldestPid !== undefined) {
         history.delete(oldestPid);
+        if (!this.backgroundLogPids.has(oldestPid)) {
+          this.backgroundLogPaths.delete(oldestPid);
+        }
       }
     }
 
@@ -2020,7 +2039,8 @@ export class ShellExecutionService {
     this.backgroundProcessHistory.set(resolvedSessionId, history);
 
     // Set up background logging
-    const logPath = this.getLogFilePath(pid);
+    const logPath = this.allocateBackgroundLogPath(pid);
+    this.backgroundLogPaths.set(pid, logPath);
     const logDir = this.getLogDir();
     try {
       mkdirSync(logDir, { recursive: true, mode: 0o700 });
@@ -2250,6 +2270,8 @@ export class ShellExecutionService {
     }
     this.backgroundLogPids.clear();
     this.backgroundLogStreams.clear();
+    this.backgroundLogPaths.clear();
+    this.backgroundLogSequence = 0;
     this.backgroundTempDirs.clear();
     this.backgroundProcessHistory.clear();
   }
