@@ -92,6 +92,21 @@ export function getWindowsPowerShellPath(): string {
   );
 }
 
+/**
+ * Returns a copy of process.env without PSModulePath (case-insensitive) so
+ * Windows PowerShell 5.1 rebuilds its default module path instead of loading
+ * incompatible modules inherited from PowerShell 7 (pwsh).
+ */
+function getWindowsPowerShellEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key.toLowerCase() !== 'psmodulepath') {
+      env[key] = value;
+    }
+  }
+  return env;
+}
+
 function buildWindowsAclScript(paths: string[]): string {
   const pathsArray = paths.map((p) => `'${p}'`).join(', ');
   return `
@@ -327,7 +342,7 @@ function batchCheckWindowsPathsSync(
         '-EncodedCommand',
         encodedScript,
       ],
-      { encoding: 'utf-8', timeout: 5000 },
+      { encoding: 'utf-8', timeout: 5000, env: getWindowsPowerShellEnv() },
     );
 
     if (res.error) {
@@ -434,7 +449,7 @@ export async function isDirectorySecure(
             '-EncodedCommand',
             encodedScript,
           ],
-          { timeout: 5000 },
+          { timeout: 5000, env: getWindowsPowerShellEnv() },
         );
 
         return parseWindowsSecurityOutput(stdout, dirPath, true);
