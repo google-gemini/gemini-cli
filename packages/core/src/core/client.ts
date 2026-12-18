@@ -415,7 +415,22 @@ export class GeminiClient {
           resumedSessionData.filePath
       ) {
         try {
-          await previousRecordingService.deleteCurrentSessionIfNotResumableAsync?.();
+          // resolveSessionId adopts the resumed session's id before the
+          // startup chat is created, so the startup recorder usually shares
+          // that id. Its session-id-keyed artifacts — logs, tool outputs,
+          // the per-session temp directory — belong to the resumed session,
+          // so only the abandoned startup conversation file may go then
+          // (#30828). A genuinely separate startup session is cleaned up
+          // whole, as before.
+          const startupSessionId = previousRecordingService.getSessionId?.();
+          if (
+            startupSessionId &&
+            startupSessionId !== resumedSessionData.conversation.sessionId
+          ) {
+            await previousRecordingService.deleteCurrentSessionIfNotResumableAsync?.();
+          } else {
+            await previousRecordingService.deleteAbandonedConversationFileAsync?.();
+          }
         } catch {
           // Best-effort cleanup of abandoned startup-only session file
         }
