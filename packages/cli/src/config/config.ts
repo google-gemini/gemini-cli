@@ -51,6 +51,7 @@ import {
   type HookEventName,
   type OutputFormat,
   detectIdeFromEnv,
+  ExitCodes,
 } from '@google/gemini-cli-core';
 import {
   type Settings,
@@ -535,7 +536,7 @@ export async function parseArguments(
     debugLogger.error(msg);
     yargsInstance.showHelp();
     await runExitCleanup();
-    process.exit(1);
+    process.exit(ExitCodes.FATAL_INPUT_ERROR);
   }
 
   // Handle help and version flags manually since we disabled exitProcess

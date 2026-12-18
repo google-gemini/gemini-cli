@@ -20,6 +20,7 @@ import {
   type MCPServerConfig,
   type GeminiCLIExtension,
   Storage,
+  ExitCodes,
 } from '@google/gemini-cli-core';
 import { loadCliConfig, parseArguments, type CliArgs } from './config.js';
 import {
@@ -3201,7 +3202,7 @@ describe('Output format', () => {
   it('should error on invalid --output-format argument', async () => {
     process.argv = ['node', 'script.js', '--output-format', 'invalid'];
 
-    vi.spyOn(process, 'exit').mockImplementation(() => {
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => {
       throw new Error('process.exit called');
     });
 
@@ -3219,6 +3220,7 @@ describe('Output format', () => {
       expect.stringContaining('Invalid values:'),
     );
     expect(mockConsoleError).toHaveBeenCalled();
+    expect(exitSpy).toHaveBeenCalledWith(ExitCodes.FATAL_INPUT_ERROR);
   });
 });
 
