@@ -645,31 +645,37 @@ function transformMcpContentToParts(sdkResponse: Part[]): Part[] {
   const funcResponse = sdkResponse?.[0]?.functionResponse;
   // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
   const mcpContent = funcResponse?.response?.['content'] as McpContentBlock[];
+  const structuredContent = funcResponse?.response?.['structuredContent'];
   const toolName = funcResponse?.name || 'unknown tool';
 
-  if (!Array.isArray(mcpContent)) {
+  const hasContentArray = Array.isArray(mcpContent);
+  if (!hasContentArray && structuredContent === undefined) {
     return [{ text: '[Error: Could not parse tool response]' }];
   }
 
-  const transformed = mcpContent.flatMap(
-    (block: McpContentBlock): Part | Part[] | null => {
-      switch (block.type) {
-        case 'text':
-          return transformTextBlock(block);
-        case 'image':
-        case 'audio':
-          return transformImageAudioBlock(block, toolName);
-        case 'resource':
-          return transformResourceBlock(block, toolName);
-        case 'resource_link':
-          return transformResourceLinkBlock(block);
-        default:
-          return null;
-      }
-    },
-  );
+  const transformed = hasContentArray
+    ? mcpContent.flatMap((block: McpContentBlock): Part | Part[] | null => {
+        switch (block.type) {
+          case 'text':
+            return transformTextBlock(block);
+          case 'image':
+          case 'audio':
+            return transformImageAudioBlock(block, toolName);
+          case 'resource':
+            return transformResourceBlock(block, toolName);
+          case 'resource_link':
+            return transformResourceLinkBlock(block);
+          default:
+            return null;
+        }
+      })
+    : [];
 
-  return transformed.filter((part): part is Part => part !== null);
+  const parts = transformed.filter((part): part is Part => part !== null);
+  if (structuredContent !== undefined) {
+    parts.push({ text: wrapUntrusted(JSON.stringify(structuredContent)) });
+  }
+  return parts;
 }
 
 /**
@@ -681,12 +687,15 @@ function transformMcpContentToParts(sdkResponse: Part[]): Part[] {
  * @returns A formatted string representing the tool's output.
  */
 function getStringifiedResultForDisplay(rawResponse: Part[]): string {
+  const response = rawResponse?.[0]?.functionResponse?.response;
   // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-  const mcpContent = rawResponse?.[0]?.functionResponse?.response?.[
-    'content'
-  ] as McpContentBlock[];
+  const mcpContent = response?.['content'] as McpContentBlock[];
+  const structuredContent = response?.['structuredContent'];
 
   if (!Array.isArray(mcpContent)) {
+    if (structuredContent !== undefined) {
+      return '```json\n' + JSON.stringify(structuredContent, null, 2) + '\n```';
+    }
     return '```json\n' + JSON.stringify(rawResponse, null, 2) + '\n```';
   }
 
@@ -711,6 +720,10 @@ function getStringifiedResultForDisplay(rawResponse: Part[]): string {
         return `[Unknown content type: ${(block as { type: string }).type}]`;
     }
   });
+
+  if (displayParts.length === 0 && structuredContent !== undefined) {
+    return '```json\n' + JSON.stringify(structuredContent, null, 2) + '\n```';
+  }
 
   return displayParts.join('\n');
 }
