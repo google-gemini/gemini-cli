@@ -19,7 +19,9 @@ import type { Settings } from '../config/settings.js';
 import {
   cleanupExpiredSessions,
   cleanupToolOutputFiles,
+  identifySessionsToDelete,
 } from './sessionCleanup.js';
+import type { SessionFileEntry } from './sessionUtils.js';
 
 vi.mock('@google/gemini-cli-core', async (importOriginal) => {
   const actual =
@@ -90,6 +92,10 @@ describe('Session Cleanup (Refactored)', () => {
         messages: [{ type: 'user', content: 'hello' }],
       }),
     );
+    const mtime = new Date(session.lastUpdated);
+    if (Number.isFinite(mtime.getTime())) {
+      await fs.utimes(filePath, mtime, mtime);
+    }
   }
 
   async function writeArtifacts(sessionId: string) {
@@ -301,6 +307,7 @@ describe('Session Cleanup (Refactored)', () => {
           2,
         ),
       );
+      await fs.utimes(filePath, twoWeeksAgo, twoWeeksAgo);
 
       await writeArtifacts(sessionId);
 
@@ -329,6 +336,7 @@ describe('Session Cleanup (Refactored)', () => {
       // Write JSONL
       const metadata = {
         sessionId,
+        projectHash: 'test-hash',
         lastUpdated: twoWeeksAgo.toISOString(),
         startTime: twoWeeksAgo.toISOString(),
         kind: 'main',
@@ -338,6 +346,7 @@ describe('Session Cleanup (Refactored)', () => {
         filePath,
         JSON.stringify(metadata) + '\n' + JSON.stringify(message) + '\n',
       );
+      await fs.utimes(filePath, twoWeeksAgo, twoWeeksAgo);
 
       await writeArtifacts(sessionId);
 
@@ -362,6 +371,8 @@ describe('Session Cleanup (Refactored)', () => {
       const filePath = path.join(chatsDir, fileName);
 
       await fs.writeFile(filePath, 'completely invalid json');
+      const twoWeeksAgo = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
+      await fs.utimes(filePath, twoWeeksAgo, twoWeeksAgo);
 
       const config = createMockConfig();
       const settings: Settings = {
@@ -493,6 +504,8 @@ describe('Session Cleanup (Refactored)', () => {
       // Write a corrupted file (invalid JSON)
       const corruptPath = path.join(chatsDir, 'session-corrupt.json');
       await fs.writeFile(corruptPath, 'invalid json');
+      const twoWeeksAgo = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
+      await fs.utimes(corruptPath, twoWeeksAgo, twoWeeksAgo);
 
       const config = createMockConfig();
       const settings: Settings = {
@@ -513,6 +526,8 @@ describe('Session Cleanup (Refactored)', () => {
 
       const badJsonPath = path.join(chatsDir, 'session-20241225-badjson1.json');
       await fs.writeFile(badJsonPath, 'This is raw text, not JSON');
+      const twoDaysAgo = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+      await fs.utimes(badJsonPath, twoDaysAgo, twoDaysAgo);
 
       const result = await cleanupExpiredSessions(config, settings);
 
@@ -537,6 +552,8 @@ describe('Session Cleanup (Refactored)', () => {
           messages: [],
         }),
       );
+      const legacyDate = new Date('2024-12-25T00:00:00.000Z');
+      await fs.utimes(legacyPath, legacyDate, legacyDate);
 
       const result = await cleanupExpiredSessions(config, settings);
 
@@ -733,6 +750,8 @@ describe('Session Cleanup (Refactored)', () => {
 
       // Write a session ID that sanitizeFilenamePart will turn into an empty string ""
       await fs.writeFile(targetFile, JSON.stringify({ sessionId: '../../..' }));
+      const twoWeeksAgo = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
+      await fs.utimes(targetFile, twoWeeksAgo, twoWeeksAgo);
 
       const tempDir = config.storage.getProjectTempDir();
       expect(existsSync(tempDir)).toBe(true);
@@ -1071,6 +1090,554 @@ describe('Session Cleanup (Refactored)', () => {
 
       getProjectTempDirSpy.mockRestore();
       initializeSpy.mockRestore();
+    });
+  });
+
+  describe('Concurrent active session protection (#30869)', () => {
+    async function writeJsonlSession(options: {
+      fileName: string;
+      sessionId: string;
+      lastUpdated: string;
+      kind?: 'main' | 'subagent';
+      messages?: Array<{
+        id: string;
+        type: 'user' | 'gemini' | 'info';
+        content: string;
+      }>;
+      mtime?: Date;
+    }): Promise<string> {
+      const filePath = path.join(chatsDir, options.fileName);
+      const metadata = {
+        sessionId: options.sessionId,
+        projectHash: 'test-hash',
+        startTime: options.lastUpdated,
+        lastUpdated: options.lastUpdated,
+        kind: options.kind ?? 'main',
+      };
+      const lines = [JSON.stringify(metadata)];
+      for (const msg of options.messages ?? []) {
+        lines.push(
+          JSON.stringify({
+            ...msg,
+            timestamp: options.lastUpdated,
+          }),
+        );
+      }
+      await fs.writeFile(filePath, lines.join('\n') + '\n');
+      if (options.mtime) {
+        await fs.utimes(filePath, options.mtime, options.mtime);
+      }
+      return filePath;
+    }
+
+    it('protects fresh non_resumable sessions (startup-only / internal-context-only) within minRetention', async () => {
+      const now = new Date();
+      const twoDaysAgo = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000);
+
+      // Fresh startup-only session (no messages yet)
+      const freshStartupFile = await writeJsonlSession({
+        fileName: 'session-20261218-fresh111.jsonl',
+        sessionId: 'fresh111-concurrent',
+        lastUpdated: now.toISOString(),
+        messages: [],
+      });
+
+      // Fresh internal-context-only session whose JSON timestamp is stale, but mtime is fresh
+      const freshContextFile = await writeJsonlSession({
+        fileName: 'session-20261218-fresh222.jsonl',
+        sessionId: 'fresh222-concurrent',
+        lastUpdated: twoDaysAgo.toISOString(),
+        messages: [
+          {
+            id: 'm1',
+            type: 'user',
+            content: '<session_context>env</session_context>',
+          },
+        ],
+        mtime: now,
+      });
+
+      // Expired non_resumable session (both lastUpdated and mtime are old)
+      const oldStartupFile = await writeJsonlSession({
+        fileName: 'session-20261201-old00001.jsonl',
+        sessionId: 'old00001-abandoned',
+        lastUpdated: twoDaysAgo.toISOString(),
+        messages: [],
+        mtime: twoDaysAgo,
+      });
+
+      const config = createMockConfig({
+        getSessionId: () => 'current-active-session',
+      });
+      const settings: Settings = {
+        general: {
+          sessionRetention: {
+            enabled: true,
+            maxAge: '1d',
+            maxCount: 1,
+          },
+        },
+      };
+
+      const result = await cleanupExpiredSessions(config, settings);
+
+      expect(result.deleted).toBe(1);
+      expect(result.failed).toBe(0);
+      expect(existsSync(freshStartupFile)).toBe(true);
+      expect(existsSync(freshContextFile)).toBe(true);
+      expect(existsSync(oldStartupFile)).toBe(false);
+    });
+
+    it('protects fresh corrupted files within minRetention and deletes old corrupted files unless matching currentSessionId', async () => {
+      const now = new Date();
+      const twoDaysAgo = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000);
+
+      const freshCorruptPath = path.join(
+        chatsDir,
+        'session-20261218-freshcor.jsonl',
+      );
+      await fs.writeFile(freshCorruptPath, '{"partial":');
+
+      const oldCorruptPath = path.join(
+        chatsDir,
+        'session-20261201-oldcorru.jsonl',
+      );
+      await fs.writeFile(oldCorruptPath, 'broken json');
+      await fs.utimes(oldCorruptPath, twoDaysAgo, twoDaysAgo);
+
+      // Corrupted file matching currentSessionId prefix (length >= 8) must still be skipped
+      const currentCorruptPath = path.join(
+        chatsDir,
+        'session-20261201-curr1234.jsonl',
+      );
+      await fs.writeFile(currentCorruptPath, 'corrupt current');
+      await fs.utimes(currentCorruptPath, twoDaysAgo, twoDaysAgo);
+
+      const config = createMockConfig({
+        getSessionId: () => 'curr1234-5678-90ab',
+      });
+      const settings: Settings = {
+        general: {
+          sessionRetention: {
+            enabled: true,
+            maxAge: '1d',
+          },
+        },
+      };
+
+      const result = await cleanupExpiredSessions(config, settings);
+
+      expect(result.deleted).toBe(1);
+      expect(existsSync(freshCorruptPath)).toBe(true);
+      expect(existsSync(currentCorruptPath)).toBe(true);
+      expect(existsSync(oldCorruptPath)).toBe(false);
+    });
+
+    it('protects concurrent valid sessions within minRetention even under maxCount: 1', async () => {
+      const now = new Date();
+      const tenMinutesAgo = new Date(now.getTime() - 10 * 60 * 1000);
+      const twoDaysAgo = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000);
+
+      const currentFile = await writeJsonlSession({
+        fileName: 'session-20261218-curr0001.jsonl',
+        sessionId: 'curr0001-uuid',
+        lastUpdated: now.toISOString(),
+        messages: [{ id: '1', type: 'user', content: 'current' }],
+        mtime: now,
+      });
+
+      const concurrentFile = await writeJsonlSession({
+        fileName: 'session-20261218-conc0002.jsonl',
+        sessionId: 'conc0002-uuid',
+        lastUpdated: tenMinutesAgo.toISOString(),
+        messages: [{ id: '1', type: 'user', content: 'other terminal' }],
+        mtime: tenMinutesAgo,
+      });
+
+      const expiredFile = await writeJsonlSession({
+        fileName: 'session-20261201-old00003.jsonl',
+        sessionId: 'old00003-uuid',
+        lastUpdated: twoDaysAgo.toISOString(),
+        messages: [{ id: '1', type: 'user', content: 'old session' }],
+        mtime: twoDaysAgo,
+      });
+
+      const config = createMockConfig({
+        getSessionId: () => 'curr0001-uuid',
+      });
+      const settings: Settings = {
+        general: {
+          sessionRetention: {
+            enabled: true,
+            maxCount: 1,
+          },
+        },
+      };
+
+      const result = await cleanupExpiredSessions(config, settings);
+
+      expect(result.deleted).toBe(1);
+      expect(existsSync(currentFile)).toBe(true);
+      expect(existsSync(concurrentFile)).toBe(true);
+      expect(existsSync(expiredFile)).toBe(false);
+    });
+
+    it('protects a resumed valid session with fresh mtimeMs and old lastUpdated under maxAge and maxCount', async () => {
+      const now = new Date();
+      const twoDaysAgo = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000);
+      const twoWeeksAgo = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000);
+
+      const currentFile = await writeJsonlSession({
+        fileName: 'session-20261218-curr0001.jsonl',
+        sessionId: 'curr0001-uuid',
+        lastUpdated: now.toISOString(),
+        messages: [{ id: '1', type: 'user', content: 'current' }],
+        mtime: now,
+      });
+
+      // Resumed session whose JSON lastUpdated is stale, but file mtime is fresh
+      const resumedValidFile = await writeJsonlSession({
+        fileName: 'session-20261201-resum002.jsonl',
+        sessionId: 'resum002-uuid',
+        lastUpdated: twoWeeksAgo.toISOString(),
+        messages: [{ id: '1', type: 'user', content: 'resumed session' }],
+        mtime: now,
+      });
+
+      // Resumed session whose mtime was touched 2 days ago (older than 1d minRetention, newer than 7d maxAge)
+      const recentlyTouchedFile = await writeJsonlSession({
+        fileName: 'session-20261201-touch003.jsonl',
+        sessionId: 'touch003-uuid',
+        lastUpdated: twoWeeksAgo.toISOString(),
+        messages: [{ id: '1', type: 'user', content: 'touched 2d ago' }],
+        mtime: twoDaysAgo,
+      });
+
+      // Truly expired session (both lastUpdated and mtime are 14d old)
+      const expiredValidFile = await writeJsonlSession({
+        fileName: 'session-20261201-expir004.jsonl',
+        sessionId: 'expir004-uuid',
+        lastUpdated: twoWeeksAgo.toISOString(),
+        messages: [{ id: '1', type: 'user', content: 'expired session' }],
+        mtime: twoWeeksAgo,
+      });
+
+      const config = createMockConfig({
+        getSessionId: () => 'curr0001-uuid',
+      });
+
+      // Under maxAge: '7d', both resumedValidFile (mtime=now) and recentlyTouchedFile (mtime=2d ago) survive
+      const maxAgeResult = await cleanupExpiredSessions(config, {
+        general: {
+          sessionRetention: {
+            enabled: true,
+            maxAge: '7d',
+          },
+        },
+      });
+      expect(maxAgeResult.deleted).toBe(1);
+      expect(maxAgeResult.failed).toBe(0);
+      expect(existsSync(currentFile)).toBe(true);
+      expect(existsSync(resumedValidFile)).toBe(true);
+      expect(existsSync(recentlyTouchedFile)).toBe(true);
+      expect(existsSync(expiredValidFile)).toBe(false);
+
+      // Under maxCount: 1, resumedValidFile (mtime=now, within minRetention) is still protected
+      const maxCountResult = await cleanupExpiredSessions(config, {
+        general: {
+          sessionRetention: {
+            enabled: true,
+            maxCount: 1,
+          },
+        },
+      });
+      expect(maxCountResult.deleted).toBe(1); // deletes recentlyTouchedFile (2d old)
+      expect(maxCountResult.failed).toBe(0);
+      expect(existsSync(currentFile)).toBe(true);
+      expect(existsSync(resumedValidFile)).toBe(true);
+      expect(existsSync(recentlyTouchedFile)).toBe(false);
+    });
+
+    it('protects subagent files within minRetention or belonging to a retained parent sharing shortId', async () => {
+      const now = new Date();
+      const threeDaysAgo = new Date(now.getTime() - 3 * 24 * 60 * 60 * 1000);
+
+      // Retained parent (recent) + old subagent sharing shortId "paren111"
+      const retainedParent = await writeJsonlSession({
+        fileName: 'session-20261218-paren111.jsonl',
+        sessionId: 'paren111-full',
+        lastUpdated: now.toISOString(),
+        messages: [{ id: '1', type: 'user', content: 'long-lived parent' }],
+        mtime: now,
+      });
+      const oldSubagentOfRetainedParent = await writeJsonlSession({
+        fileName: 'session-20261215-subagent-paren111.jsonl',
+        sessionId: 'sub-of-paren111',
+        lastUpdated: threeDaysAgo.toISOString(),
+        kind: 'subagent',
+        messages: [{ id: '1', type: 'user', content: 'subagent task' }],
+        mtime: threeDaysAgo,
+      });
+
+      // Fresh subagent whose parent does not exist
+      const freshOrphanSubagent = await writeJsonlSession({
+        fileName: 'session-20261218-orphan22.jsonl',
+        sessionId: 'sub-orphan22',
+        lastUpdated: now.toISOString(),
+        kind: 'subagent',
+        messages: [],
+        mtime: now,
+      });
+
+      // Old orphan subagent: deleted alone without deleting unrelated subagent dirs
+      const oldOrphanSubagent = await writeJsonlSession({
+        fileName: 'session-20261214-oldsub33.jsonl',
+        sessionId: 'sub-oldsub33',
+        lastUpdated: threeDaysAgo.toISOString(),
+        kind: 'subagent',
+        messages: [{ id: '1', type: 'user', content: 'done' }],
+        mtime: threeDaysAgo,
+      });
+      await writeArtifacts('sub-oldsub33');
+
+      const config = createMockConfig({
+        getSessionId: () => 'other-active-session',
+      });
+      const settings: Settings = {
+        general: {
+          sessionRetention: {
+            enabled: true,
+            maxAge: '1d',
+          },
+        },
+      };
+
+      const result = await cleanupExpiredSessions(config, settings);
+
+      expect(result.deleted).toBe(1);
+      expect(existsSync(retainedParent)).toBe(true);
+      expect(existsSync(oldSubagentOfRetainedParent)).toBe(true);
+      expect(existsSync(freshOrphanSubagent)).toBe(true);
+      expect(existsSync(oldOrphanSubagent)).toBe(false);
+      // Subagent's own artifacts (logs/tool-outputs) were cleaned up
+      expect(existsSync(path.join(logsDir, 'session-sub-oldsub33.jsonl'))).toBe(
+        false,
+      );
+      // Subagent cleanup should NOT invoke subagent-dir deletion
+      expect(existsSync(path.join(chatsDir, 'sub-oldsub33'))).toBe(true);
+    });
+
+    it('does not delete a concurrent or retained session when an expired session collides on 8-char shortId', async () => {
+      const now = new Date();
+      const twoWeeksAgo = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000);
+      const sharedShortId = 'collide1';
+
+      // Expired valid session sharing shortId
+      const expiredSessionId = `${sharedShortId}-expired-uuid`;
+      const expiredFile = await writeJsonlSession({
+        fileName: `session-20250101-${sharedShortId}.jsonl`,
+        sessionId: expiredSessionId,
+        lastUpdated: twoWeeksAgo.toISOString(),
+        messages: [{ id: '1', type: 'user', content: 'old' }],
+        mtime: twoWeeksAgo,
+      });
+      await writeArtifacts(expiredSessionId);
+
+      // Expired non_resumable session also sharing shortId
+      const expiredEmptySessionId = `${sharedShortId}-empty-uuid`;
+      const expiredEmptyFile = await writeJsonlSession({
+        fileName: `session-20250102-${sharedShortId}.jsonl`,
+        sessionId: expiredEmptySessionId,
+        lastUpdated: twoWeeksAgo.toISOString(),
+        messages: [],
+        mtime: twoWeeksAgo,
+      });
+      await writeArtifacts(expiredEmptySessionId);
+
+      // Current active session sharing the exact same 8-char shortId
+      const activeSessionId = `${sharedShortId}-active-uuid`;
+      const activeFile = await writeJsonlSession({
+        fileName: `session-20261218-${sharedShortId}.jsonl`,
+        sessionId: activeSessionId,
+        lastUpdated: now.toISOString(),
+        messages: [],
+        mtime: now,
+      });
+      await writeArtifacts(activeSessionId);
+
+      // Another non-current concurrent session within minRetention sharing the same shortId
+      const retainedConcurrentId = `${sharedShortId}-concurrent-uuid`;
+      const retainedConcurrentFile = await writeJsonlSession({
+        fileName: `session-20261218-2-${sharedShortId}.jsonl`,
+        sessionId: retainedConcurrentId,
+        lastUpdated: now.toISOString(),
+        messages: [{ id: '1', type: 'user', content: 'concurrent' }],
+        mtime: now,
+      });
+      await writeArtifacts(retainedConcurrentId);
+
+      const config = createMockConfig({
+        getSessionId: () => activeSessionId,
+      });
+      const settings: Settings = {
+        general: {
+          sessionRetention: {
+            enabled: true,
+            maxAge: '7d',
+          },
+        },
+      };
+
+      const result = await cleanupExpiredSessions(config, settings);
+
+      expect(result.deleted).toBe(2);
+      expect(existsSync(expiredFile)).toBe(false);
+      expect(existsSync(expiredEmptyFile)).toBe(false);
+      expect(existsSync(activeFile)).toBe(true);
+      expect(existsSync(retainedConcurrentFile)).toBe(true);
+      expect(
+        existsSync(path.join(logsDir, `session-${activeSessionId}.jsonl`)),
+      ).toBe(true);
+      expect(
+        existsSync(path.join(logsDir, `session-${retainedConcurrentId}.jsonl`)),
+      ).toBe(true);
+      expect(
+        existsSync(path.join(logsDir, `session-${expiredSessionId}.jsonl`)),
+      ).toBe(false);
+    });
+
+    it('only deletes the single expired non_resumable file without expanding shortId to colliding active sessions', async () => {
+      const now = new Date();
+      const twoWeeksAgo = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000);
+      const sharedShortId = 'ab12cd34';
+
+      const expiredNonResumableId = `${sharedShortId}-old-empty`;
+      const expiredNonResumableFile = await writeJsonlSession({
+        fileName: `session-20250101-${sharedShortId}.jsonl`,
+        sessionId: expiredNonResumableId,
+        lastUpdated: twoWeeksAgo.toISOString(),
+        messages: [],
+        mtime: twoWeeksAgo,
+      });
+      await writeArtifacts(expiredNonResumableId);
+
+      const concurrentValidId = `${sharedShortId}-fresh-valid`;
+      const concurrentValidFile = await writeJsonlSession({
+        fileName: `session-20261218-${sharedShortId}.jsonl`,
+        sessionId: concurrentValidId,
+        lastUpdated: now.toISOString(),
+        messages: [{ id: '1', type: 'user', content: 'active work' }],
+        mtime: now,
+      });
+      await writeArtifacts(concurrentValidId);
+
+      const config = createMockConfig({
+        getSessionId: () => 'unrelated-session-id',
+      });
+      const settings: Settings = {
+        general: {
+          sessionRetention: {
+            enabled: true,
+            maxAge: '7d',
+          },
+        },
+      };
+
+      const result = await cleanupExpiredSessions(config, settings);
+
+      expect(result.deleted).toBe(1);
+      expect(existsSync(expiredNonResumableFile)).toBe(false);
+      expect(existsSync(concurrentValidFile)).toBe(true);
+      expect(
+        existsSync(path.join(logsDir, `session-${concurrentValidId}.jsonl`)),
+      ).toBe(true);
+    });
+
+    it('identifySessionsToDelete handles 2-field fixtures, invalid dates, missing mtimeMs, and custom minRetention safely', async () => {
+      const now = Date.now();
+      const threeHoursAgo = now - 3 * 60 * 60 * 1000;
+      const twoDaysAgo = now - 2 * 24 * 60 * 60 * 1000;
+
+      const makeValidInfo = (id: string, lastUpdated: string) => ({
+        id,
+        file: `session-${id}`,
+        fileName: `session-${id}.jsonl`,
+        startTime: lastUpdated,
+        lastUpdated,
+        messageCount: 1,
+        displayName: id,
+        firstUserMessage: id,
+        isCurrentSession: false,
+        index: 1,
+      });
+
+      const entries: SessionFileEntry[] = [
+        // Legacy 2-field null fixture without mtimeMs -> fail-safe skip
+        { fileName: 'session-legacy-null.json', sessionInfo: null },
+        // Corrupted with NaN mtimeMs -> fail-safe skip
+        {
+          fileName: 'session-nan-mtime.json',
+          sessionInfo: null,
+          status: 'corrupted',
+          mtimeMs: Number.NaN,
+        },
+        // Valid with invalid lastUpdated AND no mtimeMs -> fail-safe skip
+        {
+          fileName: 'session-invalid-date-nomtime.json',
+          sessionInfo: makeValidInfo('no-mtime', 'not-a-date'),
+        },
+        // Valid with invalid lastUpdated, falls back to old mtimeMs -> deleted under maxCount
+        {
+          fileName: 'session-invalid-date-oldmtime.json',
+          sessionInfo: makeValidInfo('old-mtime', 'not-a-date'),
+          status: 'valid',
+          mtimeMs: twoDaysAgo,
+        },
+        // Outside custom 2h minRetention, but protected by default 1d minRetention
+        {
+          fileName: 'session-3h-valid.json',
+          sessionInfo: makeValidInfo(
+            '3h-valid',
+            new Date(threeHoursAgo).toISOString(),
+          ),
+          status: 'valid',
+          mtimeMs: threeHoursAgo,
+        },
+        {
+          fileName: 'session-1h-valid.json',
+          sessionInfo: makeValidInfo(
+            '1h-valid',
+            new Date(now - 60 * 60 * 1000).toISOString(),
+          ),
+          status: 'valid',
+          mtimeMs: now - 60 * 60 * 1000,
+        },
+      ];
+
+      // Custom minRetention: 2h, maxCount: 1 -> 1h-valid is protected and counted as #1; 3h-valid & old-mtime are deleted
+      const toDelete = await identifySessionsToDelete(entries, {
+        enabled: true,
+        maxCount: 1,
+        minRetention: '2h',
+      });
+      const deletedNames = toDelete.map((e) => e.fileName);
+
+      expect(deletedNames).toContain('session-invalid-date-oldmtime.json');
+      expect(deletedNames).toContain('session-3h-valid.json');
+      expect(deletedNames).not.toContain('session-1h-valid.json');
+      expect(deletedNames).not.toContain('session-legacy-null.json');
+      expect(deletedNames).not.toContain('session-nan-mtime.json');
+      expect(deletedNames).not.toContain('session-invalid-date-nomtime.json');
+
+      // Invalid minRetention falls back to DEFAULT_MIN_RETENTION ('1d'), protecting 3h-valid
+      const toDeleteFallback = await identifySessionsToDelete(entries, {
+        enabled: true,
+        maxCount: 1,
+        minRetention: 'invalid-retention',
+      });
+      const fallbackNames = toDeleteFallback.map((e) => e.fileName);
+      expect(fallbackNames).toContain('session-invalid-date-oldmtime.json');
+      expect(fallbackNames).not.toContain('session-3h-valid.json');
     });
   });
 });

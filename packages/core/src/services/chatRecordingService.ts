@@ -751,26 +751,23 @@ export class ChatRecordingService {
             this.conversationFile = this.conversationFile + 'l'; // e.g. session-foo.jsonl
 
             // Migrate the entire legacy record to the new file
-            const initialMetadata = {
+            const initialMetadata = this.buildMetadataHeader({
+              ...this.cachedConversation,
               sessionId: this.sessionId,
-              projectHash: this.projectHash,
-              startTime: this.cachedConversation.startTime,
-              lastUpdated: this.cachedConversation.lastUpdated,
-              kind: this.cachedConversation.kind,
-              directories: this.cachedConversation.directories,
-              summary: this.cachedConversation.summary,
-              subagentMetadata: this.cachedConversation.subagentMetadata,
-            };
-            this.appendRecord(initialMetadata);
+            });
+            this.appendRecord(initialMetadata, false);
             for (const msg of this.cachedConversation.messages) {
-              this.appendRecord(msg);
+              this.appendRecord(msg, false);
             }
             if (this.cachedConversation.memoryScratchpad) {
-              this.appendRecord({
-                $set: {
-                  memoryScratchpad: this.cachedConversation.memoryScratchpad,
+              this.appendRecord(
+                {
+                  $set: {
+                    memoryScratchpad: this.cachedConversation.memoryScratchpad,
+                  },
                 },
-              });
+                false,
+              );
             }
           }
 
@@ -882,7 +879,7 @@ export class ChatRecordingService {
             directories,
           };
 
-          this.appendRecord(initialMetadata);
+          this.appendRecord(initialMetadata, false);
           this.cachedConversation = {
             ...initialMetadata,
             messages: [],
@@ -959,24 +956,89 @@ export class ChatRecordingService {
     }
   }
 
-  private appendRecord(record: unknown): void {
+  private buildMetadataHeader(
+    conversation: ConversationRecord,
+  ): PartialMetadataRecord {
+    const header: PartialMetadataRecord = {
+      sessionId: conversation.sessionId,
+      projectHash: conversation.projectHash,
+      startTime: conversation.startTime,
+      lastUpdated: conversation.lastUpdated,
+    };
+    if (conversation.kind !== undefined) {
+      header.kind = conversation.kind;
+    }
+    if (conversation.directories !== undefined) {
+      header.directories = conversation.directories;
+    }
+    if (conversation.summary !== undefined) {
+      header.summary = conversation.summary;
+    }
+    if (conversation.subagentMetadata !== undefined) {
+      header.subagentMetadata = conversation.subagentMetadata;
+    }
+    return header;
+  }
+
+  private appendRecord(record: unknown, recoverIfMissing = true): void {
     if (!this.conversationFile) return;
     this.isCacheDirty = true;
     this.fullConversationCache = null;
     try {
-      const line = JSON.stringify(record) + '\n';
+      const serializedRecord = JSON.stringify(record);
+      const line = serializedRecord + '\n';
+      let dataToWrite = line;
+
+      if (
+        recoverIfMissing &&
+        this.cachedConversation?.sessionId &&
+        this.cachedConversation?.projectHash &&
+        !fs.existsSync(this.conversationFile)
+      ) {
+        debugLogger.warn(
+          `Conversation file ${this.conversationFile} went missing; recreating from in-memory session state.`,
+        );
+        const lines: string[] = [
+          JSON.stringify(this.buildMetadataHeader(this.cachedConversation)),
+        ];
+        const incomingMessageId = isMessageRecord(record)
+          ? record.id
+          : undefined;
+        let replacedInPlace = false;
+        for (const msg of this.cachedConversation.messages) {
+          if (incomingMessageId !== undefined && msg.id === incomingMessageId) {
+            lines.push(serializedRecord);
+            replacedInPlace = true;
+          } else {
+            lines.push(JSON.stringify(msg));
+          }
+        }
+        if (this.cachedConversation.memoryScratchpad) {
+          lines.push(
+            JSON.stringify({
+              $set: {
+                memoryScratchpad: this.cachedConversation.memoryScratchpad,
+              },
+            }),
+          );
+        }
+        dataToWrite = replacedInPlace
+          ? lines.join('\n') + '\n'
+          : lines.join('\n') + '\n' + line;
+      }
+
       const dir = path.dirname(this.conversationFile);
       if (this.ensuredConversationDir !== dir) {
         fs.mkdirSync(dir, { recursive: true });
         this.ensuredConversationDir = dir;
       }
       try {
-        fs.appendFileSync(this.conversationFile, line);
+        fs.appendFileSync(this.conversationFile, dataToWrite);
       } catch (writeError) {
         if (isNodeError(writeError) && writeError.code === 'ENOENT') {
           fs.mkdirSync(dir, { recursive: true });
           this.ensuredConversationDir = dir;
-          fs.appendFileSync(this.conversationFile, line);
+          fs.appendFileSync(this.conversationFile, dataToWrite);
         } else {
           throw writeError;
         }

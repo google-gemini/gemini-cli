@@ -56,6 +56,7 @@ import type { Part } from '@google/genai';
 import type { Config } from '../config/config.js';
 import { getProjectHash } from '../utils/paths.js';
 import type { HistoryTurn } from '../core/agentChatHistory.js';
+import { debugLogger } from '../utils/debugLogger.js';
 
 vi.mock('../utils/paths.js');
 vi.mock('node:crypto', async (importOriginal) => {
@@ -2591,6 +2592,287 @@ describe('ChatRecordingService', () => {
           status: CoreToolCallStatus.Cancelled,
         }),
       ]);
+    });
+  });
+
+  describe('missing file recovery', () => {
+    it('recreates a deleted session file with clean metadata header and full in-memory history on next record', async () => {
+      const warnSpy = vi
+        .spyOn(debugLogger, 'warn')
+        .mockImplementation(() => {});
+
+      await chatRecordingService.initialize();
+      chatRecordingService.recordMessage({
+        type: 'user',
+        content: 'First user prompt',
+        model: 'gemini-pro',
+      });
+      chatRecordingService.recordMessage({
+        type: 'gemini',
+        content: 'First model reply',
+        model: 'gemini-pro',
+      });
+      chatRecordingService.saveSummary('Session summary');
+
+      const sessionFile = chatRecordingService.getConversationFilePath()!;
+      expect(fs.existsSync(sessionFile)).toBe(true);
+
+      // Resume in a fresh ChatRecordingService so cachedConversation originates from LoadedConversationResult
+      const loadedBeforeDelete = await loadConversationRecord(sessionFile);
+      expect(loadedBeforeDelete).not.toBeNull();
+
+      const resumedService = new ChatRecordingService(mockConfig);
+      await resumedService.initialize({
+        filePath: sessionFile,
+        conversation: loadedBeforeDelete!,
+      });
+
+      // Simulate external deletion of the active session file
+      fs.unlinkSync(sessionFile);
+      expect(fs.existsSync(sessionFile)).toBe(false);
+
+      resumedService.recordMessage({
+        type: 'user',
+        content: 'Second user prompt after deletion',
+        model: 'gemini-pro',
+      });
+
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('went missing; recreating'),
+      );
+      expect(fs.existsSync(sessionFile)).toBe(true);
+
+      const rawLines = fs
+        .readFileSync(sessionFile, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      const headerLine = rawLines[0];
+
+      // Header must contain clean metadata only (no derived LoadedConversationResult fields)
+      expect(headerLine['sessionId']).toBe('test-session-id');
+      expect(headerLine['projectHash']).toBe('test-project-hash');
+      expect(headerLine['summary']).toBe('Session summary');
+      expect(headerLine).not.toHaveProperty('messageCount');
+      expect(headerLine).not.toHaveProperty('userMessageCount');
+      expect(headerLine).not.toHaveProperty('firstUserMessage');
+      expect(headerLine).not.toHaveProperty('hasResumableContent');
+      expect(headerLine).not.toHaveProperty('memoryScratchpadIsStale');
+
+      const reloaded = await loadConversationRecord(sessionFile);
+      expect(reloaded).not.toBeNull();
+      expect(reloaded!.summary).toBe('Session summary');
+      expect(reloaded!.messages).toHaveLength(3);
+      expect(reloaded!.messages.map((m) => m.content)).toEqual([
+        'First user prompt',
+        'First model reply',
+        'Second user prompt after deletion',
+      ]);
+    });
+
+    it('does not duplicate the updated message when recovering during an in-place message update', async () => {
+      vi.spyOn(debugLogger, 'warn').mockImplementation(() => {});
+
+      await chatRecordingService.initialize();
+      chatRecordingService.recordMessage({
+        type: 'user',
+        content: 'Hello',
+        model: 'gemini-pro',
+      });
+      const geminiId = chatRecordingService.recordMessage({
+        type: 'gemini',
+        content: 'Reply',
+        model: 'gemini-pro',
+      });
+
+      const sessionFile = chatRecordingService.getConversationFilePath()!;
+      fs.unlinkSync(sessionFile);
+
+      // recordMessageTokens updates the last gemini message in-place and passes it to pushMessage -> appendRecord
+      chatRecordingService.recordMessageTokens({
+        promptTokenCount: 10,
+        candidatesTokenCount: 20,
+        totalTokenCount: 30,
+      });
+
+      const rawRecords = fs
+        .readFileSync(sessionFile, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      const geminiLines = rawRecords.filter((r) => r['id'] === geminiId);
+
+      expect(geminiLines).toHaveLength(1);
+      expect(geminiLines[0]['tokens']).toEqual(
+        expect.objectContaining({ total: 30 }),
+      );
+
+      const reloaded = await loadConversationRecord(sessionFile);
+      expect(reloaded!.messages).toHaveLength(2);
+    });
+
+    it('preserves message order when recovering during a non-tail recordToolCalls update', async () => {
+      vi.spyOn(debugLogger, 'warn').mockImplementation(() => {});
+
+      await chatRecordingService.initialize();
+      const userId = chatRecordingService.recordMessage({
+        type: 'user',
+        content: 'Run tool',
+        model: 'gemini-pro',
+      });
+      const geminiId = chatRecordingService.recordMessage({
+        type: 'gemini',
+        content: 'Running tool',
+        model: 'gemini-pro',
+      });
+      chatRecordingService.recordToolCalls('gemini-pro', [
+        {
+          id: 'call-non-tail',
+          name: 'run_shell_command',
+          args: { command: 'echo hi' },
+          status: CoreToolCallStatus.Scheduled,
+          timestamp: '2026-12-18T10:00:00.000Z',
+          result: null,
+        },
+      ]);
+      const warningId = chatRecordingService.recordMessage({
+        type: 'warning',
+        content: 'Intermediate warning',
+        model: undefined,
+      });
+
+      const sessionFile = chatRecordingService.getConversationFilePath()!;
+      fs.unlinkSync(sessionFile);
+
+      // Update the earlier gemini message after a warning message was appended
+      chatRecordingService.recordToolCalls('gemini-pro', [
+        {
+          id: 'call-non-tail',
+          name: 'run_shell_command',
+          args: { command: 'echo hi' },
+          status: CoreToolCallStatus.Success,
+          timestamp: '2026-12-18T10:00:01.000Z',
+          result: [{ text: 'ok' }],
+        },
+      ]);
+
+      const rawRecords = fs
+        .readFileSync(sessionFile, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      const geminiLines = rawRecords.filter((r) => r['id'] === geminiId);
+      expect(geminiLines).toHaveLength(1);
+
+      const reloaded = await loadConversationRecord(sessionFile);
+      expect(reloaded).not.toBeNull();
+      expect(reloaded!.messages.map((m) => m.id)).toEqual([
+        userId,
+        geminiId,
+        warningId,
+      ]);
+      expect(reloaded!.messages.map((m) => m.type)).toEqual([
+        'user',
+        'gemini',
+        'warning',
+      ]);
+      const updatedGemini = reloaded!.messages[1];
+      expect(
+        updatedGemini.type === 'gemini' && updatedGemini.toolCalls,
+      ).toEqual([
+        expect.objectContaining({
+          id: 'call-non-tail',
+          status: CoreToolCallStatus.Success,
+        }),
+      ]);
+    });
+
+    it('preserves memoryScratchpad and recovers via ENOENT retry if parent chats dir was also deleted', async () => {
+      vi.spyOn(debugLogger, 'warn').mockImplementation(() => {});
+
+      await chatRecordingService.initialize();
+      chatRecordingService.recordMessage({
+        type: 'user',
+        content: 'Before dir deletion',
+        model: 'gemini-pro',
+      });
+      // Populate memoryScratchpad in cachedConversation
+      // @ts-expect-error accessing private updateMetadata for test setup
+      chatRecordingService.updateMetadata({
+        memoryScratchpad: {
+          version: 1,
+          workflowSummary: 'Preserved scratchpad',
+        },
+      });
+
+      const sessionFile = chatRecordingService.getConversationFilePath()!;
+      const chatsDir = path.dirname(sessionFile);
+      fs.rmSync(chatsDir, { recursive: true, force: true });
+      expect(fs.existsSync(chatsDir)).toBe(false);
+
+      chatRecordingService.recordMessage({
+        type: 'gemini',
+        content: 'After dir deletion',
+        model: 'gemini-pro',
+      });
+
+      expect(fs.existsSync(sessionFile)).toBe(true);
+      const reloaded = await loadConversationRecord(sessionFile);
+      expect(reloaded).not.toBeNull();
+      expect(reloaded!.memoryScratchpad).toEqual({
+        version: 1,
+        workflowSummary: 'Preserved scratchpad',
+      });
+      expect(reloaded!.messages.map((m) => m.content)).toEqual([
+        'Before dir deletion',
+        'After dir deletion',
+      ]);
+    });
+
+    it('does not double-write during new-session initialization or legacy .json migration', async () => {
+      const appendSpy = vi.mocked(fs.appendFileSync);
+      appendSpy.mockClear();
+
+      await chatRecordingService.initialize();
+      expect(appendSpy).toHaveBeenCalledTimes(1);
+
+      // Now test legacy .json -> .jsonl migration
+      const chatsDir = path.join(testTempDir, 'chats');
+      const legacyJsonFile = path.join(
+        chatsDir,
+        `${SESSION_FILE_PREFIX}2025-01-01T00-00-legacy12.json`,
+      );
+      const legacyData: ConversationRecord = {
+        sessionId: 'legacy12-session-id',
+        projectHash: 'test-project-hash',
+        startTime: '2025-01-01T00:00:00.000Z',
+        lastUpdated: '2025-01-01T00:05:00.000Z',
+        messages: [
+          {
+            id: 'legacy-m1',
+            timestamp: '2025-01-01T00:00:00.000Z',
+            type: 'user',
+            content: 'Legacy message',
+          },
+        ],
+      };
+      fs.writeFileSync(legacyJsonFile, JSON.stringify(legacyData));
+
+      const migrationService = new ChatRecordingService(mockConfig);
+      await migrationService.initialize({
+        filePath: legacyJsonFile,
+        conversation: legacyData,
+      });
+
+      const migratedJsonlFile = migrationService.getConversationFilePath()!;
+      expect(migratedJsonlFile).toBe(`${legacyJsonFile}l`);
+
+      const lines = fs
+        .readFileSync(migratedJsonlFile, 'utf8')
+        .trim()
+        .split('\n');
+      // 1 metadata header + 1 migrated message + 1 $set sessionId update = 3 lines
+      expect(lines).toHaveLength(3);
     });
   });
 });
