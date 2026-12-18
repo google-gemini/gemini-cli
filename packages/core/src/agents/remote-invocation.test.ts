@@ -92,12 +92,6 @@ describe('RemoteAgentInvocation', () => {
     mockContext = {
       config: mockConfig,
     } as unknown as AgentLoopContext;
-
-    (
-      RemoteAgentInvocation as unknown as {
-        sessionState?: Map<string, { contextId?: string; taskId?: string }>;
-      }
-    ).sessionState?.clear();
   });
 
   afterEach(() => {
@@ -431,6 +425,108 @@ describe('RemoteAgentInvocation', () => {
         'fourth',
         { contextId: 'ctx-1', taskId: undefined, signal: expect.any(Object) }, // taskId cleared!
       );
+    });
+
+    it('should isolate conversation state across parent sessions, session resets, and endpoints', async () => {
+      const signal = new AbortController().signal;
+      mockClientManager.getClient.mockReturnValue(mockClient);
+      const run = async (
+        def: RemoteAgentDefinition,
+        ctx: AgentLoopContext,
+        reply?: { contextId?: string; taskId?: string },
+      ) => {
+        mockClientManager.sendMessageStream.mockImplementationOnce(
+          async function* () {
+            yield {
+              kind: 'message',
+              messageId: 'msg-1',
+              role: 'agent',
+              parts: [{ kind: 'text', text: 'ok' }],
+              ...reply,
+            };
+          },
+        );
+        await new RemoteAgentInvocation(
+          def,
+          ctx,
+          { query: 'q' },
+          mockMessageBus,
+        ).execute({ abortSignal: signal });
+        return mockClientManager.sendMessageStream.mock.calls.at(-1)?.[2];
+      };
+      const makeSession = (initialId: string) => {
+        let id = initialId;
+        const config = {
+          getSessionId: vi.fn(() => id),
+          getA2AClientManager: vi.fn().mockReturnValue(mockClientManager),
+          injectionService: { getLatestInjectionIndex: vi.fn(() => 0) },
+        } as unknown as Config;
+        return {
+          config,
+          ctx: { config } as unknown as AgentLoopContext,
+          setId: (next: string) => {
+            id = next;
+          },
+        };
+      };
+
+      const fresh = { contextId: undefined, taskId: undefined };
+      const a = makeSession('session-a');
+      const b = makeSession('session-b');
+
+      await run(mockDefinition, a.ctx, {
+        contextId: 'ctx-a',
+        taskId: 'task-a',
+      });
+      // Different parent session starts fresh
+      expect(
+        await run(mockDefinition, b.ctx, { contextId: 'ctx-b' }),
+      ).toMatchObject(fresh);
+      // Same session & name at a different agentCardUrl starts fresh
+      expect(
+        await run(
+          { ...mockDefinition, agentCardUrl: 'http://host-b/card' },
+          a.ctx,
+        ),
+      ).toMatchObject(fresh);
+      // Subagent with matching parentSessionId reuses state; other starts fresh
+      expect(
+        await run(mockDefinition, {
+          config: a.config,
+          promptId: 'sub-1',
+          parentSessionId: 'session-a',
+        } as unknown as AgentLoopContext),
+      ).toMatchObject({ contextId: 'ctx-a', taskId: 'task-a' });
+      expect(
+        await run(mockDefinition, {
+          config: a.config,
+          promptId: 'sub-2',
+          parentSessionId: 'session-other',
+        } as unknown as AgentLoopContext),
+      ).toMatchObject(fresh);
+      // Inline agentCardJson endpoints are isolated
+      await run(
+        {
+          ...mockDefinition,
+          agentCardUrl: undefined,
+          agentCardJson: JSON.stringify({ url: 'http://inline-a/rpc' }),
+        },
+        a.ctx,
+        { contextId: 'ctx-inline-a' },
+      );
+      expect(
+        await run(
+          {
+            ...mockDefinition,
+            agentCardUrl: undefined,
+            agentCardJson: JSON.stringify({ url: 'http://inline-b/rpc' }),
+          },
+          a.ctx,
+        ),
+      ).toMatchObject(fresh);
+      // Resetting sessionId on the same Config starts fresh
+      a.setId('session-a-reset');
+      expect(await run(mockDefinition, a.ctx)).toMatchObject(fresh);
     });
 
     it('should handle streaming updates and reassemble output', async () => {
