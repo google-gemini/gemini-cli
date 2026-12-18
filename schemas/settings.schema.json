@@ -2568,6 +2568,12 @@
             "$ref": "#/$defs/ModelResolution"
           }
         },
+        "numericalRouting": {
+          "title": "Numerical Routing",
+          "description": "Map complexity scores to models. List rules in increasing order of minScore (1–100). The highest minScore at or below the score wins. Scores below the first rule use the standard Flash/Pro threshold.",
+          "markdownDescription": "Map complexity scores to models. List rules in increasing order of minScore (1–100). The highest minScore at or below the score wins. Scores below the first rule use the standard Flash/Pro threshold.\n\n- Category: `Model`\n- Requires restart: `yes`",
+          "$ref": "#/$defs/NumericalRouting"
+        },
         "modelChains": {
           "title": "Model Chains",
           "description": "Availability policy chains defining fallback behavior for models.",
@@ -4708,6 +4714,28 @@
               "target": {
                 "type": "string"
               }
+            }
+          }
+        }
+      }
+    },
+    "NumericalRouting": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["minScore", "model"],
+        "properties": {
+          "minScore": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "model": {
+            "type": "string",
+            "pattern": "\\S",
+            "not": {
+              "pattern": "^\\s*models/\\s*$"
             }
           }
         }

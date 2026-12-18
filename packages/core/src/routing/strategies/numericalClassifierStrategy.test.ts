@@ -20,11 +20,16 @@ import {
   PREVIEW_GEMINI_MODEL_AUTO,
   DEFAULT_GEMINI_MODEL_AUTO,
   DEFAULT_GEMINI_MODEL,
+  BASE_GEMINI_FLASH_LITE_MODEL,
   LATEST_GEMINI_FLASH_MODEL,
 } from '../../config/models.js';
+import { DEFAULT_MODEL_CONFIGS } from '../../config/defaultModelConfigs.js';
 import { promptIdContext } from '../../utils/promptIdContext.js';
 import type { Content } from '@google/genai';
-import type { ResolvedModelConfig } from '../../services/modelConfigService.js';
+import {
+  ModelConfigService,
+  type ModelConfigServiceConfig,
+} from '../../services/modelConfigService.js';
 import { debugLogger } from '../../utils/debugLogger.js';
 import type { LocalLiteRtLmClient } from '../../core/localLiteRtLmClient.js';
 import { AuthType } from '../../core/contentGenerator.js';
@@ -38,7 +43,6 @@ describe('NumericalClassifierStrategy', () => {
   let mockConfig: Config;
   let mockBaseLlmClient: BaseLlmClient;
   let mockLocalLiteRtLmClient: LocalLiteRtLmClient;
-  let mockResolvedConfig: ResolvedModelConfig;
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -50,14 +54,8 @@ describe('NumericalClassifierStrategy', () => {
       signal: new AbortController().signal,
     };
 
-    mockResolvedConfig = {
-      model: 'classifier',
-      generateContentConfig: {},
-    } as unknown as ResolvedModelConfig;
     mockConfig = {
-      modelConfigService: {
-        getResolvedConfig: vi.fn().mockReturnValue(mockResolvedConfig),
-      },
+      modelConfigService: new ModelConfigService({}),
       getModel: vi.fn().mockReturnValue(PREVIEW_GEMINI_MODEL_AUTO),
       getSessionId: vi.fn().mockReturnValue('control-group-id'), // Default to Control Group (Hash 71 >= 50)
       getNumericalRoutingEnabled: vi.fn().mockResolvedValue(true),
@@ -150,7 +148,7 @@ describe('NumericalClassifierStrategy', () => {
       .calls[0][0];
 
     expect(generateJsonCall).toMatchObject({
-      modelConfigKey: { model: mockResolvedConfig.model },
+      modelConfigKey: { model: 'classifier' },
       promptId: 'test-prompt-id',
       abortSignal: mockContext.signal,
       maxAttempts: 2,
@@ -184,6 +182,7 @@ describe('NumericalClassifierStrategy', () => {
         model: PREVIEW_GEMINI_FLASH_MODEL,
         metadata: {
           source: 'NumericalClassifier (Default)',
+          classifierThreshold: 90,
           latencyMs: expect.any(Number),
           reasoning: expect.stringContaining('Score: 80 / Threshold: 90'),
         },
@@ -210,10 +209,102 @@ describe('NumericalClassifierStrategy', () => {
         model: PREVIEW_GEMINI_MODEL,
         metadata: {
           source: 'NumericalClassifier (Default)',
+          classifierThreshold: 90,
           latencyMs: expect.any(Number),
           reasoning: expect.stringContaining('Score: 95 / Threshold: 90'),
         },
       });
+    });
+  });
+
+  describe('configured numerical routing', () => {
+    const rules = [
+      { minScore: 1, model: 'flash-lite' },
+      { minScore: 10, model: 'models/gemini-2.5-flash' },
+      { minScore: 30, model: 'flash' },
+      { minScore: 80, model: 'pro' },
+    ];
+
+    function routeScore(
+      score: number,
+      numericalRouting: ModelConfigServiceConfig['numericalRouting'] = rules,
+    ) {
+      Object.assign(mockConfig, {
+        modelConfigService: new ModelConfigService({
+          ...DEFAULT_MODEL_CONFIGS,
+          numericalRouting,
+        }),
+      });
+      vi.mocked(mockBaseLlmClient.generateJson).mockResolvedValue({
+        complexity_reasoning: 'Test task',
+        complexity_score: score,
+      });
+      return strategy.route(
+        mockContext,
+        mockConfig,
+        mockBaseLlmClient,
+        mockLocalLiteRtLmClient,
+      );
+    }
+
+    it.each([
+      [1, BASE_GEMINI_FLASH_LITE_MODEL, 1],
+      [9, BASE_GEMINI_FLASH_LITE_MODEL, 1],
+      [10, 'gemini-2.5-flash', 10],
+      [29, 'gemini-2.5-flash', 10],
+      [30, PREVIEW_GEMINI_FLASH_MODEL, 30],
+      [79, PREVIEW_GEMINI_FLASH_MODEL, 30],
+      [80, PREVIEW_GEMINI_MODEL, 80],
+      [100, PREVIEW_GEMINI_MODEL, 80],
+    ] as const)('routes score %i to %s', async (score, model, minScore) => {
+      const decision = await routeScore(score);
+      expect(decision).toMatchObject({
+        model,
+        metadata: {
+          source: 'NumericalClassifier (Configured)',
+          classifierThreshold: minScore,
+          reasoning: expect.stringContaining(
+            `Score: ${score} / Threshold: ${minScore}`,
+          ),
+        },
+      });
+      expect(mockConfig.getResolvedClassifierThreshold).not.toHaveBeenCalled();
+    });
+
+    it('resolves configured tiers with dynamic model configuration', async () => {
+      mockConfig.getExperimentalDynamicModelConfiguration = () => true;
+      mockConfig.hasLatestFlashGAAccess = () => true;
+      expect((await routeScore(30))?.model).toBe(LATEST_GEMINI_FLASH_MODEL);
+    });
+
+    it('uses the remote threshold below the first configured score', async () => {
+      vi.mocked(mockConfig.getClassifierThreshold).mockResolvedValue(20);
+      vi.mocked(mockConfig.getResolvedClassifierThreshold).mockResolvedValue(
+        20,
+      );
+      const decision = await routeScore(20, [{ minScore: 30, model: 'flash' }]);
+      expect(decision).toMatchObject({
+        model: PREVIEW_GEMINI_MODEL,
+        metadata: { source: 'NumericalClassifier (Remote)' },
+      });
+    });
+
+    it('ignores the entire table if a later rule is invalid', async () => {
+      const decision = await routeScore(10, [
+        { minScore: 1, model: 'pro' },
+        { minScore: 101, model: 'flash' },
+      ]);
+      expect(decision).toMatchObject({
+        model: PREVIEW_GEMINI_FLASH_MODEL,
+        metadata: { source: 'NumericalClassifier (Default)' },
+      });
+    });
+
+    it('bypasses a configured model that is unavailable', async () => {
+      mockConfig
+        .getModelAvailabilityService()
+        .markTerminal('gemini-2.5-flash', 'quota');
+      expect(await routeScore(10)).toBeNull();
     });
   });
 
@@ -242,6 +333,7 @@ describe('NumericalClassifierStrategy', () => {
         model: PREVIEW_GEMINI_FLASH_MODEL, // Score 60 < Threshold 70
         metadata: {
           source: 'NumericalClassifier (Remote)',
+          classifierThreshold: 70,
           latencyMs: expect.any(Number),
           reasoning: expect.stringContaining('Score: 60 / Threshold: 70'),
         },
@@ -272,6 +364,7 @@ describe('NumericalClassifierStrategy', () => {
         model: PREVIEW_GEMINI_FLASH_MODEL, // Score 40 < Threshold 45.5
         metadata: {
           source: 'NumericalClassifier (Remote)',
+          classifierThreshold: 45.5,
           latencyMs: expect.any(Number),
           reasoning: expect.stringContaining('Score: 40 / Threshold: 45.5'),
         },
@@ -302,6 +395,7 @@ describe('NumericalClassifierStrategy', () => {
         model: PREVIEW_GEMINI_MODEL, // Score 35 >= Threshold 30
         metadata: {
           source: 'NumericalClassifier (Remote)',
+          classifierThreshold: 30,
           latencyMs: expect.any(Number),
           reasoning: expect.stringContaining('Score: 35 / Threshold: 30'),
         },
@@ -330,6 +424,7 @@ describe('NumericalClassifierStrategy', () => {
         model: PREVIEW_GEMINI_FLASH_MODEL, // Score 80 < Default Threshold 90
         metadata: {
           source: 'NumericalClassifier (Default)',
+          classifierThreshold: 90,
           latencyMs: expect.any(Number),
           reasoning: expect.stringContaining('Score: 80 / Threshold: 90'),
         },
@@ -357,6 +452,7 @@ describe('NumericalClassifierStrategy', () => {
         model: PREVIEW_GEMINI_FLASH_MODEL,
         metadata: {
           source: 'NumericalClassifier (Default)',
+          classifierThreshold: 90,
           latencyMs: expect.any(Number),
           reasoning: expect.stringContaining('Score: 80 / Threshold: 90'),
         },
@@ -384,6 +480,7 @@ describe('NumericalClassifierStrategy', () => {
         model: PREVIEW_GEMINI_MODEL,
         metadata: {
           source: 'NumericalClassifier (Default)',
+          classifierThreshold: 90,
           latencyMs: expect.any(Number),
           reasoning: expect.stringContaining('Score: 95 / Threshold: 90'),
         },
