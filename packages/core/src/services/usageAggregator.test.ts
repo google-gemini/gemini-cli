@@ -297,5 +297,136 @@ describe('usageAggregator', () => {
       expect(result.totalWindowSessions).toBe(1);
       expect(result.totalWindowTurns).toBe(3);
     });
+
+    it('aggregates pretty-printed legacy .json sessions alongside .jsonl files', async () => {
+      const legacyFile = path.join(tempDir, 'session-legacy.json');
+      await fs.writeFile(
+        legacyFile,
+        JSON.stringify(
+          {
+            sessionId: 'legacy-sess',
+            projectHash: 'hash',
+            startTime: '2026-11-01T10:00:00.000Z',
+            lastUpdated: '2026-11-01T10:05:00.000Z',
+            messages: [
+              {
+                id: 'legacy-msg-1',
+                type: 'gemini',
+                timestamp: '2026-11-01T10:02:00.000Z',
+                model: 'gemini-2.5-pro',
+                tokens: { input: 30, output: 12, cached: 5, total: 42 },
+              },
+            ],
+          },
+          null,
+          2,
+        ),
+      );
+
+      const jsonlFile = path.join(tempDir, 'session-modern.jsonl');
+      await fs.writeFile(
+        jsonlFile,
+        [
+          JSON.stringify({ sessionId: 'modern-sess', projectHash: 'hash' }),
+          JSON.stringify({
+            id: 'modern-msg-1',
+            type: 'gemini',
+            timestamp: '2026-11-02T11:00:00.000Z',
+            model: 'gemini-2.5-flash',
+            tokens: { input: 60, output: 40, cached: 0, total: 100 },
+          }),
+        ].join('\n') + '\n',
+      );
+
+      const refDate = new Date('2026-11-03T12:00:00.000Z');
+      const result = await aggregateUsageFromRecordings(tempDir, 196, refDate);
+
+      expect(result.totalWindowTokens).toBe(142);
+      expect(result.totalWindowTurns).toBe(2);
+      expect(result.totalWindowSessions).toBe(2);
+      expect(result.dailyUsage.get('2026-11-01')).toEqual({
+        date: '2026-11-01',
+        inputTokens: 30,
+        outputTokens: 12,
+        cachedTokens: 5,
+        totalTokens: 42,
+        turns: 1,
+        sessions: 1,
+        modelBreakdown: { 'gemini-2.5-pro': 42 },
+      });
+      expect(result.dailyUsage.get('2026-11-02')?.totalTokens).toBe(100);
+    });
+
+    it('deduplicates usage when the same session exists in both legacy .json and .jsonl', async () => {
+      const sharedTurn = {
+        id: 'turn-shared',
+        type: 'gemini',
+        timestamp: '2026-11-02T10:00:00.000Z',
+        model: 'gemini-2.5-pro',
+        tokens: { input: 30, output: 12, cached: 0, total: 42 },
+      };
+
+      await fs.writeFile(
+        path.join(tempDir, 'session-dup.json'),
+        JSON.stringify(
+          {
+            sessionId: 'dup-session',
+            projectHash: 'hash',
+            messages: [sharedTurn],
+          },
+          null,
+          2,
+        ),
+      );
+
+      await fs.writeFile(
+        path.join(tempDir, 'session-dup.jsonl'),
+        [
+          JSON.stringify({ sessionId: 'dup-session', projectHash: 'hash' }),
+          JSON.stringify(sharedTurn),
+          JSON.stringify({
+            id: 'turn-newer',
+            type: 'gemini',
+            timestamp: '2026-11-02T10:05:00.000Z',
+            model: 'gemini-2.5-pro',
+            tokens: { input: 20, output: 10, cached: 0, total: 30 },
+          }),
+        ].join('\n') + '\n',
+      );
+
+      const refDate = new Date('2026-11-03T12:00:00.000Z');
+      const result = await aggregateUsageFromRecordings(tempDir, 196, refDate);
+
+      expect(result.totalWindowTokens).toBe(72);
+      expect(result.totalWindowTurns).toBe(2);
+      expect(result.totalWindowSessions).toBe(1);
+    });
+
+    it('skips malformed legacy .json files while preserving valid .jsonl recordings', async () => {
+      await fs.writeFile(
+        path.join(tempDir, 'session-corrupt.json'),
+        '{not valid json',
+      );
+      await fs.writeFile(
+        path.join(tempDir, 'session-valid.jsonl'),
+        [
+          JSON.stringify({ sessionId: 'valid-sess', projectHash: 'hash' }),
+          JSON.stringify({
+            id: 'turn-1',
+            type: 'gemini',
+            timestamp: '2026-11-02T08:00:00.000Z',
+            model: 'gemini-2.5-pro',
+            tokens: { input: 25, output: 15, cached: 0, total: 40 },
+          }),
+        ].join('\n') + '\n',
+      );
+
+      const refDate = new Date('2026-11-03T12:00:00.000Z');
+      const result = await aggregateUsageFromRecordings(tempDir, 196, refDate);
+
+      expect(result.totalWindowTokens).toBe(40);
+      expect(result.totalWindowTurns).toBe(1);
+      expect(result.totalWindowSessions).toBe(1);
+    });
   });
 });

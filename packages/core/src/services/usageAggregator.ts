@@ -265,7 +265,11 @@ function extractPluckedTurn(
   };
 }
 
-async function listJsonlRecordingFiles(chatsDir: string): Promise<string[]> {
+function isRecordingFileName(fileName: string): boolean {
+  return fileName.endsWith('.jsonl') || fileName.endsWith('.json');
+}
+
+async function listRecordingFiles(chatsDir: string): Promise<string[]> {
   let entries: fs.Dirent[];
   try {
     entries = await fs.promises.readdir(chatsDir, { withFileTypes: true });
@@ -273,20 +277,20 @@ async function listJsonlRecordingFiles(chatsDir: string): Promise<string[]> {
     return [];
   }
 
-  const jsonlFiles: string[] = [];
+  const recordingFiles: string[] = [];
   for (const entry of entries) {
-    if (entry.isFile() && entry.name.endsWith('.jsonl')) {
-      jsonlFiles.push(path.join(chatsDir, entry.name));
+    if (entry.isFile() && isRecordingFileName(entry.name)) {
+      recordingFiles.push(path.join(chatsDir, entry.name));
     } else if (entry.isDirectory()) {
-      // Subagent recordings live one directory level under chats/<parentSessionId>/*.jsonl.
+      // Subagent recordings live one directory level under chats/<parentSessionId>/*.jsonl(or .json).
       const subDir = path.join(chatsDir, entry.name);
       try {
         const subEntries = await fs.promises.readdir(subDir, {
           withFileTypes: true,
         });
         for (const subEntry of subEntries) {
-          if (subEntry.isFile() && subEntry.name.endsWith('.jsonl')) {
-            jsonlFiles.push(path.join(subDir, subEntry.name));
+          if (subEntry.isFile() && isRecordingFileName(subEntry.name)) {
+            recordingFiles.push(path.join(subDir, subEntry.name));
           }
         }
       } catch {
@@ -295,18 +299,96 @@ async function listJsonlRecordingFiles(chatsDir: string): Promise<string[]> {
     }
   }
 
-  jsonlFiles.sort();
-  return jsonlFiles;
+  // Process legacy .json files before .jsonl so migrated JSONL records take precedence.
+  recordingFiles.sort((a, b) => {
+    const aIsJsonl = a.endsWith('.jsonl') ? 1 : 0;
+    const bIsJsonl = b.endsWith('.jsonl') ? 1 : 0;
+    return aIsJsonl - bIsJsonl || a.localeCompare(b);
+  });
+  return recordingFiles;
+}
+
+function collectParsedRecord(
+  parsed: unknown,
+  perFileTurns: Map<string, PluckedTurnUsage>,
+  nextAnonKey: () => string,
+): string | undefined {
+  if (!isPlainRecord(parsed)) {
+    return undefined;
+  }
+
+  const fields: RawRecordFields = parsed;
+  let detectedSessionId: string | undefined;
+  if (
+    typeof fields.sessionId === 'string' &&
+    fields.sessionId.trim().length > 0
+  ) {
+    detectedSessionId = fields.sessionId.trim();
+  }
+
+  if (isPlainRecord(fields.$set)) {
+    const setFields: RawRecordFields = fields.$set;
+    if (
+      typeof setFields.sessionId === 'string' &&
+      setFields.sessionId.trim().length > 0
+    ) {
+      detectedSessionId = setFields.sessionId.trim();
+    }
+    if (Array.isArray(setFields.messages)) {
+      for (const msg of setFields.messages) {
+        const extracted = extractPluckedTurn(msg, nextAnonKey);
+        if (extracted) {
+          perFileTurns.set(extracted.key, extracted.usage);
+        }
+      }
+    }
+    return detectedSessionId;
+  }
+
+  if (Array.isArray(fields.messages)) {
+    for (const msg of fields.messages) {
+      const extracted = extractPluckedTurn(msg, nextAnonKey);
+      if (extracted) {
+        perFileTurns.set(extracted.key, extracted.usage);
+      }
+    }
+    return detectedSessionId;
+  }
+
+  const extracted = extractPluckedTurn(parsed, nextAnonKey);
+  if (extracted) {
+    perFileTurns.set(extracted.key, extracted.usage);
+  }
+
+  return detectedSessionId;
 }
 
 async function collectFileTurnUsages(filePath: string): Promise<{
   sessionKey: string;
-  turns: Iterable<PluckedTurnUsage>;
+  turns: Map<string, PluckedTurnUsage>;
 }> {
   const perFileTurns = new Map<string, PluckedTurnUsage>();
   let detectedSessionId: string | undefined;
   let anonCounter = 0;
   const nextAnonKey = () => `__anon_${anonCounter++}`;
+
+  if (filePath.endsWith('.json')) {
+    try {
+      const content = await fs.promises.readFile(filePath, 'utf-8');
+      const parsed: unknown = JSON.parse(content);
+      const sessionId = collectParsedRecord(parsed, perFileTurns, nextAnonKey);
+      if (sessionId) {
+        detectedSessionId = sessionId;
+      }
+    } catch {
+      // Skip malformed or unreadable legacy JSON session files gracefully.
+    }
+
+    return {
+      sessionKey: detectedSessionId ?? filePath.replace(/\.jsonl?$/, ''),
+      turns: perFileTurns,
+    };
+  }
 
   const fileStream = fs.createReadStream(filePath, { encoding: 'utf-8' });
   const rl = readline.createInterface({
@@ -321,50 +403,13 @@ async function collectFileTurnUsages(filePath: string): Promise<{
       }
       try {
         const parsed: unknown = JSON.parse(line);
-        if (!isPlainRecord(parsed)) {
-          continue;
-        }
-
-        const fields: RawRecordFields = parsed;
-        if (
-          typeof fields.sessionId === 'string' &&
-          fields.sessionId.trim().length > 0
-        ) {
-          detectedSessionId = fields.sessionId.trim();
-        }
-
-        if (isPlainRecord(fields.$set)) {
-          const setFields: RawRecordFields = fields.$set;
-          if (
-            typeof setFields.sessionId === 'string' &&
-            setFields.sessionId.trim().length > 0
-          ) {
-            detectedSessionId = setFields.sessionId.trim();
-          }
-          if (Array.isArray(setFields.messages)) {
-            for (const msg of setFields.messages) {
-              const extracted = extractPluckedTurn(msg, nextAnonKey);
-              if (extracted) {
-                perFileTurns.set(extracted.key, extracted.usage);
-              }
-            }
-          }
-          continue;
-        }
-
-        if (Array.isArray(fields.messages)) {
-          for (const msg of fields.messages) {
-            const extracted = extractPluckedTurn(msg, nextAnonKey);
-            if (extracted) {
-              perFileTurns.set(extracted.key, extracted.usage);
-            }
-          }
-          continue;
-        }
-
-        const extracted = extractPluckedTurn(parsed, nextAnonKey);
-        if (extracted) {
-          perFileTurns.set(extracted.key, extracted.usage);
+        const sessionId = collectParsedRecord(
+          parsed,
+          perFileTurns,
+          nextAnonKey,
+        );
+        if (sessionId) {
+          detectedSessionId = sessionId;
         }
       } catch {
         // Skip corrupt or incomplete JSONL lines gracefully.
@@ -379,8 +424,8 @@ async function collectFileTurnUsages(filePath: string): Promise<{
   }
 
   return {
-    sessionKey: detectedSessionId ?? filePath,
-    turns: perFileTurns.values(),
+    sessionKey: detectedSessionId ?? filePath.replace(/\.jsonl?$/, ''),
+    turns: perFileTurns,
   };
 }
 
@@ -458,8 +503,8 @@ function computeHeatmapMetrics(
 }
 
 /**
- * Streams `.jsonl` chat recordings under `chatsDir` asynchronously to compute
- * daily token usage summaries, rolling window totals, and usage streaks.
+ * Reads `.jsonl` and legacy `.json` chat recordings under `chatsDir` asynchronously
+ * to compute daily token usage summaries, rolling window totals, and usage streaks.
  */
 export async function aggregateUsageFromRecordings(
   chatsDir: string,
@@ -478,12 +523,27 @@ export async function aggregateUsageFromRecordings(
     };
   }
 
-  const files = await listJsonlRecordingFiles(chatsDir);
-  const sessionsByDate = new Map<string, Set<string>>();
-
+  const files = await listRecordingFiles(chatsDir);
+  const turnsBySession = new Map<string, Map<string, PluckedTurnUsage>>();
   for (const filePath of files) {
     const { sessionKey, turns } = await collectFileTurnUsages(filePath);
-    for (const turn of turns) {
+    if (turns.size === 0) {
+      continue;
+    }
+    let sessionTurns = turnsBySession.get(sessionKey);
+    if (!sessionTurns) {
+      sessionTurns = new Map<string, PluckedTurnUsage>();
+      turnsBySession.set(sessionKey, sessionTurns);
+    }
+    for (const [turnKey, turn] of turns.entries()) {
+      sessionTurns.set(turnKey, turn);
+    }
+  }
+
+  const sessionsByDate = new Map<string, Set<string>>();
+
+  for (const [sessionKey, sessionTurns] of turnsBySession.entries()) {
+    for (const turn of sessionTurns.values()) {
       const entry = usageMap.get(turn.dateKey) ?? {
         date: turn.dateKey,
         totalTokens: 0,
