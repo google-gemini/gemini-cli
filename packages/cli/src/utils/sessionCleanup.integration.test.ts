@@ -91,6 +91,7 @@ describe('Session Cleanup Integration', () => {
         lastUpdated: oldDate.toISOString(),
       }),
     );
+    await fs.utimes(sessionFile, oldDate, oldDate);
 
     const config = createTestConfig();
     config.storage.getProjectTempDir = vi.fn().mockReturnValue(tempDir);
@@ -175,6 +176,7 @@ describe('Session Cleanup Integration', () => {
         lastUpdated: oldDate.toISOString(),
       }),
     );
+    await fs.utimes(oldSessionFile, oldDate, oldDate);
 
     // Create a recent session file that should be kept
     const recentSessionFile = path.join(
@@ -190,6 +192,7 @@ describe('Session Cleanup Integration', () => {
         lastUpdated: recentDate.toISOString(),
       }),
     );
+    await fs.utimes(recentSessionFile, recentDate, recentDate);
 
     // Create a current session file that should always be kept
     const currentSessionFile = path.join(
@@ -288,6 +291,7 @@ describe('Session Cleanup Integration', () => {
         lastUpdated: oldDate.toISOString(),
       }),
     );
+    await fs.utimes(parentFile, oldDate, oldDate);
 
     const subagentSessionId = 'subagent-uuid-456';
     const subagentFile = path.join(
@@ -303,6 +307,7 @@ describe('Session Cleanup Integration', () => {
         lastUpdated: oldDate.toISOString(),
       }),
     );
+    await fs.utimes(subagentFile, oldDate, oldDate);
 
     const parentLogFile = path.join(
       logsDir,
