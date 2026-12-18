@@ -32,8 +32,11 @@ export const SENSITIVE_KEY_PATTERNS = [
   'client_id',
 ];
 
-const NORMALIZED_SENSITIVE_KEY_PATTERNS: readonly string[] =
-  SENSITIVE_KEY_PATTERNS.map((pattern) => pattern.replace(/[-_]/g, ''));
+const NORMALIZED_SENSITIVE_KEY_PATTERNS: readonly string[] = Array.from(
+  new Set(
+    SENSITIVE_KEY_PATTERNS.map((pattern) => pattern.replace(/[-_]/g, '')),
+  ),
+);
 
 const DEFAULT_MAX_SANITIZE_DEPTH = 20;
 const MAX_PEM_HEADER_LENGTH = 64;
@@ -219,9 +222,13 @@ function redactUrlCredentials(input: string): string {
 const KNOWN_SECRET_TOKEN_REGEX =
   /\b(?:AIza[0-9A-Za-z_-]{20,}|ya29\.[0-9A-Za-z._-]+|sk-ant-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,})\b/g;
 
-const URL_SAFE_KEY_PATTERN = SENSITIVE_KEY_PATTERNS.map((p) =>
-  p.replace(/[-_]/g, '(?:[-_]|%2D|%5F|%2d|%5f)?'),
-).join('|');
+const URL_SAFE_KEY_PATTERNS = Array.from(
+  new Set(
+    SENSITIVE_KEY_PATTERNS.map((p) => p.replace(/[-_]/g, '(?:[-_]|%2D|%5F)?')),
+  ),
+);
+const URL_SAFE_KEY_PATTERN = URL_SAFE_KEY_PATTERNS.join('|');
+const URL_ENCODED_DELIMITER_REGEX = /%3[ad]/i;
 
 const KEY_IDENTIFIER_SEGMENT = '(?:[A-Za-z0-9_-]|%[0-9A-Fa-f]{2}){0,32}';
 const DOUBLE_QUOTED_VALUE = String.raw`"(?:[^"\\\r\n]|\\[^\r\n])*(?:"|\\?(?=\r|\n|$))`;
@@ -281,6 +288,14 @@ function findEscapedDoubleQuotedEnd(input: string, start: number): number {
 }
 
 function redactKeyValueDelimiters(input: string): string {
+  if (
+    !input.includes(':') &&
+    !input.includes('=') &&
+    !(input.includes('%') && URL_ENCODED_DELIMITER_REGEX.test(input))
+  ) {
+    return input;
+  }
+
   const regex = new RegExp(KEY_WITH_DELIMITER_REGEX);
   let lastCopied = 0;
   let chunks: string[] | null = null;
@@ -309,12 +324,27 @@ function redactKeyValueDelimiters(input: string): string {
 }
 
 const TOKEN_VALUE_PATTERN = `[A-Za-z0-9._\\-/+=]{8,}`;
-const SPACE_KEYWORDS = [
-  ...SENSITIVE_KEY_PATTERNS.map((p) =>
-    p.replace(/[-_]/g, '(?:[-_]|%2D|%5F|%2d|%5f)?'),
-  ),
-  'bearer',
-];
+const SPACE_KEYWORDS = [...URL_SAFE_KEY_PATTERNS, 'bearer'];
+// Drop probe branches implied by a shorter separator-free keyword
+// (e.g. `access_token` is implied by `token`, `authorization` by `auth`).
+const SIMPLE_KEYWORD_LITERALS = [...SENSITIVE_KEY_PATTERNS, 'bearer'].filter(
+  (p) => !p.includes('_') && !p.includes('-'),
+);
+const SENSITIVE_KEYWORD_PROBE_REGEX = new RegExp(
+  Array.from(
+    new Set(
+      [...SENSITIVE_KEY_PATTERNS, 'bearer']
+        .filter(
+          (p) =>
+            !SIMPLE_KEYWORD_LITERALS.some(
+              (lit) => lit !== p && p.includes(lit),
+            ),
+        )
+        .map((p) => p.replace(/[-_]/g, '(?:[-_]|%2D|%5F)?')),
+    ),
+  ).join('|'),
+  'i',
+);
 const SPACE_SEPARATED_REGEX = new RegExp(
   `\\b((?:--)?(?:${SPACE_KEYWORDS.join('|')})(?:[ \\t]*:[ \\t]*bearer)?[ \\t]+)(${TOKEN_VALUE_PATTERN})`,
   'gi',
@@ -323,6 +353,8 @@ const SPACE_SEPARATED_REGEX = new RegExp(
 // Zero-backtracking token scanner + O(1) suffix check to guarantee strictly O(N) redaction.
 const PATH_TOKEN_REGEX = /(?:[a-zA-Z]:(?=[/\\]))?[^\s"'`<>|=:([,;)\]]+/g;
 const SENSITIVE_FILE_EXT_SUFFIX_REGEX = /[^/\\.]\.(?:key|pem|p12|pfx)$/i;
+const SENSITIVE_FILE_EXT_PROBE_REGEX =
+  /[^/\\.]\.(?:key|pem|p12|pfx)(?:$|[\s"'`<>|=:([,;)\].?!])/i;
 
 /**
  * Checks whether an object key or parameter name matches a sensitive pattern.
@@ -330,10 +362,12 @@ const SENSITIVE_FILE_EXT_SUFFIX_REGEX = /[^/\\.]\.(?:key|pem|p12|pfx)$/i;
 export function isSensitiveKey(key: string): boolean {
   // Decode key to handle URL-encoded sensitive keys (e.g., api%5fkey)
   let decodedKey = key;
-  try {
-    decodedKey = decodeURIComponent(key);
-  } catch {
-    // Ignore decoding errors
+  if (key.includes('%')) {
+    try {
+      decodedKey = decodeURIComponent(key);
+    } catch {
+      // Ignore decoding errors
+    }
   }
   const keyNormalized = decodedKey.toLowerCase().replace(/[-_]/g, '');
   return NORMALIZED_SENSITIVE_KEY_PATTERNS.some((pattern) =>
@@ -419,31 +453,38 @@ export function sanitizeErrorMessage(message: string): string {
   // 3. Redact known high-confidence token formats (Google API/OAuth keys, OpenAI/Anthropic/Slack/GitHub tokens, AWS keys, JWTs)
   sanitized = sanitized.replace(KNOWN_SECRET_TOKEN_REGEX, '[REDACTED]');
 
-  // 4. Handle key-value pairs with delimiters (=, :, CLI-style --flag, suffixed keys)
-  sanitized = redactKeyValueDelimiters(sanitized);
+  // 4 & 5. Skip key-value and space-separated keyword scans when no sensitive keyword appears
+  if (SENSITIVE_KEYWORD_PROBE_REGEX.test(sanitized)) {
+    // 4. Handle key-value pairs with delimiters (=, :, CLI-style --flag, suffixed keys)
+    sanitized = redactKeyValueDelimiters(sanitized);
 
-  // 5. Handle space-separated sensitive keywords (e.g. "password mypass", "--api-key secret")
-  sanitized = sanitized.replace(SPACE_SEPARATED_REGEX, '$1[REDACTED]');
+    // 5. Handle space-separated sensitive keywords (e.g. "password mypass", "--api-key secret")
+    if (sanitized.includes(' ') || sanitized.includes('\t')) {
+      sanitized = sanitized.replace(SPACE_SEPARATED_REGEX, '$1[REDACTED]');
+    }
+  }
 
   // 6. Handle sensitive key/certificate file path redaction (zero-backtracking token scan),
   // preserving trailing sentence punctuation (., ?, !).
-  sanitized = sanitized.replace(PATH_TOKEN_REGEX, (token) => {
-    let end = token.length;
-    while (
-      end > 0 &&
-      (token[end - 1] === '.' ||
-        token[end - 1] === '?' ||
-        token[end - 1] === '!')
-    ) {
-      end -= 1;
-    }
-    const coreToken = end === token.length ? token : token.slice(0, end);
-    if (!SENSITIVE_FILE_EXT_SUFFIX_REGEX.test(coreToken)) {
-      return token;
-    }
-    const trailingPunctuation = token.slice(end);
-    return `/path/to/[REDACTED].key${trailingPunctuation}`;
-  });
+  if (SENSITIVE_FILE_EXT_PROBE_REGEX.test(sanitized)) {
+    sanitized = sanitized.replace(PATH_TOKEN_REGEX, (token) => {
+      let end = token.length;
+      while (
+        end > 0 &&
+        (token[end - 1] === '.' ||
+          token[end - 1] === '?' ||
+          token[end - 1] === '!')
+      ) {
+        end -= 1;
+      }
+      const coreToken = end === token.length ? token : token.slice(0, end);
+      if (!SENSITIVE_FILE_EXT_SUFFIX_REGEX.test(coreToken)) {
+        return token;
+      }
+      const trailingPunctuation = token.slice(end);
+      return `/path/to/[REDACTED].key${trailingPunctuation}`;
+    });
+  }
 
   return sanitized;
 }
