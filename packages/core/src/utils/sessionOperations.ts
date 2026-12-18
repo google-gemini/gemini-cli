@@ -53,6 +53,24 @@ export function validateAndSanitizeSessionId(sessionId: string): string {
   return sanitized;
 }
 
+function throwIfFailures(
+  label: string,
+  failures: ReadonlyArray<{ target: string; error: unknown }>,
+): void {
+  if (failures.length === 0) {
+    return;
+  }
+  const details = failures
+    .map(
+      ({ target, error }) =>
+        `${target}: ${error instanceof Error ? error.message : String(error)}`,
+    )
+    .join('; ');
+  throw new Error(`${label} (${details})`, {
+    cause: failures[0].error,
+  });
+}
+
 /**
  * Asynchronously deletes activity logs and tool outputs for a specific session ID.
  */
@@ -60,60 +78,81 @@ export async function deleteSessionArtifactsAsync(
   sessionId: string,
   tempDir: string,
 ): Promise<void> {
+  const failures: Array<{ target: string; error: unknown }> = [];
+  let safeSessionId: string;
   try {
-    const safeSessionId = validateAndSanitizeSessionId(sessionId);
-    const logsDir = path.join(tempDir, LOGS_DIR);
-    const logPath = path.join(logsDir, `session-${safeSessionId}.jsonl`);
-
-    // Use fs.promises.unlink directly since we don't need to check exists first
-    // (catching ENOENT is idiomatic for async file system ops)
-    await fs.unlink(logPath).catch((err: NodeJS.ErrnoException) => {
-      if (err.code !== 'ENOENT') throw err;
-    });
-
-    const toolOutputsBase = path.join(tempDir, TOOL_OUTPUTS_DIR);
-    const toolOutputDir = path.join(
-      toolOutputsBase,
-      `session-${safeSessionId}`,
-    );
-
-    await fs
-      .rm(toolOutputDir, { recursive: true, force: true })
-      .catch((err: NodeJS.ErrnoException) => {
-        if (err.code !== 'ENOENT') throw err;
-      });
-
-    // Top-level session directory (e.g., tempDir/safeSessionId). Reserved
-    // directory names (chats, logs, tool-outputs) are skipped here to prevent
-    // a crafted session file from causing one of the project's top-level
-    // temp directories to be deleted. Case-insensitive because macOS and
-    // Windows resolve `Chats` and `chats` to the same path.
-    //
-    // `safeSessionId` should never contain path separators (sanitizeFilenamePart
-    // replaces every non-`[a-zA-Z0-9_-]` character with `_`), but we re-assert
-    // it here so this deletion path is internally defended against future
-    // changes to the sanitizer.
-    const hasSeparator =
-      safeSessionId.includes(path.sep) ||
-      safeSessionId.includes('/') ||
-      safeSessionId.includes('\\');
-    if (
-      !hasSeparator &&
-      !RESERVED_SESSION_DIR_NAMES.has(safeSessionId.toLowerCase())
-    ) {
-      const sessionDir = path.join(tempDir, safeSessionId);
-      await fs
-        .rm(sessionDir, { recursive: true, force: true })
-        .catch((err: NodeJS.ErrnoException) => {
-          if (err.code !== 'ENOENT') throw err;
-        });
-    }
+    safeSessionId = validateAndSanitizeSessionId(sessionId);
   } catch (error) {
     debugLogger.error(
       `Error deleting session artifacts for ${sessionId}:`,
       error,
     );
+    throw error;
   }
+
+  const logsDir = path.join(tempDir, LOGS_DIR);
+  const logPath = path.join(logsDir, `session-${safeSessionId}.jsonl`);
+  const toolOutputsBase = path.join(tempDir, TOOL_OUTPUTS_DIR);
+  const toolOutputDir = path.join(toolOutputsBase, `session-${safeSessionId}`);
+
+  const cleanupTasks: Array<{ target: string; run: () => Promise<void> }> = [
+    {
+      target: logPath,
+      // Use fs.promises.unlink directly since we don't need to check exists first
+      // (catching ENOENT is idiomatic for async file system ops)
+      run: () => fs.unlink(logPath),
+    },
+    {
+      target: toolOutputDir,
+      run: () => fs.rm(toolOutputDir, { recursive: true, force: true }),
+    },
+  ];
+
+  // Top-level session directory (e.g., tempDir/safeSessionId). Reserved
+  // directory names (chats, logs, tool-outputs) are skipped here to prevent
+  // a crafted session file from causing one of the project's top-level
+  // temp directories to be deleted. Case-insensitive because macOS and
+  // Windows resolve `Chats` and `chats` to the same path.
+  //
+  // `safeSessionId` should never contain path separators (sanitizeFilenamePart
+  // replaces every non-`[a-zA-Z0-9_-]` character with `_`), but we re-assert
+  // it here so this deletion path is internally defended against future
+  // changes to the sanitizer.
+  const hasSeparator =
+    safeSessionId.includes(path.sep) ||
+    safeSessionId.includes('/') ||
+    safeSessionId.includes('\\');
+  if (
+    !hasSeparator &&
+    !RESERVED_SESSION_DIR_NAMES.has(safeSessionId.toLowerCase())
+  ) {
+    const sessionDir = path.join(tempDir, safeSessionId);
+    cleanupTasks.push({
+      target: sessionDir,
+      run: () => fs.rm(sessionDir, { recursive: true, force: true }),
+    });
+  }
+
+  const results = await Promise.allSettled(
+    cleanupTasks.map((task) => task.run()),
+  );
+  results.forEach((result, index) => {
+    if (result.status === 'rejected') {
+      const error: unknown = result.reason;
+      if (!isNodeError(error) || error.code !== 'ENOENT') {
+        debugLogger.error(
+          `Error deleting session artifact ${cleanupTasks[index].target}:`,
+          error,
+        );
+        failures.push({ target: cleanupTasks[index].target, error });
+      }
+    }
+  });
+
+  throwIfFailures(
+    `Failed to delete session artifacts for ${sessionId}`,
+    failures,
+  );
 }
 
 /**
@@ -133,6 +172,8 @@ export async function deleteSubagentSessionDirAndArtifactsAsync(
     throw new Error(`Dangerous subagent directory path: ${subagentDir}`);
   }
 
+  const failures: Array<{ target: string; error: unknown }> = [];
+
   try {
     const files = await fs
       .readdir(subagentDir, { withFileTypes: true })
@@ -147,25 +188,38 @@ export async function deleteSubagentSessionDirAndArtifactsAsync(
         (file.name.endsWith('.json') || file.name.endsWith('.jsonl'))
       ) {
         const agentId = path.basename(file.name, path.extname(file.name));
-        await deleteSessionArtifactsAsync(agentId, tempDir);
+        try {
+          await deleteSessionArtifactsAsync(agentId, tempDir);
+        } catch (error) {
+          failures.push({ target: `subagent ${agentId}`, error });
+        }
       }
     }
-
-    // Finally, remove the directory itself
-    await fs
-      .rm(subagentDir, { recursive: true, force: true })
-      .catch((err: NodeJS.ErrnoException) => {
-        if (err.code !== 'ENOENT') throw err;
-      });
   } catch (error) {
     debugLogger.error(
       `Error cleaning up subagents for parent ${parentSessionId}:`,
       error,
     );
-    // If directory listing fails, we still try to remove the directory if it exists,
-    // or let the error propagate if it's a critical failure.
-    await fs.rm(subagentDir, { recursive: true, force: true }).catch(() => {});
+    failures.push({ target: subagentDir, error });
   }
+
+  // Always attempt to remove the subagent directory itself
+  try {
+    await fs.rm(subagentDir, { recursive: true, force: true });
+  } catch (error) {
+    if (!isNodeError(error) || error.code !== 'ENOENT') {
+      debugLogger.error(
+        `Error removing subagent directory ${subagentDir}:`,
+        error,
+      );
+      failures.push({ target: subagentDir, error });
+    }
+  }
+
+  throwIfFailures(
+    `Failed to delete subagent artifacts for ${parentSessionId}`,
+    failures,
+  );
 }
 
 /**
@@ -219,6 +273,7 @@ export async function deleteSessionFileAndArtifacts(
 ): Promise<void> {
   const filePath = path.join(chatsDir, file);
   let fullSessionId: string | undefined;
+  const failures: Array<{ target: string; error: unknown }> = [];
 
   try {
     const CHUNK_SIZE = 4096;
@@ -264,12 +319,20 @@ export async function deleteSessionFileAndArtifacts(
     }
 
     if (fullSessionId) {
-      await deleteSessionArtifactsAsync(fullSessionId, tempDir);
-      await deleteSubagentSessionDirAndArtifactsAsync(
-        fullSessionId,
-        chatsDir,
-        tempDir,
-      );
+      try {
+        await deleteSessionArtifactsAsync(fullSessionId, tempDir);
+      } catch (error) {
+        failures.push({ target: `artifacts for ${fullSessionId}`, error });
+      }
+      try {
+        await deleteSubagentSessionDirAndArtifactsAsync(
+          fullSessionId,
+          chatsDir,
+          tempDir,
+        );
+      } catch (error) {
+        failures.push({ target: `subagents for ${fullSessionId}`, error });
+      }
     }
   } catch (error) {
     // ENOENT here is most likely a concurrent deletion race (another caller
@@ -280,16 +343,20 @@ export async function deleteSessionFileAndArtifacts(
         `Error deleting artifacts for session file ${file}:`,
         error,
       );
+      failures.push({ target: `artifacts for ${file}`, error });
     }
   } finally {
     try {
       await fs.unlink(filePath);
     } catch (error) {
-      if (isNodeError(error) && error.code !== 'ENOENT') {
+      if (!isNodeError(error) || error.code !== 'ENOENT') {
         debugLogger.error(`Error unlinking session file ${file}:`, error);
+        failures.push({ target: filePath, error });
       }
     }
   }
+
+  throwIfFailures('Failed to delete session files', failures);
 }
 
 /**
