@@ -242,6 +242,7 @@ export class Session {
     }
     // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
     this.context.config.setApprovalMode(mode.id as ApprovalMode);
+    this.chat.getChatRecordingService?.()?.recordApprovalMode(mode.id);
     return {};
   }
 

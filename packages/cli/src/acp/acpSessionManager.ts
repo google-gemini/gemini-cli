@@ -5,6 +5,7 @@
  */
 
 import {
+  type ApprovalMode,
   type Config,
   AuthType,
   MCPServerConfig,
@@ -273,6 +274,14 @@ export class AcpSessionManager {
 
       const messages = sessionData.messages ?? [];
       const clientHistory = convertSessionToClientHistory(messages);
+
+      if (sessionData.approvalMode) {
+        const validModes = buildAvailableModes(config.isPlanEnabled());
+        if (validModes.some((m) => m.id === sessionData.approvalMode)) {
+          // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
+          config.setApprovalMode(sessionData.approvalMode as ApprovalMode);
+        }
+      }
 
       const geminiClient = config.getGeminiClient();
       await geminiClient.resumeChat(clientHistory, {
