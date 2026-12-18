@@ -3,7 +3,8 @@
  * Copyright 2026 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, type Mock } from 'vitest';
+import { Config } from '@google/gemini-cli-core';
 import { GeminiCliSession } from './session.js';
 import type { GeminiCliAgent } from './agent.js';
 import type { GeminiCliAgentOptions } from './types.js';
@@ -32,6 +33,7 @@ mockToolRegistry.clone.mockImplementation(function (
 const mockConfig = {
   initialize: vi.fn().mockResolvedValue(undefined),
   refreshAuth: vi.fn().mockResolvedValue(undefined),
+  dispose: vi.fn().mockResolvedValue(undefined),
   getSkillManager: vi.fn().mockReturnValue({
     getSkills: vi.fn().mockReturnValue([]),
     addSkills: vi.fn(),
@@ -335,5 +337,101 @@ describe('GeminiCliSession sendStream()', () => {
     }
     expect(mockConfig.setUserMemory).not.toHaveBeenCalled();
     expect(mockClient.updateSystemInstruction).not.toHaveBeenCalled();
+  });
+});
+
+const configConstructor = Config as unknown as Mock;
+
+describe('GeminiCliSession resource lifecycle', () => {
+  it('does not construct Config until initialize()', async () => {
+    const session = new GeminiCliSession(
+      baseOptions,
+      'session-lifecycle-1',
+      mockAgent,
+    );
+
+    expect(configConstructor).not.toHaveBeenCalled();
+
+    await session.initialize();
+    await session.initialize();
+
+    expect(configConstructor).toHaveBeenCalledTimes(1);
+  });
+
+  it('shares one initialization across concurrent calls', async () => {
+    const session = new GeminiCliSession(
+      baseOptions,
+      'session-lifecycle-concurrent',
+      mockAgent,
+    );
+
+    await Promise.all([session.initialize(), session.initialize()]);
+
+    expect(configConstructor).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not construct Config for discarded unused sessions', () => {
+    for (let index = 0; index < 12; index += 1) {
+      new GeminiCliSession(baseOptions, `unused-${index}`, mockAgent);
+    }
+
+    expect(configConstructor).not.toHaveBeenCalled();
+  });
+
+  it('close() disposes the Config once and is idempotent', async () => {
+    const session = new GeminiCliSession(
+      baseOptions,
+      'session-lifecycle-2',
+      mockAgent,
+    );
+    await session.initialize();
+
+    await session.close();
+    expect(mockConfig.dispose).toHaveBeenCalledTimes(1);
+
+    await session.close();
+    expect(mockConfig.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('close() before initialize() does not construct Config', async () => {
+    const session = new GeminiCliSession(
+      baseOptions,
+      'session-lifecycle-3',
+      mockAgent,
+    );
+
+    await session.close();
+
+    expect(configConstructor).not.toHaveBeenCalled();
+    expect(mockConfig.dispose).not.toHaveBeenCalled();
+  });
+
+  it('rejects initialize() after close()', async () => {
+    const session = new GeminiCliSession(
+      baseOptions,
+      'session-lifecycle-4',
+      mockAgent,
+    );
+    await session.close();
+
+    await expect(session.initialize()).rejects.toThrow(
+      'Cannot initialize a closed session.',
+    );
+    expect(configConstructor).not.toHaveBeenCalled();
+  });
+
+  it('disposes a partially initialized Config when initialize() fails', async () => {
+    mockConfig.refreshAuth.mockRejectedValueOnce(new Error('auth failed'));
+    const session = new GeminiCliSession(
+      baseOptions,
+      'session-lifecycle-5',
+      mockAgent,
+    );
+
+    await expect(session.initialize()).rejects.toThrow('auth failed');
+
+    expect(mockConfig.dispose).toHaveBeenCalledTimes(1);
+    await session.close();
+    expect(mockConfig.dispose).toHaveBeenCalledTimes(1);
   });
 });
