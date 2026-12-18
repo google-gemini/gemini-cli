@@ -35,6 +35,7 @@ const mockIsBinary = vi.hoisted(() => vi.fn());
 const mockPlatform = vi.hoisted(() => vi.fn());
 const mockHomedir = vi.hoisted(() => vi.fn());
 const mockMkdirSync = vi.hoisted(() => vi.fn());
+const mockExistsSync = vi.hoisted(() => vi.fn());
 const mockCreateWriteStream = vi.hoisted(() => vi.fn());
 const mockStatSync = vi.hoisted(() => vi.fn());
 const mockFstatSync = vi.hoisted(() => vi.fn());
@@ -68,12 +69,14 @@ vi.mock('node:fs', async (importOriginal) => {
     default: {
       ...actual,
       mkdirSync: mockMkdirSync,
+      existsSync: mockExistsSync,
       createWriteStream: mockCreateWriteStream,
       statSync: mockStatSync,
       fstatSync: mockFstatSync,
       closeSync: mockCloseSync,
     },
     mkdirSync: mockMkdirSync,
+    existsSync: mockExistsSync,
     createWriteStream: mockCreateWriteStream,
     statSync: mockStatSync,
     fstatSync: mockFstatSync,
@@ -760,6 +763,7 @@ describe('ShellExecutionService', () => {
       };
 
       mockMkdirSync.mockReturnValue(undefined);
+      mockExistsSync.mockReturnValue(false);
       mockCreateWriteStream.mockReturnValue(
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         mockWriteStream as any,
@@ -786,6 +790,8 @@ describe('ShellExecutionService', () => {
       (ShellExecutionService as any).activeChildProcesses.clear();
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (ShellExecutionService as any).backgroundProcessHistory.clear();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (ShellExecutionService as any).backgroundLogPaths.clear();
     });
 
     afterEach(() => {
@@ -840,6 +846,37 @@ describe('ShellExecutionService', () => {
 
       await ShellExecutionService.kill(handle.pid!);
       expect(mockWriteStream.end).toHaveBeenCalled();
+    });
+
+    it('uses a unique log path when a retained PID log already exists', async () => {
+      const abortController = new AbortController();
+      const handle = await ShellExecutionService.execute(
+        'pid-reuse-log-collision',
+        '/',
+        onOutputEventMock,
+        abortController.signal,
+        true,
+        shellExecutionConfig,
+      );
+
+      mockExistsSync.mockReturnValue(true);
+      ShellExecutionService.background(
+        handle.pid!,
+        'default',
+        'pid-reuse-log-collision',
+      );
+
+      const [logPath] = mockCreateWriteStream.mock.calls[0];
+      expect(logPath).toContain(`background-${handle.pid}-`);
+      expect(logPath).not.toBe(
+        `/mock/temp/background-processes/background-${handle.pid}.log`,
+      );
+      expect(ShellExecutionService.getLogFilePath(handle.pid!)).toBe(logPath);
+
+      mockPtyProcess.onExit.mock.calls[0][0]({ exitCode: 0, signal: null });
+      await handle.result;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(ShellExecutionService.getLogFilePath(handle.pid!)).toBe(logPath);
     });
 
     it('should continue logging after backgrounding for child_process', async () => {
@@ -1776,6 +1813,7 @@ describe('ShellExecutionService', () => {
         on: vi.fn(),
       };
       mockMkdirSync.mockReturnValue(undefined);
+      mockExistsSync.mockReturnValue(false);
       mockCreateWriteStream.mockReturnValue(
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         mockWriteStream as any,
