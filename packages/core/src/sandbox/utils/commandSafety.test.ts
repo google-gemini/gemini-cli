@@ -119,9 +119,322 @@ describe('commandSafety', () => {
         isKnownSafeCommand(['/usr/bin/rg', '--search-zip', 'pattern']),
       ).toBe(false);
       expect(isKnownSafeCommand(['/usr/bin/rg', '-z', 'pattern'])).toBe(false);
+      expect(isKnownSafeCommand(['/usr/bin/rg', '-iz', 'pattern'])).toBe(false);
+      expect(isKnownSafeCommand(['/usr/bin/rg', '-niz', 'pattern'])).toBe(
+        false,
+      );
+      expect(isKnownSafeCommand(['/usr/bin/rg', '-zi', 'pattern'])).toBe(false);
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '-e', '--', '-iz', 'pattern']),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '--regexp', '--', '-z', 'pattern']),
+      ).toBe(false);
       expect(isKnownSafeCommand(['/usr/bin/rg', '--pre=cat', 'pattern'])).toBe(
         false,
       );
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '--pre', 'cat', 'pattern']),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '--hostname-bin=/tmp/evil', 'pat']),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '-if/etc/passwd', 'pattern']),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '-f=/etc/passwd', 'pattern']),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '-if=/etc/passwd', 'pattern']),
+      ).toBe(false);
+      expect(isKnownSafeCommand(['/usr/bin/rg', '-f=', 'pattern'])).toBe(false);
+      expect(isKnownSafeCommand(['/usr/bin/rg', '--file=', 'pattern'])).toBe(
+        false,
+      );
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '--ignore-file=', 'pattern']),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand([
+          '/usr/bin/rg',
+          '--ignore-file',
+          '/etc/passwd',
+          'p',
+        ]),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '-e', '--', '-f', '/etc/passwd']),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand([
+          '/usr/bin/rg',
+          '-e',
+          '--file',
+          '-f/etc/passwd',
+          '.',
+        ]),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand([
+          '/usr/bin/rg',
+          '-e',
+          '--file',
+          '--file=/etc/passwd',
+          '.',
+        ]),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand([
+          '/usr/bin/rg',
+          '--regexp',
+          '--file',
+          '--ignore-file=/etc/passwd',
+          '.',
+        ]),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand([
+          '/usr/bin/rg',
+          '-g',
+          '-f',
+          '--file=/etc/passwd',
+          'pattern',
+          '.',
+        ]),
+      ).toBe(false);
+      expect(isKnownSafeCommand(['/usr/bin/rg', '-f', '--', '-z', '.'])).toBe(
+        false,
+      );
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '--pre-glob', '--', '-z', '.']),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand([
+          '/usr/bin/rg',
+          '--hyperlink-format',
+          '--',
+          '-z',
+          '.',
+        ]),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '--in', 'paths.txt', 'root']),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '--in=paths.txt', 'root']),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '--in0', 'paths.txt', 'root']),
+      ).toBe(false);
+      expect(isKnownSafeCommand(['/usr/bin/rg', '--in0=-', 'root'])).toBe(
+        false,
+      );
+      expect(
+        isKnownSafeCommand([
+          'bash',
+          '-lc',
+          'echo /etc/passwd | /usr/bin/rg --in - root',
+        ]),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '--in', '--', '--pre=sh', 'p', '.']),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '--in0', '--', '-z', 'p', '.']),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '-G', '--', '--pre=sh', 'p', '.']),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '-iG', '--', '-z', 'p', '.']),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand([
+          '/usr/bin/rg',
+          '--glob-not',
+          '--',
+          '--pre=sh',
+          'p',
+          '.',
+        ]),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand([
+          '/usr/bin/rg',
+          '--max-bytes',
+          '--',
+          '-z',
+          'p',
+          '.',
+        ]),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '-G', '--', '-f/etc/passwd', '.']),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand([
+          '/usr/bin/rg',
+          '--glob-not',
+          '--',
+          '--file=/etc/passwd',
+          '.',
+        ]),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand([
+          '/usr/bin/rg',
+          '--max-bytes',
+          '--',
+          '--ignore-file=/etc/passwd',
+          '.',
+        ]),
+      ).toBe(false);
+      expect(isKnownSafeCommand(['/usr/bin/rg', '-e'])).toBe(false);
+      expect(isKnownSafeCommand(['/usr/bin/rg', '--regexp'])).toBe(false);
+      expect(
+        isKnownSafeCommand(['bash', '-lc', '/usr/bin/rg -iz pattern .']),
+      ).toBe(false);
+
+      // Value-taking short flags whose values contain `z`, or `--` terminators, remain safe
+      expect(isKnownSafeCommand(['/usr/bin/rg', '-ez', 'file.txt'])).toBe(true);
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '-g*.gz', 'pattern', 'file.txt']),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '-Gz', 'pattern', 'file.txt']),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand([
+          '/usr/bin/rg',
+          '-G',
+          '*.min.js',
+          'pattern',
+          'file.txt',
+        ]),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '-G', '/dist', 'pattern', '.']),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand([
+          '/usr/bin/rg',
+          '--glob-not',
+          '*.min.js',
+          'pattern',
+          '.',
+        ]),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand([
+          '/usr/bin/rg',
+          '--max-bytes',
+          '4096',
+          'pattern',
+          '.',
+        ]),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '-tzig', 'pattern', 'file.txt']),
+      ).toBe(true);
+      expect(isKnownSafeCommand(['/usr/bin/rg', '-e', '-z', 'file.txt'])).toBe(
+        true,
+      );
+      expect(isKnownSafeCommand(['/usr/bin/rg', '-f', '-z', 'file.txt'])).toBe(
+        true,
+      );
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '--pre-glob', '*.pdf', 'pat', '.']),
+      ).toBe(true);
+      expect(isKnownSafeCommand(['/usr/bin/rg', '--', '-z', 'file.txt'])).toBe(
+        true,
+      );
+    });
+
+    it('should check --ignore-file - against workspace boundary unlike --file -', () => {
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'gemini-cli-rg-ignore-'),
+      );
+      const ws = fs.realpathSync(tempDir);
+      const dashPath = path.join(ws, '-');
+      const outsidePath = path.resolve(ws, '..', 'outside-ignore');
+      const resolvedRg = path.resolve('/usr/bin/rg');
+      const resolvedRgDir = path.dirname(resolvedRg);
+      mockTrustedCommandRealpath((targetPath, originalImpl) => {
+        const target = String(targetPath);
+        if (target === resolvedRg || target === resolvedRgDir) {
+          return '/usr/bin/rg';
+        }
+        if (target === dashPath) {
+          return outsidePath;
+        }
+        return originalImpl(targetPath);
+      });
+      vi.mocked(paths.isTrustedSystemPath).mockReturnValue(true);
+      const originalLstat = fs.lstatSync;
+      const lstatSpy = vi.spyOn(fs, 'lstatSync').mockImplementation(((
+        p: fs.PathLike,
+        opts?: fs.StatSyncOptions,
+      ) => {
+        if (String(p) === dashPath) {
+          return { isSymbolicLink: () => true } as fs.Stats;
+        }
+        return originalLstat(p, opts);
+      }) as typeof fs.lstatSync);
+      try {
+        expect(
+          isKnownSafeCommand(
+            ['/usr/bin/rg', '--ignore-file', '-', 'pat'],
+            ws,
+            ws,
+          ),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(['/usr/bin/rg', '--ignore-file=-', 'pat'], ws, ws),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(['/usr/bin/rg', '--file', '-', 'pat'], ws, ws),
+        ).toBe(true);
+      } finally {
+        lstatSpy.mockRestore();
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it('should still consume value-flag args even when a matching hyphen file exists in cwd', () => {
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'gemini-cli-rg-flagfile-'),
+      );
+      const ws = fs.realpathSync(tempDir);
+      fs.writeFileSync(path.join(ws, '-e'), 'placeholder');
+      const resolvedRg = path.resolve('/usr/bin/rg');
+      const resolvedRgDir = path.dirname(resolvedRg);
+      mockTrustedCommandRealpath((targetPath, originalImpl) => {
+        const target = String(targetPath);
+        if (target === resolvedRg || target === resolvedRgDir) {
+          return '/usr/bin/rg';
+        }
+        return originalImpl(targetPath);
+      });
+      vi.mocked(paths.isTrustedSystemPath).mockReturnValue(true);
+      try {
+        expect(
+          isKnownSafeCommand(
+            ['/usr/bin/rg', '-e', '--file', '-f/etc/passwd', '.'],
+            ws,
+            ws,
+          ),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(
+            ['/usr/bin/rg', '-e', '--', '-f', '/etc/passwd'],
+            ws,
+            ws,
+          ),
+        ).toBe(false);
+      } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
     });
 
     it('should consider rg dangerous with unsafe args', () => {
@@ -131,8 +444,91 @@ describe('commandSafety', () => {
       expect(
         isDangerousCommand(['/usr/bin/rg', '--search-zip', 'pattern']),
       ).toBe(true);
+      expect(isDangerousCommand(['/usr/bin/rg', '-z', 'pattern'])).toBe(true);
+      expect(isDangerousCommand(['/usr/bin/rg', '-iz', 'pattern'])).toBe(true);
+      expect(isDangerousCommand(['/usr/bin/rg', '-niz', 'pattern'])).toBe(true);
+      expect(isDangerousCommand(['/usr/bin/rg', '-zi', 'pattern'])).toBe(true);
+      expect(
+        isDangerousCommand(['/usr/bin/rg', '-e', '--', '-iz', 'pattern']),
+      ).toBe(true);
+      expect(
+        isDangerousCommand(['/usr/bin/rg', '-f', '--', '-z', 'pattern']),
+      ).toBe(true);
+      expect(
+        isDangerousCommand(['/usr/bin/rg', '--regexp', '--', '-z', 'pattern']),
+      ).toBe(true);
+      expect(
+        isDangerousCommand(['/usr/bin/rg', '--pre-glob', '--', '-z', 'pat']),
+      ).toBe(true);
+      expect(
+        isDangerousCommand([
+          '/usr/bin/rg',
+          '--hyperlink-format',
+          '--',
+          '-z',
+          'pat',
+        ]),
+      ).toBe(true);
+      expect(
+        isDangerousCommand(['/usr/bin/rg', '--maxdepth', '--', '-z', 'pat']),
+      ).toBe(true);
+      expect(
+        isDangerousCommand(['/usr/bin/rg', '--in', '--', '--pre=sh', 'pat']),
+      ).toBe(true);
+      expect(
+        isDangerousCommand(['/usr/bin/rg', '--in0', '--', '-z', 'pat']),
+      ).toBe(true);
+      expect(
+        isDangerousCommand(['/usr/bin/rg', '-G', '--', '--pre=sh', 'pat']),
+      ).toBe(true);
+      expect(
+        isDangerousCommand(['/usr/bin/rg', '-iG', '--', '-z', 'pat']),
+      ).toBe(true);
+      expect(
+        isDangerousCommand([
+          '/usr/bin/rg',
+          '--glob-not',
+          '--',
+          '--pre=sh',
+          'pat',
+        ]),
+      ).toBe(true);
+      expect(
+        isDangerousCommand(['/usr/bin/rg', '--max-bytes', '--', '-z', 'pat']),
+      ).toBe(true);
       expect(isDangerousCommand(['/usr/bin/rg', '--pre=cat', 'pattern'])).toBe(
         true,
+      );
+      expect(
+        isDangerousCommand(['/usr/bin/rg', '--hostname-bin', '/tmp/evil']),
+      ).toBe(true);
+      expect(isDangerousCommand(['RG', '--pre=sh', 'pattern'])).toBe(true);
+      expect(isDangerousCommand(['/usr/bin/RG', '-iz', 'pattern'])).toBe(true);
+
+      expect(isDangerousCommand(['/usr/bin/rg', '-ez', 'file.txt'])).toBe(
+        false,
+      );
+      expect(isDangerousCommand(['/usr/bin/rg', '-g*.gz', 'pattern'])).toBe(
+        false,
+      );
+      expect(isDangerousCommand(['/usr/bin/rg', '-Gz', 'pattern'])).toBe(false);
+      expect(isDangerousCommand(['/usr/bin/rg', '-G', '-z', 'pattern'])).toBe(
+        false,
+      );
+      expect(isDangerousCommand(['/usr/bin/rg', '-tzig', 'pattern'])).toBe(
+        false,
+      );
+      expect(isDangerousCommand(['/usr/bin/rg', '-e', '-z', 'file.txt'])).toBe(
+        false,
+      );
+      expect(isDangerousCommand(['/usr/bin/rg', '-f', '-z', 'file.txt'])).toBe(
+        false,
+      );
+      expect(
+        isDangerousCommand(['/usr/bin/rg', '--pre-glob', '*.pdf', 'pattern']),
+      ).toBe(false);
+      expect(isDangerousCommand(['/usr/bin/rg', '--', '-z', 'file.txt'])).toBe(
+        false,
       );
     });
 
@@ -1530,6 +1926,337 @@ describe('commandSafety', () => {
           workspaceDir,
         ),
       ).toBe(true);
+    });
+  });
+
+  describe('uniq command safety', () => {
+    let tempDir: string;
+    let workspaceDir: string;
+    let outsideDir: string;
+
+    beforeEach(() => {
+      tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-uniq-safety-'));
+      workspaceDir = path.join(tempDir, 'workspace');
+      outsideDir = path.join(tempDir, 'outside');
+      fs.mkdirSync(workspaceDir);
+      fs.mkdirSync(outsideDir);
+      fs.writeFileSync(path.join(workspaceDir, 'in.txt'), 'a\na\n');
+      fs.writeFileSync(path.join(workspaceDir, 'out.txt'), 'original\n');
+      fs.writeFileSync(path.join(outsideDir, 'secret.txt'), 'secret\n');
+    });
+
+    afterEach(() => {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    });
+
+    it('should reject uniq invocations that write an output file, trail args after input, use unknown flags, or escape workspace', () => {
+      const outsideFile = path.join(outsideDir, 'secret.txt');
+
+      expect(
+        isKnownSafeCommand(
+          ['uniq', 'in.txt', 'out.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['uniq', '-', '.gemini/settings.json'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['uniq', '-c', 'in.txt', 'out.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['uniq', '-f', '1', 'in.txt', 'out.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['uniq', '--', 'in.txt', 'out.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['uniq', 'in.txt', '-'], workspaceDir, workspaceDir),
+      ).toBe(false);
+      // BSD uniq treats trailing flags after input as an output file path
+      expect(
+        isKnownSafeCommand(
+          ['uniq', 'in.txt', '-c'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['uniq', 'in.txt', '--'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      // Escaping input paths
+      expect(
+        isKnownSafeCommand(['uniq', outsideFile], workspaceDir, workspaceDir),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['uniq', '--', outsideFile],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      // Invalid / unknown / obsolete flags fail closed
+      expect(
+        isKnownSafeCommand(['uniq', '-f'], workspaceDir, workspaceDir),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['uniq', '-f', '-1', 'in.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['uniq', '--skip-fields'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['uniq', '--skip-f', '1', 'in.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['uniq', '--all-repeated=bad', 'in.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['uniq', '+2', 'in.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['uniq', '-1', 'in.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['uniq', '-x', 'in.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(isKnownSafeCommand(['uniq', ''], workspaceDir, workspaceDir)).toBe(
+        false,
+      );
+      // Shell-wrapped uniq writing an output file is rejected while read-only is allowed
+      expect(
+        isKnownSafeCommand(
+          ['bash', '-lc', 'uniq in.txt out.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['bash', '-lc', 'uniq -c in.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+    });
+
+    it('should allow read-only workspace-local uniq invocations', () => {
+      expect(isKnownSafeCommand(['uniq'], workspaceDir, workspaceDir)).toBe(
+        true,
+      );
+      expect(
+        isKnownSafeCommand(['uniq', '-'], workspaceDir, workspaceDir),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(['uniq', '-c'], workspaceDir, workspaceDir),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['uniq', '-ci', 'in.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['uniq', '-f', '1', '-s', '2', '-w', '10', 'in.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['uniq', '-cf1', '-s2', '-w10', 'in.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          [
+            'uniq',
+            '--count',
+            '--ignore-case',
+            '--skip-fields=1',
+            '--skip-chars',
+            '2',
+            '--check-chars=10',
+            '--all-repeated=separate',
+            'in.txt',
+          ],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['uniq', '--group=both', '--', 'in.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(['uniq', '-c', '-'], workspaceDir, workspaceDir),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(['uniq', '--', '-'], workspaceDir, workspaceDir),
+      ).toBe(true);
+    });
+
+    it('should reject uniq input symlinks escaping workspace including hyphen names after --', () => {
+      const ws = fs.realpathSync(workspaceDir);
+      const outsideSecret = path.join(
+        fs.realpathSync(outsideDir),
+        'secret.txt',
+      );
+      const linkPath = path.join(ws, 'escape-link');
+      const dashLinkPath = path.join(ws, '-escapedFile');
+      mockTrustedCommandRealpath((targetPath, originalImpl) => {
+        const target = String(targetPath);
+        if (target === linkPath || target === dashLinkPath) {
+          return outsideSecret;
+        }
+        return originalImpl(targetPath);
+      });
+      const originalLstat = fs.lstatSync;
+      const lstatSpy = vi.spyOn(fs, 'lstatSync').mockImplementation(((
+        p: fs.PathLike,
+        opts?: fs.StatSyncOptions,
+      ) => {
+        const target = String(p);
+        if (target === linkPath || target === dashLinkPath) {
+          return { isSymbolicLink: () => true } as fs.Stats;
+        }
+        return originalLstat(p, opts);
+      }) as typeof fs.lstatSync);
+      try {
+        expect(isKnownSafeCommand(['uniq', 'in.txt'], ws, ws)).toBe(true);
+        expect(isKnownSafeCommand(['uniq', 'escape-link'], ws, ws)).toBe(false);
+        expect(isKnownSafeCommand(['uniq', '--', '-escapedFile'], ws, ws)).toBe(
+          false,
+        );
+      } finally {
+        lstatSpy.mockRestore();
+      }
+    });
+
+    it('should flag output-writing uniq invocations as dangerous across GNU and BSD forms', () => {
+      expect(isDangerousCommand(['uniq', 'in.txt', 'out.txt'])).toBe(true);
+      expect(isDangerousCommand(['uniq', '-', '.gemini/settings.json'])).toBe(
+        true,
+      );
+      expect(isDangerousCommand(['uniq', '-c', 'in.txt', 'out.txt'])).toBe(
+        true,
+      );
+      expect(isDangerousCommand(['uniq', '-f', '1', 'in.txt', 'out.txt'])).toBe(
+        true,
+      );
+      expect(isDangerousCommand(['uniq', '-cf1', 'in.txt', 'out.txt'])).toBe(
+        true,
+      );
+      expect(
+        isDangerousCommand(['uniq', '--skip-f', '1', 'in.txt', 'out.txt']),
+      ).toBe(true);
+      expect(
+        isDangerousCommand(['uniq', '--skip-f', '--', 'in.txt', 'out.txt']),
+      ).toBe(true);
+      expect(
+        isDangerousCommand(['uniq', '--skip-c', '2', 'in.txt', 'out.txt']),
+      ).toBe(true);
+      expect(
+        isDangerousCommand(['uniq', '--ch', '5', 'in.txt', 'out.txt']),
+      ).toBe(true);
+      expect(
+        isDangerousCommand(['uniq', '-cf', '--', 'in.txt', 'out.txt']),
+      ).toBe(true);
+      expect(isDangerousCommand(['uniq', '-f', '-', 'in.txt', 'out.txt'])).toBe(
+        true,
+      );
+      expect(
+        isDangerousCommand(['uniq', '--all-repeated', 'in.txt', 'out.txt']),
+      ).toBe(true);
+      expect(isDangerousCommand(['uniq', '+0', '.gemini/settings.json'])).toBe(
+        true,
+      );
+      expect(isDangerousCommand(['uniq', '+2', 'in.txt', 'out.txt'])).toBe(
+        true,
+      );
+      expect(isDangerousCommand(['uniq', '-1', 'in.txt', 'out.txt'])).toBe(
+        true,
+      );
+      expect(isDangerousCommand(['uniq', '--', 'in.txt', 'out.txt'])).toBe(
+        true,
+      );
+      expect(isDangerousCommand(['uniq', '--', '-', 'out.txt'])).toBe(true);
+      expect(isDangerousCommand(['uniq', '-', '--', 'out.txt'])).toBe(true);
+      expect(isDangerousCommand(['uniq', '', 'out.txt'])).toBe(true);
+      expect(isDangerousCommand(['uniq', 'in.txt', '-'])).toBe(true);
+      expect(isDangerousCommand(['uniq', '-', '-'])).toBe(true);
+      expect(isDangerousCommand(['uniq', 'in.txt', '-c'])).toBe(true);
+      expect(isDangerousCommand(['/usr/bin/uniq', 'in.txt', 'out.txt'])).toBe(
+        true,
+      );
+      expect(isDangerousCommand(['UNIQ', 'in.txt', 'out.txt'])).toBe(true);
+
+      // Single-input or stdin-only invocations are not dangerous
+      expect(isDangerousCommand(['uniq'])).toBe(false);
+      expect(isDangerousCommand(['uniq', '-c'])).toBe(false);
+      expect(isDangerousCommand(['uniq', 'in.txt'])).toBe(false);
+      expect(isDangerousCommand(['uniq', '-f', '1', 'in.txt'])).toBe(false);
+      expect(isDangerousCommand(['uniq', '--skip-fields=1', 'in.txt'])).toBe(
+        false,
+      );
+      expect(isDangerousCommand(['uniq', '--', '-c'])).toBe(false);
+      expect(isDangerousCommand(['uniq', '-'])).toBe(false);
     });
   });
 });

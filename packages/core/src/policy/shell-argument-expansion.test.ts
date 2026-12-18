@@ -230,6 +230,71 @@ describe('shell argument expansion handling', () => {
           ).toBe(PolicyDecision.ASK_USER);
         });
       }
+
+      for (const command of [
+        'uniq in.txt out.txt',
+        'uniq - .gemini/settings.json',
+        'uniq +0 .gemini/settings.json',
+        'uniq in.txt -',
+        'uniq -c in.txt out.txt',
+        'uniq -f 1 in.txt out.txt',
+        'uniq -- in.txt out.txt',
+        'uniq in.txt -c',
+        'uniq /etc/passwd',
+        '/usr/bin/uniq in.txt out.txt',
+        'UNIQ in.txt out.txt',
+        '/usr/bin/rg -iz pattern .',
+        '/usr/bin/rg -niz pattern .',
+        '/usr/bin/rg -e -- -iz pattern .',
+        '/usr/bin/rg --in paths.txt root',
+        '/usr/bin/rg -G -- --pre=sh pattern .',
+        '/usr/bin/rg --glob-not -- -z pattern .',
+        'RG -iz pattern .',
+        '/usr/bin/RG --pre=sh pattern .',
+      ]) {
+        it(`keeps ASK_USER for unsafe or escaping uniq/rg options: ${command}`, async () => {
+          expect(await decide(command, mode)).toBe(PolicyDecision.ASK_USER);
+        });
+      }
+
+      for (const command of [
+        'uniq -c in.txt',
+        'uniq -f 1 -s 2 in.txt',
+        'uniq --skip-fields=1 in.txt',
+      ]) {
+        it(`allows safe workspace-local uniq read operations: ${command}`, async () => {
+          expect(await decide(command, mode)).toBe(PolicyDecision.ALLOW);
+        });
+      }
+
+      for (const command of [
+        'uniq in.txt out.txt',
+        'uniq - .gemini/settings.json',
+        'uniq +0 .gemini/settings.json',
+        'uniq in.txt -',
+        'uniq -f 1 in.txt out.txt',
+        'uniq -- in.txt out.txt',
+        'uniq in.txt -c',
+        '/usr/bin/uniq in.txt out.txt',
+        'UNIQ in.txt out.txt',
+        '/usr/bin/rg -iz pattern .',
+        '/usr/bin/rg -niz pattern .',
+        '/usr/bin/rg -e -- -iz pattern .',
+        '/usr/bin/rg --in -- --pre=sh pattern .',
+        '/usr/bin/rg -G -- --pre=sh pattern .',
+        '/usr/bin/rg --glob-not -- -z pattern .',
+        'RG -iz pattern .',
+        '/usr/bin/RG --pre=sh pattern .',
+      ]) {
+        it(`downgrades explicit ALLOW rule to ASK_USER for dangerous uniq/rg command: ${command}`, async () => {
+          expect(
+            await decide(command, mode, [
+              DEFAULT_SHELL_RULE,
+              ALLOW_ALL_SHELL_RULE,
+            ]),
+          ).toBe(PolicyDecision.ASK_USER);
+        });
+      }
     },
   );
 });

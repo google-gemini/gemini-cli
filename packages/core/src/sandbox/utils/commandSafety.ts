@@ -320,7 +320,7 @@ export function isKnownSafeCommand(
 /**
  * Core validation logic that checks a single command and its arguments
  * against an allowlist of known safe operations. It performs deep validation
- * for specific tools like `base64`, `find`, `rg`, `git`, and `sed` to ensure
+ * for specific tools like `base64`, `uniq`, `find`, `rg`, `git`, and `sed` to ensure
  * unsafe flags (like `--output`, `-exec`, or mutating options) are not used,
  * and ensures all path arguments remain strictly within the workspace.
  *
@@ -385,7 +385,6 @@ function isSafeToCallWithExec(
     'tr',
     'true',
     'uname',
-    'uniq',
     'wc',
     'which',
     'whoami',
@@ -425,7 +424,6 @@ function isSafeToCallWithExec(
       'cut',
       'paste',
       'rev',
-      'uniq',
       'numfmt',
       'ls',
       '__read',
@@ -550,6 +548,13 @@ function isSafeToCallWithExec(
     });
   }
 
+  if (cmd === 'uniq') {
+    return isUniqCommandSafe(args, {
+      cwd: effectiveCwd,
+      workspaceRoot: effectiveWorkspace,
+    });
+  }
+
   if (cmd === 'find') {
     const unsafeOptions = new Set([
       '-exec',
@@ -578,15 +583,8 @@ function isSafeToCallWithExec(
   if (isRipgrepCommand(cmd)) {
     if (!isTrustedCommandPath(cmd, TRUSTED_RIPGREP_EXECUTABLES)) return false;
 
-    const unsafeWithArgs = new Set(['--pre', '--hostname-bin']);
-    const unsafeWithoutArgs = new Set(['--search-zip', '-z']);
-
-    for (let i = 1; i < args.length; i++) {
-      const arg = args[i];
-      if (unsafeWithoutArgs.has(arg)) return false;
-      for (const opt of unsafeWithArgs) {
-        if (arg === opt || arg.startsWith(opt + '=')) return false;
-      }
+    if (hasUnsafeRipgrepArgs(args)) {
+      return false;
     }
 
     let passedDoubleDash = false;
@@ -597,24 +595,146 @@ function isSafeToCallWithExec(
           passedDoubleDash = true;
           continue;
         }
-        if (arg.startsWith('-f') || arg.startsWith('--file')) {
-          let fileArg: string | undefined;
-          if (arg.startsWith('--file=')) {
-            fileArg = arg.slice(7);
-          } else if (arg === '--file') {
-            fileArg = args[++i];
-          } else {
-            fileArg = arg.length > 2 ? arg.slice(2) : args[++i];
-          }
+        if (
+          arg === '--in' ||
+          arg.startsWith('--in=') ||
+          arg === '--in0' ||
+          arg.startsWith('--in0=')
+        ) {
+          // Target paths read from file contents or stdin cannot be verified
+          // statically against the workspace boundary.
+          return false;
+        }
+        if (arg === '--file' || arg.startsWith('--file=')) {
+          const fileArg =
+            arg === '--file' ? args[++i] : arg.slice('--file='.length);
           if (
-            fileArg &&
+            !fileArg ||
+            (fileArg !== '-' &&
+              isPathEscapingWorkspace(
+                fileArg,
+                effectiveWorkspace,
+                effectiveCwd,
+              ))
+          ) {
+            return false;
+          }
+          continue;
+        }
+        if (arg === '--ignore-file' || arg.startsWith('--ignore-file=')) {
+          const fileArg =
+            arg === '--ignore-file'
+              ? args[++i]
+              : arg.slice('--ignore-file='.length);
+          if (
+            !fileArg ||
             isPathEscapingWorkspace(fileArg, effectiveWorkspace, effectiveCwd)
           ) {
             return false;
           }
           continue;
         }
-        if (arg.startsWith('-')) {
+        if (arg.startsWith('--')) {
+          if (arg.includes('=')) {
+            const val = arg.slice(arg.indexOf('=') + 1);
+            if (
+              isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd)
+            ) {
+              return false;
+            }
+            continue;
+          }
+          if (RG_VALUE_LONG_FLAGS.has(arg)) {
+            if (i + 1 >= args.length) {
+              return false;
+            }
+            i++;
+          }
+          continue;
+        }
+        if (arg.startsWith('-') && arg !== '-') {
+          let handledFileOption = false;
+          let consumesNextArg = false;
+          for (let j = 1; j < arg.length; j++) {
+            const ch = arg[j];
+            if (ch === 'f') {
+              const rest = arg.slice(j + 1);
+              if (rest.length > 0) {
+                if (rest.startsWith('=')) {
+                  const stripped = rest.slice(1);
+                  if (
+                    !stripped ||
+                    (stripped !== '-' &&
+                      isPathEscapingWorkspace(
+                        stripped,
+                        effectiveWorkspace,
+                        effectiveCwd,
+                      )) ||
+                    isPathEscapingWorkspace(
+                      rest,
+                      effectiveWorkspace,
+                      effectiveCwd,
+                    )
+                  ) {
+                    return false;
+                  }
+                } else if (
+                  rest !== '-' &&
+                  isPathEscapingWorkspace(
+                    rest,
+                    effectiveWorkspace,
+                    effectiveCwd,
+                  )
+                ) {
+                  return false;
+                }
+              } else {
+                const fileArg = args[++i];
+                if (
+                  !fileArg ||
+                  (fileArg !== '-' &&
+                    isPathEscapingWorkspace(
+                      fileArg,
+                      effectiveWorkspace,
+                      effectiveCwd,
+                    ))
+                ) {
+                  return false;
+                }
+              }
+              handledFileOption = true;
+              break;
+            }
+            if (RG_VALUE_SHORT_FLAGS.has(ch)) {
+              if (j + 1 === arg.length) {
+                consumesNextArg = true;
+              }
+              break;
+            }
+          }
+          if (handledFileOption) {
+            continue;
+          }
+          if (consumesNextArg) {
+            if (i + 1 >= args.length) {
+              return false;
+            }
+            try {
+              const stat = fs.lstatSync(path.resolve(effectiveCwd, arg), {
+                throwIfNoEntry: false,
+              });
+              if (
+                stat &&
+                isPathEscapingWorkspace(arg, effectiveWorkspace, effectiveCwd)
+              ) {
+                return false;
+              }
+            } catch {
+              // Ignore lstat errors for option tokens
+            }
+            i++;
+            continue;
+          }
           if (arg.includes('=')) {
             const val = arg.slice(arg.indexOf('=') + 1);
             if (
@@ -1244,6 +1364,311 @@ function isBase64CommandDangerous(args: string[]): boolean {
   return false;
 }
 
+const UNIQ_BOOLEAN_SHORT_FLAGS = new Set(['c', 'd', 'D', 'i', 'u', 'z']);
+const UNIQ_VALUE_SHORT_FLAGS = new Set(['f', 's', 'w']);
+const UNIQ_BOOLEAN_LONG_FLAGS = new Set([
+  '--count',
+  '--repeated',
+  '--ignore-case',
+  '--unique',
+  '--zero-terminated',
+  '--help',
+  '--version',
+]);
+const UNIQ_VALUE_LONG_FLAGS = new Set([
+  '--skip-fields',
+  '--skip-chars',
+  '--check-chars',
+]);
+const UNIQ_ALL_REPEATED_METHODS = new Set(['none', 'prepend', 'separate']);
+const UNIQ_GROUP_METHODS = new Set(['separate', 'prepend', 'append', 'both']);
+
+/**
+ * Validates POSIX, BSD, and GNU `uniq` arguments, failing closed on any
+ * second operand (which overwrites an output file), trailing arguments after
+ * the first positional operand (which BSD `uniq` treats as an output path),
+ * or unknown/invalid flags, and checking any input path against the workspace.
+ */
+function isUniqCommandSafe(
+  args: string[],
+  options: { cwd: string; workspaceRoot: string },
+): boolean {
+  const { cwd: effectiveCwd, workspaceRoot: effectiveWorkspace } = options;
+  let passedDoubleDash = false;
+  let positionalCount = 0;
+
+  const isAllowedInputOperand = (val: string): boolean =>
+    val === '-' ||
+    (val.length > 0 &&
+      !isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd));
+
+  for (let i = 1; i < args.length; i++) {
+    const arg = args[i];
+
+    // On BSD/macOS, `uniq` stops option parsing at the first positional operand
+    // and treats any second argument (even `-c` or `--`) as an output file.
+    // On GNU, a second positional operand also overwrites the output file.
+    if (positionalCount > 0) {
+      return false;
+    }
+
+    if (passedDoubleDash) {
+      if (!isAllowedInputOperand(arg)) {
+        return false;
+      }
+      positionalCount++;
+      continue;
+    }
+
+    if (arg === '--') {
+      passedDoubleDash = true;
+      continue;
+    }
+
+    if (arg === '-') {
+      positionalCount++;
+      continue;
+    }
+
+    if (arg.startsWith('--')) {
+      if (UNIQ_BOOLEAN_LONG_FLAGS.has(arg)) {
+        continue;
+      }
+      if (arg === '--all-repeated' || arg.startsWith('--all-repeated=')) {
+        if (arg.startsWith('--all-repeated=')) {
+          const method = arg.slice('--all-repeated='.length);
+          if (!UNIQ_ALL_REPEATED_METHODS.has(method)) {
+            return false;
+          }
+        }
+        continue;
+      }
+      if (arg === '--group' || arg.startsWith('--group=')) {
+        if (arg.startsWith('--group=')) {
+          const method = arg.slice('--group='.length);
+          if (!UNIQ_GROUP_METHODS.has(method)) {
+            return false;
+          }
+        }
+        continue;
+      }
+      const eqIdx = arg.indexOf('=');
+      const optName = eqIdx === -1 ? arg : arg.slice(0, eqIdx);
+      if (UNIQ_VALUE_LONG_FLAGS.has(optName)) {
+        const val = eqIdx === -1 ? args[++i] : arg.slice(eqIdx + 1);
+        if (!val || !/^\d+$/.test(val)) {
+          return false;
+        }
+        continue;
+      }
+      // Fail closed on abbreviated getopt_long flags or unknown long flags
+      return false;
+    }
+
+    if (arg.startsWith('-')) {
+      for (let j = 1; j < arg.length; j++) {
+        const ch = arg[j];
+        if (UNIQ_BOOLEAN_SHORT_FLAGS.has(ch)) {
+          continue;
+        }
+        if (UNIQ_VALUE_SHORT_FLAGS.has(ch)) {
+          const rest = arg.slice(j + 1);
+          const val = rest.length > 0 ? rest : args[++i];
+          if (!val || !/^\d+$/.test(val)) {
+            return false;
+          }
+          break;
+        }
+        // Fail closed on obsolete `-N` numeric flags or unknown short flags
+        return false;
+      }
+      continue;
+    }
+
+    // Fail closed on obsolete `+N` skip-chars syntax
+    if (/^\+\d+$/.test(arg)) {
+      return false;
+    }
+
+    if (!isAllowedInputOperand(arg)) {
+      return false;
+    }
+    positionalCount++;
+  }
+
+  return true;
+}
+
+/**
+ * Checks whether a `uniq` invocation can write to an output file on either
+ * POSIX/BSD (any second argument after the input operand, including `-`) or
+ * GNU (`uniq [OPTION]... INPUT OUTPUT`).
+ */
+function isUniqCommandDangerous(args: string[]): boolean {
+  let passedDoubleDash = false;
+  let positionalCount = 0;
+
+  for (let i = 1; i < args.length; i++) {
+    const arg = args[i];
+
+    if (positionalCount > 0) {
+      return true;
+    }
+
+    if (passedDoubleDash) {
+      positionalCount++;
+      continue;
+    }
+
+    if (arg === '--') {
+      passedDoubleDash = true;
+      continue;
+    }
+
+    if (arg === '-') {
+      positionalCount++;
+      continue;
+    }
+
+    if (arg.startsWith('--')) {
+      if (!arg.includes('=')) {
+        if (
+          (arg.length >= 8 && '--skip-fields'.startsWith(arg)) ||
+          (arg.length >= 8 && '--skip-chars'.startsWith(arg)) ||
+          (arg.length >= 4 && '--check-chars'.startsWith(arg))
+        ) {
+          i++;
+        }
+      }
+      continue;
+    }
+
+    if (arg.startsWith('-')) {
+      for (let j = 1; j < arg.length; j++) {
+        const ch = arg[j];
+        if (UNIQ_VALUE_SHORT_FLAGS.has(ch)) {
+          if (j + 1 === arg.length) {
+            i++;
+          }
+          break;
+        }
+      }
+      continue;
+    }
+
+    positionalCount++;
+  }
+
+  return false;
+}
+
+const RG_UNSAFE_LONG_FLAGS_WITH_ARGS = new Set(['--pre', '--hostname-bin']);
+const RG_UNSAFE_LONG_FLAGS_WITHOUT_ARGS = new Set(['--search-zip']);
+const RG_VALUE_SHORT_FLAGS = new Set([
+  'A',
+  'B',
+  'C',
+  'd',
+  'e',
+  'E',
+  'f',
+  'g',
+  'G',
+  'j',
+  'm',
+  'M',
+  'r',
+  't',
+  'T',
+]);
+const RG_VALUE_LONG_FLAGS = new Set([
+  '--after-context',
+  '--before-context',
+  '--color',
+  '--colors',
+  '--context',
+  '--context-separator',
+  '--dfa-size-limit',
+  '--encoding',
+  '--engine',
+  '--field-context-separator',
+  '--field-match-separator',
+  '--file',
+  '--generate',
+  '--glob',
+  '--glob-not',
+  '--hyperlink-format',
+  '--iglob',
+  '--ignore-file',
+  '--in',
+  '--in0',
+  '--max-bytes',
+  '--max-columns',
+  '--max-count',
+  '--max-depth',
+  '--maxdepth',
+  '--max-filesize',
+  '--path-separator',
+  '--pre-glob',
+  '--regex-size-limit',
+  '--regexp',
+  '--replace',
+  '--sort',
+  '--sortr',
+  '--threads',
+  '--type',
+  '--type-add',
+  '--type-clear',
+  '--type-not',
+]);
+
+/**
+ * Checks whether a ripgrep (`rg`) invocation uses an unsafe execution flag
+ * (`--pre`, `--hostname-bin`, `--search-zip`, or `-z`, including clustered
+ * short flags such as `-iz`) before `--`, while skipping option values of
+ * value-taking flags such as `-e` or `-g`.
+ */
+function hasUnsafeRipgrepArgs(args: string[]): boolean {
+  for (let i = 1; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--') {
+      break;
+    }
+    if (arg === '-') {
+      continue;
+    }
+    if (arg.startsWith('--')) {
+      if (RG_UNSAFE_LONG_FLAGS_WITHOUT_ARGS.has(arg)) {
+        return true;
+      }
+      for (const opt of RG_UNSAFE_LONG_FLAGS_WITH_ARGS) {
+        if (arg === opt || arg.startsWith(opt + '=')) {
+          return true;
+        }
+      }
+      if (RG_VALUE_LONG_FLAGS.has(arg)) {
+        i++;
+      }
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      for (let j = 1; j < arg.length; j++) {
+        const ch = arg[j];
+        if (ch === 'z') {
+          return true;
+        }
+        if (RG_VALUE_SHORT_FLAGS.has(ch)) {
+          if (j + 1 === arg.length) {
+            i++;
+          }
+          break;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Checks if a command with its arguments is explicitly known to be dangerous
  * and should be blocked or require strict user confirmation. This catches
@@ -1299,17 +1724,8 @@ export function isDangerousCommand(
     return args.some((arg) => unsafeOptions.has(arg));
   }
 
-  if (isRipgrepCommand(cmd)) {
-    const unsafeWithArgs = new Set(['--pre', '--hostname-bin']);
-    const unsafeWithoutArgs = new Set(['--search-zip', '-z']);
-
-    return args.some((arg) => {
-      if (unsafeWithoutArgs.has(arg)) return true;
-      for (const opt of unsafeWithArgs) {
-        if (arg === opt || arg.startsWith(opt + '=')) return true;
-      }
-      return false;
-    });
+  if (normalizeCommand(cmd) === 'rg') {
+    return hasUnsafeRipgrepArgs(args);
   }
 
   if (isGitCommand(cmd)) {
@@ -1318,6 +1734,10 @@ export function isDangerousCommand(
 
   if (normalizeCommand(cmd) === 'base64') {
     return isBase64CommandDangerous(args);
+  }
+
+  if (normalizeCommand(cmd) === 'uniq') {
+    return isUniqCommandDangerous(args);
   }
 
   return false;
