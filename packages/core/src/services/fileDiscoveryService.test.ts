@@ -555,6 +555,21 @@ describe('FileDiscoveryService', () => {
       expect(paths).toContain(path.join(projectRoot, '.customignore'));
     });
 
+    it('should load and enforce absolute customIgnoreFilePaths outside projectRoot (#30808)', async () => {
+      const externalIgnorePath = path.join(testRootDir, 'external.ignore');
+      await fs.writeFile(externalIgnorePath, 'secret/x.txt\n');
+      await createTestFile('secret/x.txt', 'top-secret');
+      await createTestFile('public.txt', 'ok');
+
+      const service = new FileDiscoveryService(projectRoot, {
+        customIgnoreFilePaths: [externalIgnorePath],
+      });
+
+      expect(service.shouldIgnoreFile('secret/x.txt')).toBe(true);
+      expect(service.shouldIgnoreFile('public.txt')).toBe(false);
+      expect(service.getIgnoreFilePaths()).toContain(externalIgnorePath);
+    });
+
     it('should return all ignore paths including .gitignore', () => {
       const service = new FileDiscoveryService(projectRoot);
       const paths = service.getAllIgnoreFilePaths();
