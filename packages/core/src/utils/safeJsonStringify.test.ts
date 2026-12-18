@@ -14,6 +14,16 @@ describe('safeJsonStringify', () => {
     expect(result).toBe('{"name":"test","value":42}');
   });
 
+  it('serializes a shared object in each branch but marks its back edges', () => {
+    const shared: { parent?: object } = {};
+    const root = { first: [shared], second: shared };
+    shared.parent = root;
+
+    expect(safeJsonStringify(root)).toBe(
+      '{"first":[{"parent":"[Circular]"}],"second":{"parent":"[Circular]"}}',
+    );
+  });
+
   it('should handle circular references by replacing them with [Circular]', () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const obj: any = { name: 'test' };

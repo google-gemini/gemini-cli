@@ -7,6 +7,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   AggregationTemporality,
+  MeterProvider,
+  PeriodicExportingMetricReader,
   type ResourceMetrics,
 } from '@opentelemetry/sdk-metrics';
 import {
@@ -156,6 +158,26 @@ describe('FileMetricExporter', () => {
     vi.mocked(fs.createWriteStream).mockReturnValue(
       mockWriteStream as unknown as fs.WriteStream,
     );
+  });
+
+  it('preserves shared timestamps and bucket boundaries across histogram points', async () => {
+    const exporter = new FileMetricExporter('/tmp/test-metrics.log');
+    const reader = new PeriodicExportingMetricReader({ exporter });
+    const provider = new MeterProvider({ readers: [reader] });
+    try {
+      const histogram = provider.getMeter('test').createHistogram('duration');
+      histogram.record(1, { route: 'first' });
+      histogram.record(2, { route: 'second' });
+
+      const { resourceMetrics } = await reader.collect();
+      exporter.export(resourceMetrics, vi.fn());
+
+      expect(mockWriteStream.write.mock.calls[0][0]).toBe(
+        JSON.stringify(resourceMetrics, null, 2) + '\n',
+      );
+    } finally {
+      await provider.shutdown();
+    }
   });
 
   it('should export metrics with circular references', () => {
