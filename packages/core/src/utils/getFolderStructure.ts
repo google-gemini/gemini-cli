@@ -17,6 +17,7 @@ import {
   type FileFilteringOptions,
 } from '../config/constants.js';
 import { debugLogger } from './debugLogger.js';
+import { resolveToRealPath } from './paths.js';
 
 const MAX_ITEMS = 200;
 const TRUNCATION_INDICATOR = '...';
@@ -117,13 +118,32 @@ async function readFullStructure(
           error.code === 'ENOENT' ||
           error.code === 'EPERM')
       ) {
-        debugLogger.warn(
-          `Warning: Could not read directory ${currentPath}: ${error.message}`,
-        );
-        if (currentPath === rootPath && error.code === 'ENOENT') {
-          return null; // Root directory itself not found
+        const resolvePath = (p: string) => {
+          try {
+            return resolveToRealPath(p);
+          } catch {
+            return path.resolve(p);
+          }
+        };
+        const isWindowsOrMac =
+          process.platform === 'win32' || process.platform === 'darwin';
+        const isRootPath = isWindowsOrMac
+          ? resolvePath(currentPath).toLowerCase() ===
+            resolvePath(rootPath).toLowerCase()
+          : resolvePath(currentPath) === resolvePath(rootPath);
+
+        if (isRootPath) {
+          debugLogger.warn(
+            `Warning: Could not read directory ${currentPath}: ${error.message}`,
+          );
+          return null; // Root directory itself not readable or not found
         }
-        // For other EACCES/ENOENT/EPERM on subdirectories, just skip them.
+        if (error.code !== 'ENOENT') {
+          debugLogger.warn(
+            `Warning: Could not read directory ${currentPath}: ${error.message}`,
+          );
+        }
+        // For ENOENT (e.g. transient lock directories) or EACCES/EPERM on subdirectories, skip them.
         continue;
       }
       throw error;

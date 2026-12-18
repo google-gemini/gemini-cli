@@ -4,10 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fsPromises from 'node:fs/promises';
 import * as os from 'node:os';
 import { getFolderStructure } from './getFolderStructure.js';
+import { debugLogger } from './debugLogger.js';
 import { FileDiscoveryService } from '../services/fileDiscoveryService.js';
 import * as path from 'node:path';
 import { GEMINI_DIR } from './paths.js';
@@ -339,5 +340,40 @@ ${testRootDir}${path.sep}
       // node_modules is still ignored by default
       expect(structure).toContain(`node_modules${path.sep}...`);
     });
+  });
+
+  it('should not warn when a subdirectory disappears with ENOENT during scan', async () => {
+    const lockDir = path.join(testRootDir, '.gemini', 'projects.json.lock');
+    await fsPromises.mkdir(lockDir, { recursive: true });
+    await createTestFile('hello.txt');
+
+    const warnSpy = vi
+      .spyOn(debugLogger, 'warn')
+      .mockImplementation(() => undefined);
+    const origReaddir = fsPromises.readdir.bind(fsPromises);
+    const readdirSpy = vi
+      .spyOn(fsPromises, 'readdir')
+      .mockImplementation(async (targetPath, options) => {
+        if (targetPath === lockDir) {
+          const err = Object.assign(
+            new Error(
+              `ENOENT: no such file or directory, scandir '${lockDir}'`,
+            ),
+            { code: 'ENOENT' },
+          );
+          throw err;
+        }
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        return origReaddir(targetPath, options as any);
+      });
+
+    try {
+      const structure = await getFolderStructure(testRootDir);
+      expect(structure).toContain('hello.txt');
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      readdirSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
   });
 });
