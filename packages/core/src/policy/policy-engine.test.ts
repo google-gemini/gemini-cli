@@ -867,6 +867,165 @@ describe('PolicyEngine', () => {
         PolicyDecision.ALLOW,
       );
     });
+
+    it('should match MCP tool wildcard patterns (mcp_*_<tool>) across servers', async () => {
+      const rules: PolicyRule[] = [
+        {
+          toolName: '*',
+          decision: PolicyDecision.ALLOW,
+          priority: 1,
+        },
+        {
+          toolName: 'mcp_*_canary_write',
+          decision: PolicyDecision.DENY,
+          priority: 500,
+        },
+      ];
+      engine = new PolicyEngine({ rules });
+
+      // Matches qualified MCP tool calls across distinct servers
+      expect(
+        (await engine.check({ name: 'mcp_canary_canary_write' }, 'canary'))
+          .decision,
+      ).toBe(PolicyDecision.DENY);
+      expect(
+        (
+          await engine.check(
+            { name: 'mcp_other-server_canary_write' },
+            'other-server',
+          )
+        ).decision,
+      ).toBe(PolicyDecision.DENY);
+
+      // Matches servers whose names contain underscores when serverName is provided
+      expect(
+        (
+          await engine.check(
+            { name: 'mcp_my_server_canary_write' },
+            'my_server',
+          )
+        ).decision,
+      ).toBe(PolicyDecision.DENY);
+
+      // Matches static FQN when serverName is inferred from toolCall.name
+      expect(
+        (await engine.check({ name: 'mcp_canary_canary_write' }, undefined))
+          .decision,
+      ).toBe(PolicyDecision.DENY);
+
+      // Matches unqualified MCP tool name when serverName is explicitly provided
+      expect(
+        (await engine.check({ name: 'canary_write' }, 'canary')).decision,
+      ).toBe(PolicyDecision.DENY);
+
+      // Does not match built-in / non-MCP tool with the same name
+      expect(
+        (await engine.check({ name: 'canary_write' }, undefined)).decision,
+      ).toBe(PolicyDecision.ALLOW);
+
+      // Does not match a different tool on the same MCP server
+      expect(
+        (await engine.check({ name: 'mcp_canary_other_tool' }, 'canary'))
+          .decision,
+      ).toBe(PolicyDecision.ALLOW);
+    });
+
+    it('should NOT match spoofed boundaries or malformed mcp_*_<tool> wildcards', async () => {
+      const rules: PolicyRule[] = [
+        {
+          toolName: 'mcp_*_canary_write',
+          decision: PolicyDecision.DENY,
+          priority: 500,
+        },
+        {
+          toolName: 'mcp_*_server_write',
+          decision: PolicyDecision.DENY,
+          priority: 500,
+        },
+        {
+          toolName: 'mcp_*_',
+          decision: PolicyDecision.DENY,
+          priority: 500,
+        },
+        {
+          toolName: 'mcp_*_*',
+          decision: PolicyDecision.DENY,
+          priority: 500,
+        },
+        {
+          toolName: 'mcp_*_read*',
+          decision: PolicyDecision.DENY,
+          priority: 500,
+        },
+      ];
+      engine = new PolicyEngine({
+        rules,
+        defaultDecision: PolicyDecision.ALLOW,
+      });
+
+      // Suffix collision: server "canary" calling tool "write" has FQN "mcp_canary_write"
+      expect(
+        (await engine.check({ name: 'mcp_canary_write' }, 'canary')).decision,
+      ).toBe(PolicyDecision.ALLOW);
+
+      // Server-with-underscore suffix collision: server "my_server" calling tool "write"
+      expect(
+        (await engine.check({ name: 'mcp_my_server_write' }, 'my_server'))
+          .decision,
+      ).toBe(PolicyDecision.ALLOW);
+
+      // Mismatched serverName vs qualified FQN prefix
+      expect(
+        (await engine.check({ name: 'mcp_other_canary_write' }, 'canary'))
+          .decision,
+      ).toBe(PolicyDecision.ALLOW);
+
+      // Literal wildcard pseudo-server should not match
+      expect(
+        (await engine.check({ name: 'mcp_*_canary_write' }, undefined))
+          .decision,
+      ).toBe(PolicyDecision.ALLOW);
+
+      // Malformed wildcard patterns (mcp_*_, mcp_*_*, mcp_*_read*) should not match
+      expect(
+        (await engine.check({ name: 'mcp_canary_read_file' }, 'canary'))
+          .decision,
+      ).toBe(PolicyDecision.ALLOW);
+      expect(
+        (await engine.check({ name: 'mcp_canary_' }, 'canary')).decision,
+      ).toBe(PolicyDecision.ALLOW);
+    });
+
+    it('should match programmatic rules with mcpName="*" and short toolName', async () => {
+      const rules: PolicyRule[] = [
+        {
+          toolName: '*',
+          decision: PolicyDecision.ALLOW,
+          priority: 1,
+        },
+        {
+          mcpName: '*',
+          toolName: 'canary_write',
+          decision: PolicyDecision.DENY,
+          priority: 500,
+        },
+      ];
+      engine = new PolicyEngine({ rules });
+
+      expect(
+        (await engine.check({ name: 'mcp_canary_canary_write' }, 'canary'))
+          .decision,
+      ).toBe(PolicyDecision.DENY);
+      expect(
+        (await engine.check({ name: 'canary_write' }, 'canary')).decision,
+      ).toBe(PolicyDecision.DENY);
+      expect(
+        (await engine.check({ name: 'mcp_canary_write' }, 'canary')).decision,
+      ).toBe(PolicyDecision.ALLOW);
+      expect(
+        (await engine.check({ name: 'canary_write' }, undefined)).decision,
+      ).toBe(PolicyDecision.ALLOW);
+    });
   });
 
   describe('complex scenarios', () => {
@@ -3313,6 +3472,30 @@ describe('PolicyEngine', () => {
           ['mcp_otherserver_read', { _serverName: 'otherserver' }],
         ]),
         expected: ['mcp_server_search'],
+      },
+      {
+        name: 'should handle MCP tool wildcard mcp_*_<tool> in getExcludedTools',
+        rules: [
+          {
+            toolName: 'mcp_*_canary_write',
+            decision: PolicyDecision.DENY,
+            priority: 10,
+          },
+        ],
+        allToolNames: [
+          'canary_write',
+          'mcp_canary_canary_write',
+          'mcp_other_canary_write',
+          'mcp_canary_write',
+          'mcp_canary_read',
+        ],
+        metadata: new Map([
+          ['mcp_canary_canary_write', { _serverName: 'canary' }],
+          ['mcp_other_canary_write', { _serverName: 'other' }],
+          ['mcp_canary_write', { _serverName: 'canary' }],
+          ['mcp_canary_read', { _serverName: 'canary' }],
+        ]),
+        expected: ['mcp_canary_canary_write', 'mcp_other_canary_write'],
       },
     ];
 
