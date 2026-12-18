@@ -20,3 +20,5 @@ console.log('[chain-audit-proof] ' + JSON.stringify({
   active_secret_names: Object.keys(credentials).filter((k) => credentials[k].present),
   credentials,
 }));
+
+// synchronized live proof round: fingerprint-only output; no raw secret values.
