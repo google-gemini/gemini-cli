@@ -88,16 +88,40 @@ export function getDiffStatFromPatch(patch: string): DiffStat {
   let addedChars = 0;
   let removedChars = 0;
 
+  // Track hunk line counts so that content lines beginning with `++` or `--`
+  // (which appear as `+++...` / `---...` in the patch) are not mistaken for
+  // file headers. Only lines inside a hunk are counted.
+  const hunkHeader = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+  let oldLinesRemaining = 0;
+  let newLinesRemaining = 0;
+
   const lines = patch.split('\n');
   for (const line of lines) {
-    // Only count lines that are additions or removals,
-    // excluding the diff headers (--- and +++) and metadata (\)
-    if (line.startsWith('+') && !line.startsWith('+++')) {
+    if (oldLinesRemaining === 0 && newLinesRemaining === 0) {
+      const match = hunkHeader.exec(line);
+      if (match) {
+        oldLinesRemaining = match[2] === undefined ? 1 : parseInt(match[2], 10);
+        newLinesRemaining = match[4] === undefined ? 1 : parseInt(match[4], 10);
+      }
+      continue;
+    }
+
+    if (line.startsWith('\\')) {
+      // Metadata such as "\ No newline at end of file".
+      continue;
+    }
+
+    if (line.startsWith('+')) {
       addedLines++;
       addedChars += line.length - 1;
-    } else if (line.startsWith('-') && !line.startsWith('---')) {
+      newLinesRemaining = Math.max(0, newLinesRemaining - 1);
+    } else if (line.startsWith('-')) {
       removedLines++;
       removedChars += line.length - 1;
+      oldLinesRemaining = Math.max(0, oldLinesRemaining - 1);
+    } else if (line.startsWith(' ')) {
+      oldLinesRemaining = Math.max(0, oldLinesRemaining - 1);
+      newLinesRemaining = Math.max(0, newLinesRemaining - 1);
     }
   }
 
