@@ -134,6 +134,17 @@ class ReadBackgroundOutputInvocation extends BaseToolInvocation<
     return `Reading output for background process ${this.params.pid}`;
   }
 
+  private noOutput(pid: number): ToolResult {
+    return {
+      llmContent: `No output log found for process ID ${pid}. Logging may have failed or the log may have been cleaned up.`,
+      returnDisplay: `No log found for PID ${pid}`,
+      error: {
+        message: `No output log found for PID ${pid}`,
+        type: ToolErrorType.EXECUTION_FAILED,
+      },
+    };
+  }
+
   async execute({ abortSignal: _signal }: ExecuteOptions): Promise<ToolResult> {
     const pid = this.params.pid;
 
@@ -142,10 +153,11 @@ class ReadBackgroundOutputInvocation extends BaseToolInvocation<
     }
 
     // Verify process belongs to this session to prevent reading logs of processes from other sessions/users
-    const processes = ShellExecutionService.listBackgroundProcesses(
+    const record = ShellExecutionService.getBackgroundProcess(
+      pid,
       this.context.config.getSessionId(),
     );
-    if (!processes.some((p) => p.pid === pid)) {
+    if (!record) {
       return {
         llmContent: `Access denied. Background process ID ${pid} not found in this session's history.`,
         returnDisplay: 'Access denied.',
@@ -156,19 +168,9 @@ class ReadBackgroundOutputInvocation extends BaseToolInvocation<
       };
     }
 
-    const logPath = ShellExecutionService.getLogFilePath(pid);
-
-    try {
-      await fs.promises.access(logPath);
-    } catch {
-      return {
-        llmContent: `No output log found for process ID ${pid}. It might not have produced output or was cleaned up.`,
-        returnDisplay: `No log found for PID ${pid}`,
-        error: {
-          message: `Log file not found at ${logPath}`,
-          type: ToolErrorType.EXECUTION_FAILED,
-        },
-      };
+    const { logPath } = record;
+    if (!logPath) {
+      return this.noOutput(pid);
     }
 
     try {
@@ -224,22 +226,24 @@ class ReadBackgroundOutputInvocation extends BaseToolInvocation<
         returnDisplay: responseContent,
       };
     } catch (error) {
+      if (isNodeError(error) && error.code === 'ENOENT') {
+        return this.noOutput(pid);
+      }
       if (isNodeError(error) && error.code === 'ELOOP') {
         return {
           llmContent:
-            'Symbolic link detected at predicted log path. Access is denied for security reasons.',
+            'Symbolic link detected at background log path. Access is denied for security reasons.',
           returnDisplay: `Symlink detected for PID ${pid}`,
           error: {
             message:
-              'Symbolic link detected at predicted log path. Access is denied for security reasons.',
+              'Symbolic link detected at background log path. Access is denied for security reasons.',
             type: ToolErrorType.EXECUTION_FAILED,
           },
         };
       }
-      const errorMessage =
-        error instanceof Error ? error.message : String(error);
+      const errorMessage = `Error reading background log for PID ${pid}.`;
       return {
-        llmContent: `Error reading background log: ${errorMessage}`,
+        llmContent: errorMessage,
         returnDisplay: 'Failed to read log.',
         error: {
           message: errorMessage,

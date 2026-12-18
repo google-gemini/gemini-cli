@@ -24,6 +24,7 @@ async function deleteExpiredFiles(
   shouldClean: (fileName: string) => boolean,
   label: string,
   debugMode: boolean,
+  isActive?: (filePath: string) => boolean,
 ): Promise<void> {
   try {
     const dir = getDir();
@@ -45,7 +46,10 @@ async function deleteExpiredFiles(
         const filePath = path.join(dir, entry.name);
         try {
           const stats = await fs.stat(filePath);
-          if (now - stats.mtime.getTime() > RETENTION_PERIOD_MS) {
+          if (
+            now - stats.mtime.getTime() > RETENTION_PERIOD_MS &&
+            !isActive?.(filePath)
+          ) {
             await fs.unlink(filePath);
             deletedCount++;
           }
@@ -72,8 +76,9 @@ async function deleteExpiredFiles(
 }
 
 /**
- * Cleans up background process log files older than 7 days.
- * Scans ~/.gemini/tmp/background-processes/ for .log files.
+ * Cleans up background process log files older than 7 days when their writers
+ * are no longer active.
+ * Scans ~/.gemini/tmp/background-processes/ for logs and abandoned markers.
  *
  * @param debugMode Whether to log detailed debug information.
  */
@@ -82,9 +87,13 @@ export async function cleanupBackgroundLogs(
 ): Promise<void> {
   await deleteExpiredFiles(
     () => ShellExecutionService.getLogDir(),
-    (name) => name.endsWith('.log'),
+    (name) => name.endsWith('.log') || name.endsWith('.log.active'),
     'background log',
     debugMode,
+    (filePath) =>
+      ShellExecutionService.isBackgroundLogActive(
+        filePath.replace(/\.active$/, ''),
+      ),
   );
 }
 
