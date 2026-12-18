@@ -8,6 +8,7 @@ import type { Config } from '../config/config.js';
 import { SessionSummaryService } from './sessionSummaryService.js';
 import { BaseLlmClient } from '../core/baseLlmClient.js';
 import { debugLogger } from '../utils/debugLogger.js';
+import { isNodeError } from '../utils/errors.js';
 import {
   SESSION_FILE_PREFIX,
   loadConversationRecord,
@@ -47,6 +48,27 @@ function isSupportedSessionFile(fileName: string): boolean {
     fileName.startsWith(SESSION_FILE_PREFIX) &&
     (fileName.endsWith('.json') || fileName.endsWith('.jsonl'))
   );
+}
+
+async function getLeadingNewlinePrefix(filePath: string): Promise<string> {
+  let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
+  try {
+    handle = await fs.open(filePath, 'r');
+    const { size } = await handle.stat();
+    if (size === 0) {
+      return '';
+    }
+    const lastByte = Buffer.allocUnsafe(1);
+    const { bytesRead } = await handle.read(lastByte, 0, 1, size - 1);
+    return bytesRead === 1 && lastByte[0] !== 0x0a ? '\n' : '';
+  } catch (error) {
+    if (isNodeError(error) && error.code === 'ENOENT') {
+      return '';
+    }
+    throw error;
+  } finally {
+    await handle?.close();
+  }
 }
 
 async function listSessionFileCandidates(
@@ -429,9 +451,10 @@ async function generateAndSaveSummary(
   }
 
   if (isJsonl) {
+    const prefix = await getLeadingNewlinePrefix(sessionPath);
     await fs.appendFile(
       sessionPath,
-      `${JSON.stringify({ $set: metadataUpdate })}\n`,
+      `${prefix}${JSON.stringify({ $set: metadataUpdate })}\n`,
     );
   } else {
     const lastUpdated = freshConversation.lastUpdated;

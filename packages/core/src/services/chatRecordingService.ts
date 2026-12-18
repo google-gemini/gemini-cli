@@ -702,6 +702,7 @@ export class ChatRecordingService {
   private fullConversationCache: WeakRef<ConversationRecord> | null = null;
   private isCacheDirty = true;
   private ensuredConversationDir: string | null = null;
+  private needsLeadingNewlineCheck = false;
 
   constructor(context: AgentLoopContext) {
     this.context = context;
@@ -731,6 +732,7 @@ export class ChatRecordingService {
     kind?: 'main' | 'subagent',
   ): Promise<void> {
     try {
+      this.needsLeadingNewlineCheck = false;
       this.kind = kind;
       if (resumedSessionData) {
         this.conversationFile = resumedSessionData.filePath;
@@ -741,6 +743,7 @@ export class ChatRecordingService {
           this.conversationFile,
         );
         if (loadedRecord) {
+          this.needsLeadingNewlineCheck = true;
           this.cachedConversation = {
             ...loadedRecord,
             messages: loadedRecord.messages ?? [],
@@ -854,6 +857,7 @@ export class ChatRecordingService {
         let fileAlreadyExisted = false;
         if (fs.existsSync(this.conversationFile)) {
           fileAlreadyExisted = true;
+          this.needsLeadingNewlineCheck = true;
           const loadedRecord = await loadConversationRecord(
             this.conversationFile,
           );
@@ -959,12 +963,38 @@ export class ChatRecordingService {
     }
   }
 
+  private getLeadingNewlinePrefix(filePath: string): string {
+    let fd: number | undefined;
+    try {
+      fd = fs.openSync(filePath, 'r');
+      const { size } = fs.fstatSync(fd);
+      if (size === 0) {
+        return '';
+      }
+      const lastByte = Buffer.allocUnsafe(1);
+      const bytesRead = fs.readSync(fd, lastByte, 0, 1, size - 1);
+      return bytesRead === 1 && lastByte[0] !== 0x0a ? '\n' : '';
+    } catch (error) {
+      if (isNodeError(error) && error.code === 'ENOENT') {
+        return '';
+      }
+      throw error;
+    } finally {
+      if (fd !== undefined) {
+        fs.closeSync(fd);
+      }
+    }
+  }
+
   private appendRecord(record: unknown): void {
     if (!this.conversationFile) return;
     this.isCacheDirty = true;
     this.fullConversationCache = null;
     try {
-      const line = JSON.stringify(record) + '\n';
+      const prefix = this.needsLeadingNewlineCheck
+        ? this.getLeadingNewlinePrefix(this.conversationFile)
+        : '';
+      const line = prefix + JSON.stringify(record) + '\n';
       const dir = path.dirname(this.conversationFile);
       if (this.ensuredConversationDir !== dir) {
         fs.mkdirSync(dir, { recursive: true });
@@ -981,6 +1011,7 @@ export class ChatRecordingService {
           throw writeError;
         }
       }
+      this.needsLeadingNewlineCheck = false;
     } catch (error) {
       if (isNodeError(error) && error.code === 'ENOSPC') {
         this.conversationFile = null;
@@ -1041,6 +1072,7 @@ export class ChatRecordingService {
       try {
         fs.writeFileSync(tempFile, content);
         fs.renameSync(tempFile, this.conversationFile);
+        this.needsLeadingNewlineCheck = false;
       } catch (error) {
         // The rename did not complete, so the temp file would be left behind.
         try {
