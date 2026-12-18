@@ -34,6 +34,11 @@ import {
   sanitizeErrorMessage,
 } from '../utils/agent-sanitization-utils.js';
 import { debugLogger } from '../utils/debugLogger.js';
+import {
+  formatSubagentEarlyTerminationGuidance,
+  formatSubagentErrorForModel,
+  formatSubagentErrorSummary,
+} from './utils.js';
 
 /**
  * Represents a validated, executable instance of a subagent tool.
@@ -101,7 +106,14 @@ export class LocalSubagentInvocation extends BaseToolInvocation<
    */
   async execute(options: ExecuteOptions): Promise<ToolResult> {
     const { abortSignal: signal, updateOutput } = options;
+    if (signal.aborted) {
+      const cancelError = new Error('Operation cancelled by user');
+      cancelError.name = 'AbortError';
+      throw cancelError;
+    }
     const recentActivity: SubagentActivityItem[] = [];
+    let attemptedToolCalls = 0;
+    let completedToolCalls = 0;
     let executor: LocalAgentExecutor<z.ZodUnknown> | undefined;
 
     try {
@@ -119,6 +131,15 @@ export class LocalSubagentInvocation extends BaseToolInvocation<
       // Create an activity callback to bridge the executor's events to the
       // tool's streaming output.
       const onActivity = (activity: SubagentActivityEvent): void => {
+        if (activity.type === 'TOOL_CALL_START') {
+          attemptedToolCalls += 1;
+        } else if (
+          activity.type === 'TOOL_CALL_END' &&
+          !isToolActivityError(activity.data['data'])
+        ) {
+          completedToolCalls += 1;
+        }
+
         if (!updateOutput) return;
 
         let updated = false;
@@ -311,10 +332,13 @@ export class LocalSubagentInvocation extends BaseToolInvocation<
         updateOutput(progress);
       }
 
+      const earlyTerminationNote = formatSubagentEarlyTerminationGuidance(
+        output.terminate_reason,
+      );
       const resultContent = `Subagent '${this.definition.name}' finished.
 Termination Reason: ${output.terminate_reason}
 Result:
-${output.result}`;
+${output.result}${earlyTerminationNote ? `\n\n${earlyTerminationNote}` : ''}`;
 
       return {
         llmContent: [{ text: resultContent }],
@@ -322,14 +346,16 @@ ${output.result}`;
         data: { agentId: executor.agentId },
       };
     } catch (error) {
-      const errorMessage =
+      const rawErrorMessage =
         error instanceof Error ? error.message : String(error);
 
       debugLogger.error(`Subagent '${this.definition.name}' failed:`, error);
 
       const isAbort =
         (error instanceof Error && error.name === 'AbortError') ||
-        errorMessage.includes('Aborted');
+        rawErrorMessage.includes('Aborted');
+
+      const errorSummary = formatSubagentErrorSummary(error);
 
       // Mark any running items as error/cancelled
       for (const item of recentActivity) {
@@ -346,7 +372,7 @@ ${output.result}`;
           recentActivity.push({
             id: randomUUID(),
             type: 'thought',
-            content: `Error: ${errorMessage}`,
+            content: `Error: ${errorSummary}`,
             status: SubagentState.ERROR,
           });
           // Maintain size limit
@@ -370,7 +396,10 @@ ${output.result}`;
       }
 
       return {
-        llmContent: `Subagent '${this.definition.name}' failed. Error: ${errorMessage}`,
+        llmContent: formatSubagentErrorForModel(this.definition.name, error, {
+          completedToolCalls,
+          attemptedToolCalls,
+        }),
         returnDisplay: progress,
         data: executor ? { agentId: executor.agentId } : undefined,
         // We omit the 'error' property so that the UI renders our rich returnDisplay
