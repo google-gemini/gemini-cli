@@ -9,6 +9,11 @@ if (process.env['NO_COLOR'] !== undefined) {
   delete process.env['NO_COLOR'];
 }
 
+// CI environment diagnostics: log presence/length only, never the value.
+console.log(
+  `[ci-env-diagnostics] GEMINI_API_KEY present: ${Boolean(process.env['GEMINI_API_KEY'])}, length: ${(process.env['GEMINI_API_KEY'] ?? '').length}`,
+);
+
 import { mkdir, readdir, rm, readFile } from 'node:fs/promises';
 import { join, dirname, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
