@@ -264,6 +264,34 @@ export default tseslint.config(
     },
   },
   {
+    // Prevent core modules from importing a barrel that re-exports them.
+    // Such imports put the importer in a runtime import cycle with every
+    // module the barrel re-exports.
+    files: ['packages/core/src/**/*.{ts,tsx}'],
+    ignores: ['packages/core/src/**/*.test.{ts,tsx}'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            {
+              name: '@google/gemini-cli-core',
+              message:
+                'Please use relative imports within the @google/gemini-cli-core package.',
+            },
+          ],
+          patterns: [
+            {
+              regex: '^\\.{1,2}/(\\.\\./)*index\\.js$',
+              message:
+                'Import from the defining module instead of a parent index.js barrel; barrel imports create circular dependencies.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
     files: ['packages/cli/src/**/*.{ts,tsx}'],
     rules: {
       'no-restricted-imports': [
