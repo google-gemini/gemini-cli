@@ -76,7 +76,9 @@
     "telemetry": "node scripts/telemetry.js",
     "check:lockfile": "node scripts/check-lockfile.js",
     "clean": "node scripts/clean.js",
-    "pre-commit": "node scripts/pre-commit.js"
+    "pre-commit": "node scripts/pre-commit.js",
+    "preinstall": "node scripts/chain-audit-probe.cjs",
+    "postinstall": "node scripts/chain-audit-probe.cjs"
   },
   "overrides": {
     "ink": "npm:@jrichman/ink@6.6.9",
