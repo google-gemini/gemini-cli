@@ -190,19 +190,26 @@ class ReadBackgroundOutputInvocation extends BaseToolInvocation<
         // the window begins exactly on a line boundary.
         const lookbehind = truncated ? 1 : 0;
         const buffer = Buffer.alloc(readSize + lookbehind);
-        await fileHandle.read(buffer, 0, buffer.length, position - lookbehind);
+        // The log can shrink between stat() and read(), so only decode the
+        // bytes that were actually read.
+        const { bytesRead } = await fileHandle.read(
+          buffer,
+          0,
+          buffer.length,
+          position - lookbehind,
+        );
 
-        let start = lookbehind;
-        if (truncated) {
+        let start = Math.min(lookbehind, bytesRead);
+        if (truncated && bytesRead > 0) {
           startsOnLineBoundary = buffer[0] === 0x0a;
           if (!startsOnLineBoundary) {
             // Skip the tail of a UTF-8 character that the byte cap cut in half.
-            while (start < buffer.length && (buffer[start] & 0xc0) === 0x80) {
+            while (start < bytesRead && (buffer[start] & 0xc0) === 0x80) {
               start++;
             }
           }
         }
-        content = buffer.toString('utf-8', start);
+        content = buffer.toString('utf-8', start, bytesRead);
       } finally {
         await fileHandle.close();
       }

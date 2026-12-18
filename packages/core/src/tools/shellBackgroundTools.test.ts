@@ -517,5 +517,30 @@ describe('Background Tools', () => {
 
       expect(result.llmContent).toBe('Full Log Output:\nline 1\nline 2');
     });
+
+    it('only decodes the bytes read when the log shrinks after stat', async () => {
+      const realOpen = fs.promises.open.bind(fs.promises);
+      const openSpy = vi
+        .spyOn(fs.promises, 'open')
+        .mockImplementation(async (...args) => {
+          const handle = await realOpen(...args);
+          const realStat = handle.stat.bind(handle);
+          // Report a larger size than the file has, as if it was truncated
+          // between stat() and read().
+          handle.stat = (async () =>
+            Object.assign(await realStat(), {
+              size: 100,
+            })) as typeof handle.stat;
+          return handle;
+        });
+
+      try {
+        const result = await readLog('line 1\nline 2\n');
+
+        expect(result.llmContent).toBe('Full Log Output:\nline 1\nline 2');
+      } finally {
+        openSpy.mockRestore();
+      }
+    });
   });
 });
