@@ -7,8 +7,20 @@ on:
 jobs:
   slash-command:
     runs-on: 'ubuntu-latest'
-    # Only run if the comment is from a human user (not automated)
-    if: "github.event.comment.user.type == 'User' && github.event.comment.user.login != 'github-actions[bot]'"
+    # Only run if the comment is from a human user (not automated) AND the
+    # commenter is a repo owner/member/collaborator. The author-association
+    # check fails CLOSED: the downstream "Get PR Status" / "Dispatch if Merged"
+    # steps carry their own `if:` (comment body / PR state) and are therefore
+    # implicitly ANDed only with `success()`, not with the permission gate of
+    # the "Slash Command Dispatch" step. peter-evans/slash-command-dispatch
+    # exits 0 (not failure) when it denies an unauthorized commenter, so that
+    # step "succeeds" and those downstream steps would otherwise run for ANY
+    # user. Gating the whole job here prevents an unauthorized commenter from
+    # dispatching the production patch-release pipeline.
+    if: >-
+      github.event.comment.user.type == 'User' &&
+      github.event.comment.user.login != 'github-actions[bot]' &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
     permissions:
       contents: 'write'
       pull-requests: 'write'
