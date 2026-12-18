@@ -19,6 +19,7 @@ import type { Settings } from '../config/settings.js';
 import {
   cleanupExpiredSessions,
   cleanupToolOutputFiles,
+  identifySessionsToDelete,
 } from './sessionCleanup.js';
 
 vi.mock('@google/gemini-cli-core', async (importOriginal) => {
@@ -593,6 +594,308 @@ describe('Session Cleanup (Refactored)', () => {
       // Should return early and not delete anything
       expect(result.disabled).toBe(true);
       expect(result.deleted).toBe(0);
+    });
+
+    it('should protect sessions within minRetention from maxCount cleanup', async () => {
+      const now = Date.now();
+      const tenMinutesAgo = new Date(now - 10 * 60 * 1000).toISOString();
+
+      for (let i = 0; i < 12; i++) {
+        const suffix = String(i).padStart(8, '0');
+        await writeSessionFile({
+          id: `fresh-${suffix}`,
+          fileName: `session-20260101-${suffix}.json`,
+          lastUpdated: tenMinutesAgo,
+        });
+      }
+
+      const config = createMockConfig({ getSessionId: () => 'active-other' });
+      const settings: Settings = {
+        general: {
+          sessionRetention: {
+            enabled: true,
+            maxAge: '30d',
+            maxCount: 5,
+            minRetention: '1d',
+          },
+        },
+      };
+
+      const result = await cleanupExpiredSessions(config, settings);
+
+      expect(result.disabled).toBe(false);
+      expect(result.scanned).toBe(12);
+      expect(result.deleted).toBe(0);
+      expect(result.skipped).toBe(12);
+      expect(result.failed).toBe(0);
+      expect(await fs.readdir(chatsDir)).toHaveLength(12);
+    });
+
+    it('should still delete sessions older than minRetention when exceeding maxCount while preserving fresh and current sessions', async () => {
+      const now = Date.now();
+      const tenMinutesAgo = new Date(now - 10 * 60 * 1000).toISOString();
+      const twoDaysAgo = new Date(now - 2 * 24 * 60 * 60 * 1000).toISOString();
+      const fourDaysAgo = new Date(now - 4 * 24 * 60 * 60 * 1000).toISOString();
+
+      // Current session + 3 fresh sessions (all within default 1d minRetention) + 2 old sessions
+      await writeSessionFile({
+        id: 'current123',
+        fileName: 'session-20260101-current1.json',
+        lastUpdated: new Date(now).toISOString(),
+      });
+      for (let i = 0; i < 3; i++) {
+        const suffix = `fresh00${i}`;
+        await writeSessionFile({
+          id: suffix,
+          fileName: `session-20260101-${suffix}.json`,
+          lastUpdated: tenMinutesAgo,
+        });
+      }
+      await writeSessionFile({
+        id: 'old00001',
+        fileName: 'session-20251230-old00001.json',
+        lastUpdated: twoDaysAgo,
+      });
+      await writeSessionFile({
+        id: 'old00002',
+        fileName: 'session-20251228-old00002.json',
+        lastUpdated: fourDaysAgo,
+      });
+
+      const config = createMockConfig();
+      // Omit minRetention to also verify default 1d floor applies to maxCount-only configs
+      const settings: Settings = {
+        general: {
+          sessionRetention: {
+            enabled: true,
+            maxCount: 3,
+          },
+        },
+      };
+
+      const result = await cleanupExpiredSessions(config, settings);
+
+      expect(result.disabled).toBe(false);
+      expect(result.scanned).toBe(6);
+      expect(result.deleted).toBe(2); // Only the 2 old sessions past maxCount and older than 1d
+      expect(result.skipped).toBe(4); // Current + 3 fresh sessions kept
+      expect(result.failed).toBe(0);
+      expect(
+        existsSync(path.join(chatsDir, 'session-20260101-current1.json')),
+      ).toBe(true);
+      expect(
+        existsSync(path.join(chatsDir, 'session-20260101-fresh000.json')),
+      ).toBe(true);
+      expect(
+        existsSync(path.join(chatsDir, 'session-20260101-fresh001.json')),
+      ).toBe(true);
+      expect(
+        existsSync(path.join(chatsDir, 'session-20260101-fresh002.json')),
+      ).toBe(true);
+      expect(
+        existsSync(path.join(chatsDir, 'session-20251230-old00001.json')),
+      ).toBe(false);
+      expect(
+        existsSync(path.join(chatsDir, 'session-20251228-old00002.json')),
+      ).toBe(false);
+    });
+
+    it('should count fresh sessions toward maxCount when pruning older sessions', async () => {
+      const now = Date.now();
+      const tenMinutesAgo = new Date(now - 10 * 60 * 1000).toISOString();
+      const twoDaysAgo = new Date(now - 2 * 24 * 60 * 60 * 1000).toISOString();
+      const fiveDaysAgo = new Date(now - 5 * 24 * 60 * 60 * 1000).toISOString();
+
+      await writeSessionFile({
+        id: 'fresh001',
+        fileName: 'session-20260101-fresh001.json',
+        lastUpdated: tenMinutesAgo,
+      });
+      await writeSessionFile({
+        id: 'fresh002',
+        fileName: 'session-20260101-fresh002.json',
+        lastUpdated: tenMinutesAgo,
+      });
+      await writeSessionFile({
+        id: 'older002',
+        fileName: 'session-20251230-older002.json',
+        lastUpdated: twoDaysAgo,
+      });
+      await writeSessionFile({
+        id: 'older005',
+        fileName: 'session-20251227-older005.json',
+        lastUpdated: fiveDaysAgo,
+      });
+
+      const config = createMockConfig({ getSessionId: () => 'active-other' });
+      const settings: Settings = {
+        general: {
+          sessionRetention: {
+            enabled: true,
+            maxCount: 3,
+            minRetention: '1d',
+          },
+        },
+      };
+
+      const result = await cleanupExpiredSessions(config, settings);
+
+      expect(result.deleted).toBe(1); // Only the 5d session exceeds maxCount=3
+      expect(result.skipped).toBe(3); // 2 fresh + 2d old session kept
+      expect(
+        existsSync(path.join(chatsDir, 'session-20251230-older002.json')),
+      ).toBe(true);
+      expect(
+        existsSync(path.join(chatsDir, 'session-20251227-older005.json')),
+      ).toBe(false);
+    });
+
+    it('should protect sessions at exact minRetention boundary and delete sessions 1ms older', async () => {
+      vi.useFakeTimers();
+      try {
+        const fixedNow = new Date('2026-06-01T12:00:00.000Z');
+        vi.setSystemTime(fixedNow);
+
+        const oneDayMs = 24 * 60 * 60 * 1000;
+        const newestIso = new Date(
+          fixedNow.getTime() - 60 * 1000,
+        ).toISOString();
+        const exactBoundaryIso = new Date(
+          fixedNow.getTime() - oneDayMs,
+        ).toISOString();
+        const pastBoundaryIso = new Date(
+          fixedNow.getTime() - oneDayMs - 1,
+        ).toISOString();
+
+        await writeSessionFile({
+          id: 'newest01',
+          fileName: 'session-20260601-newest01.json',
+          lastUpdated: newestIso,
+        });
+        await writeSessionFile({
+          id: 'boundry1',
+          fileName: 'session-20260531-boundry1.json',
+          lastUpdated: exactBoundaryIso,
+        });
+        await writeSessionFile({
+          id: 'expired1',
+          fileName: 'session-20260531-expired1.json',
+          lastUpdated: pastBoundaryIso,
+        });
+
+        const config = createMockConfig({ getSessionId: () => 'active-other' });
+        const settings: Settings = {
+          general: {
+            sessionRetention: {
+              enabled: true,
+              maxCount: 1,
+              minRetention: '1d',
+            },
+          },
+        };
+
+        const result = await cleanupExpiredSessions(config, settings);
+
+        expect(result.scanned).toBe(3);
+        expect(result.deleted).toBe(1);
+        expect(result.skipped).toBe(2);
+        expect(
+          existsSync(path.join(chatsDir, 'session-20260601-newest01.json')),
+        ).toBe(true);
+        expect(
+          existsSync(path.join(chatsDir, 'session-20260531-boundry1.json')),
+        ).toBe(true);
+        expect(
+          existsSync(path.join(chatsDir, 'session-20260531-expired1.json')),
+        ).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('should fall back to default minRetention floor when minRetention format is invalid under maxCount', async () => {
+      const now = Date.now();
+      const tenMinutesAgo = new Date(now - 10 * 60 * 1000).toISOString();
+      const twoDaysAgo = new Date(now - 2 * 24 * 60 * 60 * 1000).toISOString();
+
+      await writeSessionFile({
+        id: 'fresh001',
+        fileName: 'session-20260101-fresh001.json',
+        lastUpdated: tenMinutesAgo,
+      });
+      await writeSessionFile({
+        id: 'fresh002',
+        fileName: 'session-20260101-fresh002.json',
+        lastUpdated: tenMinutesAgo,
+      });
+      await writeSessionFile({
+        id: 'old00001',
+        fileName: 'session-20251230-old00001.json',
+        lastUpdated: twoDaysAgo,
+      });
+
+      const config = createMockConfig({ getSessionId: () => 'active-other' });
+      const settings: Settings = {
+        general: {
+          sessionRetention: {
+            enabled: true,
+            maxCount: 1,
+            minRetention: 'invalid-format',
+          },
+        },
+      };
+
+      const result = await cleanupExpiredSessions(config, settings);
+
+      expect(result.disabled).toBe(false);
+      expect(result.deleted).toBe(1);
+      expect(result.skipped).toBe(2);
+      expect(
+        existsSync(path.join(chatsDir, 'session-20260101-fresh001.json')),
+      ).toBe(true);
+      expect(
+        existsSync(path.join(chatsDir, 'session-20260101-fresh002.json')),
+      ).toBe(true);
+      expect(
+        existsSync(path.join(chatsDir, 'session-20251230-old00001.json')),
+      ).toBe(false);
+    });
+
+    it('should protect sessions within minRetention from maxAge in identifySessionsToDelete', async () => {
+      const now = Date.now();
+      const twoHoursAgo = new Date(now - 2 * 60 * 60 * 1000).toISOString();
+      const twoDaysAgo = new Date(now - 2 * 24 * 60 * 60 * 1000).toISOString();
+
+      const makeEntry = (id: string, lastUpdated: string) => ({
+        fileName: `session-20260101-${id}.json`,
+        sessionInfo: {
+          id,
+          file: `session-20260101-${id}`,
+          fileName: `session-20260101-${id}.json`,
+          startTime: lastUpdated,
+          messageCount: 1,
+          lastUpdated,
+          displayName: 'hello',
+          firstUserMessage: 'hello',
+          isCurrentSession: false,
+          index: 0,
+        },
+      });
+
+      const protectedEntry = makeEntry('within1d', twoHoursAgo);
+      const expiredEntry = makeEntry('older02d', twoDaysAgo);
+
+      const toDelete = await identifySessionsToDelete(
+        [protectedEntry, expiredEntry],
+        {
+          enabled: true,
+          maxAge: '1h',
+          minRetention: '1d',
+        },
+      );
+
+      expect(toDelete).toHaveLength(1);
+      expect(toDelete[0].fileName).toBe(expiredEntry.fileName);
     });
 
     it('should handle combined maxAge and maxCount (most restrictive wins)', async () => {

@@ -180,7 +180,9 @@ editing your `settings.json` file:
 - **`maxAge`**: (string) Duration to keep sessions (for example, "24h", "7d",
   "4w"). Sessions older than this are deleted. Defaults to `"30d"`.
 - **`maxCount`**: (number) Maximum number of sessions to retain. The oldest
-  sessions exceeding this count are deleted. Defaults to undefined (unlimited).
+  sessions exceeding this count are deleted, except sessions within
+  `minRetention` (making `maxCount` a soft cap inside that window). Defaults to
+  undefined (unlimited).
 - **`minRetention`**: (string) Minimum retention period (safety limit). Defaults
   to `"1d"`. Sessions newer than this period are never deleted by automatic
   cleanup.

@@ -318,6 +318,10 @@ export async function identifySessionsToDelete(
 
   const now = new Date();
 
+  // Calculate minimum retention floor cutoff date
+  const minRetentionMs = resolveMinRetentionMs(retentionConfig.minRetention);
+  const minRetentionCutoffDate = new Date(now.getTime() - minRetentionMs);
+
   // Calculate cutoff date for age-based retention
   let cutoffDate: Date | null = null;
   if (retentionConfig.maxAge) {
@@ -355,12 +359,18 @@ export async function identifySessionsToDelete(
   for (let i = 0; i < deletableSessions.length; i++) {
     const entry = deletableSessions[i];
     const session = entry.sessionInfo!;
+    const lastUpdatedDate = new Date(session.lastUpdated);
+
+    // Protect sessions within the minimum retention floor (inclusive boundary,
+    // matching maxAge's strict `< cutoffDate` expiration semantics)
+    if (lastUpdatedDate >= minRetentionCutoffDate) {
+      continue;
+    }
 
     let shouldDelete = false;
 
     // Age-based retention check
     if (cutoffDate) {
-      const lastUpdatedDate = new Date(session.lastUpdated);
       const isExpired = lastUpdatedDate < cutoffDate;
       if (isExpired) {
         shouldDelete = true;
@@ -409,6 +419,26 @@ function parseRetentionPeriod(period: string): number {
 }
 
 /**
+ * Resolves the effective minimum retention period in milliseconds,
+ * falling back to DEFAULT_MIN_RETENTION if omitted or invalid.
+ */
+function resolveMinRetentionMs(
+  minRetention: string | undefined,
+  debugMode: boolean = false,
+): number {
+  const effectiveMinRetention = minRetention || DEFAULT_MIN_RETENTION;
+  try {
+    return parseRetentionPeriod(effectiveMinRetention);
+  } catch (error) {
+    // If minRetention format is invalid, fall back to default
+    if (debugMode) {
+      debugLogger.warn(`Failed to parse minRetention: ${error}`);
+    }
+    return parseRetentionPeriod(DEFAULT_MIN_RETENTION);
+  }
+}
+
+/**
  * Validates retention configuration
  */
 function validateRetentionConfig(
@@ -431,16 +461,10 @@ function validateRetentionConfig(
 
     // Enforce minimum retention period
     const minRetention = retentionConfig.minRetention || DEFAULT_MIN_RETENTION;
-    let minRetentionMs: number;
-    try {
-      minRetentionMs = parseRetentionPeriod(minRetention);
-    } catch (error) {
-      // If minRetention format is invalid, fall back to default
-      if (config.getDebugMode()) {
-        debugLogger.warn(`Failed to parse minRetention: ${error}`);
-      }
-      minRetentionMs = parseRetentionPeriod(DEFAULT_MIN_RETENTION);
-    }
+    const minRetentionMs = resolveMinRetentionMs(
+      retentionConfig.minRetention,
+      config.getDebugMode(),
+    );
 
     if (maxAgeMs < minRetentionMs) {
       return `maxAge cannot be less than minRetention (${minRetention})`;
