@@ -610,82 +610,69 @@ export class AgentRegistry {
       return definition;
     }
 
-    // Preserve lazy getters on the definition object by wrapping in a new object with getters
-    const merged: LocalAgentDefinition<TOutput> = {
-      get kind() {
-        return definition.kind;
-      },
-      get name() {
-        return definition.name;
-      },
-      get displayName() {
-        return definition.displayName;
-      },
-      get description() {
-        return definition.description;
-      },
-      get experimental() {
-        return definition.experimental;
-      },
-      get metadata() {
-        return definition.metadata;
-      },
-      get inputConfig() {
-        return definition.inputConfig;
-      },
-      get outputConfig() {
-        return definition.outputConfig;
-      },
-      get promptConfig() {
-        return definition.promptConfig;
-      },
-      get toolConfig() {
-        return overrides.tools
-          ? { tools: overrides.tools }
-          : definition.toolConfig;
-      },
-      get processOutput() {
-        return definition.processOutput;
-      },
-      get onBeforeTurn() {
-        return definition.onBeforeTurn;
-      },
-      get workspaceDirectories() {
-        return definition.workspaceDirectories;
-      },
-      get memoryInboxAccess() {
-        return definition.memoryInboxAccess;
-      },
-      get autoMemoryExtractionWriteAccess() {
-        return definition.autoMemoryExtractionWriteAccess;
-      },
-      get includeExtensionContext() {
-        return definition.includeExtensionContext;
-      },
-      get mcpServers() {
-        return overrides.mcpServers
-          ? {
-              ...definition.mcpServers,
-              ...overrides.mcpServers,
-            }
-          : definition.mcpServers;
-      },
-      get runConfig() {
-        return overrides.runConfig
-          ? { ...definition.runConfig, ...overrides.runConfig }
-          : definition.runConfig;
-      },
-      get modelConfig() {
-        return overrides.modelConfig
-          ? ModelConfigService.merge(
-              definition.modelConfig,
-              overrides.modelConfig,
-            )
-          : definition.modelConfig;
-      },
-    };
+    const { runConfig, modelConfig, tools, mcpServers } = overrides;
+    if (
+      runConfig === undefined &&
+      modelConfig === undefined &&
+      tools === undefined &&
+      mcpServers === undefined
+    ) {
+      return definition;
+    }
 
-    return merged;
+    // Copy own property descriptors to preserve all fields (including
+    // mcpServers, onBeforeTurn, and any future fields) as well as lazy getters
+    // without invoking them or mutating getter-only properties.
+    const descriptors: PropertyDescriptorMap =
+      Object.getOwnPropertyDescriptors(definition);
+
+    if (runConfig !== undefined) {
+      descriptors['runConfig'] = {
+        enumerable: true,
+        configurable: true,
+        get() {
+          return { ...definition.runConfig, ...runConfig };
+        },
+      };
+    }
+
+    if (modelConfig !== undefined) {
+      descriptors['modelConfig'] = {
+        enumerable: true,
+        configurable: true,
+        get() {
+          return ModelConfigService.merge(definition.modelConfig, modelConfig);
+        },
+      };
+    }
+
+    if (tools !== undefined) {
+      descriptors['toolConfig'] = {
+        enumerable: true,
+        configurable: true,
+        writable: true,
+        value: { tools },
+      };
+    }
+
+    if (mcpServers !== undefined) {
+      descriptors['mcpServers'] = {
+        enumerable: true,
+        configurable: true,
+        get() {
+          return {
+            ...definition.mcpServers,
+            ...mcpServers,
+          };
+        },
+      };
+    }
+
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion, no-restricted-syntax
+    return Object.create(
+      Object.getPrototypeOf(definition),
+      descriptors,
+    ) as LocalAgentDefinition<TOutput>;
   }
 
   private registerModelConfigs<TOutput extends z.ZodTypeAny>(
