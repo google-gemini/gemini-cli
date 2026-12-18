@@ -631,15 +631,33 @@ export class LoadedSettings {
   }
 }
 
+/**
+ * Returns the user's home directory, or undefined if it is not an absolute
+ * path. An empty or relative home (for example `HOME=` or
+ * `GEMINI_CLI_HOME=.`) resolves against the current directory, which may be
+ * an untrusted workspace, so it is not treated as the user's home.
+ */
+function getAbsoluteHomedir(): string | undefined {
+  const home = homedir();
+  return path.isAbsolute(home) ? home : undefined;
+}
+
 function findEnvFile(
   startDir: string,
   isTrusted: boolean,
   ignoreLocalEnv: boolean,
 ): string | null {
+  const home = getAbsoluteHomedir();
+  const canonicalHome =
+    home === undefined ? undefined : resolveEnvPathForComparison(home);
   let currentDir = path.resolve(startDir);
   while (true) {
-    // prefer gemini-specific .env under GEMINI_DIR
-    if (isTrusted) {
+    const isHomeDir =
+      canonicalHome !== undefined &&
+      areEnvPathsEqual(resolveEnvPathForComparison(currentDir), canonicalHome);
+    // prefer gemini-specific .env under GEMINI_DIR. An untrusted workspace
+    // skips the project's .gemini/.env, but not the user's own ~/.gemini/.env.
+    if (isTrusted || isHomeDir) {
       const geminiEnvPath = path.join(currentDir, GEMINI_DIR, '.env');
       if (fs.existsSync(geminiEnvPath)) {
         return geminiEnvPath;
@@ -647,20 +665,21 @@ function findEnvFile(
     }
     const envPath = path.join(currentDir, '.env');
     if (fs.existsSync(envPath)) {
-      if (!ignoreLocalEnv || currentDir === homedir()) {
+      if (!ignoreLocalEnv || isHomeDir) {
         return envPath;
       }
     }
     const parentDir = path.dirname(currentDir);
     if (parentDir === currentDir || !parentDir) {
-      // check .env under home as fallback, again preferring gemini-specific .env
-      if (isTrusted) {
-        const homeGeminiEnvPath = path.join(homedir(), GEMINI_DIR, '.env');
-        if (fs.existsSync(homeGeminiEnvPath)) {
-          return homeGeminiEnvPath;
-        }
+      if (home === undefined) {
+        return null;
       }
-      const homeEnvPath = path.join(homedir(), '.env');
+      // check .env under home as fallback, again preferring gemini-specific .env
+      const homeGeminiEnvPath = path.join(home, GEMINI_DIR, '.env');
+      if (fs.existsSync(homeGeminiEnvPath)) {
+        return homeGeminiEnvPath;
+      }
+      const homeEnvPath = path.join(home, '.env');
       if (fs.existsSync(homeEnvPath)) {
         return homeEnvPath;
       }
@@ -859,8 +878,9 @@ export function loadEnvironment(
         path.join(homedir(), '.env'),
       );
       const isHomeEnvFile =
-        areEnvPathsEqual(resolvedEnvFilePath, homeGeminiEnvPath) ||
-        areEnvPathsEqual(resolvedEnvFilePath, homeEnvPath);
+        getAbsoluteHomedir() !== undefined &&
+        (areEnvPathsEqual(resolvedEnvFilePath, homeGeminiEnvPath) ||
+          areEnvPathsEqual(resolvedEnvFilePath, homeEnvPath));
       const isProjectEnvFile = !envFilePath.includes(GEMINI_DIR);
 
       for (const key in parsedEnv) {
