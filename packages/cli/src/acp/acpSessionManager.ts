@@ -259,12 +259,14 @@ export class AcpSessionManager {
 
     let config: Config | undefined;
     let session: Session | undefined;
+    const loadedSettings = loadSettings(cwd);
     try {
       config = await this.prepareSessionConfig(
         sessionId,
         cwd,
         mcpServers,
         authDetails,
+        loadedSettings,
       );
 
       await config.initialize();
@@ -292,7 +294,7 @@ export class AcpSessionManager {
 
       const { availableModels, currentModelId } = buildAvailableModels(
         config,
-        this.settings,
+        loadedSettings,
       );
 
       const response = {
@@ -346,6 +348,7 @@ export class AcpSessionManager {
     cwd: string,
     mcpServers: acp.McpServer[],
     authDetails: AuthDetails,
+    loadedSettings: LoadedSettings,
   ): Promise<Config> {
     const selectedAuthType =
       this.settings.merged.security.auth.selectedType ||
@@ -357,8 +360,18 @@ export class AcpSessionManager {
       throw acp.RequestError.authRequired();
     }
 
+    // The caller loaded the settings of the workspace named in the request,
+    // which need not be the directory the adapter started in: build the
+    // session's config from them, the same way newSession does (#30815).
+    // Authentication stays keyed to the adapter's startup settings, as before.
+
     // 1. Create config WITHOUT initializing it (no MCP servers started yet)
-    const config = await this.newSessionConfig(sessionId, cwd, mcpServers);
+    const config = await this.newSessionConfig(
+      sessionId,
+      cwd,
+      mcpServers,
+      loadedSettings,
+    );
 
     // 2. Authenticate BEFORE initializing configuration or starting MCP servers.
     // This satisfies the security requirement to verify the user before executing
