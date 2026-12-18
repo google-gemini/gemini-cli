@@ -21,6 +21,31 @@ function isPlainObject(item: unknown): item is MergeableObject {
   return !!item && typeof item === 'object' && !Array.isArray(item);
 }
 
+// The merged settings must not share arrays — or the objects inside them —
+// with the sources: a later mutation of the result would otherwise rewrite
+// the user's settings the values came from. Plain objects that the merge
+// builds itself are fresh already; only values taken from a source need this.
+function deepCloneValue(value: Mergeable): Mergeable {
+  if (Array.isArray(value)) {
+    return value.map(deepCloneValue);
+  }
+  if (isPlainObject(value)) {
+    const copy: MergeableObject = {};
+    for (const key of Object.keys(value)) {
+      if (
+        key === '__proto__' ||
+        key === 'constructor' ||
+        key === 'prototype'
+      ) {
+        continue;
+      }
+      copy[key] = deepCloneValue(value[key]);
+    }
+    return copy;
+  }
+  return value;
+}
+
 function mergeRecursively(
   target: MergeableObject,
   source: MergeableObject,
@@ -46,24 +71,32 @@ function mergeRecursively(
         typeof objValue === 'object' && objValue !== null ? objValue : {};
       const obj2 =
         typeof srcValue === 'object' && srcValue !== null ? srcValue : {};
-      target[key] = { ...obj1, ...obj2 };
+      target[key] = deepCloneValue({ ...obj1, ...obj2 });
       continue;
     }
 
     if (Array.isArray(objValue)) {
       const srcArray = Array.isArray(srcValue) ? srcValue : [srcValue];
       if (mergeStrategy === MergeStrategy.CONCAT) {
-        target[key] = objValue.concat(srcArray);
+        target[key] = deepCloneValue(objValue.concat(srcArray));
         continue;
       }
       if (mergeStrategy === MergeStrategy.UNION) {
-        target[key] = [...new Set(objValue.concat(srcArray))];
+        target[key] = deepCloneValue(
+          Array.from(new Set(objValue.concat(srcArray))),
+        );
         continue;
       }
+      // The default falls through: a non-array source value keeps replacing
+      // the array, and an array source value is cloned on the way out below.
     }
 
     if (isPlainObject(objValue) && isPlainObject(srcValue)) {
       mergeRecursively(objValue, srcValue, getMergeStrategyForPath, newPath);
+    } else if (Array.isArray(srcValue)) {
+      // The target had no array here (or nothing at all); the source array
+      // must not end up shared with the result.
+      target[key] = deepCloneValue(srcValue);
     } else if (isPlainObject(srcValue)) {
       target[key] = {};
       mergeRecursively(
