@@ -465,6 +465,27 @@ describe('Background Tools', () => {
       expect(result.llmContent).not.toContain('old');
     });
 
+    it('keeps a complete first line after a CRLF line boundary', async () => {
+      const tail = `first\r\n${'b'.repeat(capBytes - 9)}\r\n`;
+      expect(Buffer.byteLength(tail)).toBe(capBytes);
+
+      const result = await readLog(`old\r\n${tail}`);
+
+      expect(result.llmContent).toContain('first\r\n');
+      expect(result.llmContent).not.toContain('old');
+    });
+
+    it('reads a log of exactly the cap size as full output', async () => {
+      const content = `start\n${'c'.repeat(capBytes - 7)}\n`;
+      expect(Buffer.byteLength(content)).toBe(capBytes);
+
+      const result = await readLog(content);
+
+      expect(result.llmContent).toBe(
+        `Full Log Output:\nstart\n${'c'.repeat(capBytes - 7)}`,
+      );
+    });
+
     it('drops a partial first line when later complete lines exist', async () => {
       const result = await readLog(
         `${'x'.repeat(capBytes)}\nkeep1\nkeep2\n`,

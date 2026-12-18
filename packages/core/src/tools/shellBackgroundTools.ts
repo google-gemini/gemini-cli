@@ -231,7 +231,7 @@ class ReadBackgroundOutputInvocation extends BaseToolInvocation<
 
       let header: string;
       if (truncated) {
-        header = `Partial Log Output (only the last ${MAX_BUFFER_LOAD_CAP_BYTES / 1024} KB of the log was read):\n`;
+        header = `Partial Log Output (last ${MAX_BUFFER_LOAD_CAP_BYTES / 1024} KB):\n`;
       } else if (requestedLinesCount < logLines.length) {
         header = `Showing last ${requestedLinesCount} of ${logLines.length} lines:\n`;
       } else {
