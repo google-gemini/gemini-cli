@@ -3601,6 +3601,32 @@ describe('Settings Loading and Merging', () => {
   });
 
   describe('LoadedSettings and remote admin settings', () => {
+    it.each([
+      ['system settings', getSystemSettingsPath],
+      ['system defaults', getSystemDefaultsPath],
+      ['user settings', () => USER_SETTINGS_PATH],
+      ['trusted workspace settings', () => MOCK_WORKSPACE_SETTINGS_PATH],
+    ])('warns once when the %s file contains admin settings', (_, getPath) => {
+      const filePath = getPath();
+      vi.mocked(fs.existsSync).mockReturnValue(true);
+      vi.mocked(fs.readFileSync).mockImplementation((p) =>
+        normalizePath(p) === normalizePath(filePath)
+          ? JSON.stringify({ admin: { mcp: { enabled: false } } })
+          : '{}',
+      );
+
+      const settings = loadSettings(MOCK_WORKSPACE_DIR);
+
+      expect(settings.errors).toEqual([
+        {
+          message: `Ignoring "admin" settings in ${filePath}. Configure them through remote admin controls.`,
+          path: filePath,
+          severity: 'warning',
+        },
+      ]);
+      expect(settings.merged.admin?.mcp?.enabled).toBe(true);
+    });
+
     it('should prioritize remote admin settings over file-based admin settings', () => {
       (mockFsExistsSync as Mock).mockReturnValue(true);
       const systemSettingsContent = {
