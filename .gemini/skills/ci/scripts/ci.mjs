@@ -6,15 +6,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { execSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 
 const BRANCH =
-  process.argv[2] || execSync('git branch --show-current').toString().trim();
+  process.argv[2] ||
+  execFileSync('git', ['branch', '--show-current']).toString().trim();
 const RUN_ID_OVERRIDE = process.argv[3];
 
 let REPO;
 try {
-  const remoteUrl = execSync('git remote get-url origin').toString().trim();
+  const remoteUrl = execFileSync('git', ['remote', 'get-url', 'origin'])
+    .toString()
+    .trim();
   REPO = remoteUrl
     .replace(/.*github\.com[\/:]/, '')
     .replace(/\.git$/, '')
@@ -27,7 +31,7 @@ const FAILED_FILES = new Set();
 
 function runGh(args) {
   try {
-    return execSync(`gh ${args}`, {
+    return execFileSync('gh', args, {
       stdio: ['ignore', 'pipe', 'ignore'],
     }).toString();
   } catch (e) {
@@ -35,16 +39,49 @@ function runGh(args) {
   }
 }
 
+const FAILURE_LINE_PATTERN =
+  / FAIL |❌|ERROR|Lint failed|Build failed|Exception|failed with exit code/i;
+const MAX_FAILURE_TEXT_BYTES = 10 * 1024 * 1024;
+
+// Stream the job log and keep only matching lines, so a log larger than the
+// cap still reports failures instead of buffering the whole thing.
 function fetchFailuresViaApi(jobId) {
-  try {
-    const cmd = `gh api repos/${REPO}/actions/jobs/${jobId}/logs | grep -iE " FAIL |❌|ERROR|Lint failed|Build failed|Exception|failed with exit code"`;
-    return execSync(cmd, {
-      stdio: ['ignore', 'pipe', 'ignore'],
-      maxBuffer: 10 * 1024 * 1024,
-    }).toString();
-  } catch (e) {
-    return '';
-  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+
+    const child = spawn(
+      'gh',
+      ['api', `repos/${REPO}/actions/jobs/${String(jobId)}/logs`],
+      { stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+
+    const matched = [];
+    let matchedBytes = 0;
+    let capped = false;
+
+    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    lines.on('line', (line) => {
+      if (capped || !FAILURE_LINE_PATTERN.test(line)) return;
+      const size = Buffer.byteLength(line) + 1;
+      if (matchedBytes + size > MAX_FAILURE_TEXT_BYTES) {
+        capped = true;
+        return;
+      }
+      matchedBytes += size;
+      matched.push(line);
+    });
+
+    child.on('error', () => {
+      lines.close();
+      finish('');
+    });
+    child.on('close', (code) => finish(code === 0 ? matched.join('\n') : ''));
+  });
 }
 
 function isNoise(line) {
@@ -104,9 +141,16 @@ async function monitor() {
     targetRunIds = [RUN_ID_OVERRIDE];
   } else {
     // 1. Get runs directly associated with the branch
-    const runListOutput = runGh(
-      `run list --branch "${BRANCH}" --limit 10 --json databaseId,status,workflowName,createdAt`,
-    );
+    const runListOutput = runGh([
+      'run',
+      'list',
+      '--branch',
+      BRANCH,
+      '--limit',
+      '10',
+      '--json',
+      'databaseId,status,workflowName,createdAt',
+    ]);
     if (runListOutput) {
       const runs = JSON.parse(runListOutput);
       const activeRuns = runs.filter((r) => r.status !== 'completed');
@@ -122,10 +166,15 @@ async function monitor() {
 
     // 2. Get runs associated with commit statuses (handles chained/indirect runs)
     try {
-      const headSha = execSync(`git rev-parse "${BRANCH}"`).toString().trim();
-      const statusOutput = runGh(
-        `api repos/${REPO}/commits/${headSha}/status -q '.statuses[] | select(.target_url | contains("actions/runs/")) | .target_url'`,
-      );
+      const headSha = execFileSync('git', ['rev-parse', BRANCH])
+        .toString()
+        .trim();
+      const statusOutput = runGh([
+        'api',
+        `repos/${REPO}/commits/${headSha}/status`,
+        '-q',
+        '.statuses[] | select(.target_url | contains("actions/runs/")) | .target_url',
+      ]);
       if (statusOutput) {
         const statusRunIds = statusOutput
           .split('\n')
@@ -149,7 +198,13 @@ async function monitor() {
     if (targetRunIds.length > 0) {
       const runNames = [];
       for (const runId of targetRunIds) {
-        const runInfo = runGh(`run view "${runId}" --json workflowName`);
+        const runInfo = runGh([
+          'run',
+          'view',
+          String(runId),
+          '--json',
+          'workflowName',
+        ]);
         if (runInfo) {
           runNames.push(JSON.parse(runInfo).workflowName);
         }
@@ -174,14 +229,24 @@ async function monitor() {
     let failuresFoundInLoop = false;
 
     for (const runId of targetRunIds) {
-      const runOutput = runGh(
-        `run view "${runId}" --json databaseId,status,conclusion,workflowName`,
-      );
+      const runOutput = runGh([
+        'run',
+        'view',
+        String(runId),
+        '--json',
+        'databaseId,status,conclusion,workflowName',
+      ]);
       if (!runOutput) continue;
       const run = JSON.parse(runOutput);
       if (run.status !== 'completed') anyRunInProgress = true;
 
-      const jobsOutput = runGh(`run view "${runId}" --json jobs`);
+      const jobsOutput = runGh([
+        'run',
+        'view',
+        String(runId),
+        '--json',
+        'jobs',
+      ]);
       if (jobsOutput) {
         const { jobs } = JSON.parse(jobsOutput);
         totalJobs += jobs.length;
@@ -189,7 +254,7 @@ async function monitor() {
         if (failedJobs.length > 0) {
           failuresFoundInLoop = true;
           for (const job of failedJobs) {
-            const failures = fetchFailuresViaApi(job.databaseId);
+            const failures = await fetchFailuresViaApi(job.databaseId);
             if (failures.trim()) {
               failures.split('\n').forEach((line) => {
                 if (!line.trim() || isNoise(line)) return;
