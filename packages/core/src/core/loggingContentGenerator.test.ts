@@ -307,6 +307,33 @@ describe('LoggingContentGenerator', () => {
       });
     });
 
+    it('should omit gen_ai.system_instructions from trace span attributes when logPrompts is disabled', async () => {
+      vi.mocked(config.getTelemetryLogPromptsEnabled).mockReturnValue(false);
+      const req = {
+        contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+        model: 'gemini-pro',
+        config: {
+          systemInstruction: { parts: [{ text: 'private system prompt' }] },
+          tools: [{ functionDeclarations: [{ name: 'myTool' }] }],
+        },
+      };
+      const response: GenerateContentResponse = {
+        candidates: [{ content: { parts: [{ text: 'ok' }] } }],
+      } as GenerateContentResponse;
+      vi.mocked(wrapped.generateContent).mockResolvedValue(response);
+
+      await loggingContentGenerator.generateContent(
+        req,
+        'prompt-no-sys',
+        LlmRole.MAIN,
+      );
+
+      const spanOptions = vi.mocked(runInDevTraceSpan).mock.calls[0][0];
+      expect(spanOptions.attributes).not.toHaveProperty(
+        GEN_AI_SYSTEM_INSTRUCTIONS,
+      );
+    });
+
     describe('error type extraction', () => {
       it('should extract error type correctly', async () => {
         const req = { contents: [], model: 'm' };
