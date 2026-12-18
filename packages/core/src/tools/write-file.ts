@@ -549,7 +549,11 @@ class WriteFileToolInvocation extends BaseToolInvocation<
         fileName,
         filePath: this.resolvedPath,
         originalContent: correctedContentResult.originalContent,
-        newContent: correctedContentResult.correctedContent,
+        // Record what was actually written, converted line endings included:
+        // on a CRLF file this is CRLF, so /rewind's exact-match revert sees
+        // the bytes the file now holds instead of falling back to a patch
+        // from LF to CRLF that can never apply (#30834).
+        newContent: finalContent,
         diffStat,
         isNewFile,
         isBuildFile: isBuildFile(this.resolvedPath),
