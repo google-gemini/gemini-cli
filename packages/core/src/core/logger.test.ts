@@ -537,6 +537,29 @@ describe('Logger', () => {
       expect(loaded).toEqual({ history: conversation });
     });
 
+    it.each([
+      // Resolves to the parent of the checkpoint directory.
+      { tag: 'x/../../logger-test-victim', dir: '..' },
+      // Resolves to a non-checkpoint file inside the checkpoint directory.
+      { tag: '../../logger-test-victim', dir: '.' },
+    ])(
+      'should not load a non-checkpoint file via tag $tag',
+      async ({ tag, dir }) => {
+        const victimPath = path.join(
+          TEST_GEMINI_DIR,
+          dir,
+          'logger-test-victim.json',
+        );
+        await fs.writeFile(victimPath, JSON.stringify(conversation));
+        try {
+          expect(await logger.loadCheckpoint(tag)).toEqual({ history: [] });
+          expect(await logger.checkpointExists(tag)).toBe(false);
+        } finally {
+          await fs.rm(victimPath, { force: true });
+        }
+      },
+    );
+
     it('should return an empty history if a tagged checkpoint file does not exist', async () => {
       const loaded = await logger.loadCheckpoint('nonexistent-tag');
       expect(loaded).toEqual({ history: [] });
@@ -637,6 +660,27 @@ describe('Logger', () => {
       const result = await logger.deleteCheckpoint('non-existent-tag');
       expect(result).toBe(false);
     });
+
+    it.each([
+      { tag: 'x/../../logger-test-victim', dir: '..' },
+      { tag: '../../logger-test-victim', dir: '.' },
+    ])(
+      'should not delete a non-checkpoint file via tag $tag',
+      async ({ tag, dir }) => {
+        const victimPath = path.join(
+          TEST_GEMINI_DIR,
+          dir,
+          'logger-test-victim.json',
+        );
+        await fs.writeFile(victimPath, '{}');
+        try {
+          expect(await logger.deleteCheckpoint(tag)).toBe(false);
+          expect(existsSync(victimPath)).toBe(true);
+        } finally {
+          await fs.rm(victimPath, { force: true });
+        }
+      },
+    );
 
     it('should re-throw an error if file deletion fails for reasons other than not existing', async () => {
       // Simulate a different error (e.g., permission denied)
