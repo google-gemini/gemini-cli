@@ -19,6 +19,10 @@ const mockDismissBackgroundTask = vi.fn();
 const mockSetActiveBackgroundTaskPid = vi.fn();
 const mockSetIsBackgroundTaskListOpen = vi.fn();
 
+vi.mock('../contexts/ConfigContext.js', () => ({
+  useConfig: () => ({ getSessionId: () => 'test-session' }),
+}));
+
 vi.mock('../contexts/UIActionsContext.js', () => ({
   useUIActions: () => ({
     dismissBackgroundTask: mockDismissBackgroundTask,
@@ -35,10 +39,9 @@ vi.mock('@google/gemini-cli-core', async (importOriginal) => {
     ShellExecutionService: {
       resizePty: vi.fn(),
       subscribe: vi.fn(() => vi.fn()),
-      getLogFilePath: vi.fn(
-        (pid) => `~/.gemini/tmp/background-processes/background-${pid}.log`,
-      ),
-      getLogDir: vi.fn(() => '~/.gemini/tmp/background-processes'),
+      getBackgroundProcess: vi.fn((pid: number) => ({
+        logPath: `~/.gemini/tmp/background-processes/background-${pid}.log`,
+      })),
     },
   };
 });
@@ -159,6 +162,10 @@ describe('<BackgroundTaskDisplay />', () => {
       width,
     );
 
+    expect(ShellExecutionService.getBackgroundProcess).toHaveBeenCalledWith(
+      shell1.pid,
+      'test-session',
+    );
     expect(lastFrame()).toMatchSnapshot();
     unmount();
   });

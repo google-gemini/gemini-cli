@@ -7,6 +7,7 @@
 import stripAnsi from 'strip-ansi';
 import { getPty, type PtyImplementation } from '../utils/getPty.js';
 import { spawn as cpSpawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { TextDecoder } from 'node:util';
 import type { Writable } from 'node:stream';
 import os from 'node:os';
@@ -395,6 +396,7 @@ export type BackgroundProcessRecord = Omit<BackgroundProcess, 'pid'> & {
   startTime: number;
   endTime?: number;
   tempDir?: string;
+  logPath?: string;
 };
 
 export class ShellExecutionService {
@@ -414,30 +416,111 @@ export class ShellExecutionService {
 
   private static formatShellBackgroundCompletion(
     pid: number,
+    sessionId: string,
     behavior: string,
     output: string,
     error?: Error,
   ): string {
-    const logPath = ShellExecutionService.getLogFilePath(pid);
     const status = error ? `with error: ${error.message}` : 'successfully';
+    const logHint = this.getBackgroundProcess(pid, sessionId)?.logPath
+      ? ` Use read_background_output with PID ${pid} to read the log.`
+      : '';
+    const message = `[Background command completed ${status}.${logHint}]`;
 
     if (behavior === 'inject') {
       const truncated = truncateString(output, 5000);
-      return `[Background command completed ${status}. Output saved to ${logPath}]\n\n${truncated}`;
+      return `${message}\n\n${truncated}`;
     }
 
-    return `[Background command completed ${status}. Output saved to ${logPath}]`;
+    return message;
   }
 
-  static getLogFilePath(pid: number): string {
-    return path.join(this.getLogDir(), `background-${pid}.log`);
+  static getBackgroundProcess(
+    pid: number,
+    sessionId: string,
+  ): Readonly<BackgroundProcessRecord> | undefined {
+    return this.backgroundProcessHistory.get(sessionId)?.get(pid);
+  }
+
+  static isBackgroundLogActive(logPath: string): boolean {
+    const name = path.basename(logPath);
+    const owner = /^background-\d+-(\d+)-[\da-f-]+\.log$/.exec(name);
+    // A shared marker identifies an open log even if the shell has exited and
+    // its output is still draining. Legacy logs only have the shell PID.
+    const pid = Number(owner?.[1] ?? /^background-(\d+)\.log$/.exec(name)?.[1]);
+    if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) {
+      return false;
+    }
+    if (owner) {
+      try {
+        fs.statSync(`${logPath}.active`);
+      } catch (error) {
+        return !isNodeError(error) || error.code !== 'ENOENT';
+      }
+    }
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return !isNodeError(error) || error.code !== 'ESRCH';
+    }
+  }
+
+  private static removeBackgroundLogMarker(markerPath: string): void {
+    try {
+      fs.unlinkSync(markerPath);
+    } catch (error) {
+      if (!isNodeError(error) || error.code !== 'ENOENT') {
+        debugLogger.warn('Failed to remove background log marker:', error);
+      }
+    }
+  }
+
+  private static openBackgroundLog(pid: number): {
+    logPath: string;
+    stream: fs.WriteStream;
+  } {
+    const logDir = this.getLogDir();
+    mkdirSync(logDir, { recursive: true, mode: 0o700 });
+
+    for (let attempt = 0; ; attempt++) {
+      const logPath = path.join(
+        logDir,
+        `background-${pid}-${process.pid}-${randomUUID()}.log`,
+      );
+      let fd: number;
+      try {
+        fd = fs.openSync(logPath, 'wx', 0o600);
+      } catch (error) {
+        if (isNodeError(error) && error.code === 'EEXIST' && attempt < 2) {
+          continue;
+        }
+        throw error;
+      }
+
+      const markerPath = `${logPath}.active`;
+      let marked = false;
+      try {
+        fs.writeFileSync(markerPath, '', { flag: 'wx', mode: 0o600 });
+        marked = true;
+        const stream = fs.createWriteStream(logPath, { fd });
+        stream.once('close', () => this.removeBackgroundLogMarker(markerPath));
+        return { logPath, stream };
+      } catch (error) {
+        fs.closeSync(fd);
+        if (marked) {
+          this.removeBackgroundLogMarker(markerPath);
+        }
+        throw error;
+      }
+    }
   }
 
   private static syncBackgroundLog(pid: number, content: string): void {
     if (!this.backgroundLogPids.has(pid)) return;
 
     const stream = this.backgroundLogStreams.get(pid);
-    if (stream && content) {
+    if (stream && !stream.destroyed && content) {
       // Strip ANSI escape codes before logging
       stream.write(stripAnsi(content));
     }
@@ -451,14 +534,23 @@ export class ShellExecutionService {
       : Promise.resolve();
 
     const stream = this.backgroundLogStreams.get(pid);
-    if (stream) {
+    this.backgroundLogStreams.delete(pid);
+    this.backgroundLogPids.delete(pid);
+    if (stream && !stream.closed) {
       await new Promise<void>((resolve) => {
-        stream.end(() => resolve());
+        // A destroyed stream may still be closing its file descriptor.
+        stream.once('close', resolve);
+        if (!stream.destroyed) {
+          try {
+            stream.end();
+          } catch (error) {
+            debugLogger.warn('Failed to end background log stream:', error);
+            stream.destroy();
+          }
+        }
       });
-      this.backgroundLogStreams.delete(pid);
     }
 
-    this.backgroundLogPids.delete(pid);
     await rmPromise;
   }
 
@@ -775,6 +867,7 @@ export class ShellExecutionService {
             formatInjection: (output, error) =>
               ShellExecutionService.formatShellBackgroundCompletion(
                 child.pid!,
+                shellExecutionConfig.sessionId ?? 'default',
                 shellExecutionConfig.backgroundCompletionBehavior || 'silent',
                 output,
                 error ?? undefined,
@@ -1425,6 +1518,7 @@ export class ShellExecutionService {
         formatInjection: (output, error) =>
           ShellExecutionService.formatShellBackgroundCompletion(
             assignedPid,
+            shellExecutionConfig.sessionId ?? 'default',
             shellExecutionConfig.backgroundCompletionBehavior || 'silent',
             output,
             error ?? undefined,
@@ -1720,9 +1814,7 @@ export class ShellExecutionService {
           ShellExecutionService.activePtys.delete(assignedPid);
 
           // eslint-disable-next-line @typescript-eslint/no-floating-promises
-          ShellExecutionService.cleanupLogStream(assignedPid).then(() => {
-            ShellExecutionService.activePtys.delete(assignedPid);
-          });
+          ShellExecutionService.cleanupLogStream(assignedPid);
 
           ExecutionLifecycleService.completeWithResult(assignedPid, {
             rawOutput: Buffer.from(''),
@@ -2011,33 +2103,39 @@ export class ShellExecutionService {
       }
     }
 
-    history.set(pid, {
+    const record: BackgroundProcessRecord = {
       command: resolvedCommand,
       status: 'running',
       startTime: Date.now(),
       ...(resolvedTempDir ? { tempDir: resolvedTempDir } : {}),
-    });
+    };
+    history.set(pid, record);
     this.backgroundProcessHistory.set(resolvedSessionId, history);
 
     // Set up background logging
-    const logPath = this.getLogFilePath(pid);
-    const logDir = this.getLogDir();
     try {
-      mkdirSync(logDir, { recursive: true, mode: 0o700 });
-      const stream = fs.createWriteStream(logPath, { flags: 'wx' });
+      const { logPath, stream } = this.openBackgroundLog(pid);
+      stream.once('close', () => {
+        if (this.backgroundLogStreams.get(pid) === stream) {
+          this.backgroundLogStreams.delete(pid);
+        }
+      });
       stream.on('error', (err) => {
+        delete record.logPath;
         debugLogger.warn('Background log stream error:', err);
       });
-      this.backgroundLogStreams.set(pid, stream);
-
-      if (activePty) {
-        writeBufferToLogStream(activePty.headlessTerminal, stream, 0);
-      } else if (activeChild) {
-        const output = activeChild.state.output;
-        if (output) {
-          stream.write(stripAnsi(output) + '\n');
+      try {
+        if (activePty) {
+          writeBufferToLogStream(activePty.headlessTerminal, stream, 0);
+        } else if (activeChild?.state.output) {
+          stream.write(stripAnsi(activeChild.state.output) + '\n');
         }
+      } catch (error) {
+        stream.destroy();
+        throw error;
       }
+      record.logPath = logPath;
+      this.backgroundLogStreams.set(pid, stream);
     } catch (e) {
       debugLogger.warn('Failed to setup background logging:', e);
     }

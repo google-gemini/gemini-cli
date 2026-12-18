@@ -17,7 +17,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import EventEmitter from 'node:events';
-import type { Readable } from 'node:stream';
+import { type Readable, Writable } from 'node:stream';
 import { type ChildProcess } from 'node:child_process';
 import {
   ShellExecutionService,
@@ -35,6 +35,7 @@ const mockIsBinary = vi.hoisted(() => vi.fn());
 const mockPlatform = vi.hoisted(() => vi.fn());
 const mockHomedir = vi.hoisted(() => vi.fn());
 const mockMkdirSync = vi.hoisted(() => vi.fn());
+const mockOpenSync = vi.hoisted(() => vi.fn().mockReturnValue(42));
 const mockCreateWriteStream = vi.hoisted(() => vi.fn());
 const mockStatSync = vi.hoisted(() => vi.fn());
 const mockFstatSync = vi.hoisted(() => vi.fn());
@@ -68,6 +69,9 @@ vi.mock('node:fs', async (importOriginal) => {
     default: {
       ...actual,
       mkdirSync: mockMkdirSync,
+      openSync: mockOpenSync,
+      writeFileSync: vi.fn(),
+      unlinkSync: vi.fn(),
       createWriteStream: mockCreateWriteStream,
       statSync: mockStatSync,
       fstatSync: mockFstatSync,
@@ -749,15 +753,14 @@ describe('ShellExecutionService', () => {
   });
 
   describe('Backgrounding', () => {
-    let mockWriteStream: { write: Mock; end: Mock; on: Mock };
+    let mockWriteStream: EventEmitter & { write: Mock; end: Mock };
     let mockBgChildProcess: EventEmitter & Partial<ChildProcess>;
 
     beforeEach(async () => {
-      mockWriteStream = {
+      mockWriteStream = Object.assign(new EventEmitter(), {
         write: vi.fn(),
-        end: vi.fn().mockImplementation((cb) => cb?.()),
-        on: vi.fn(),
-      };
+        end: vi.fn(() => mockWriteStream.emit('close')),
+      });
 
       mockMkdirSync.mockReturnValue(undefined);
       mockCreateWriteStream.mockReturnValue(
@@ -791,6 +794,32 @@ describe('ShellExecutionService', () => {
     afterEach(() => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (ShellExecutionService as any).backgroundLogStreams.clear();
+    });
+
+    it('protects only marked logs from a live CLI writer', () => {
+      const writerPid = process.pid + 1;
+      const logPath = path.join(
+        ShellExecutionService.getLogDir(),
+        `background-123-${writerPid}-00000000-0000-4000-8000-000000000001.log`,
+      );
+      mockStatSync.mockImplementationOnce(() => {
+        throw Object.assign(new Error('File does not exist'), {
+          code: 'ENOENT',
+        });
+      });
+      expect(ShellExecutionService.isBackgroundLogActive(logPath)).toBe(false);
+      expect(mockProcessKill).not.toHaveBeenCalled();
+
+      mockStatSync.mockReturnValueOnce({});
+      mockProcessKill.mockReturnValueOnce(true);
+      expect(ShellExecutionService.isBackgroundLogActive(logPath)).toBe(true);
+      expect(mockProcessKill).toHaveBeenCalledWith(writerPid, 0);
+
+      mockStatSync.mockReturnValueOnce({});
+      mockProcessKill.mockImplementationOnce(() => {
+        throw Object.assign(new Error('No such process'), { code: 'ESRCH' });
+      });
+      expect(ShellExecutionService.isBackgroundLogActive(logPath)).toBe(false);
     });
 
     it('should move a running pty process to the background and start logging', async () => {
@@ -884,7 +913,45 @@ describe('ShellExecutionService', () => {
       expect(mockWriteStream.end).toHaveBeenCalled();
     });
 
-    it('should log a warning if background log setup fails', async () => {
+    it('waits for a destroyed background log stream to close without ending it', async () => {
+      let completeDestroy!: () => void;
+      const stream = new Writable({
+        destroy(_error, callback) {
+          completeDestroy = () => callback(null);
+        },
+      });
+      const end = vi.spyOn(stream, 'end');
+      mockCreateWriteStream.mockReturnValueOnce(stream);
+      mockGetPty.mockResolvedValue(null);
+      const handle = await ShellExecutionService.execute(
+        'background-with-closing-log',
+        '/',
+        onOutputEventMock,
+        new AbortController().signal,
+        true,
+        shellExecutionConfig,
+      );
+      expect(ShellExecutionService.background(handle.pid!)).toBe(true);
+
+      stream.destroy();
+      expect(stream.destroyed).toBe(true);
+      expect(stream.closed).toBe(false);
+
+      const onCleanup = vi.fn();
+      const cleanup = ShellExecutionService.kill(handle.pid!).then(onCleanup);
+      try {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(onCleanup).not.toHaveBeenCalled();
+      } finally {
+        completeDestroy();
+        await cleanup;
+      }
+      expect(end).not.toHaveBeenCalled();
+      expect(onCleanup).toHaveBeenCalledOnce();
+    });
+
+    it('continues draining stdout and stderr if background log setup fails', async () => {
+      mockGetPty.mockResolvedValue(null);
       const abortController = new AbortController();
       const handle = await ShellExecutionService.execute(
         'failing-log-setup',
@@ -915,6 +982,16 @@ describe('ShellExecutionService', () => {
         error,
       );
 
+      mockBgChildProcess.stdout?.emit('data', Buffer.from('standard output'));
+      mockBgChildProcess.stderr?.emit('data', Buffer.from('standard error'));
+      expect(onOutputEventMock).toHaveBeenCalledWith({
+        type: 'data',
+        chunk: 'standard output',
+      });
+      expect(onOutputEventMock).toHaveBeenCalledWith({
+        type: 'data',
+        chunk: 'standard error',
+      });
       await ShellExecutionService.kill(handle.pid!);
     });
 
@@ -1767,14 +1844,13 @@ describe('ShellExecutionService', () => {
   });
 
   describe('Background promotion guard', () => {
-    let mockWriteStream: { write: Mock; end: Mock; on: Mock };
+    let mockWriteStream: EventEmitter & { write: Mock; end: Mock };
 
     beforeEach(() => {
-      mockWriteStream = {
+      mockWriteStream = Object.assign(new EventEmitter(), {
         write: vi.fn(),
-        end: vi.fn().mockImplementation((cb) => cb?.()),
-        on: vi.fn(),
-      };
+        end: vi.fn(() => mockWriteStream.emit('close')),
+      });
       mockMkdirSync.mockReturnValue(undefined);
       mockCreateWriteStream.mockReturnValue(
         // eslint-disable-next-line @typescript-eslint/no-explicit-any

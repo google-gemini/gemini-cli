@@ -6,6 +6,7 @@
 
 import { Box, Text } from 'ink';
 import { useEffect, useState, useRef } from 'react';
+import { useConfig } from '../contexts/ConfigContext.js';
 import { useUIActions } from '../contexts/UIActionsContext.js';
 import { theme } from '../semantic-colors.js';
 import {
@@ -69,6 +70,7 @@ export const BackgroundTaskDisplay = ({
   isFocused,
   isListOpenProp,
 }: BackgroundTaskDisplayProps) => {
+  const config = useConfig();
   const keyMatchers = useKeyMatchers();
   const {
     dismissBackgroundTask,
@@ -399,7 +401,11 @@ export const BackgroundTaskDisplay = ({
       ? (highlightedPid ?? activePid)
       : activePid;
     if (!pidToDisplay) return null;
-    const logPath = ShellExecutionService.getLogFilePath(pidToDisplay);
+    const logPath = ShellExecutionService.getBackgroundProcess(
+      pidToDisplay,
+      config.getSessionId(),
+    )?.logPath;
+    if (!logPath) return null;
     const displayPath = shortenPath(
       tildeifyPath(logPath),
       width - LOG_PATH_OVERHEAD,

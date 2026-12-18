@@ -12,11 +12,13 @@ import {
   type Stats,
 } from 'node:fs';
 import * as path from 'node:path';
+import { ShellExecutionService } from '@google/gemini-cli-core';
 import { cleanupBackgroundLogs, cleanupErrorReports } from './logCleanup.js';
 
 vi.mock('@google/gemini-cli-core', () => ({
   ShellExecutionService: {
     getLogDir: vi.fn().mockReturnValue('/tmp/gemini/tmp/background-processes'),
+    isBackgroundLogActive: vi.fn().mockReturnValue(false),
   },
   getErrorReportsDir: vi.fn().mockReturnValue('/tmp/gemini/tmp/error-reports'),
   debugLogger: {
@@ -60,14 +62,25 @@ describe('logCleanup', () => {
     expect(fs.unlink).not.toHaveBeenCalled();
   });
 
-  it('should delete log files older than 7 days', async () => {
+  it('should delete expired logs and preserve recent and active logs', async () => {
     const now = Date.now();
     const oldTime = now - 8 * 24 * 60 * 60 * 1000; // 8 days ago
     const newTime = now - 1 * 24 * 60 * 60 * 1000; // 1 day ago
 
+    const oldLog =
+      'background-123-456-00000000-0000-4000-8000-000000000001.log';
+    const newLog =
+      'background-123-456-00000000-0000-4000-8000-000000000002.log';
+    const activeLog =
+      'background-123-456-00000000-0000-4000-8000-000000000003.log';
+    const legacyLog = 'background-123.log';
     const entries = [
-      { name: 'old.log', isFile: () => true },
-      { name: 'new.log', isFile: () => true },
+      { name: oldLog, isFile: () => true },
+      { name: newLog, isFile: () => true },
+      { name: activeLog, isFile: () => true },
+      { name: `${activeLog}.active`, isFile: () => true },
+      { name: `${oldLog}.active`, isFile: () => true },
+      { name: legacyLog, isFile: () => true },
       { name: 'not-a-log.txt', isFile: () => true },
       { name: 'some-dir', isFile: () => false },
     ] as Dirent[];
@@ -80,22 +93,29 @@ describe('logCleanup', () => {
       ) => Promise<Dirent[]>,
     ).mockResolvedValue(entries);
     vi.mocked(fs.stat).mockImplementation((filePath: PathLike) => {
-      const pathStr = filePath.toString();
-      if (pathStr.endsWith('old.log')) {
-        return Promise.resolve({ mtime: new Date(oldTime) } as Stats);
-      }
-      if (pathStr.endsWith('new.log')) {
-        return Promise.resolve({ mtime: new Date(newTime) } as Stats);
-      }
-      return Promise.resolve({ mtime: new Date(now) } as Stats);
+      const name = path.basename(filePath.toString());
+      return Promise.resolve({
+        mtime: new Date(name === newLog ? newTime : oldTime),
+      } as Stats);
     });
+    vi.mocked(ShellExecutionService.isBackgroundLogActive).mockImplementation(
+      (filePath) => filePath === path.join(logDir, activeLog),
+    );
     vi.mocked(fs.unlink).mockResolvedValue(undefined);
 
     await cleanupBackgroundLogs();
 
-    expect(fs.unlink).toHaveBeenCalledTimes(1);
-    expect(fs.unlink).toHaveBeenCalledWith(path.join(logDir, 'old.log'));
-    expect(fs.unlink).not.toHaveBeenCalledWith(path.join(logDir, 'new.log'));
+    expect(fs.unlink).toHaveBeenCalledTimes(3);
+    expect(fs.unlink).toHaveBeenCalledWith(path.join(logDir, oldLog));
+    expect(fs.unlink).toHaveBeenCalledWith(
+      path.join(logDir, `${oldLog}.active`),
+    );
+    expect(fs.unlink).toHaveBeenCalledWith(path.join(logDir, legacyLog));
+    expect(fs.unlink).not.toHaveBeenCalledWith(path.join(logDir, newLog));
+    expect(fs.unlink).not.toHaveBeenCalledWith(path.join(logDir, activeLog));
+    expect(fs.unlink).not.toHaveBeenCalledWith(
+      path.join(logDir, `${activeLog}.active`),
+    );
   });
 
   it('should handle errors during file deletion gracefully', async () => {
