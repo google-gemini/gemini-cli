@@ -41,7 +41,6 @@ import {
   logExtensionUpdateEvent,
   loadSkillsFromDir,
   loadAgentsFromDirectory,
-  homedir,
   ExtensionIntegrityManager,
   type IExtensionIntegrity,
   IntegrityDataStatus,
@@ -148,6 +147,7 @@ export class ExtensionManager extends ExtensionLoader {
     this.workspaceDir = options.workspaceDir;
     this.extensionEnablementManager = new ExtensionEnablementManager(
       options.enabledExtensionOverrides,
+      options.settings.extensions?.disabled,
     );
     this.settings = options.settings;
     this.telemetryConfig = new Config({
@@ -530,7 +530,7 @@ Would you like to attempt to install via "git clone" instead?`,
           if (newExtensionName !== previousName) {
             wasEnabledGlobally = this.extensionEnablementManager.isEnabled(
               previousName,
-              homedir(),
+              '/',
             );
             wasEnabledWorkspace = this.extensionEnablementManager.isEnabled(
               previousName,
@@ -872,6 +872,8 @@ Would you like to attempt to install via "git clone" instead?`,
   }
 
   protected override async startExtension(extension: GeminiCLIExtension) {
+    // Live installs and reloads can also pass inactive extensions here.
+    if (!extension.isActive) return;
     await super.startExtension(extension);
     if (extension.themes && !themeManager.hasExtensionThemes(extension.name)) {
       themeManager.registerExtensionThemes(extension.name, extension.themes);
@@ -1424,7 +1426,7 @@ Would you like to attempt to install via "git clone" instead?`,
   toOutputString(extension: GeminiCLIExtension): string {
     const userEnabled = this.extensionEnablementManager.isEnabled(
       extension.name,
-      homedir(),
+      '/',
     );
     const workspaceEnabled = this.extensionEnablementManager.isEnabled(
       extension.name,
@@ -1506,7 +1508,7 @@ Would you like to attempt to install via "git clone" instead?`,
 
     if (scope !== SettingScope.Session) {
       const scopePath =
-        scope === SettingScope.Workspace ? this.workspaceDir : homedir();
+        scope === SettingScope.Workspace ? this.workspaceDir : '/';
       this.extensionEnablementManager.disable(name, true, scopePath);
     }
     await logExtensionDisable(
@@ -1541,7 +1543,7 @@ Would you like to attempt to install via "git clone" instead?`,
 
     if (scope !== SettingScope.Session) {
       const scopePath =
-        scope === SettingScope.Workspace ? this.workspaceDir : homedir();
+        scope === SettingScope.Workspace ? this.workspaceDir : '/';
       this.extensionEnablementManager.enable(name, true, scopePath);
     }
     await logExtensionEnable(
@@ -1549,9 +1551,8 @@ Would you like to attempt to install via "git clone" instead?`,
       new ExtensionEnableEvent(name, hashValue(name), extension.id, scope),
     );
     if (!this.config || this.config.getEnableExtensionReloading()) {
-      // Only toggle the isActive state if we are actually going to disable it
-      // in the current session, or we haven't been initialized yet.
-      extension.isActive = true;
+      extension.isActive =
+        this.extensionEnablementManager.getEnablementOverride(name) ?? true;
     }
     await this.maybeStartExtension(extension);
   }

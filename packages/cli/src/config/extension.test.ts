@@ -39,6 +39,7 @@ import {
   resetTrustedFoldersForTesting,
 } from './trustedFolders.js';
 import { createExtension } from '../test-utils/createExtension.js';
+import { createMockConfig } from '../test-utils/mockConfig.js';
 import { ExtensionEnablementManager } from './extensions/extensionEnablement.js';
 import { join } from 'node:path';
 import {
@@ -237,6 +238,33 @@ describe('extension tests', () => {
   });
 
   describe('loadExtensions', () => {
+    it('keeps settings-disabled extensions inactive on load and live enable', async () => {
+      createExtension({ extensionsDir: userExtensionsDir, name: 'ext' });
+      const manager = new ExtensionManager({
+        workspaceDir: tempWorkspaceDir,
+        requestConsent: mockRequestConsent,
+        requestSetting: null,
+        settings: createTestMergedSettings({
+          extensions: { disabled: ['EXT'] },
+        }),
+        integrityManager: mockIntegrityManager,
+      });
+      const [extension] = await manager.loadExtensions();
+      expect(extension.isActive).toBe(false);
+      const getMcpClientManager = vi.fn();
+      await manager.start(
+        createMockConfig({
+          getEnableExtensionReloading: () => true,
+          getMcpClientManager,
+        }),
+      );
+      await manager.enableExtension('ext', SettingScope.User);
+      expect(extension.isActive).toBe(false);
+      await manager.enableExtension('ext', SettingScope.Session);
+      expect(extension.isActive).toBe(false);
+      expect(getMcpClientManager).not.toHaveBeenCalled();
+    });
+
     it('should include extension path in loaded extension', async () => {
       const extensionDir = path.join(userExtensionsDir, 'test-extension');
       fs.mkdirSync(extensionDir, { recursive: true });
@@ -1646,7 +1674,7 @@ name = "yolo-checker"
             expect(config).not.toBeUndefined();
             expect(config.overrides).toContain('/some/scope/*');
           } else {
-            expect(config).not.toContain('/some/scope/*');
+            expect(config.overrides).toEqual(['/*']);
           }
         });
       },
@@ -2336,6 +2364,41 @@ ${INSTALL_WARNING_MESSAGE}`,
   });
 
   describe('disableExtension', () => {
+    it('persists user disables and enables across workspaces outside HOME', async () => {
+      createExtension({ extensionsDir: userExtensionsDir, name: 'ext' });
+      await extensionManager.loadExtensions();
+      await extensionManager.disableExtension('ext', SettingScope.User);
+      const rules = extensionManager.getEnablementManager();
+      expect(rules.readConfig()['ext'].overrides).toEqual(['!/*']);
+
+      tempWorkspaceDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'outside-home-'),
+      );
+      const outside = new ExtensionManager({
+        workspaceDir: tempWorkspaceDir,
+        requestConsent: mockRequestConsent,
+        requestSetting: null,
+        settings: createTestMergedSettings(),
+        integrityManager: mockIntegrityManager,
+      });
+      const [extension] = await outside.loadExtensions();
+      expect(extension.isActive).toBe(false);
+      await outside.enableExtension('ext', SettingScope.User);
+      expect(rules.readConfig()['ext'].overrides).toEqual(['/*']);
+      expect(rules.isEnabled('ext', tempHomeDir)).toBe(true);
+      expect(extension.isActive).toBe(true);
+    });
+
+    it('reports user status separately from an explicit HOME exception', async () => {
+      createExtension({ extensionsDir: userExtensionsDir, name: 'ext' });
+      const [extension] = await extensionManager.loadExtensions();
+      await extensionManager.disableExtension('ext', SettingScope.User);
+      extensionManager.getEnablementManager().enable('ext', true, tempHomeDir);
+      const output = extensionManager.toOutputString(extension);
+      expect(output).toContain('Enabled (User): false');
+      expect(output).toContain('Enabled (Workspace): true');
+    });
+
     it('should disable an extension at the user scope', async () => {
       createExtension({
         extensionsDir: userExtensionsDir,
