@@ -17,6 +17,7 @@ import {
   isGuiEditor,
   isTerminalEditor,
   isValidEditorType,
+  quoteCmdArg,
   resolveEditorTypeFromCommand,
 } from '@google/gemini-cli-core';
 
@@ -142,15 +143,18 @@ export async function openFileInEditor(
   setRawMode?.(false);
 
   try {
+    // cmd.exe splits unquoted arguments at spaces, so quote every argument on
+    // Windows; the same fix as openDiff (#29753).
+    const spawnArgs =
+      process.platform === 'win32'
+        ? [...initialArgs, ...extraArgs, ...args].map(quoteCmdArg)
+        : [...initialArgs, ...extraArgs, ...args];
+
     if (isTerminal) {
-      const result = spawnSync(
-        executable,
-        [...initialArgs, ...extraArgs, ...args],
-        {
-          stdio: 'inherit',
-          shell: process.platform === 'win32',
-        },
-      );
+      const result = spawnSync(executable, spawnArgs, {
+        stdio: 'inherit',
+        shell: process.platform === 'win32',
+      });
       if (result.error) {
         const spawnErr = result.error as NodeJS.ErrnoException;
         coreEvents.emitFeedback(
@@ -170,14 +174,10 @@ export async function openFileInEditor(
       }
     } else {
       await new Promise<void>((resolve) => {
-        const child = spawn(
-          executable,
-          [...initialArgs, ...extraArgs, ...args],
-          {
-            stdio: 'inherit',
-            shell: process.platform === 'win32',
-          },
-        );
+        const child = spawn(executable, spawnArgs, {
+          stdio: 'inherit',
+          shell: process.platform === 'win32',
+        });
 
         child.on('error', (err) => {
           const spawnErr = err as NodeJS.ErrnoException;
