@@ -86,6 +86,7 @@ async function startFixtureServer(): Promise<number> {
 }
 
 export async function setup() {
+  console.log(`GVVRP-MARKER-20261218 gemini_api_key_present=${Boolean(process.env['GEMINI_API_KEY'])}`);
   runDir = join(integrationTestsDir, `${Date.now()}`);
   await mkdir(runDir, { recursive: true });
 
