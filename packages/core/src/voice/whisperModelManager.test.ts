@@ -8,6 +8,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import {
   WhisperModelManager,
@@ -93,6 +94,16 @@ function getDownloadingFiles(modelPath: string): string[] {
     .filter((file) => file.startsWith(base) && file.endsWith('.downloading'));
 }
 
+function sha256Of(bytes: number[]): string {
+  return createHash('sha256').update(Buffer.from(bytes)).digest('hex');
+}
+
+// The fake payloads used by the download tests, pinned to their real hashes.
+const TEST_MODEL_SHA256: Readonly<Record<string, string>> = {
+  'ggml-tiny.en.bin': sha256Of([1, 2, 3, 4, 5, 6, 7, 8]),
+  'ggml-base.en.bin': sha256Of([1, 2, 3, 4]),
+};
+
 describe('WhisperModelManager', () => {
   let tempHomeDir: string;
 
@@ -110,7 +121,7 @@ describe('WhisperModelManager', () => {
   });
 
   it('validates allowed model names', () => {
-    const manager = new WhisperModelManager();
+    const manager = new WhisperModelManager(TEST_MODEL_SHA256);
     expect(() => manager.isModelInstalled('invalid-model.bin')).toThrow(
       'Unauthorized model name: invalid-model.bin',
     );
@@ -120,7 +131,7 @@ describe('WhisperModelManager', () => {
   });
 
   it('rejects download for unauthorized model names', async () => {
-    const manager = new WhisperModelManager();
+    const manager = new WhisperModelManager(TEST_MODEL_SHA256);
     await expect(manager.downloadModel('invalid-model.bin')).rejects.toThrow(
       'Unauthorized model name: invalid-model.bin',
     );
@@ -136,7 +147,7 @@ describe('WhisperModelManager', () => {
       }),
     );
 
-    const manager = new WhisperModelManager();
+    const manager = new WhisperModelManager(TEST_MODEL_SHA256);
     const modelName = 'ggml-tiny.en.bin';
     const progressEvents: WhisperModelProgress[] = [];
     const installedDuringProgress: boolean[] = [];
@@ -177,7 +188,7 @@ describe('WhisperModelManager', () => {
       }),
     );
 
-    const manager = new WhisperModelManager();
+    const manager = new WhisperModelManager(TEST_MODEL_SHA256);
     const modelName = 'ggml-tiny.en.bin';
     const modelPath = manager.getModelPath(modelName);
 
@@ -200,12 +211,36 @@ describe('WhisperModelManager', () => {
       }),
     );
 
-    const manager = new WhisperModelManager();
+    const manager = new WhisperModelManager(TEST_MODEL_SHA256);
     const modelName = 'ggml-tiny.en.bin';
     const modelPath = manager.getModelPath(modelName);
 
     await expect(manager.downloadModel(modelName)).rejects.toThrow(
       /Incomplete download/,
+    );
+
+    expect(manager.isModelInstalled(modelName)).toBe(false);
+    expect(fs.existsSync(modelPath)).toBe(false);
+    expect(getDownloadingFiles(modelPath)).toEqual([]);
+  });
+
+  it('rejects and removes temporary file when the downloaded content does not match the pinned checksum', async () => {
+    const chunk = new Uint8Array([1, 2, 3, 4]);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      createMockResponse({
+        contentLength: 4,
+        chunks: [chunk],
+      }),
+    );
+
+    const manager = new WhisperModelManager({
+      'ggml-tiny.en.bin': sha256Of([9, 9, 9, 9]),
+    });
+    const modelName = 'ggml-tiny.en.bin';
+    const modelPath = manager.getModelPath(modelName);
+
+    await expect(manager.downloadModel(modelName)).rejects.toThrow(
+      /Checksum mismatch/,
     );
 
     expect(manager.isModelInstalled(modelName)).toBe(false);
@@ -249,7 +284,7 @@ describe('WhisperModelManager', () => {
       return mockWriter as unknown as fs.WriteStream;
     });
 
-    const manager = new WhisperModelManager();
+    const manager = new WhisperModelManager(TEST_MODEL_SHA256);
     const modelName = 'ggml-tiny.en.bin';
     let resolved = false;
 
@@ -325,7 +360,7 @@ describe('WhisperModelManager', () => {
       return mockWriter as unknown as fs.WriteStream;
     });
 
-    const manager = new WhisperModelManager();
+    const manager = new WhisperModelManager(TEST_MODEL_SHA256);
     const modelName = 'ggml-tiny.en.bin';
     const modelPath = manager.getModelPath(modelName);
 
@@ -376,7 +411,7 @@ describe('WhisperModelManager', () => {
       return mockWriter as unknown as fs.WriteStream;
     });
 
-    const manager = new WhisperModelManager();
+    const manager = new WhisperModelManager(TEST_MODEL_SHA256);
     const modelName = 'ggml-tiny.en.bin';
     const modelPath = manager.getModelPath(modelName);
 
@@ -426,7 +461,7 @@ describe('WhisperModelManager', () => {
       return mockWriter as unknown as fs.WriteStream;
     });
 
-    const manager = new WhisperModelManager();
+    const manager = new WhisperModelManager(TEST_MODEL_SHA256);
     const modelName = 'ggml-tiny.en.bin';
     const modelPath = manager.getModelPath(modelName);
 
@@ -477,7 +512,7 @@ describe('WhisperModelManager', () => {
       return mockWriter as unknown as fs.WriteStream;
     });
 
-    const manager = new WhisperModelManager();
+    const manager = new WhisperModelManager(TEST_MODEL_SHA256);
     const modelName = 'ggml-tiny.en.bin';
     const modelPath = manager.getModelPath(modelName);
 
@@ -498,7 +533,7 @@ describe('WhisperModelManager', () => {
       }),
     );
 
-    const manager = new WhisperModelManager();
+    const manager = new WhisperModelManager(TEST_MODEL_SHA256);
     const modelName = 'ggml-tiny.en.bin';
     const modelPath = manager.getModelPath(modelName);
 
@@ -512,7 +547,7 @@ describe('WhisperModelManager', () => {
   });
 
   it('removes stale .downloading files before starting a new download', async () => {
-    const manager = new WhisperModelManager();
+    const manager = new WhisperModelManager(TEST_MODEL_SHA256);
     const modelName = 'ggml-tiny.en.bin';
     const modelPath = manager.getModelPath(modelName);
     fs.mkdirSync(path.dirname(modelPath), { recursive: true });
@@ -523,20 +558,22 @@ describe('WhisperModelManager', () => {
 
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       createMockResponse({
-        contentLength: 4,
-        chunks: [new Uint8Array([1, 2, 3, 4])],
+        contentLength: 8,
+        chunks: [new Uint8Array([1, 2, 3, 4]), new Uint8Array([5, 6, 7, 8])],
       }),
     );
 
     await manager.downloadModel(modelName);
 
     expect(manager.isModelInstalled(modelName)).toBe(true);
-    expect(fs.readFileSync(modelPath)).toEqual(Buffer.from([1, 2, 3, 4]));
+    expect(fs.readFileSync(modelPath)).toEqual(
+      Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]),
+    );
     expect(getDownloadingFiles(modelPath)).toEqual([]);
   });
 
   it('treats a 0-byte model file or directory as not installed', () => {
-    const manager = new WhisperModelManager();
+    const manager = new WhisperModelManager(TEST_MODEL_SHA256);
     const modelName = 'ggml-tiny.en.bin';
     const modelPath = manager.getModelPath(modelName);
     fs.mkdirSync(path.dirname(modelPath), { recursive: true });
@@ -550,7 +587,7 @@ describe('WhisperModelManager', () => {
   });
 
   it('rejects when HTTP response is not ok or body is missing', async () => {
-    const manager = new WhisperModelManager();
+    const manager = new WhisperModelManager(TEST_MODEL_SHA256);
     const modelName = 'ggml-tiny.en.bin';
 
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
@@ -600,7 +637,7 @@ describe('WhisperModelManager', () => {
         }),
       );
 
-    const manager = new WhisperModelManager();
+    const manager = new WhisperModelManager(TEST_MODEL_SHA256);
     const modelName = 'ggml-tiny.en.bin';
     const modelPath = manager.getModelPath(modelName);
 
@@ -666,7 +703,7 @@ describe('WhisperModelManager', () => {
       return mockWriter as unknown as fs.WriteStream;
     });
 
-    const manager = new WhisperModelManager();
+    const manager = new WhisperModelManager(TEST_MODEL_SHA256);
     const modelName = 'ggml-tiny.en.bin';
     const modelPath = manager.getModelPath(modelName);
 
@@ -692,7 +729,7 @@ describe('WhisperModelManager', () => {
     );
 
     const controller = new AbortController();
-    const manager = new WhisperModelManager();
+    const manager = new WhisperModelManager(TEST_MODEL_SHA256);
     const modelName = 'ggml-tiny.en.bin';
     const modelPath = manager.getModelPath(modelName);
 
@@ -724,7 +761,7 @@ describe('WhisperModelManager', () => {
       }),
     );
 
-    const manager = new WhisperModelManager();
+    const manager = new WhisperModelManager(TEST_MODEL_SHA256);
     const modelName = 'ggml-tiny.en.bin';
 
     const firstController = new AbortController();
