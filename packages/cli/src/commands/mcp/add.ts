@@ -112,9 +112,11 @@ async function addMcpServer(
         args: args?.map(String),
         env: env?.reduce(
           (acc, curr) => {
-            const [key, value] = curr.split('=');
-            if (key && value) {
-              acc[key] = value;
+            const separatorIndex = curr.indexOf('=');
+            if (separatorIndex > 0) {
+              acc[curr.slice(0, separatorIndex)] = curr.slice(
+                separatorIndex + 1,
+              );
             }
             return acc;
           },
