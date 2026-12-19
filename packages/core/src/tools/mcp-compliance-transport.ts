@@ -43,6 +43,14 @@ export class McpComplianceTransport extends EventEmitter implements Transport {
   onerror?: (error: Error) => void;
   onmessage?: (message: JSONRPCMessage) => void;
 
+  get sessionId(): string | undefined {
+    return this.transport.sessionId;
+  }
+
+  setProtocolVersion(version: string): void {
+    this.transport.setProtocolVersion?.(version);
+  }
+
   async start(): Promise<void> {
     await this.transport.start();
   }

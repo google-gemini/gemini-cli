@@ -5,9 +5,14 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { McpComplianceTransport } from './mcp-compliance-transport.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
+import {
+  JSONRPCMessageSchema,
+  type JSONRPCMessage,
+} from '@modelcontextprotocol/sdk/types.js';
 import { EventEmitter } from 'node:events';
 
 describe('McpComplianceTransport', () => {
@@ -23,6 +28,62 @@ describe('McpComplianceTransport', () => {
     transport.send = vi.fn().mockResolvedValue(undefined);
     return transport;
   };
+
+  it('sends the negotiated version on tools/list without a session ID', async () => {
+    const protocolVersion = '2025-06-18';
+    const versions = new Map<string, string | null>();
+    const http = new StreamableHTTPClientTransport(
+      new URL('https://example.com/mcp'),
+      {
+        fetch: async (_url, init) => {
+          if (init?.method === 'GET') {
+            return new Response(null, { status: 405 });
+          }
+          const message = JSONRPCMessageSchema.parse(
+            JSON.parse(String(init?.body)),
+          );
+          if (!('method' in message) || !('id' in message)) {
+            return new Response(null, { status: 202 });
+          }
+          versions.set(
+            message.method,
+            new Headers(init?.headers).get('MCP-Protocol-Version'),
+          );
+          const result =
+            message.method === 'initialize'
+              ? {
+                  protocolVersion,
+                  capabilities: { tools: {} },
+                  serverInfo: { name: 'test', version: '1' },
+                }
+              : { tools: [] };
+          return Response.json({ jsonrpc: '2.0', id: message.id, result });
+        },
+      },
+    );
+    const client = new Client({ name: 'test', version: '1' });
+    try {
+      await client.connect(new McpComplianceTransport(http));
+      await client.listTools();
+      expect(versions.get('initialize')).toBeNull();
+      expect(versions.get('tools/list')).toBe(protocolVersion);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('exposes the current session ID of the underlying transport', () => {
+    const transport = createMockTransport();
+    const wrapper = new McpComplianceTransport(transport);
+    expect(wrapper.sessionId).toBeUndefined();
+    transport.sessionId = 'session-1';
+    expect(wrapper.sessionId).toBe('session-1');
+  });
+
+  it('allows transports without protocol version support', () => {
+    const wrapper = new McpComplianceTransport(createMockTransport());
+    expect(() => wrapper.setProtocolVersion('2025-06-18')).not.toThrow();
+  });
 
   it('should forward non-response messages without modification', async () => {
     const mockTransport = createMockTransport();
