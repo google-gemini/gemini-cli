@@ -446,9 +446,9 @@ on the current phase of your task:
     switches to a high-speed **Flash** model. This provides a faster, more
     responsive experience during the implementation of the plan.
 
-If the high-reasoning model is unavailable or you don't have access to it,
-Gemini CLI automatically and silently falls back to a faster model to ensure
-your workflow isn't interrupted.
+If Gemini CLI has marked the preferred model for either phase as unavailable, it
+continues with the other routing rules. For example, if Flash is unavailable
+when you approve a plan, Gemini CLI can keep using Pro.
 
 This behavior is enabled by default to provide the best balance of quality and
 performance. You can disable this automatic switching in your settings:
