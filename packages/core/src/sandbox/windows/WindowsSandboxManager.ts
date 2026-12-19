@@ -430,17 +430,28 @@ export class WindowsSandboxManager implements SandboxManager {
       path.join(os.tmpdir(), 'gemini-cli-sandbox-'),
     );
 
-    const forbiddenManifestPath = path.join(tempDir, 'forbidden.txt');
-    await fs.promises.writeFile(
-      forbiddenManifestPath,
-      Array.from(forbiddenManifest).join('\n'),
-    );
+    let forbiddenManifestPath: string;
+    let allowedManifestPath: string;
+    try {
+      forbiddenManifestPath = path.join(tempDir, 'forbidden.txt');
+      await fs.promises.writeFile(
+        forbiddenManifestPath,
+        Array.from(forbiddenManifest).join('\n'),
+      );
 
-    const allowedManifestPath = path.join(tempDir, 'allowed.txt');
-    await fs.promises.writeFile(
-      allowedManifestPath,
-      Array.from(allowedManifest).join('\n'),
-    );
+      allowedManifestPath = path.join(tempDir, 'allowed.txt');
+      await fs.promises.writeFile(
+        allowedManifestPath,
+        Array.from(allowedManifest).join('\n'),
+      );
+    } catch (err) {
+      try {
+        await fs.promises.rm(tempDir, { recursive: true, force: true });
+      } catch {
+        // Ignore cleanup errors so the original failure surfaces.
+      }
+      throw err;
+    }
 
     // 6. Construct the helper command
     const program = this.helperPath;

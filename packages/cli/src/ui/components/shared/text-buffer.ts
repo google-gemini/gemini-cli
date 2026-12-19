@@ -3315,14 +3315,15 @@ export function useTextBuffer({
 
   const openInExternalEditor = useCallback(async (): Promise<void> => {
     const tmpDir = fs.mkdtempSync(pathMod.join(os.tmpdir(), 'gemini-edit-'));
-    const filePath = pathMod.join(tmpDir, 'buffer.txt');
-    // Expand paste placeholders so user sees full content in editor
-    const expandedText = expandPastePlaceholders(text, pastedContent);
-    fs.writeFileSync(filePath, expandedText, 'utf8');
-
-    dispatch({ type: 'create_undo_snapshot' });
 
     try {
+      const filePath = pathMod.join(tmpDir, 'buffer.txt');
+      // Expand paste placeholders so user sees full content in editor
+      const expandedText = expandPastePlaceholders(text, pastedContent);
+      fs.writeFileSync(filePath, expandedText, 'utf8');
+
+      dispatch({ type: 'create_undo_snapshot' });
+
       await openFileInEditor(
         filePath,
         stdin,
@@ -3349,12 +3350,7 @@ export function useTextBuffer({
       coreEvents.emitFeedback('error', getErrorMessage(err), err);
     } finally {
       try {
-        fs.unlinkSync(filePath);
-      } catch {
-        /* ignore */
-      }
-      try {
-        fs.rmdirSync(tmpDir);
+        fs.rmSync(tmpDir, { recursive: true, force: true });
       } catch {
         /* ignore */
       }

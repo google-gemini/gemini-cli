@@ -394,6 +394,71 @@ describe('modifyWithEditor', () => {
     expect(path.dirname(oldFilePath).startsWith(diffDirPrefix)).toBe(true);
     expect(path.dirname(newFilePath).startsWith(diffDirPrefix)).toBe(true);
   });
+
+  describe('temp directory cleanup on setup failure', () => {
+    const diffDirPrefix = path.join(os.tmpdir(), 'gemini-cli-tool-modify-');
+
+    it('should remove the temp directory when writing a temp file fails', async () => {
+      const mkdtempSpy = vi.spyOn(fs, 'mkdtempSync');
+      const enameTooLong = Object.assign(new Error('name too long'), {
+        code: 'ENAMETOOLONG',
+      });
+      const writeSpy = vi.spyOn(fs, 'writeFileSync').mockImplementation(() => {
+        throw enameTooLong;
+      });
+
+      try {
+        await expect(
+          modifyWithEditor(
+            mockParams,
+            mockModifyContext,
+            DEFAULT_GUI_EDITOR,
+            abortSignal,
+          ),
+        ).rejects.toThrow('name too long');
+
+        expect(mkdtempSpy).toHaveBeenCalledTimes(1);
+        const diffDir: unknown = mkdtempSpy.mock.results[0]?.value;
+        if (typeof diffDir !== 'string') {
+          throw new Error('Expected mkdtempSync to return a path string');
+        }
+        expect(diffDir.startsWith(diffDirPrefix)).toBe(true);
+        await expect(fsp.access(diffDir)).rejects.toThrow();
+      } finally {
+        writeSpy.mockRestore();
+        mkdtempSpy.mockRestore();
+      }
+    });
+
+    it('should remove the temp directory when setting permissions fails', async () => {
+      const mkdtempSpy = vi.spyOn(fs, 'mkdtempSync');
+      const chmodSpy = vi.spyOn(fs, 'chmodSync').mockImplementation(() => {
+        throw new Error('chmod failed');
+      });
+
+      try {
+        await expect(
+          modifyWithEditor(
+            mockParams,
+            mockModifyContext,
+            DEFAULT_GUI_EDITOR,
+            abortSignal,
+          ),
+        ).rejects.toThrow('chmod failed');
+
+        expect(mkdtempSpy).toHaveBeenCalledTimes(1);
+        const diffDir: unknown = mkdtempSpy.mock.results[0]?.value;
+        if (typeof diffDir !== 'string') {
+          throw new Error('Expected mkdtempSync to return a path string');
+        }
+        expect(diffDir.startsWith(diffDirPrefix)).toBe(true);
+        await expect(fsp.access(diffDir)).rejects.toThrow();
+      } finally {
+        chmodSpy.mockRestore();
+        mkdtempSpy.mockRestore();
+      }
+    });
+  });
 });
 
 describe('isModifiableTool', () => {

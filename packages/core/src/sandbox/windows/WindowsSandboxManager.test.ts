@@ -556,4 +556,42 @@ describe('WindowsSandboxManager', () => {
     expect(fs.existsSync(allowedManifestPath)).toBe(false);
     expect(fs.existsSync(path.dirname(forbiddenManifestPath))).toBe(false);
   });
+
+  it('should remove the temp manifest directory when writing a manifest fails', async () => {
+    const originalWriteFile = fs.promises.writeFile;
+    let writeCount = 0;
+    const writeFileSpy = vi
+      .spyOn(fs.promises, 'writeFile')
+      .mockImplementation((...args) => {
+        writeCount++;
+        if (writeCount === 2) {
+          return Promise.reject(new Error('manifest write failed'));
+        }
+        return originalWriteFile(...args);
+      });
+
+    try {
+      const req: SandboxRequest = {
+        command: 'test',
+        args: [],
+        cwd: testCwd,
+        env: {},
+      };
+
+      await expect(manager.prepareCommand(req)).rejects.toThrow(
+        'manifest write failed',
+      );
+
+      expect(writeFileSpy).toHaveBeenCalledTimes(2);
+      const firstPath: unknown = writeFileSpy.mock.calls[0]?.[0];
+      if (typeof firstPath !== 'string') {
+        throw new Error('Expected writeFile to be called with a path string');
+      }
+      expect(path.basename(firstPath)).toBe('forbidden.txt');
+      expect(fs.existsSync(firstPath)).toBe(false);
+      expect(fs.existsSync(path.dirname(firstPath))).toBe(false);
+    } finally {
+      writeFileSpy.mockRestore();
+    }
+  });
 });
