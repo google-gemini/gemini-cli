@@ -492,7 +492,7 @@ class WriteFileToolInvocation extends BaseToolInvocation<
       const fileDiff = Diff.createPatch(
         fileName,
         currentContentForDiff,
-        fileContent,
+        finalContent,
         'Original',
         'Written',
         DEFAULT_DIFF_OPTIONS,
@@ -577,7 +577,7 @@ class WriteFileToolInvocation extends BaseToolInvocation<
             type: 'diff',
             path: this.resolvedPath,
             beforeText: correctedContentResult.originalContent ?? '',
-            afterText: correctedContentResult.correctedContent,
+            afterText: finalContent,
           },
         },
         returnDisplay: displayResult,
