@@ -1769,6 +1769,37 @@ EOF`;
       expect(details.additionalPermissions.fileSystem.read).toContain(user3Dir);
     });
 
+    it('should NOT parse denials when the command is moved to the background', async () => {
+      const sandboxManager = {
+        parseDenials: vi.fn().mockReturnValue({ network: true }),
+        prepareCommand: vi.fn(),
+        isKnownSafeCommand: vi.fn(),
+        isDangerousCommand: vi.fn(),
+      } as unknown as SandboxManager;
+      mockSandboxManager = sandboxManager;
+
+      const invocation = shellTool.build({ command: 'npm run dev' });
+      const promise = invocation.execute({ abortSignal: mockAbortSignal });
+
+      resolveExecutionPromise({
+        exitCode: null,
+        output: 'Error: connect ECONNREFUSED 127.0.0.1:5432',
+        executionMethod: 'child_process',
+        signal: null,
+        error: null,
+        aborted: false,
+        pid: 12345,
+        rawOutput: Buffer.from(''),
+        backgrounded: true,
+      });
+
+      const result = await promise;
+
+      expect(sandboxManager.parseDenials).not.toHaveBeenCalled();
+      expect(result.error).toBeUndefined();
+      expect(result.llmContent).toContain('Command moved to background');
+    });
+
     it('should proactively suggest expansion for npm install in confirmation', async () => {
       const homeDir = path.join(tempRootDir, 'home');
       fs.mkdirSync(homeDir);
