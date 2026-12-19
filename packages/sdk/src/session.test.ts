@@ -3,6 +3,10 @@
  * Copyright 2026 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import {
+  CoreToolCallStatus,
+  type ResumedSessionData,
+} from '@google/gemini-cli-core';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { GeminiCliSession } from './session.js';
 import type { GeminiCliAgent } from './agent.js';
@@ -186,6 +190,99 @@ describe('GeminiCliSession initialize()', () => {
     };
     const session = new GeminiCliSession(options, 'session-init-6', mockAgent);
     await expect(session.initialize()).resolves.toBeUndefined();
+  });
+
+  it('reconstructs legacy metadata toolCalls via convertSessionToClientHistory when resuming', async () => {
+    const resumedData: ResumedSessionData = {
+      filePath: '/tmp/legacy-session.json',
+      conversation: {
+        sessionId: 'legacy-session',
+        projectHash: 'project-hash',
+        startTime: '2026-01-01T00:00:00.000Z',
+        lastUpdated: '2026-01-01T00:01:00.000Z',
+        messages: [
+          {
+            id: 'msg-1',
+            type: 'user',
+            timestamp: '2026-01-01T00:00:00.000Z',
+            content: 'Check the sky color',
+          },
+          {
+            id: 'msg-2',
+            type: 'gemini',
+            timestamp: '2026-01-01T00:00:10.000Z',
+            content: 'Let me check.',
+            toolCalls: [
+              {
+                id: 'call-1',
+                name: 'lookup_color',
+                args: { target: 'sky' },
+                status: CoreToolCallStatus.Success,
+                timestamp: '2026-01-01T00:00:11.000Z',
+                result: [
+                  {
+                    functionResponse: {
+                      id: 'call-1',
+                      name: 'lookup_color',
+                      response: { output: 'blue' },
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    const session = new GeminiCliSession(
+      baseOptions,
+      'legacy-session',
+      mockAgent,
+      resumedData,
+    );
+    await session.initialize();
+
+    expect(mockClient.resumeChat).toHaveBeenCalledWith(
+      [
+        {
+          id: 'msg-1',
+          content: { role: 'user', parts: [{ text: 'Check the sky color' }] },
+        },
+        {
+          id: 'msg-2',
+          content: {
+            role: 'model',
+            parts: [
+              { text: 'Let me check.' },
+              {
+                functionCall: {
+                  id: 'call-1',
+                  name: 'lookup_color',
+                  args: { target: 'sky' },
+                },
+              },
+            ],
+          },
+        },
+        {
+          id: 'msg-2_response',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'call-1',
+                  name: 'lookup_color',
+                  response: { output: 'blue' },
+                },
+              },
+            ],
+          },
+        },
+      ],
+      resumedData,
+    );
   });
 });
 
