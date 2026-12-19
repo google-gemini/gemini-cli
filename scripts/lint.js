@@ -229,16 +229,22 @@ export function runShellcheck() {
 
 export function runYamllint() {
   console.log('\nRunning yamllint...');
+  let files;
   try {
-    const files = execFileSync(
-      'git',
-      ['ls-files', '-z', '--', '*.yaml', '*.yml'],
-      { encoding: 'utf8' },
-    )
+    files = execFileSync('git', ['ls-files', '-z', '--', '*.yaml', '*.yml'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'inherit'],
+    })
       .split('\0')
       .filter(Boolean);
-    if (!files.length) return;
+  } catch (error) {
+    console.error('Failed to list tracked YAML files:', error.message);
+    process.exit(1);
+  }
 
+  if (!files.length) return;
+
+  try {
     execFileSync(LINTERS.yamllint.run, ['--format', 'github', '--', ...files], {
       stdio: 'inherit',
       env: { ...process.env, PYTHONUTF8: '1' },

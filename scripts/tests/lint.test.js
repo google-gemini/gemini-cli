@@ -36,7 +36,7 @@ describe('lint.js --yamllint', () => {
       1,
       'git',
       ['ls-files', '-z', '--', '*.yaml', '*.yml'],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] },
     );
     expect(execFileSync).toHaveBeenNthCalledWith(
       2,
@@ -55,20 +55,40 @@ describe('lint.js --yamllint', () => {
     expect(execFileSync).toHaveBeenCalledTimes(1);
   });
 
-  it('does not treat a failed Git lookup as an empty file list', async () => {
+  it('reports a failed Git lookup even when Git exits without stderr', async () => {
+    const report = vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.mocked(execFileSync).mockImplementationOnce(() => {
-      throw new Error('Git failed');
+      throw Object.assign(new Error('Command failed: git ls-files'), {
+        status: 128,
+      });
     });
     await expect(import('../lint.js')).rejects.toThrow('exit 1');
     expect(execFileSync).toHaveBeenCalledTimes(1);
+    expect(report).toHaveBeenCalledWith(
+      'Failed to list tracked YAML files:',
+      'Command failed: git ls-files',
+    );
   });
 
-  it('fails when yamllint rejects a file', async () => {
+  it('does not repeat the command when yamllint reports a violation', async () => {
+    const report = vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.mocked(execFileSync)
       .mockReturnValueOnce('broken.yml\0')
       .mockImplementationOnce(() => {
-        throw new Error('Invalid YAML');
+        throw Object.assign(new Error('Invalid YAML'), { status: 1 });
       });
     await expect(import('../lint.js')).rejects.toThrow('exit 1');
+    expect(report).not.toHaveBeenCalled();
+  });
+
+  it('reports the launch error when yamllint cannot start', async () => {
+    const report = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.mocked(execFileSync)
+      .mockReturnValueOnce('config.yaml\0')
+      .mockImplementationOnce(() => {
+        throw new Error('spawnSync yamllint ENOENT');
+      });
+    await expect(import('../lint.js')).rejects.toThrow('exit 1');
+    expect(report).toHaveBeenCalledWith('spawnSync yamllint ENOENT');
   });
 });
