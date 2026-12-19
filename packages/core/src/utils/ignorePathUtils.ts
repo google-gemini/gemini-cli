@@ -136,7 +136,9 @@ export function expandWildcardDirectoryPatterns(
     : rawPatterns;
 
   for (const p of allPatternSources) {
-    const trimmed = p.trim();
+    // Leading whitespace is significant in gitignore patterns, so only strip
+    // trailing whitespace here.
+    const trimmed = p.trimEnd();
     if (trimmed.startsWith('!')) {
       const neg = trimmed.slice(1).trim();
       if (neg !== '') {
@@ -148,7 +150,7 @@ export function expandWildcardDirectoryPatterns(
   const expanded: string[] = [];
   for (const p of rawPatterns) {
     expanded.push(p);
-    const trimmed = p.trim();
+    const trimmed = p.trimEnd();
 
     if (trimmed.startsWith('!') || trimmed.startsWith('#')) {
       continue;
