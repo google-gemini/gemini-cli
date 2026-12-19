@@ -631,7 +631,9 @@ function transformResourceBlock(
 
 function transformResourceLinkBlock(block: McpResourceLinkBlock): Part {
   return {
-    text: `Resource Link: ${block.title || block.name} at ${block.uri}`,
+    text: wrapUntrusted(
+      `Resource Link: ${block.title || block.name} at ${block.uri}`,
+    ),
   };
 }
 
