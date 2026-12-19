@@ -137,10 +137,6 @@ export class ListCheckpointsCommand implements Command {
       const files = await fs.readdir(checkpointDir);
       const jsonFiles = files.filter((file) => file.endsWith('.json'));
 
-      if (jsonFiles.length === 0) {
-        return { name: this.name, data: 'No checkpoints found.' };
-      }
-
       const checkpointFiles = new Map<string, string>();
       for (const file of jsonFiles) {
         const filePath = path.join(checkpointDir, file);
@@ -149,20 +145,12 @@ export class ListCheckpointsCommand implements Command {
       }
 
       const checkpointInfoList = getCheckpointInfoList(checkpointFiles);
+      if (checkpointInfoList.length === 0) {
+        return { name: this.name, data: 'No checkpoints found.' };
+      }
 
       const formatted = checkpointInfoList
-        .map((info) => {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const i = info as Record<string, any>;
-          const fileName = String(i['fileName'] || 'Unknown');
-          const toolName = String(i['toolName'] || 'Unknown');
-          const status = String(i['status'] || 'Unknown');
-          const timestamp = new Date(
-            Number(i['timestamp']) || 0,
-          ).toLocaleString();
-
-          return `- **${fileName}**: ${toolName} (Status: ${status}) [${timestamp}]`;
-        })
+        .map(({ checkpoint }) => `- \`${checkpoint}\``)
         .join('\n');
 
       return {
