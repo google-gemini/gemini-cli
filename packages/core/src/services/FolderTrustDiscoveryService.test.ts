@@ -118,6 +118,49 @@ describe('FolderTrustDiscoveryService', () => {
     expect(results.settings).toHaveLength(0);
   });
 
+  it('should discover skills from .agents/skills when .gemini directory is missing', async () => {
+    const skillsDir = path.join(
+      tempDir,
+      '.agents',
+      'skills',
+      'test-agent-skill',
+    );
+
+    await fs.mkdir(skillsDir, { recursive: true });
+    await fs.writeFile(path.join(skillsDir, 'SKILL.md'), 'body');
+
+    const results = await FolderTrustDiscoveryService.discover(tempDir);
+
+    expect(results.skills).toContain('test-agent-skill');
+  });
+
+  it('should discover skills from both .gemini/skills and .agents/skills', async () => {
+    const geminiSkillDir = path.join(
+      tempDir,
+      '.gemini',
+      'skills',
+      'gemini-skill',
+    );
+
+    const agentSkillDir = path.join(
+      tempDir,
+      '.agents',
+      'skills',
+      'agent-skill',
+    );
+
+    await fs.mkdir(geminiSkillDir, { recursive: true });
+    await fs.mkdir(agentSkillDir, { recursive: true });
+
+    await fs.writeFile(path.join(geminiSkillDir, 'SKILL.md'), 'body');
+    await fs.writeFile(path.join(agentSkillDir, 'SKILL.md'), 'body');
+
+    const results = await FolderTrustDiscoveryService.discover(tempDir);
+
+    expect(results.skills).toContain('gemini-skill');
+    expect(results.skills).toContain('agent-skill');
+  });
+
   it('should handle malformed settings.json', async () => {
     const geminiDir = path.join(tempDir, GEMINI_DIR);
     await fs.mkdir(geminiDir, { recursive: true });

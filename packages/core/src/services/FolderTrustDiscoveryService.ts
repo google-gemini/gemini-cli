@@ -45,17 +45,24 @@ export class FolderTrustDiscoveryService {
     };
 
     const geminiDir = path.join(workspaceDir, GEMINI_DIR);
-    if (!(await this.exists(geminiDir))) {
-      return results;
+
+    const discoveryTasks: Array<Promise<void>> = [
+      this.discoverSkills(
+        path.join(workspaceDir, '.agents', 'skills'),
+        results,
+      ),
+    ];
+
+    if (await this.exists(geminiDir)) {
+      discoveryTasks.push(
+        this.discoverCommands(geminiDir, results),
+        this.discoverSkills(path.join(geminiDir, 'skills'), results),
+        this.discoverAgents(geminiDir, results),
+        this.discoverSettings(geminiDir, results),
+      );
     }
 
-    await Promise.all([
-      this.discoverCommands(geminiDir, results),
-      this.discoverSkills(geminiDir, results),
-      this.discoverAgents(geminiDir, results),
-      this.discoverSettings(geminiDir, results),
-    ]);
-
+    await Promise.all(discoveryTasks);
     return results;
   }
 
@@ -79,16 +86,17 @@ export class FolderTrustDiscoveryService {
   }
 
   private static async discoverSkills(
-    geminiDir: string,
+    skillsDir: string,
     results: FolderDiscoveryResults,
   ) {
-    const skillsDir = path.join(geminiDir, 'skills');
     if (await this.exists(skillsDir)) {
       try {
         const entries = await fs.readdir(skillsDir, { withFileTypes: true });
+
         for (const entry of entries) {
           if (entry.isDirectory()) {
             const skillMdPath = path.join(skillsDir, entry.name, 'SKILL.md');
+
             if (await this.exists(skillMdPath)) {
               results.skills.push(entry.name);
             }
