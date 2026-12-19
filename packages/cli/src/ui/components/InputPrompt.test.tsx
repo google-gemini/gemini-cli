@@ -531,8 +531,130 @@ describe('InputPrompt', () => {
     });
     await waitFor(() => {
       expect(mockShellHistory.getPreviousCommand).toHaveBeenCalled();
-      expect(props.buffer.setText).toHaveBeenCalledWith('previous command');
+      expect(props.buffer.setText).toHaveBeenCalledWith(
+        'previous command',
+        'start',
+      );
     });
+    unmount();
+  });
+
+  it('should cycle through shell history on each single arrow press after submitting commands', async () => {
+    props.shellModeActive = true;
+    const entries: string[] = [];
+    let historyIndex = -1;
+
+    mockShellHistory.addCommandToHistory = vi.fn((command: string) => {
+      if (!command.trim()) return;
+      const existing = entries.indexOf(command);
+      if (existing !== -1) entries.splice(existing, 1);
+      entries.unshift(command);
+      historyIndex = -1;
+    });
+    mockShellHistory.getPreviousCommand = vi.fn(() => {
+      if (entries.length === 0) return null;
+      historyIndex = Math.min(historyIndex + 1, entries.length - 1);
+      return entries[historyIndex] ?? null;
+    });
+    mockShellHistory.getNextCommand = vi.fn(() => {
+      if (historyIndex < 0) return null;
+      historyIndex -= 1;
+      return historyIndex < 0 ? '' : (entries[historyIndex] ?? null);
+    });
+
+    const { stdin, unmount } = await renderWithProviders(
+      <TestInputPrompt {...props} />,
+      {
+        uiActions,
+      },
+    );
+
+    for (const cmd of ['cmd1', 'cmd2', 'cmd3']) {
+      props.buffer.setText(cmd);
+      await act(async () => {
+        stdin.write('\r');
+      });
+      await waitFor(() => expect(props.buffer.text).toBe(''));
+    }
+    expect(entries).toEqual(['cmd3', 'cmd2', 'cmd1']);
+    vi.mocked(props.buffer.setText).mockClear();
+    vi.mocked(props.buffer.move).mockClear();
+
+    // Pressing Up once cycles directly to each older command with cursor at start
+    for (const [step, expected] of ['cmd3', 'cmd2', 'cmd1'].entries()) {
+      await act(async () => {
+        stdin.write('\u001B[A');
+      });
+      await waitFor(() =>
+        expect(mockShellHistory.getPreviousCommand).toHaveBeenCalledTimes(
+          step + 1,
+        ),
+      );
+      expect(props.buffer.setText).toHaveBeenLastCalledWith(expected, 'start');
+      expect(props.buffer.text).toBe(expected);
+      expect(props.buffer.visualCursor).toEqual([0, 0]);
+    }
+
+    // Pressing Up again at the oldest entry keeps cursor at start
+    await act(async () => {
+      stdin.write('\u001B[A');
+    });
+    await waitFor(() =>
+      expect(mockShellHistory.getPreviousCommand).toHaveBeenCalledTimes(4),
+    );
+    expect(props.buffer.setText).toHaveBeenLastCalledWith('cmd1', 'start');
+    expect(props.buffer.visualCursor).toEqual([0, 0]);
+    expect(props.buffer.move).not.toHaveBeenCalledWith('home');
+
+    // Reversing to Down moves cursor to end first (matching chat mode),
+    // then each single Down press steps forward until returning to empty input
+    await act(async () => {
+      stdin.write('\u001B[B');
+    });
+    await waitFor(() => expect(props.buffer.move).toHaveBeenCalledWith('end'));
+    expect(mockShellHistory.getNextCommand).not.toHaveBeenCalled();
+
+    for (const [step, expected] of ['cmd2', 'cmd3', ''].entries()) {
+      await act(async () => {
+        stdin.write('\u001B[B');
+      });
+      await waitFor(() =>
+        expect(mockShellHistory.getNextCommand).toHaveBeenCalledTimes(step + 1),
+      );
+      expect(props.buffer.setText).toHaveBeenLastCalledWith(expected, 'end');
+      expect(props.buffer.text).toBe(expected);
+      expect(props.buffer.visualCursor).toEqual([0, expected.length]);
+    }
+
+    unmount();
+  });
+
+  it('should still move cursor to start of line on Up arrow when cursor is not at start in shell mode', async () => {
+    props.shellModeActive = true;
+    props.buffer.setText('echo hello');
+    vi.mocked(mockShellHistory.getPreviousCommand).mockReturnValue('ls -la');
+
+    const { stdin, unmount } = await renderWithProviders(
+      <TestInputPrompt {...props} />,
+      {
+        uiActions,
+      },
+    );
+
+    await act(async () => {
+      stdin.write('\u001B[A');
+    });
+    await waitFor(() => expect(props.buffer.move).toHaveBeenCalledWith('home'));
+    expect(mockShellHistory.getPreviousCommand).not.toHaveBeenCalled();
+
+    await act(async () => {
+      stdin.write('\u001B[A');
+    });
+    await waitFor(() =>
+      expect(mockShellHistory.getPreviousCommand).toHaveBeenCalledTimes(1),
+    );
+    expect(props.buffer.setText).toHaveBeenLastCalledWith('ls -la', 'start');
+
     unmount();
   });
 
