@@ -40,6 +40,12 @@ const RENAME_MAX_RETRIES = 5;
  */
 export class StandardFileSystemService implements FileSystemService {
   async readTextFile(filePath: string): Promise<string> {
+    // Reading a FIFO or a device can block forever. A directory still fails
+    // with EISDIR from readFile.
+    const stats = await fs.stat(filePath);
+    if (!stats.isFile() && !stats.isDirectory()) {
+      throw new Error(`Path is not a regular file: ${filePath}`);
+    }
     return fs.readFile(filePath, 'utf-8');
   }
 

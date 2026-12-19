@@ -14,6 +14,7 @@ import {
   type Mock,
 } from 'vitest';
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import * as actualNodeFs from 'node:fs'; // For setup/teardown
 import fsPromises from 'node:fs/promises';
@@ -706,6 +707,18 @@ describe('fileUtils', () => {
     });
 
     describe('readSecureFileBuffer', () => {
+      it.skipIf(process.platform === 'win32')(
+        'should reject a FIFO with no writer without blocking',
+        async () => {
+          const fifoPath = path.join(testDir, 'secure-buffer.fifo');
+          execFileSync('mkfifo', [fifoPath]);
+
+          await expect(readSecureFileBuffer(fifoPath)).rejects.toThrow(
+            'Path is not a regular file',
+          );
+        },
+      );
+
       it('should successfully read file buffer', async () => {
         const filePath = path.join(testDir, 'secure-buffer.txt');
         await fsPromises.writeFile(filePath, 'hello secure');
@@ -1642,6 +1655,21 @@ describe('fileUtils', () => {
       expect(result.returnDisplay).toContain('Path is a directory');
     });
 
+    it.skipIf(process.platform === 'win32')(
+      'should handle path being a FIFO',
+      async () => {
+        const fifoPath = path.join(tempRootDir, 'pipe');
+        execFileSync('mkfifo', [fifoPath]);
+
+        const result = await processSingleFileContent(
+          fifoPath,
+          tempRootDir,
+          new StandardFileSystemService(),
+        );
+        expect(result.error).toContain('Path is not a regular file');
+      },
+    );
+
     it('should paginate text files correctly (startLine and endLine)', async () => {
       const lines = Array.from({ length: 20 }, (_, i) => `Line ${i + 1}`);
       actualNodeFs.writeFileSync(testTextFilePath, lines.join('\n'));
@@ -1799,6 +1827,7 @@ describe('fileUtils', () => {
       const statSpy = vi.spyOn(fs.promises, 'stat').mockResolvedValueOnce({
         size: 21 * 1024 * 1024,
         isDirectory: () => false,
+        isFile: () => true,
       } as fs.Stats);
 
       try {

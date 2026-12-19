@@ -5,7 +5,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { constants } from 'node:fs';
+import { constants, type Stats } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { StandardFileSystemService } from './fileSystemService.js';
@@ -31,6 +31,13 @@ describe('StandardFileSystemService', () => {
   });
 
   describe('readTextFile', () => {
+    beforeEach(() => {
+      vi.mocked(fs.stat).mockResolvedValue({
+        isFile: () => true,
+        isDirectory: () => false,
+      } as Stats);
+    });
+
     it('should read file content using fs', async () => {
       const testContent = 'Hello, World!';
       vi.mocked(fs.readFile).mockResolvedValue(testContent);
@@ -48,6 +55,18 @@ describe('StandardFileSystemService', () => {
       await expect(fileSystem.readTextFile(targetFile)).rejects.toThrow(
         'ENOENT: File not found',
       );
+    });
+
+    it('should reject a path that is not a regular file or directory', async () => {
+      vi.mocked(fs.stat).mockResolvedValue({
+        isFile: () => false,
+        isDirectory: () => false,
+      } as Stats);
+
+      await expect(fileSystem.readTextFile(targetFile)).rejects.toThrow(
+        'Path is not a regular file',
+      );
+      expect(fs.readFile).not.toHaveBeenCalled();
     });
   });
 
