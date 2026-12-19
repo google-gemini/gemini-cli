@@ -87,11 +87,35 @@ export class FolderTrustDiscoveryService {
       try {
         const entries = await fs.readdir(skillsDir, { withFileTypes: true });
         for (const entry of entries) {
-          if (entry.isDirectory()) {
-            const skillMdPath = path.join(skillsDir, entry.name, 'SKILL.md');
-            if (await this.exists(skillMdPath)) {
-              results.skills.push(entry.name);
+          if (!entry.isDirectory() && !entry.isSymbolicLink()) {
+            continue;
+          }
+          if (entry.isSymbolicLink()) {
+            try {
+              const stats = await fs.stat(path.join(skillsDir, entry.name));
+              if (!stats.isDirectory()) {
+                continue;
+              }
+            } catch (e) {
+              if (
+                isNodeError(e) &&
+                (e.code === 'ENOENT' || e.code === 'ELOOP')
+              ) {
+                continue;
+              }
+              debugLogger.debug(
+                `Skipping unreadable skill symlink ${entry.name}:`,
+                e,
+              );
+              results.discoveryErrors.push(
+                `Failed to inspect skill symlink ${entry.name}: ${e instanceof Error ? e.message : String(e)}`,
+              );
+              continue;
             }
+          }
+          const skillMdPath = path.join(skillsDir, entry.name, 'SKILL.md');
+          if (await this.exists(skillMdPath)) {
+            results.skills.push(entry.name);
           }
         }
       } catch (e) {

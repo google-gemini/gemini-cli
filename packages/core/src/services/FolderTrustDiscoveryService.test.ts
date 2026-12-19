@@ -334,4 +334,125 @@ describe('FolderTrustDiscoveryService', () => {
       }
     },
   );
+
+  it('should discover symlinked skills', async (ctx) => {
+    const externalDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'gemini-discovery-symlink-'),
+    );
+    try {
+      const geminiDir = path.join(tempDir, GEMINI_DIR);
+      const skillsDir = path.join(geminiDir, 'skills');
+      await fs.mkdir(skillsDir, { recursive: true });
+
+      const externalSkillDir = path.join(externalDir, 'linked-skill');
+      await fs.mkdir(externalSkillDir);
+      await fs.writeFile(path.join(externalSkillDir, 'SKILL.md'), 'body');
+      await createSymlinkOrSkip(
+        externalSkillDir,
+        path.join(skillsDir, 'linked-skill'),
+        'dir',
+        ctx,
+      );
+
+      const results = await FolderTrustDiscoveryService.discover(tempDir);
+
+      expect(results.skills).toEqual(['linked-skill']);
+      expect(results.discoveryErrors).toHaveLength(0);
+    } finally {
+      await fs.rm(externalDir, { recursive: true, force: true });
+    }
+  });
+
+  it('should ignore broken symlinks, cyclic symlinks, file symlinks, and directory symlinks without SKILL.md in skills dir', async (ctx) => {
+    const externalDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'gemini-discovery-symlink-ignore-'),
+    );
+    try {
+      const geminiDir = path.join(tempDir, GEMINI_DIR);
+      const skillsDir = path.join(geminiDir, 'skills');
+      await fs.mkdir(skillsDir, { recursive: true });
+
+      const targetFile = path.join(externalDir, 'target.txt');
+      await fs.writeFile(targetFile, 'body');
+      const skilllessDir = path.join(externalDir, 'no-skill-md');
+      await fs.mkdir(skilllessDir);
+
+      await fs.writeFile(path.join(skillsDir, 'plain-file'), 'body');
+      await createSymlinkOrSkip(
+        path.join(externalDir, 'missing'),
+        path.join(skillsDir, 'broken-skill'),
+        'dir',
+        ctx,
+      );
+      const cycleA = path.join(skillsDir, 'cycle-a');
+      const cycleB = path.join(skillsDir, 'cycle-b');
+      await createSymlinkOrSkip(cycleB, cycleA, 'dir', ctx);
+      await createSymlinkOrSkip(cycleA, cycleB, 'dir', ctx);
+      await createSymlinkOrSkip(
+        targetFile,
+        path.join(skillsDir, 'file-skill'),
+        'file',
+        ctx,
+      );
+      await createSymlinkOrSkip(
+        skilllessDir,
+        path.join(skillsDir, 'skillless-dir'),
+        'dir',
+        ctx,
+      );
+
+      const results = await FolderTrustDiscoveryService.discover(tempDir);
+
+      expect(results.skills).toHaveLength(0);
+      expect(results.discoveryErrors).toHaveLength(0);
+    } finally {
+      await fs.rm(externalDir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'should surface unexpected fs.stat errors on skill symlinks in discoveryErrors',
+    async (ctx) => {
+      const externalDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'gemini-discovery-symlink-eacces-'),
+      );
+      const lockedDir = path.join(externalDir, 'locked');
+      try {
+        const geminiDir = path.join(tempDir, GEMINI_DIR);
+        const skillsDir = path.join(geminiDir, 'skills');
+        await fs.mkdir(skillsDir, { recursive: true });
+        await fs.mkdir(lockedDir);
+
+        const lockedSkillDir = path.join(lockedDir, 'secret-skill');
+        await fs.mkdir(lockedSkillDir);
+        await fs.writeFile(path.join(lockedSkillDir, 'SKILL.md'), 'body');
+        await createSymlinkOrSkip(
+          lockedSkillDir,
+          path.join(skillsDir, 'unreadable-skill'),
+          'dir',
+          ctx,
+        );
+        await fs.mkdir(path.join(skillsDir, 'valid-skill'));
+        await fs.writeFile(
+          path.join(skillsDir, 'valid-skill', 'SKILL.md'),
+          'body',
+        );
+
+        await fs.chmod(lockedDir, 0o000);
+        try {
+          const results = await FolderTrustDiscoveryService.discover(tempDir);
+
+          expect(results.skills).toEqual(['valid-skill']);
+          expect(results.discoveryErrors).toHaveLength(1);
+          expect(results.discoveryErrors[0]).toContain(
+            'Failed to inspect skill symlink unreadable-skill:',
+          );
+        } finally {
+          await fs.chmod(lockedDir, 0o755);
+        }
+      } finally {
+        await fs.rm(externalDir, { recursive: true, force: true });
+      }
+    },
+  );
 });
