@@ -19,6 +19,8 @@ import {
   validateInventory,
   formatValidationReport,
   formatValidationJson,
+  parseGitDiffNameOnly,
+  parseGitStatusNewFiles,
   VALIDATION_RULES,
   type ValidationJsonOutput,
 } from '../utils/eval-validate.js';
@@ -739,6 +741,32 @@ describe('eval-validate', () => {
         'totalFiles',
         'totalViolations',
         'validFiles',
+      ]);
+    });
+  });
+
+  describe('git output parsing for new eval files', () => {
+    it('parseGitStatusNewFiles includes only added and untracked paths', () => {
+      const output = [
+        'A  evals/added.eval.ts',
+        'AM evals/added-modified.eval.ts',
+        '?? evals/untracked.eval.ts',
+        ' M evals/modified.eval.ts',
+        'M  evals/staged.eval.ts',
+        ' D evals/deleted.eval.ts',
+      ].join('\n');
+      expect(parseGitStatusNewFiles(output, '/repo')).toEqual([
+        '/repo/evals/added.eval.ts',
+        '/repo/evals/added-modified.eval.ts',
+        '/repo/evals/untracked.eval.ts',
+      ]);
+    });
+
+    it('parseGitDiffNameOnly preserves paths beginning with "A"', () => {
+      const output = ['Agent_foo.eval.ts', 'A/bar.eval.ts'].join('\n');
+      expect(parseGitDiffNameOnly(output, '/repo')).toEqual([
+        '/repo/Agent_foo.eval.ts',
+        '/repo/A/bar.eval.ts',
       ]);
     });
   });

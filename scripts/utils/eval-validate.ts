@@ -258,30 +258,41 @@ function checkWorkspaceSetup(
   return undefined;
 }
 
+function stripQuotes(filePath: string): string {
+  if (filePath.startsWith('"') && filePath.endsWith('"')) {
+    return filePath.slice(1, -1);
+  }
+  return filePath;
+}
+
+export function parseGitStatusNewFiles(output: string, cwd: string): string[] {
+  const results: string[] = [];
+  for (const line of output.split('\n')) {
+    if (!line.trim()) continue;
+    const status = line.slice(0, 2);
+    if (status !== '??' && status[0] !== 'A') continue;
+    const filePath = stripQuotes(line.slice(3).trim());
+    if (filePath) {
+      results.push(path.resolve(cwd, filePath).replace(/\\/g, '/'));
+    }
+  }
+  return results;
+}
+
+export function parseGitDiffNameOnly(output: string, cwd: string): string[] {
+  const results: string[] = [];
+  for (const line of output.split('\n')) {
+    const filePath = stripQuotes(line.trim());
+    if (filePath) {
+      results.push(path.resolve(cwd, filePath).replace(/\\/g, '/'));
+    }
+  }
+  return results;
+}
+
 function getNewEvalFiles(repoRoot?: string): Set<string> {
   const newFiles = new Set<string>();
   const cwd = repoRoot || process.cwd();
-
-  function addFromOutput(output: string): void {
-    for (const line of output.split('\n')) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      // git status --porcelain: "A  path" or "?? path"
-      // git diff --name-only: bare path
-      let filePath: string;
-      if (trimmed.startsWith('A') || trimmed.startsWith('??')) {
-        filePath = trimmed.slice(2).trim();
-      } else {
-        filePath = trimmed;
-      }
-      if (filePath.startsWith('"') && filePath.endsWith('"')) {
-        filePath = filePath.slice(1, -1);
-      }
-      if (filePath) {
-        newFiles.add(path.resolve(cwd, filePath).replace(/\\/g, '/'));
-      }
-    }
-  }
 
   try {
     // Working-tree additions (useful locally)
@@ -290,7 +301,9 @@ function getNewEvalFiles(repoRoot?: string): Set<string> {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    addFromOutput(status);
+    for (const p of parseGitStatusNewFiles(status, cwd)) {
+      newFiles.add(p);
+    }
   } catch {
     // Ignore
   }
@@ -315,7 +328,9 @@ function getNewEvalFiles(repoRoot?: string): Set<string> {
               stdio: ['ignore', 'pipe', 'ignore'],
             },
           );
-          addFromOutput(diff);
+          for (const p of parseGitDiffNameOnly(diff, cwd)) {
+            newFiles.add(p);
+          }
           break; // succeeded, no need to try next base
         }
       } catch {
