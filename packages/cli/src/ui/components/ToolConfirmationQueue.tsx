@@ -19,6 +19,7 @@ import type { ConfirmingToolState } from '../hooks/useConfirmingTool.js';
 import { StickyHeader } from './StickyHeader.js';
 import type { SerializableConfirmationDetails } from '@google/gemini-cli-core';
 import { useUIActions } from '../contexts/UIActionsContext.js';
+import { sanitizeForDisplay } from '../utils/textUtils.js';
 
 function getConfirmationHeader(
   details: SerializableConfirmationDetails | undefined,
@@ -87,7 +88,10 @@ export const ToolConfirmationQueue: React.FC<ToolConfirmationQueueProps> = ({
       ? Math.max(maxHeight - 3, 4)
       : undefined;
 
-    const toolLabel = getConfirmationLabel(tool.name, tool.confirmationDetails);
+    const toolLabel = sanitizeForDisplay(
+      getConfirmationLabel(tool.name, tool.confirmationDetails),
+    );
+    const sanitizedDescription = sanitizeForDisplay(tool.description);
 
     return (
       <Box
@@ -104,12 +108,12 @@ export const ToolConfirmationQueue: React.FC<ToolConfirmationQueueProps> = ({
           <Box flexDirection="row" flexShrink={1} overflow="hidden">
             <Text color={theme.status.warning} bold>
               ? {toolLabel}
-              {!!tool.description && '  '}
+              {!!sanitizedDescription && '  '}
             </Text>
-            {!!tool.description && (
+            {!!sanitizedDescription && (
               <Box flexShrink={1} overflow="hidden">
                 <Text color={theme.text.primary} wrap="truncate-end">
-                  {tool.description}
+                  {sanitizedDescription}
                 </Text>
               </Box>
             )}
@@ -182,9 +186,9 @@ export const ToolConfirmationQueue: React.FC<ToolConfirmationQueueProps> = ({
             <Box>
               <ToolStatusIndicator status={tool.status} name={tool.name} />
               <ToolInfo
-                name={tool.name}
+                name={sanitizeForDisplay(tool.name)}
                 status={tool.status}
-                description={tool.description}
+                description={sanitizeForDisplay(tool.description)}
                 emphasis="high"
               />
             </Box>

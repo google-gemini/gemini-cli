@@ -237,4 +237,38 @@ describe('computeTerminalTitle', () => {
     expect(title).toContain('Gemini CLI (CCCCC');
     expect(title).toContain('…)');
   });
+
+  it('should strip C0 and C1 control characters when useDynamicTitle is false', () => {
+    const title = computeTerminalTitle({
+      streamingState: StreamingState.Idle,
+      isConfirming: false,
+      isSilentWorking: false,
+      folderName: 'repo\x07\x1B]52;c;QVVESVQ=\x07\u009C\u009D52;c;x\u009B31mx',
+      showThoughts: false,
+      useDynamicTitle: false,
+    });
+
+    expect(title).not.toContain('\x07');
+    expect(title).not.toContain('\x1B');
+    expect(title).not.toContain('\u009B');
+    expect(title).not.toContain('\u009C');
+    expect(title).not.toContain('\u009D');
+    expect(title.length).toBe(80);
+  });
+
+  it('should strip C1 control characters when useDynamicTitle is true', () => {
+    const title = computeTerminalTitle({
+      streamingState: StreamingState.Idle,
+      isConfirming: false,
+      isSilentWorking: false,
+      folderName: 'repo\u009C\u009D52;c;QVVESVQ=\u009Cx',
+      showThoughts: false,
+      useDynamicTitle: true,
+    });
+
+    expect(title).toContain('◇  Ready (repo52;c;QVVESVQ=x)');
+    expect(title).not.toContain('\u009C');
+    expect(title).not.toContain('\u009D');
+    expect(title.length).toBe(80);
+  });
 });
