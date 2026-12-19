@@ -63,6 +63,7 @@ export class FolderTrustDiscoveryService {
     }
 
     await Promise.all(discoveryTasks);
+    results.skills = Array.from(new Set(results.skills));
     return results;
   }
 
