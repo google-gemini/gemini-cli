@@ -140,7 +140,7 @@ export function expandWildcardDirectoryPatterns(
     // trailing whitespace here.
     const trimmed = p.trimEnd();
     if (trimmed.startsWith('!')) {
-      const neg = trimmed.slice(1).trim();
+      const neg = trimmed.slice(1).trimEnd();
       if (neg !== '') {
         negations.add(neg);
       }
