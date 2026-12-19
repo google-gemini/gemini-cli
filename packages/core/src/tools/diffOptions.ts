@@ -91,7 +91,7 @@ export function getDiffStatFromPatch(patch: string): DiffStat {
   const lines = patch.split('\n');
   let inHunk = false;
   for (const line of lines) {
-    if (line.startsWith('diff --git ')) {
+    if (line.startsWith('diff ') || line.startsWith('Index: ')) {
       inHunk = false;
       continue;
     }
