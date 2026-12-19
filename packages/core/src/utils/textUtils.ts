@@ -180,9 +180,9 @@ export function sanitizeOutput(output: string): string {
  * When provided, `source` is recorded as a `source` attribute on the tag.
  */
 export function wrapUntrusted(text: string, source?: string): string {
-  const escaped = text.replaceAll(
-    '</untrusted_context>',
-    '&lt;/untrusted_context&gt;',
+  const escaped = text.replace(
+    /<\/untrusted_context\s*>/gi,
+    (match) => `&lt;${match.slice(1, -1)}&gt;`,
   );
   const normalizedSource = source ? source.replace(/[^\w-]/g, '') : '';
   const attributes = normalizedSource ? ` source="${normalizedSource}"` : '';
