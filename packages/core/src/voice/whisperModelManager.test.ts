@@ -6,6 +6,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
+import type { Hash } from 'node:crypto';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -17,6 +18,24 @@ import {
 const { createWriteStreamSpy } = vi.hoisted(() => ({
   createWriteStreamSpy: vi.fn(),
 }));
+
+const { createHashSpy, hashUpdateCalls } = vi.hoisted(() => ({
+  createHashSpy: vi.fn(),
+  hashUpdateCalls: [] as unknown[][],
+}));
+
+vi.mock('node:crypto', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:crypto')>();
+  return {
+    ...actual,
+    createHash: (...args: Parameters<typeof actual.createHash>) => {
+      const hash = actual.createHash(...args);
+      return createHashSpy.getMockImplementation()
+        ? createHashSpy(hash)
+        : hash;
+    },
+  };
+});
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -30,6 +49,25 @@ vi.mock('node:fs', async (importOriginal) => {
         : actual.createWriteStream(...args),
   };
 });
+
+const TINY_EN_SHA256 =
+  '921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f';
+const BASE_EN_SHA256 =
+  'a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002';
+
+function mockSha256(digest: string): void {
+  createHashSpy.mockImplementation((hash: Hash) => {
+    const update = hash.update.bind(hash);
+    Object.defineProperty(hash, 'update', {
+      value: (chunk: Uint8Array) => {
+        hashUpdateCalls.push([chunk]);
+        return update(chunk);
+      },
+    });
+    Object.defineProperty(hash, 'digest', { value: () => digest });
+    return hash;
+  });
+}
 
 function createMockResponse({
   ok = true,
@@ -101,6 +139,8 @@ describe('WhisperModelManager', () => {
       path.join(os.tmpdir(), 'whisper-model-manager-test-'),
     );
     vi.stubEnv('GEMINI_CLI_HOME', tempHomeDir);
+    hashUpdateCalls.length = 0;
+    mockSha256(TINY_EN_SHA256);
   });
 
   afterEach(() => {
@@ -126,7 +166,7 @@ describe('WhisperModelManager', () => {
     );
   });
 
-  it('downloads a model to a temporary file, emits progress, and atomically renames on completion', async () => {
+  it('downloads a model with the correct hash, emits progress, and atomically renames on completion', async () => {
     const chunk1 = new Uint8Array([1, 2, 3, 4]);
     const chunk2 = new Uint8Array([5, 6, 7, 8]);
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
@@ -155,12 +195,58 @@ describe('WhisperModelManager', () => {
       { modelName, transferred: 4, total: 8, percentage: 0.5 },
       { modelName, transferred: 8, total: 8, percentage: 1 },
     ]);
+    expect(hashUpdateCalls).toEqual([[chunk1], [chunk2]]);
     expect(manager.isModelInstalled(modelName)).toBe(true);
 
     const modelPath = manager.getModelPath(modelName);
     expect(fs.readFileSync(modelPath)).toEqual(
       Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]),
     );
+    expect(getDownloadingFiles(modelPath)).toEqual([]);
+  });
+
+  it('rejects a model with an incorrect hash and removes its temporary file', async () => {
+    mockSha256('0'.repeat(64));
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      createMockResponse({
+        contentLength: 4,
+        chunks: [new Uint8Array([1, 2, 3, 4])],
+      }),
+    );
+
+    const manager = new WhisperModelManager();
+    const modelName = 'ggml-tiny.en.bin';
+    const modelPath = manager.getModelPath(modelName);
+
+    await expect(manager.downloadModel(modelName)).rejects.toThrow(
+      /SHA-256 checksum mismatch/,
+    );
+
+    expect(manager.isModelInstalled(modelName)).toBe(false);
+    expect(fs.existsSync(modelPath)).toBe(false);
+    expect(getDownloadingFiles(modelPath)).toEqual([]);
+  });
+
+  it('rejects same-size content when its hash does not match the pinned model hash', async () => {
+    mockSha256('0'.repeat(64));
+    const incorrectContents = new Uint8Array([4, 3, 2, 1]);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      createMockResponse({
+        contentLength: incorrectContents.length,
+        chunks: [incorrectContents],
+      }),
+    );
+
+    const manager = new WhisperModelManager();
+    const modelName = 'ggml-tiny.en.bin';
+    const modelPath = manager.getModelPath(modelName);
+
+    await expect(manager.downloadModel(modelName)).rejects.toThrow(
+      /SHA-256 checksum mismatch/,
+    );
+
+    expect(manager.isModelInstalled(modelName)).toBe(false);
+    expect(fs.existsSync(modelPath)).toBe(false);
     expect(getDownloadingFiles(modelPath)).toEqual([]);
   });
 
@@ -621,6 +707,7 @@ describe('WhisperModelManager', () => {
     await expect(manager.downloadModel(otherModel)).rejects.toThrow(
       'Failed to download model: Service Unavailable',
     );
+    mockSha256(BASE_EN_SHA256);
     await manager.downloadModel(otherModel);
     expect(manager.isModelInstalled(otherModel)).toBe(true);
     expect(fetchSpy).toHaveBeenCalledTimes(3);
