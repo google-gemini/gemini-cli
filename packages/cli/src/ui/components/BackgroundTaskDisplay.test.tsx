@@ -6,8 +6,12 @@
 
 import { render } from '../../test-utils/render.js';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { BackgroundTaskDisplay } from './BackgroundTaskDisplay.js';
+import {
+  BackgroundTaskDisplay,
+  getBackgroundTaskExitStatus,
+} from './BackgroundTaskDisplay.js';
 import { type BackgroundTask } from '../hooks/useExecutionLifecycle.js';
+import { theme } from '../semantic-colors.js';
 import { ShellExecutionService } from '@google/gemini-cli-core';
 import { act } from 'react';
 import { type Key, type KeypressHandler } from '../contexts/KeypressContext.js';
@@ -374,6 +378,40 @@ describe('<BackgroundTaskDisplay />', () => {
     unmount();
   });
 
+  it('shows the signal instead of a zero exit code for signal-terminated tasks', async () => {
+    const killedShell: BackgroundTask = {
+      pid: 1004,
+      command: 'sleep 300',
+      output: '',
+      isBinary: false,
+      binaryBytesReceived: 0,
+      status: 'exited',
+      exitCode: 0,
+      signal: 15,
+    };
+    mockShells.set(killedShell.pid, killedShell);
+
+    const width = 80;
+    const { lastFrame, unmount } = await render(
+      <ScrollProvider>
+        <BackgroundTaskDisplay
+          shells={mockShells}
+          activePid={shell1.pid}
+          width={width}
+          height={24}
+          isFocused={true}
+          isListOpenProp={true}
+        />
+      </ScrollProvider>,
+      width,
+    );
+
+    const frame = lastFrame();
+    expect(frame).toContain('(Signal: 15)');
+    expect(frame).not.toContain('(Exit Code: 0)');
+    unmount();
+  });
+
   it('keeps exit code status color even when selected', async () => {
     const exitedShell: BackgroundTask = {
       pid: 1003,
@@ -403,5 +441,48 @@ describe('<BackgroundTaskDisplay />', () => {
 
     expect(lastFrame()).toMatchSnapshot();
     unmount();
+  });
+});
+
+describe('getBackgroundTaskExitStatus', () => {
+  it('returns null for a running task', () => {
+    expect(
+      getBackgroundTaskExitStatus({ status: 'running', exitCode: 0 }),
+    ).toBeNull();
+  });
+
+  it.each([
+    {
+      name: 'a signal with a zero exit code',
+      task: { status: 'exited' as const, exitCode: 0, signal: 15 },
+      expected: { label: '(Signal: 15)', color: theme.status.error },
+    },
+    {
+      name: 'a signal without an exit code',
+      task: { status: 'exited' as const, exitCode: undefined, signal: 9 },
+      expected: { label: '(Signal: 9)', color: theme.status.error },
+    },
+    {
+      name: 'a zero exit code without a signal',
+      task: { status: 'exited' as const, exitCode: 0 },
+      expected: { label: '(Exit Code: 0)', color: theme.status.success },
+    },
+    {
+      name: 'a non-zero exit code',
+      task: { status: 'exited' as const, exitCode: 3 },
+      expected: { label: '(Exit Code: 3)', color: theme.status.error },
+    },
+    {
+      name: 'a zero signal with a non-zero exit code',
+      task: { status: 'exited' as const, exitCode: 2, signal: 0 },
+      expected: { label: '(Exit Code: 2)', color: theme.status.error },
+    },
+    {
+      name: 'an exited task without exit code or signal',
+      task: { status: 'exited' as const },
+      expected: null,
+    },
+  ])('formats $name', ({ task, expected }) => {
+    expect(getBackgroundTaskExitStatus(task)).toEqual(expected);
   });
 });
