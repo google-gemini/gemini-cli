@@ -23,6 +23,8 @@ import {
   type CustomTheme,
   type SandboxConfig,
   type VertexAiRoutingConfig,
+  type NumericalRoutingRule,
+  type GemmaClassifierMode,
 } from '@google/gemini-cli-core';
 import type { SessionRetentionSettings } from './settings.js';
 import { DEFAULT_MIN_RETENTION } from '../utils/sessionCleanup.js';
@@ -1264,6 +1266,27 @@ const SETTINGS_SCHEMA = {
           ref: 'ModelPolicyChain',
         },
       },
+      numericalRouting: {
+        type: 'array',
+        label: 'Numerical Routing Rules',
+        category: 'Model',
+        requiresRestart: true,
+        default: undefined as NumericalRoutingRule[] | undefined,
+        description: oneLine`
+          Custom complexity score bands for numerical auto-routing. Each rule
+          maps an inclusive \`maxScore\` (1-100, strictly ascending) to a target
+          model ID, tier alias (\`flash-lite\`, \`flash\`, \`pro\`), or custom
+          model alias. If the final rule's \`maxScore\` is below 100, higher
+          scores fall back to \`pro\`. Workspace settings replace user-level
+          rules; set to \`[]\` in a workspace to clear user rules.
+        `,
+        showInDialog: false,
+        mergeStrategy: MergeStrategy.REPLACE,
+        items: {
+          type: 'object',
+          ref: 'NumericalRoutingRule',
+        },
+      },
     },
   },
 
@@ -2431,6 +2454,33 @@ const SETTINGS_SCHEMA = {
                 description:
                   'The model to use for the classifier. Only tested on `gemma3-1b-gpu-custom`.',
                 showInDialog: false,
+              },
+              mode: {
+                type: 'enum',
+                label: 'Gemma Classifier Mode',
+                category: 'Experimental',
+                requiresRestart: true,
+                default: 'auto' as GemmaClassifierMode,
+                description: oneLine`
+                  Classification mode for the local Gemma router. \`auto\` uses
+                  1-100 numerical scoring when \`modelConfigs.numericalRouting\`
+                  rules are configured and binary Flash/Pro routing otherwise.
+                  \`binary\` always uses binary Flash/Pro routing. \`numerical\`
+                  always uses 1-100 numerical scoring.
+                `,
+                showInDialog: false,
+                options: [
+                  {
+                    value: 'auto',
+                    label:
+                      'Auto (numerical with custom rules, binary otherwise)',
+                  },
+                  { value: 'binary', label: 'Binary (Flash / Pro)' },
+                  {
+                    value: 'numerical',
+                    label: 'Numerical (1-100 complexity score)',
+                  },
+                ],
               },
             },
           },
@@ -3641,6 +3691,28 @@ export const SETTINGS_SCHEMA_DEFINITIONS: Record<
       },
     },
     required: ['model'],
+  },
+  NumericalRoutingRule: {
+    type: 'object',
+    description:
+      'A complexity score band mapping an inclusive upper score bound to a target model.',
+    properties: {
+      maxScore: {
+        type: 'integer',
+        minimum: 1,
+        maximum: 100,
+        description:
+          'Inclusive upper complexity score bound (1-100) for this rule.',
+      },
+      model: {
+        type: 'string',
+        minLength: 1,
+        description:
+          'Target model ID, tier alias (flash-lite, flash, pro), or custom model alias.',
+      },
+    },
+    required: ['maxScore', 'model'],
+    additionalProperties: false,
   },
 };
 

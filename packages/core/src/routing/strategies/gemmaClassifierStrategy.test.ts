@@ -12,6 +12,9 @@ import type { BaseLlmClient } from '../../core/baseLlmClient.js';
 import {
   DEFAULT_GEMINI_FLASH_MODEL,
   DEFAULT_GEMINI_MODEL,
+  DEFAULT_GEMINI_MODEL_AUTO,
+  GEMINI_MODEL_ALIAS_AUTO,
+  PREVIEW_GEMINI_FLASH_MODEL,
   PREVIEW_GEMINI_MODEL_AUTO,
   LATEST_GEMINI_FLASH_MODEL,
   resetModelsForTesting,
@@ -36,6 +39,9 @@ describe('GemmaClassifierStrategy', () => {
     mockGenerateJson = vi.fn();
 
     mockConfig = {
+      modelConfigService: {
+        getNumericalRoutingRules: vi.fn().mockReturnValue([]),
+      },
       getGemmaModelRouterSettings: vi.fn().mockReturnValue({
         enabled: true,
         classifier: { model: 'gemma3-1b-gpu-custom' },
@@ -348,5 +354,137 @@ second message
     );
 
     expect(decision?.model).toBe(LATEST_GEMINI_FLASH_MODEL);
+  });
+
+  describe('Numerical Routing Deferral & requestedModel', () => {
+    const customRules = [
+      { maxScore: 30, model: 'gemini-2.5-flash' },
+      { maxScore: 100, model: 'pro' },
+    ];
+
+    it.each([
+      { label: 'mode is auto', mode: 'auto' as const },
+      { label: 'mode is omitted', mode: undefined },
+    ])(
+      'should return null (defer to NumericalClassifierStrategy) when $label and custom numerical rules are configured',
+      async ({ mode }) => {
+        mockConfig.getModel = () => PREVIEW_GEMINI_MODEL_AUTO;
+        vi.mocked(mockConfig.getGemmaModelRouterSettings).mockReturnValue({
+          enabled: true,
+          classifier: { model: 'gemma3-1b-gpu-custom', mode },
+        });
+        vi.mocked(
+          mockConfig.modelConfigService.getNumericalRoutingRules,
+        ).mockReturnValue(customRules);
+
+        const decision = await strategy.route(
+          mockContext,
+          mockConfig,
+          mockBaseLlmClient,
+          mockLocalLiteRtLmClient,
+        );
+
+        expect(decision).toBeNull();
+        expect(mockGenerateJson).not.toHaveBeenCalled();
+      },
+    );
+
+    it('should return null when mode is numerical even without custom rules', async () => {
+      mockConfig.getModel = () => DEFAULT_GEMINI_MODEL_AUTO;
+      vi.mocked(mockConfig.getGemmaModelRouterSettings).mockReturnValue({
+        enabled: true,
+        classifier: { model: 'gemma3-1b-gpu-custom', mode: 'numerical' },
+      });
+
+      const decision = await strategy.route(
+        mockContext,
+        mockConfig,
+        mockBaseLlmClient,
+        mockLocalLiteRtLmClient,
+      );
+
+      expect(decision).toBeNull();
+      expect(mockGenerateJson).not.toHaveBeenCalled();
+    });
+
+    it('should still run binary Gemma classification when mode is binary even if custom numerical rules are configured', async () => {
+      mockConfig.getModel = () => PREVIEW_GEMINI_MODEL_AUTO;
+      vi.mocked(mockConfig.getGemmaModelRouterSettings).mockReturnValue({
+        enabled: true,
+        classifier: { model: 'gemma3-1b-gpu-custom', mode: 'binary' },
+      });
+      vi.mocked(
+        mockConfig.modelConfigService.getNumericalRoutingRules,
+      ).mockReturnValue(customRules);
+      mockGenerateJson.mockResolvedValue({
+        reasoning: 'Simple binary choice',
+        model_choice: 'flash',
+      });
+
+      const decision = await strategy.route(
+        mockContext,
+        mockConfig,
+        mockBaseLlmClient,
+        mockLocalLiteRtLmClient,
+      );
+
+      expect(mockGenerateJson).toHaveBeenCalledOnce();
+      expect(decision).toEqual({
+        model: PREVIEW_GEMINI_FLASH_MODEL,
+        metadata: {
+          source: 'GemmaClassifier',
+          latencyMs: expect.any(Number),
+          reasoning: 'Simple binary choice',
+        },
+      });
+    });
+
+    it('should use context.requestedModel when config.getModel() is a concrete model (subagent auto)', async () => {
+      mockConfig.getModel = () => DEFAULT_GEMINI_MODEL;
+      mockGenerateJson.mockResolvedValue({
+        reasoning: 'Subagent simple task',
+        model_choice: 'flash',
+      });
+
+      const decision = await strategy.route(
+        {
+          ...mockContext,
+          requestedModel: GEMINI_MODEL_ALIAS_AUTO,
+        },
+        mockConfig,
+        mockBaseLlmClient,
+        mockLocalLiteRtLmClient,
+      );
+
+      expect(mockGenerateJson).toHaveBeenCalledOnce();
+      // Against concrete DEFAULT_GEMINI_MODEL ('gemini-2.5-pro'), 'flash' would
+      // resolve to DEFAULT_GEMINI_FLASH_MODEL; against 'auto' with preview access,
+      // it resolves to PREVIEW_GEMINI_FLASH_MODEL.
+      expect(decision?.model).toBe(PREVIEW_GEMINI_FLASH_MODEL);
+    });
+
+    it('should defer to NumericalClassifierStrategy for subagent context.requestedModel = "auto" when config.getModel() is concrete and custom rules exist', async () => {
+      mockConfig.getModel = () => DEFAULT_GEMINI_MODEL;
+      vi.mocked(mockConfig.getGemmaModelRouterSettings).mockReturnValue({
+        enabled: true,
+        classifier: { model: 'gemma3-1b-gpu-custom', mode: 'auto' },
+      });
+      vi.mocked(
+        mockConfig.modelConfigService.getNumericalRoutingRules,
+      ).mockReturnValue(customRules);
+
+      const decision = await strategy.route(
+        {
+          ...mockContext,
+          requestedModel: GEMINI_MODEL_ALIAS_AUTO,
+        },
+        mockConfig,
+        mockBaseLlmClient,
+        mockLocalLiteRtLmClient,
+      );
+
+      expect(decision).toBeNull();
+      expect(mockGenerateJson).not.toHaveBeenCalled();
+    });
   });
 });

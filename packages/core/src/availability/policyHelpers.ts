@@ -14,6 +14,7 @@ import type {
   RetryAvailabilityContext,
 } from './modelPolicy.js';
 import {
+  createAutoModelPolicyChain,
   createDefaultPolicy,
   createSingleModelChain,
   getModelPolicyChain,
@@ -24,6 +25,7 @@ import {
   DEFAULT_GEMINI_FLASH_LITE_MODEL,
   DEFAULT_GEMINI_MODEL,
   DEFAULT_GEMINI_MODEL_AUTO,
+  LATEST_GEMINI_FLASH_LITE_MODEL,
   PREVIEW_GEMINI_MODEL_AUTO,
   isAutoModel,
   isGemini3Model,
@@ -33,6 +35,80 @@ import { normalizeModelId } from '../utils/modelUtils.js';
 import type { ModelSelectionResult } from './modelAvailabilityService.js';
 import type { ModelConfigKey } from '../services/modelConfigService.js';
 import { ApprovalMode } from '../policy/types.js';
+import {
+  buildNumericalRoutingFallbackOrder,
+  getCustomNumericalRoutingRules,
+  hasCustomNumericalRoutingRules,
+  resolveEffectiveNumericalRules,
+} from '../routing/strategies/numericalRoutingUtils.js';
+
+/**
+ * Builds an auto-routing fallback policy chain derived from the user's custom
+ * `modelConfigs.numericalRouting` rules when applicable, or returns `undefined`
+ * to fall through to the standard catalog chain.
+ */
+function buildCustomNumericalPolicyChain(
+  config: Config,
+  configuredModel: string,
+  resolvedModel: string,
+  isAutoPreferred: boolean,
+  isAutoConfigured: boolean,
+  isAutoModelFromConfig: boolean,
+  normalizedPreferredModel: string | undefined,
+): ModelPolicyChain | undefined {
+  if (!hasCustomNumericalRoutingRules(config)) {
+    return undefined;
+  }
+
+  const autoModelContext = isAutoPreferred
+    ? normalizedPreferredModel
+    : isAutoConfigured
+      ? configuredModel
+      : undefined;
+
+  if (!autoModelContext) {
+    return undefined;
+  }
+
+  const customRules = getCustomNumericalRoutingRules(config);
+  const effectiveRules = resolveEffectiveNumericalRules(
+    customRules,
+    autoModelContext,
+    config,
+  );
+
+  const uniqueEffectiveModels: string[] = [];
+  const seen = new Set<string>();
+  for (const rule of effectiveRules) {
+    if (!seen.has(rule.resolvedModel)) {
+      seen.add(rule.resolvedModel);
+      uniqueEffectiveModels.push(rule.resolvedModel);
+    }
+  }
+
+  if (uniqueEffectiveModels.length === 0) {
+    return undefined;
+  }
+
+  let startIndex: number;
+  if (isAutoModelFromConfig) {
+    startIndex = uniqueEffectiveModels.length - 1;
+  } else {
+    const matchedIndex = uniqueEffectiveModels.indexOf(resolvedModel);
+    if (matchedIndex === -1) {
+      // Non-rule models (e.g., utility web-search or Plan Mode Pro when omitted
+      // from custom rules) must fall through to the standard catalog chain.
+      return undefined;
+    }
+    startIndex = matchedIndex;
+  }
+
+  const orderedModels = buildNumericalRoutingFallbackOrder(
+    uniqueEffectiveModels,
+    startIndex,
+  );
+  return createAutoModelPolicyChain(orderedModels);
+}
 
 /**
  * Resolves the active policy chain for the given config, ensuring the
@@ -76,95 +152,117 @@ export function resolvePolicyChain(
     ? isAutoModel(normalizedPreferredModel, config)
     : false;
   const isAutoConfigured = isAutoModel(configuredModel, config);
+  const isAutoModelFromConfig = isAutoModel(modelFromConfig, config);
 
   // We always wrap around for Gemini 3 chains to ensure maximum availability
   // between models in the same family (e.g. fallback to Pro if Flash is exhausted).
   const effectiveWrapsAround =
     wrapsAround || isAutoPreferred || isAutoConfigured || isOriginallyGemini3;
 
-  // --- DYNAMIC PATH ---
-  if (config.getExperimentalDynamicModelConfiguration?.() === true) {
-    const context = {
-      useGemini3_1: useGemini31,
-      useCustomTools: useCustomToolModel,
-      useLatestFlash,
-      useLatestFlashLite,
-    };
+  const isFlashLiteUtilityModel =
+    resolvedModel === DEFAULT_GEMINI_FLASH_LITE_MODEL ||
+    (useLatestFlashLite && resolvedModel === LATEST_GEMINI_FLASH_LITE_MODEL);
 
-    if (resolvedModel === DEFAULT_GEMINI_FLASH_LITE_MODEL) {
-      chain = config.modelConfigService.resolveChain('lite', context);
-    } else if (isOriginallyGemini3 || isAutoPreferred || isAutoConfigured) {
-      // 1. Try to find a chain specifically for the current configured alias
-      if (
-        isAutoConfigured &&
-        config.modelConfigService.getModelChain(configuredModel)
-      ) {
-        chain = config.modelConfigService.resolveChain(
-          configuredModel,
-          context,
-        );
+  if (!isFlashLiteUtilityModel) {
+    chain = buildCustomNumericalPolicyChain(
+      config,
+      configuredModel,
+      resolvedModel,
+      isAutoPreferred,
+      isAutoConfigured,
+      isAutoModelFromConfig,
+      normalizedPreferredModel,
+    );
+  }
+
+  if (!chain) {
+    // --- DYNAMIC PATH ---
+    if (config.getExperimentalDynamicModelConfiguration?.() === true) {
+      const context = {
+        useGemini3_1: useGemini31,
+        useCustomTools: useCustomToolModel,
+        useLatestFlash,
+        useLatestFlashLite,
+      };
+
+      if (isFlashLiteUtilityModel) {
+        chain = config.modelConfigService.resolveChain('lite', context);
+      } else if (isOriginallyGemini3 || isAutoPreferred || isAutoConfigured) {
+        // 1. Try to find a chain specifically for the current configured alias
+        if (
+          isAutoConfigured &&
+          config.modelConfigService.getModelChain(configuredModel)
+        ) {
+          chain = config.modelConfigService.resolveChain(
+            configuredModel,
+            context,
+          );
+        }
+        // 2. Fallback to family-based auto-routing
+        if (!chain) {
+          const isAutoSelection = isAutoPreferred || isAutoConfigured;
+          const previewEnabled =
+            hasAccessToPreview &&
+            configuredModel !== DEFAULT_GEMINI_MODEL_AUTO &&
+            (isGemini3Model(resolvedModel, config) ||
+              normalizedPreferredModel === PREVIEW_GEMINI_MODEL_AUTO ||
+              configuredModel === PREVIEW_GEMINI_MODEL_AUTO);
+          const autoPrefix = isAutoSelection ? 'auto-' : '';
+          const chainKey = previewEnabled ? 'preview' : 'default';
+          chain = config.modelConfigService.resolveChain(
+            `${autoPrefix}${chainKey}`,
+            context,
+          );
+        }
       }
-      // 2. Fallback to family-based auto-routing
       if (!chain) {
-        const isAutoSelection = isAutoPreferred || isAutoConfigured;
-        const previewEnabled =
-          hasAccessToPreview &&
-          configuredModel !== DEFAULT_GEMINI_MODEL_AUTO &&
-          (isGemini3Model(resolvedModel, config) ||
-            normalizedPreferredModel === PREVIEW_GEMINI_MODEL_AUTO ||
-            configuredModel === PREVIEW_GEMINI_MODEL_AUTO);
-        const autoPrefix = isAutoSelection ? 'auto-' : '';
-        const chainKey = previewEnabled ? 'preview' : 'default';
-        chain = config.modelConfigService.resolveChain(
-          `${autoPrefix}${chainKey}`,
-          context,
-        );
+        // No matching modelChains found, default to single model chain
+        chain = createSingleModelChain(modelFromConfig);
       }
-    }
-    if (!chain) {
-      // No matching modelChains found, default to single model chain
-      chain = createSingleModelChain(modelFromConfig);
-    }
-    chain = applyDynamicSlicing(chain, resolvedModel, effectiveWrapsAround);
-  } else {
-    // --- LEGACY PATH ---
-
-    if (resolvedModel === DEFAULT_GEMINI_FLASH_LITE_MODEL) {
-      chain = getFlashLitePolicyChain();
-    } else if (isOriginallyGemini3 || isAutoPreferred || isAutoConfigured) {
-      const isAutoSelection = isAutoPreferred || isAutoConfigured;
-      if (hasAccessToPreview) {
-        const previewEnabled =
-          configuredModel !== DEFAULT_GEMINI_MODEL_AUTO &&
-          (isOriginallyGemini3 ||
-            normalizedPreferredModel === PREVIEW_GEMINI_MODEL_AUTO ||
-            configuredModel === PREVIEW_GEMINI_MODEL_AUTO);
-        chain = getModelPolicyChain({
-          previewEnabled,
-          isAutoSelection,
-          userTier: config.getUserTier(),
-          useGemini31,
-          useCustomToolModel,
-          useLatestFlash,
-          useLatestFlashLite,
-        });
-      } else {
-        // User requested Gemini 3 but has no access. Proactively downgrade
-        // to the stable Gemini 2.5 chain.
-        chain = getModelPolicyChain({
-          previewEnabled: false,
-          isAutoSelection,
-          userTier: config.getUserTier(),
-          useGemini31,
-          useCustomToolModel,
-          useLatestFlash,
-          useLatestFlashLite,
-        });
-      }
+      chain = applyDynamicSlicing(chain, resolvedModel, effectiveWrapsAround);
     } else {
-      chain = createSingleModelChain(modelFromConfig);
+      // --- LEGACY PATH ---
+
+      if (isFlashLiteUtilityModel) {
+        chain = getFlashLitePolicyChain({
+          useLatestFlash,
+          useLatestFlashLite,
+        });
+      } else if (isOriginallyGemini3 || isAutoPreferred || isAutoConfigured) {
+        const isAutoSelection = isAutoPreferred || isAutoConfigured;
+        if (hasAccessToPreview) {
+          const previewEnabled =
+            configuredModel !== DEFAULT_GEMINI_MODEL_AUTO &&
+            (isOriginallyGemini3 ||
+              normalizedPreferredModel === PREVIEW_GEMINI_MODEL_AUTO ||
+              configuredModel === PREVIEW_GEMINI_MODEL_AUTO);
+          chain = getModelPolicyChain({
+            previewEnabled,
+            isAutoSelection,
+            userTier: config.getUserTier(),
+            useGemini31,
+            useCustomToolModel,
+            useLatestFlash,
+            useLatestFlashLite,
+          });
+        } else {
+          // User requested Gemini 3 but has no access. Proactively downgrade
+          // to the stable Gemini 2.5 chain.
+          chain = getModelPolicyChain({
+            previewEnabled: false,
+            isAutoSelection,
+            userTier: config.getUserTier(),
+            useGemini31,
+            useCustomToolModel,
+            useLatestFlash,
+            useLatestFlashLite,
+          });
+        }
+      } else {
+        chain = createSingleModelChain(modelFromConfig);
+      }
+      chain = applyDynamicSlicing(chain, resolvedModel, effectiveWrapsAround);
     }
-    chain = applyDynamicSlicing(chain, resolvedModel, effectiveWrapsAround);
   }
   // Apply Unified Silent Injection for Plan Mode with defensive checks
   if (config?.getApprovalMode?.() === ApprovalMode.PLAN) {

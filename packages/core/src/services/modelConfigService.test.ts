@@ -4,10 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { DEFAULT_MODEL_CONFIGS } from '../config/defaultModelConfigs.js';
+import { debugLogger } from '../utils/debugLogger.js';
 import {
   ModelConfigService,
+  NumericalRoutingRuleSchema,
+  NumericalRoutingSchema,
+  validateNumericalRoutingRules,
   type ModelConfigAlias,
   type ModelConfigServiceConfig,
 } from './modelConfigService.js';
@@ -1183,6 +1187,283 @@ describe('ModelConfigService', () => {
       expect(optionsWithUndefined.map((o) => o.modelId)).toContain(
         'gemini-3-pro',
       );
+    });
+  });
+
+  describe('numericalRouting validation and getNumericalRoutingRules', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('should validate ascending rules with concrete models, tier aliases, and trimmed strings', () => {
+      const result = validateNumericalRoutingRules([
+        { maxScore: 9, model: '  gemma-4-26b-a4b-it  ' },
+        { maxScore: 29, model: 'gemini-2.5-flash' },
+        { maxScore: 79, model: 'flash' },
+        { maxScore: 100, model: 'pro' },
+      ]);
+
+      expect(result).toEqual({
+        valid: true,
+        rules: [
+          { maxScore: 9, model: 'gemma-4-26b-a4b-it' },
+          { maxScore: 29, model: 'gemini-2.5-flash' },
+          { maxScore: 79, model: 'flash' },
+          { maxScore: 100, model: 'pro' },
+        ],
+      });
+    });
+
+    it('should accept an empty array as valid', () => {
+      expect(validateNumericalRoutingRules([])).toEqual({
+        valid: true,
+        rules: [],
+      });
+      expect(NumericalRoutingSchema.safeParse([]).success).toBe(true);
+    });
+
+    it('should accept single-band rules both below and equal to 100', () => {
+      expect(
+        validateNumericalRoutingRules([{ maxScore: 50, model: 'flash-lite' }]),
+      ).toEqual({
+        valid: true,
+        rules: [{ maxScore: 50, model: 'flash-lite' }],
+      });
+      expect(
+        validateNumericalRoutingRules([
+          { maxScore: 100, model: 'gemini-3-flash-preview' },
+        ]),
+      ).toEqual({
+        valid: true,
+        rules: [{ maxScore: 100, model: 'gemini-3-flash-preview' }],
+      });
+    });
+
+    it('should reject invalid maxScore values (<=0, >100, float, duplicate, unsorted)', () => {
+      expect(
+        validateNumericalRoutingRules([{ maxScore: 0, model: 'flash' }]).valid,
+      ).toBe(false);
+      expect(
+        validateNumericalRoutingRules([{ maxScore: -10, model: 'flash' }])
+          .valid,
+      ).toBe(false);
+      expect(
+        validateNumericalRoutingRules([{ maxScore: 101, model: 'flash' }])
+          .valid,
+      ).toBe(false);
+      expect(
+        validateNumericalRoutingRules([{ maxScore: 29.5, model: 'flash' }])
+          .valid,
+      ).toBe(false);
+      expect(
+        validateNumericalRoutingRules([
+          { maxScore: 30, model: 'flash-lite' },
+          { maxScore: 30, model: 'flash' },
+        ]).valid,
+      ).toBe(false);
+      expect(
+        validateNumericalRoutingRules([
+          { maxScore: 50, model: 'flash' },
+          { maxScore: 20, model: 'flash-lite' },
+        ]).valid,
+      ).toBe(false);
+    });
+
+    it('should reject invalid model names (empty, models/ prefix, none, built-in auto aliases)', () => {
+      for (const badModel of [
+        '',
+        '   ',
+        'models/gemini-2.5-flash',
+        'MODELS/gemini-3-flash-preview',
+        'none',
+        'NONE',
+        'auto',
+        'AUTO',
+        'auto-gemini-3',
+        'auto-gemini-2.5',
+      ]) {
+        const res = NumericalRoutingRuleSchema.safeParse({
+          maxScore: 50,
+          model: badModel,
+        });
+        expect(res.success, `expected "${badModel}" to fail`).toBe(false);
+      }
+    });
+
+    it('should reject unknown extra fields and non-array inputs', () => {
+      expect(
+        validateNumericalRoutingRules([
+          { maxScore: 50, model: 'flash', extraField: true },
+        ]).valid,
+      ).toBe(false);
+      expect(validateNumericalRoutingRules('not-an-array').valid).toBe(false);
+      expect(validateNumericalRoutingRules({ maxScore: 50 }).valid).toBe(false);
+    });
+
+    it('should validate custom aliases and reject abstract, circular, or auto-resolving aliases', () => {
+      const service = new ModelConfigService({
+        ...DEFAULT_MODEL_CONFIGS,
+        customAliases: {
+          'my-fast': {
+            extends: 'chat-base-2.5',
+            modelConfig: { model: 'gemini-2.5-flash' },
+          },
+          'my-abstract': {
+            extends: 'chat-base',
+            modelConfig: {},
+          },
+          'my-auto-alias': {
+            modelConfig: { model: 'auto' },
+          },
+          'cycle-a': {
+            extends: 'cycle-b',
+            modelConfig: {},
+          },
+          'cycle-b': {
+            extends: 'cycle-a',
+            modelConfig: {},
+          },
+        },
+        numericalRouting: [
+          { maxScore: 30, model: 'my-fast' },
+          { maxScore: 80, model: 'flash' },
+        ],
+      });
+
+      expect(service.hasAlias('my-fast')).toBe(true);
+      expect(service.hasAlias('chat-base')).toBe(true);
+      expect(service.hasAlias('nonexistent-alias')).toBe(false);
+      expect(service.hasAlias('toString')).toBe(false);
+      expect(service.getNumericalRoutingRules()).toEqual([
+        { maxScore: 30, model: 'my-fast' },
+        { maxScore: 80, model: 'flash' },
+      ]);
+
+      for (const badAlias of [
+        'base',
+        'chat-base',
+        'chat-base-3',
+        'my-abstract',
+        'my-auto-alias',
+        'cycle-a',
+      ]) {
+        const warnSpy = vi
+          .spyOn(debugLogger, 'warn')
+          .mockImplementation(() => {});
+        const badService = new ModelConfigService({
+          ...DEFAULT_MODEL_CONFIGS,
+          customAliases: {
+            'my-abstract': { extends: 'chat-base', modelConfig: {} },
+            'my-auto-alias': { modelConfig: { model: 'auto' } },
+            'cycle-a': { extends: 'cycle-b', modelConfig: {} },
+            'cycle-b': { extends: 'cycle-a', modelConfig: {} },
+          },
+          numericalRouting: [{ maxScore: 50, model: badAlias }],
+        });
+        expect(badService.getNumericalRoutingRules()).toEqual([]);
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('should reject dynamic auto-tier models defined in modelDefinitions', () => {
+      const warnSpy = vi
+        .spyOn(debugLogger, 'warn')
+        .mockImplementation(() => {});
+      const service = new ModelConfigService({
+        modelDefinitions: {
+          'custom-auto-tier': { tier: 'auto' },
+        },
+        numericalRouting: [{ maxScore: 50, model: 'custom-auto-tier' }],
+      });
+
+      expect(service.getNumericalRoutingRules()).toEqual([]);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('should fail closed without throwing in constructor and log warning only once across repeated calls', () => {
+      const warnSpy = vi
+        .spyOn(debugLogger, 'warn')
+        .mockImplementation(() => {});
+
+      const service = new ModelConfigService({
+        // Intentionally pass malformed runtime config
+        numericalRouting: [
+          { maxScore: 80, model: 'flash' },
+          { maxScore: 40, model: 'gemini-2.5-flash' },
+        ],
+      });
+
+      expect(service.getNumericalRoutingRules()).toEqual([]);
+      expect(service.getNumericalRoutingRules()).toEqual([]);
+      expect(service.getNumericalRoutingRules()).toEqual([]);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('should return empty array with no warning when numericalRouting is undefined or empty', () => {
+      const warnSpy = vi
+        .spyOn(debugLogger, 'warn')
+        .mockImplementation(() => {});
+
+      const unsetService = new ModelConfigService({});
+      expect(unsetService.getNumericalRoutingRules()).toEqual([]);
+
+      const emptyService = new ModelConfigService({ numericalRouting: [] });
+      expect(emptyService.getNumericalRoutingRules()).toEqual([]);
+
+      expect(warnSpy).not.toHaveBeenCalled();
+    });
+
+    it('should invalidate cached numericalRouting rules when runtime aliases or overrides change', () => {
+      const warnSpy = vi
+        .spyOn(debugLogger, 'warn')
+        .mockImplementation(() => {});
+      const service = new ModelConfigService({
+        numericalRouting: [{ maxScore: 50, model: 'runtime-tier' }],
+      });
+
+      // Initially unknown concrete name -> valid
+      expect(service.getNumericalRoutingRules()).toEqual([
+        { maxScore: 50, model: 'runtime-tier' },
+      ]);
+
+      // Registering a model-less runtime alias invalidates the cache -> fails closed
+      service.registerRuntimeModelConfig('runtime-tier', {
+        modelConfig: { generateContentConfig: { temperature: 0.2 } },
+      });
+      expect(service.getNumericalRoutingRules()).toEqual([]);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+
+      // Updating runtime alias to resolve to a concrete model makes it valid again
+      service.registerRuntimeModelConfig('runtime-tier', {
+        modelConfig: { model: 'gemini-2.5-flash' },
+      });
+      expect(service.getNumericalRoutingRules()).toEqual([
+        { maxScore: 50, model: 'runtime-tier' },
+      ]);
+    });
+
+    it('should treat built-in tier aliases (flash, flash-lite, pro) consistently even if shadowed in customAliases', () => {
+      const warnSpy = vi
+        .spyOn(debugLogger, 'warn')
+        .mockImplementation(() => {});
+      const service = new ModelConfigService({
+        customAliases: {
+          flash: {
+            modelConfig: { generateContentConfig: { temperature: 0.1 } },
+          },
+        },
+        numericalRouting: [
+          { maxScore: 50, model: 'flash' },
+          { maxScore: 100, model: 'pro' },
+        ],
+      });
+
+      expect(service.getNumericalRoutingRules()).toEqual([
+        { maxScore: 50, model: 'flash' },
+        { maxScore: 100, model: 'pro' },
+      ]);
+      expect(warnSpy).not.toHaveBeenCalled();
     });
   });
 });
