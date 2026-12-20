@@ -8,6 +8,7 @@ import { expect, describe, it } from 'vitest';
 import {
   escapeRegex,
   buildArgsPatterns,
+  buildParamArgsPattern,
   isSafeRegExp,
   compileArgsPattern,
   COMMAND_PREFIX_BOUNDARY,
@@ -457,6 +458,29 @@ describe('policy/utils', () => {
             description: 'print pwd',
           }),
         ),
+      ).toBe(false);
+    });
+  });
+
+  describe('buildParamArgsPattern', () => {
+    it('should anchor to the top-level parameter boundary in stableStringify output', () => {
+      const regex = SafeRegExp.compile(
+        buildParamArgsPattern('file_path', 'src/index.ts'),
+      );
+
+      expect(regex.test(stableStringify({ file_path: 'src/index.ts' }))).toBe(
+        true,
+      );
+      expect(
+        regex.test(
+          stableStringify({ file_path: 'src/index.ts', other: 'value' }),
+        ),
+      ).toBe(true);
+      expect(regex.test(stableStringify({ file_path: 'src/other.ts' }))).toBe(
+        false,
+      );
+      expect(
+        regex.test(stableStringify({ nested: { file_path: 'src/index.ts' } })),
       ).toBe(false);
     });
   });
