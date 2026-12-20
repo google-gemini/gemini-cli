@@ -769,5 +769,27 @@ describe('eval-validate', () => {
         '/repo/A/bar.eval.ts',
       ]);
     });
+
+    it('drops null-byte and traversal paths while allowing double dots in filenames', () => {
+      const statusOutput = [
+        '?? ../outside.eval.ts',
+        'A  evals/bad\0.eval.ts',
+        'A  /etc/passwd',
+        'A  evals/a..b.eval.ts',
+      ].join('\n');
+      expect(parseGitStatusNewFiles(statusOutput, '/repo')).toEqual([
+        '/repo/evals/a..b.eval.ts',
+      ]);
+
+      const diffOutput = [
+        '../outside.eval.ts',
+        'evals/bad\0.eval.ts',
+        '/etc/passwd',
+        'evals/a..b.eval.ts',
+      ].join('\n');
+      expect(parseGitDiffNameOnly(diffOutput, '/repo')).toEqual([
+        '/repo/evals/a..b.eval.ts',
+      ]);
+    });
   });
 });

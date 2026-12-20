@@ -265,15 +265,33 @@ function stripQuotes(filePath: string): string {
   return filePath;
 }
 
+function resolveSafeGitPath(filePath: string, cwd: string): string | null {
+  if (!filePath || filePath.includes('\0')) {
+    return null;
+  }
+  const normalizedCwd = path.resolve(cwd);
+  const resolved = path.resolve(normalizedCwd, filePath);
+  const relative = path.relative(normalizedCwd, resolved);
+  if (
+    !relative ||
+    relative === '..' ||
+    relative.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relative)
+  ) {
+    return null;
+  }
+  return resolved.replace(/\\/g, '/');
+}
+
 export function parseGitStatusNewFiles(output: string, cwd: string): string[] {
   const results: string[] = [];
   for (const line of output.split('\n')) {
     if (!line.trim()) continue;
     const status = line.slice(0, 2);
     if (status !== '??' && status[0] !== 'A') continue;
-    const filePath = stripQuotes(line.slice(3).trim());
-    if (filePath) {
-      results.push(path.resolve(cwd, filePath).replace(/\\/g, '/'));
+    const resolved = resolveSafeGitPath(stripQuotes(line.slice(3).trim()), cwd);
+    if (resolved) {
+      results.push(resolved);
     }
   }
   return results;
@@ -282,9 +300,9 @@ export function parseGitStatusNewFiles(output: string, cwd: string): string[] {
 export function parseGitDiffNameOnly(output: string, cwd: string): string[] {
   const results: string[] = [];
   for (const line of output.split('\n')) {
-    const filePath = stripQuotes(line.trim());
-    if (filePath) {
-      results.push(path.resolve(cwd, filePath).replace(/\\/g, '/'));
+    const resolved = resolveSafeGitPath(stripQuotes(line.trim()), cwd);
+    if (resolved) {
+      results.push(resolved);
     }
   }
   return results;
