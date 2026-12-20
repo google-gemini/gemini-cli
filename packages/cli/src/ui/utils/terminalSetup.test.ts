@@ -200,33 +200,30 @@ describe('terminalSetup', () => {
       expect(mocks.writeFile).toHaveBeenCalled();
     });
 
-    it('should handle JSONC with inline comments and trailing commas', async () => {
+    it('keeps JSONC comments attached to their keybinding across setup runs', async () => {
       process.env['TERM_PROGRAM'] = 'vscode';
       mocks.readFile.mockResolvedValue(`[
-  // keep this comment
-  { "key": "ctrl+alt+u", "command": "workbench.action.reloadWindow" }, // inline
+  { "key": "ctrl+b", "command": "workbench.action.terminal.sendSequence", "args": { "text": "\\u0007" } },
+  // reload the window
+  { "key": "ctrl+alt+u", "command": "workbench.action.reloadWindow" }, // custom binding
 ]`);
 
       const result = await terminalSetup();
 
       expect(result.success).toBe(true);
-      expect(mocks.writeFile).toHaveBeenCalled();
-    });
-
-    it('should preserve existing comments when writing keybindings', async () => {
-      process.env['TERM_PROGRAM'] = 'vscode';
-      mocks.readFile.mockResolvedValue(`[
-  // keep this comment
-  { "key": "ctrl+alt+u", "command": "workbench.action.reloadWindow" }
-]`);
-
-      const result = await terminalSetup();
-
-      expect(result.success).toBe(true);
-      expect(mocks.writeFile.mock.calls[0][1]).toContain(
-        '// keep this comment',
+      const written: unknown = mocks.writeFile.mock.calls[0][1];
+      expect(written).toContain('\\u0007');
+      expect(written).toMatch(
+        /\/\/ reload the window\s*\{\s*"key": "ctrl\+alt\+u"/,
       );
-      expect(mocks.writeFile.mock.calls[0][1]).toContain('"ctrl+alt+u"');
+      expect(written).toMatch(
+        /"workbench\.action\.reloadWindow"\s*\}\s*\/\/ custom binding/,
+      );
+
+      mocks.readFile.mockResolvedValue(written);
+      await expect(shouldPromptForTerminalSetup()).resolves.toBe(false);
+      await expect(terminalSetup()).resolves.toMatchObject({ success: true });
+      expect(mocks.writeFile).toHaveBeenCalledTimes(1);
     });
   });
 

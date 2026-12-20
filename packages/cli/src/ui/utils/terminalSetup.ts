@@ -342,10 +342,11 @@ async function configureVSCodeStyle(
       }
     }
 
-    await fs.writeFile(
-      keybindingsFile,
-      stringifyJsonWithComments(keybindings, null, 4),
+    const content = stringifyJsonWithComments(keybindings, null, 4).replace(
+      /(?![\t\r\n])\p{Cc}/gu,
+      (character) => JSON.stringify(character).slice(1, -1),
     );
+    await fs.writeFile(keybindingsFile, content);
     return {
       success: true,
       message: `Added ${targetBindings
