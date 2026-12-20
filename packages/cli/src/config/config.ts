@@ -888,6 +888,17 @@ export async function loadCliConfig(
   // Create a settings object that includes CLI overrides for policy generation
   const effectiveSettings: Settings = {
     ...settings,
+    ...(settings.security?.allowCommandSubstitution !== undefined
+      ? {
+          security: {
+            ...settings.security,
+            allowCommandSubstitution:
+              trustedFolder &&
+              settings.security.allowCommandSubstitution === true &&
+              !settings.admin?.secureModeEnabled,
+          },
+        }
+      : {}),
     tools: {
       ...settings.tools,
       allowed: allowedTools,

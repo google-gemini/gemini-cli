@@ -701,13 +701,13 @@ export class Scheduler {
 
     // 2. Policy & Security
     await runWithInvocationParseCache(toolCall.invocation, async () => {
-      const { decision: policyDecision, rule } = await checkPolicy(
-        toolCall,
-        this.config,
-        this.subagent,
-      );
+      const {
+        decision: policyDecision,
+        rule,
+        denyReason,
+      } = await checkPolicy(toolCall, this.config, this.subagent);
       let decision = policyDecision;
-      if (hookDecision === 'ask') {
+      if (hookDecision === 'ask' && decision === PolicyDecision.ALLOW) {
         decision = PolicyDecision.ASK_USER;
       }
 
@@ -718,7 +718,7 @@ export class Scheduler {
         isTaintRiskDetectable(toolCall.invocation) &&
         toolCall.invocation.hasTaintedOrBuildFileRisk();
 
-      if (decision === PolicyDecision.ALLOW && hasTaintRisk) {
+      if (hasTaintRisk && decision !== PolicyDecision.DENY) {
         decision =
           (this.config.isInteractive?.() ?? true)
             ? PolicyDecision.ASK_USER
@@ -726,9 +726,16 @@ export class Scheduler {
       }
 
       if (decision === PolicyDecision.DENY) {
+        const effectiveDenyReason =
+          hasTaintRisk &&
+          !(this.config.isInteractive?.() ?? true) &&
+          rule?.decision !== PolicyDecision.DENY
+            ? 'Commands with tainted arguments or modified build files require interactive user confirmation and cannot run in non-interactive mode.'
+            : denyReason;
         const { errorMessage, errorType } = getPolicyDenialError(
           this.config,
           rule,
+          effectiveDenyReason,
         );
 
         this.state.updateStatus(

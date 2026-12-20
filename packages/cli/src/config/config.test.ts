@@ -3591,6 +3591,76 @@ describe('Policy Engine Integration in loadCliConfig', () => {
       expect.anything(),
     );
   });
+
+  it('should pass allowCommandSubstitution: true to createPolicyEngineConfig when trustedFolder is true and setting is enabled', async () => {
+    vi.mocked(isWorkspaceTrusted).mockReturnValue({
+      isTrusted: true,
+      source: 'file',
+    });
+    process.argv = ['node', 'script.js'];
+    const settings = createTestMergedSettings({
+      security: { allowCommandSubstitution: true },
+    });
+    const argv = await parseArguments(settings);
+
+    await loadCliConfig(settings, 'test-session', argv);
+
+    expect(ServerConfig.createPolicyEngineConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        allowCommandSubstitution: true,
+      }),
+      expect.anything(),
+      undefined,
+      expect.anything(),
+    );
+  });
+
+  it('should force allowCommandSubstitution: false when trustedFolder is false even if enabled in user settings', async () => {
+    vi.mocked(isWorkspaceTrusted).mockReturnValue({
+      isTrusted: false,
+      source: 'file',
+    });
+    process.argv = ['node', 'script.js'];
+    const settings = createTestMergedSettings({
+      security: { allowCommandSubstitution: true },
+    });
+    const argv = await parseArguments(settings);
+
+    await loadCliConfig(settings, 'test-session', argv);
+
+    expect(ServerConfig.createPolicyEngineConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        allowCommandSubstitution: false,
+      }),
+      expect.anything(),
+      undefined,
+      expect.anything(),
+    );
+  });
+
+  it('should force allowCommandSubstitution: false when admin.secureModeEnabled is true even in trusted folder', async () => {
+    vi.mocked(isWorkspaceTrusted).mockReturnValue({
+      isTrusted: true,
+      source: 'file',
+    });
+    process.argv = ['node', 'script.js'];
+    const settings = createTestMergedSettings({
+      security: { allowCommandSubstitution: true },
+      admin: { secureModeEnabled: true },
+    });
+    const argv = await parseArguments(settings);
+
+    await loadCliConfig(settings, 'test-session', argv);
+
+    expect(ServerConfig.createPolicyEngineConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        allowCommandSubstitution: false,
+      }),
+      expect.anything(),
+      undefined,
+      expect.anything(),
+    );
+  });
 });
 
 describe('loadCliConfig disableYoloMode', () => {

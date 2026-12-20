@@ -224,12 +224,14 @@ if ($errors -and $errors.Count -gt 0) {
 $commandAsts = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true)
 $commandObjects = @()
 $hasRedirection = $false
+$hasUnresolvedCommand = $false
 foreach ($commandAst in $commandAsts) {
   if ($commandAst.Redirections.Count -gt 0) {
     $hasRedirection = $true
   }
   $name = $commandAst.GetCommandName()
   if ([string]::IsNullOrWhiteSpace($name)) {
+    $hasUnresolvedCommand = $true
     continue
   }
   $cmdArgs = @()
@@ -281,6 +283,7 @@ $hasSubExpr = $ast.FindAll({
   commands = @($commandObjects)
   hasRedirection = $hasRedirection
   hasCommandSubstitution = $hasSubExpr
+  hasUnresolvedCommand = $hasUnresolvedCommand
 } | ConvertTo-Json -Compress -Depth 4
 `,
   'utf16le',
@@ -586,6 +589,7 @@ interface RawPowerShellParsePayload {
   commands?: unknown;
   hasRedirection?: unknown;
   hasCommandSubstitution?: unknown;
+  hasUnresolvedCommand?: unknown;
 }
 
 function isRawPowerShellCommand(value: unknown): value is RawPowerShellCommand {
@@ -659,9 +663,11 @@ function parsePowerShellParserOutput(
     .filter((detail): detail is ParsedCommandDetail => detail !== null)
     .sort((a, b) => a.startIndex - b.startIndex);
 
+  const hasUnresolvedCommand = parsedUnknown.hasUnresolvedCommand === true;
+
   return {
     details,
-    hasError: details.length === 0,
+    hasError: details.length === 0 || hasUnresolvedCommand,
     hasRedirection:
       typeof parsedUnknown.hasRedirection === 'boolean'
         ? parsedUnknown.hasRedirection
@@ -670,6 +676,7 @@ function parsePowerShellParserOutput(
       typeof parsedUnknown.hasCommandSubstitution === 'boolean'
         ? parsedUnknown.hasCommandSubstitution
         : false,
+    ...(hasUnresolvedCommand ? { hasUnresolvedCommand: true } : {}),
   };
 }
 
@@ -861,18 +868,31 @@ async function parsePowerShellCommandDetailsAsync(
   return parsePromise;
 }
 
+function resolvePowerShellParserExecutable(
+  configuration: ShellConfiguration,
+): string | undefined {
+  if (configuration.shell === 'powershell') {
+    return configuration.executable;
+  }
+  return resolveExecutable('pwsh') ?? resolveExecutable('powershell');
+}
+
 export function parseCommandDetails(
   command: string,
   cache?: CommandParseCache,
+  shellOverride?: ShellType,
 ): CommandParseResult | null {
   const configuration = getShellConfiguration();
+  const effectiveShell = shellOverride ?? configuration.shell;
 
-  if (configuration.shell === 'powershell') {
-    const result = parsePowerShellCommandDetails(
-      command,
-      configuration.executable,
-      cache,
-    );
+  if (effectiveShell === 'powershell') {
+    const psExecutable = resolvePowerShellParserExecutable(configuration);
+    const result = psExecutable
+      ? parsePowerShellCommandDetails(command, psExecutable, cache)
+      : null;
+    if (result?.hasUnresolvedCommand) {
+      return result;
+    }
     if (!result || result.hasError) {
       // Never fall back to the Bash parser when PowerShell command substitution
       // is detected, because Bash and PowerShell have incompatible quoting,
@@ -891,7 +911,7 @@ export function parseCommandDetails(
     return result;
   }
 
-  if (configuration.shell === 'bash') {
+  if (effectiveShell === 'bash' || shellOverride === 'cmd') {
     return parseBashCommandDetails(command);
   }
 
@@ -902,22 +922,30 @@ export async function parseCommandDetailsAsync(
   command: string,
   cache?: CommandParseCache,
   signal?: AbortSignal,
+  shellOverride?: ShellType,
 ): Promise<CommandParseResult | null> {
   if (signal?.aborted) {
     return null;
   }
 
   const configuration = getShellConfiguration();
+  const effectiveShell = shellOverride ?? configuration.shell;
 
-  if (configuration.shell === 'powershell') {
-    const result = await parsePowerShellCommandDetailsAsync(
-      command,
-      configuration.executable,
-      cache,
-      signal,
-    );
+  if (effectiveShell === 'powershell') {
+    const psExecutable = resolvePowerShellParserExecutable(configuration);
+    const result = psExecutable
+      ? await parsePowerShellCommandDetailsAsync(
+          command,
+          psExecutable,
+          cache,
+          signal,
+        )
+      : null;
     if (signal?.aborted) {
       return null;
+    }
+    if (result?.hasUnresolvedCommand) {
+      return result;
     }
     if (!result || result.hasError) {
       if (detectPowerShellSubstitution(command)) {
@@ -932,7 +960,7 @@ export async function parseCommandDetailsAsync(
     return result;
   }
 
-  if (configuration.shell === 'bash') {
+  if (effectiveShell === 'bash' || shellOverride === 'cmd') {
     await initializeShellParsers();
     return parseBashCommandDetails(command);
   }
@@ -2136,10 +2164,13 @@ function unwrapPowerShellCommandArg(rawArg: string): string | null {
   return rawArg;
 }
 
-function stripSingleShellWrapper(command: string): string {
+function stripSingleShellWrapperWithShell(
+  command: string,
+  currentShell?: ShellType,
+): { command: string; shell?: ShellType } {
   const exeToken = readWrapperToken(command, 0);
   if (!exeToken) {
-    return trimShellCommand(command);
+    return { command: trimShellCommand(command, currentShell) };
   }
 
   if (!exeToken.quoted && !exeToken.value.includes('\\')) {
@@ -2172,9 +2203,12 @@ function stripSingleShellWrapper(command: string): string {
         if (newCommand.length >= 2) {
           if (newCommand.startsWith('"')) {
             if (!newCommand.endsWith('"')) {
-              return trimBashBlanks(command);
+              return { command: trimBashBlanks(command) };
             }
-            const outerHasSubstitution = detectBashSubstitution(newCommand);
+            const outerHasSubstitution =
+              detectBashSubstitution(newCommand) ||
+              (currentShell === 'powershell' &&
+                detectPowerShellSubstitution(newCommand));
             let unwrapped: string | null = null;
             try {
               const parsed = parse(newCommand, (key) => '$' + key);
@@ -2182,26 +2216,26 @@ function stripSingleShellWrapper(command: string): string {
               if (parsed.length === 1 && typeof firstEntry === 'string') {
                 unwrapped = firstEntry;
               } else if (parsed.length > 1) {
-                return trimBashBlanks(command);
+                return { command: trimBashBlanks(command) };
               }
             } catch {
               // Fall through to simple outer quote removal below.
             }
             const candidate = unwrapped ?? newCommand.slice(1, -1);
             if (outerHasSubstitution && !detectBashSubstitution(candidate)) {
-              return trimBashBlanks(command);
+              return { command: trimBashBlanks(command) };
             }
-            return candidate;
+            return { command: candidate, shell: 'bash' };
           }
           if (newCommand.startsWith("'")) {
             if (!newCommand.endsWith("'")) {
-              return trimBashBlanks(command);
+              return { command: trimBashBlanks(command) };
             }
             const inner = newCommand.slice(1, -1);
             if (!inner.includes("'")) {
-              return inner;
+              return { command: inner, shell: 'bash' };
             }
-            return trimBashBlanks(command);
+            return { command: trimBashBlanks(command) };
           }
         }
         if (
@@ -2211,7 +2245,14 @@ function stripSingleShellWrapper(command: string): string {
           newCommand.startsWith('$"') ||
           /^\d*[<>]/.test(newCommand)
         ) {
-          return trimBashBlanks(command);
+          return { command: trimBashBlanks(command) };
+        }
+        if (
+          currentShell === 'powershell' &&
+          detectPowerShellSubstitution(newCommand) &&
+          !detectBashSubstitution(newCommand)
+        ) {
+          return { command: trimBashBlanks(command) };
         }
         if (
           /['"\\]/.test(newCommand) &&
@@ -2227,9 +2268,9 @@ function stripSingleShellWrapper(command: string): string {
               ),
           )
         ) {
-          return trimBashBlanks(command);
+          return { command: trimBashBlanks(command) };
         }
-        return newCommand;
+        return { command: newCommand, shell: 'bash' };
       }
     }
   }
@@ -2264,10 +2305,19 @@ function stripSingleShellWrapper(command: string): string {
           command.substring(flagToken.nextIndex),
         );
         if (newCommand.length >= 2) {
+          if (
+            currentShell === 'powershell' &&
+            newCommand.startsWith('"') &&
+            detectPowerShellSubstitution(newCommand)
+          ) {
+            return { command: trimShellCommand(command, currentShell) };
+          }
           const unwrapped = unwrapCmdCommandArg(newCommand);
-          return unwrapped === null ? trimShellCommand(command) : unwrapped;
+          return unwrapped === null
+            ? { command: trimShellCommand(command) }
+            : { command: unwrapped, shell: 'cmd' };
         }
-        return newCommand;
+        return { command: newCommand, shell: 'cmd' };
       }
       break;
     }
@@ -2299,16 +2349,30 @@ function stripSingleShellWrapper(command: string): string {
           command.substring(flagToken.nextIndex),
         );
         if (newCommand.length >= 2) {
+          const outerBashHasSub =
+            currentShell === 'bash' &&
+            newCommand.startsWith('"') &&
+            detectBashSubstitution(newCommand);
           const unwrapped = unwrapPowerShellCommandArg(newCommand);
-          return unwrapped === null ? trimShellCommand(command) : unwrapped;
+          if (
+            unwrapped === null ||
+            (outerBashHasSub && !detectPowerShellSubstitution(unwrapped))
+          ) {
+            return { command: trimShellCommand(command, currentShell) };
+          }
+          return { command: unwrapped, shell: 'powershell' };
         }
-        return newCommand;
+        return { command: newCommand, shell: 'powershell' };
       }
       break;
     }
   }
 
-  return trimShellCommand(command);
+  return { command: trimShellCommand(command, currentShell) };
+}
+
+function stripSingleShellWrapper(command: string): string {
+  return stripSingleShellWrapperWithShell(command).command;
 }
 
 const MAX_SHELL_WRAPPER_DEPTH = 5;
@@ -4177,8 +4241,9 @@ export function commandInvokesExecutable(
  */
 export function extractWrappedShellCommands(
   command: string,
+  shellOverride?: ShellType,
 ): ExtractedShellWrapperPayload[] {
-  const shell = getShellConfiguration().shell;
+  const shell = shellOverride ?? getShellConfiguration().shell;
   const trimmed = trimShellCommand(command, shell);
   if (!trimmed) {
     return [];
@@ -4223,6 +4288,57 @@ export function stripShellWrapper(command: string): string {
   for (let depth = 0; depth < MAX_SHELL_WRAPPER_DEPTH; depth++) {
     const next = stripSingleShellWrapper(current);
     if (next === current) {
+      break;
+    }
+    current = next;
+  }
+  return current;
+}
+
+export function unwrapShellWrapperWithTarget(
+  command: string,
+  hostShell?: ShellType,
+): { command: string; shell: ShellType } {
+  const rawShell = hostShell ?? getShellConfiguration().shell;
+  let currentShell: ShellType =
+    typeof rawShell === 'string' &&
+    (rawShell.toLowerCase().includes('powershell') ||
+      rawShell.toLowerCase().includes('pwsh'))
+      ? 'powershell'
+      : rawShell === 'cmd'
+        ? 'cmd'
+        : 'bash';
+  let current = trimShellCommand(command, currentShell);
+  for (let depth = 0; depth < MAX_SHELL_WRAPPER_DEPTH; depth++) {
+    const { command: next, shell: nextShell } =
+      stripSingleShellWrapperWithShell(current, currentShell);
+    if (next === current || !nextShell) {
+      break;
+    }
+    current = next;
+    currentShell = nextShell;
+  }
+  return { command: current, shell: currentShell };
+}
+
+export function stripShellWrapperForExecution(
+  command: string,
+  hostShell?: ShellType,
+): string {
+  const rawShell = hostShell ?? getShellConfiguration().shell;
+  const effectiveHostShell: ShellType =
+    typeof rawShell === 'string' &&
+    (rawShell.toLowerCase().includes('powershell') ||
+      rawShell.toLowerCase().includes('pwsh'))
+      ? 'powershell'
+      : rawShell === 'cmd'
+        ? 'cmd'
+        : 'bash';
+  let current = trimShellCommand(command, effectiveHostShell);
+  for (let depth = 0; depth < MAX_SHELL_WRAPPER_DEPTH; depth++) {
+    const { command: next, shell: nextShell } =
+      stripSingleShellWrapperWithShell(current, effectiveHostShell);
+    if (next === current || nextShell !== effectiveHostShell) {
       break;
     }
     current = next;
@@ -4468,7 +4584,7 @@ function detectCommandSubstitutionInternal(
     }
   }
 
-  const wrappedPayloads = extractWrappedShellCommands(trimmed);
+  const wrappedPayloads = extractWrappedShellCommands(trimmed, shell);
   if (wrappedPayloads.length === 0) {
     return false;
   }
@@ -4494,14 +4610,19 @@ function detectCommandSubstitutionInternal(
   return false;
 }
 
-export function detectCommandSubstitution(command: string): boolean {
-  const shell = getShellConfiguration().shell;
+export function detectCommandSubstitution(
+  command: string,
+  shellOverride?: ShellType,
+): boolean {
+  const shell = shellOverride ?? getShellConfiguration().shell;
   const isPowerShell =
     typeof shell === 'string' &&
     (shell.toLowerCase().includes('powershell') ||
       shell.toLowerCase().includes('pwsh'));
+  // Scan what the host actually executes. Keep cross-shell wrappers intact
+  // because their arguments may expand before the target sees the payload.
   return detectCommandSubstitutionInternal(
-    command,
+    stripShellWrapperForExecution(command, shell),
     isPowerShell ? 'powershell' : 'bash',
     0,
     new Set<string>(),

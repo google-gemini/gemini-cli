@@ -4,46 +4,304 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { expect, describe, it, beforeAll, vi } from 'vitest';
+import { expect, describe, it, beforeAll, afterEach, vi } from 'vitest';
 import { PolicyEngine } from './policy-engine.js';
-import { ApprovalMode, PolicyDecision } from './types.js';
+import { createPolicyEngineConfig } from './config.js';
+import { NoopSandboxManager } from '../services/sandboxManager.js';
+import { ApprovalMode, PolicyDecision, type PolicyRule } from './types.js';
 import { SafeRegExp } from './safe-regex.js';
 import { buildArgsPatterns } from './utils.js';
 import { initializeShellParsers } from '../utils/shell-utils.js';
 
-// Mock node:os to ensure shell-utils logic always thinks it's on a POSIX-like system.
-// This ensures that internal calls to getShellConfiguration() and isWindows()
-// within the shell-utils module return 'bash' configuration, even on Windows CI.
+const mockOsPlatform = vi.hoisted(() =>
+  vi.fn<() => NodeJS.Platform>(() => 'linux'),
+);
+
+// Keep settings tests independent of local and system policy files.
+vi.mock('./toml-loader.js', () => ({
+  loadPoliciesFromToml: async () => ({ rules: [], checkers: [], errors: [] }),
+}));
+
+// Mock node:os to ensure shell-utils logic defaults to a POSIX-like system,
+// while allowing targeted tests to switch to 'win32' for real PowerShell AST checks.
 vi.mock('node:os', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:os')>();
   return {
     ...actual,
     default: {
       ...actual,
-      platform: () => 'linux',
+      platform: mockOsPlatform,
     },
-    platform: () => 'linux',
+    platform: mockOsPlatform,
   };
 });
 
-// Mock shell-utils to ensure consistent behavior across platforms (especially Windows CI)
-// We want to test PolicyEngine logic with Bash syntax rules.
+// Mock shell-utils getShellConfiguration for external callers when platform is 'linux'.
 vi.mock('../utils/shell-utils.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('../utils/shell-utils.js')>();
   return {
     ...actual,
-    getShellConfiguration: () => ({
-      executable: 'bash',
-      argsPrefix: ['-c'],
-      shell: 'bash',
-    }),
+    getShellConfiguration: () =>
+      mockOsPlatform() === 'win32'
+        ? actual.getShellConfiguration()
+        : {
+            executable: 'bash',
+            argsPrefix: ['-c'],
+            shell: 'bash',
+          },
   };
 });
 
 describe('PolicyEngine Command Substitution Validation', () => {
   beforeAll(async () => {
     await initializeShellParsers();
+  });
+
+  const toolName = 'run_shell_command';
+  const check = (engine: PolicyEngine, command = 'echo $(pwd)') =>
+    engine.check({ name: toolName, args: { command } }, undefined);
+  const allow = (
+    prefix: string,
+    allowCommandSubstitution?: boolean,
+  ): PolicyRule => ({
+    toolName,
+    decision: PolicyDecision.ALLOW,
+    argsPattern: SafeRegExp.compile(buildArgsPatterns(undefined, prefix)[0]!),
+    allowCommandSubstitution,
+  });
+  const blocked: PolicyRule = {
+    toolName,
+    argsPattern: SafeRegExp.compile('"command":"(blocked_cmd|rm -rf /)"'),
+    decision: PolicyDecision.DENY,
+    denyMessage: 'Blocked inner command',
+  };
+
+  it.each([
+    'echo $(pwd)',
+    'echo `pwd`',
+    'echo <(pwd)',
+    'echo >(pwd)',
+    "bash -c 'echo $(pwd)'",
+  ])(
+    'allows authorized substitution only with opt-in for %s',
+    async (command) => {
+      const rules = [allow('echo'), allow('pwd'), allow('bash')];
+      for (const allowCommandSubstitution of [false, true]) {
+        const result = await check(
+          new PolicyEngine({ rules, allowCommandSubstitution }),
+          command,
+        );
+        expect(result.decision).toBe(
+          allowCommandSubstitution
+            ? PolicyDecision.ALLOW
+            : PolicyDecision.ASK_USER,
+        );
+      }
+    },
+  );
+
+  it('applies the setting to tools.allowed prefixes without bypassing their exclusion rule', async () => {
+    const config = await createPolicyEngineConfig(
+      {
+        allowCommandSubstitution: true,
+        tools: {
+          allowed: ['run_shell_command(echo)', 'run_shell_command(pwd)'],
+        },
+      },
+      ApprovalMode.DEFAULT,
+    );
+    const engine = new PolicyEngine(config);
+    expect((await check(engine)).decision).toBe(PolicyDecision.ALLOW);
+    expect((await check(engine, 'echo $(blocked_cmd)')).decision).toBe(
+      PolicyDecision.DENY,
+    );
+  });
+
+  it.each([
+    ['echo $(rm -rf /)', PolicyDecision.DENY],
+    ['echo $(blocked_cmd)', PolicyDecision.DENY],
+    ["bash -c 'echo $(blocked_cmd)'", PolicyDecision.DENY],
+    ['echo $(unapproved_cmd)', PolicyDecision.ASK_USER],
+  ])('still inspects nested commands in %s', async (command, expected) => {
+    const engine = new PolicyEngine({
+      allowCommandSubstitution: true,
+      rules: [allow('echo'), allow('bash'), blocked],
+    });
+    expect((await check(engine, command)).decision).toBe(expected);
+  });
+
+  it('does not let the known-safe heuristic approve unresolved arguments', async () => {
+    const sandboxManager = new NoopSandboxManager();
+    vi.spyOn(sandboxManager, 'isKnownSafeCommand').mockReturnValue(true);
+    const engine = new PolicyEngine({
+      sandboxManager,
+      allowCommandSubstitution: true,
+      rules: [allow('pwd')],
+    });
+    expect((await check(engine)).decision).toBe(PolicyDecision.ASK_USER);
+  });
+
+  it('preserves a catch-all prompt even if all compound parts have explicit allow rules', async () => {
+    const engine = new PolicyEngine({
+      allowCommandSubstitution: true,
+      rules: [
+        allow('echo'),
+        allow('pwd'),
+        { toolName, decision: PolicyDecision.ASK_USER },
+      ],
+    });
+    expect((await check(engine, '(echo $(pwd) && pwd)')).decision).toBe(
+      PolicyDecision.ASK_USER,
+    );
+  });
+
+  it.each([
+    [false, true, ApprovalMode.DEFAULT, PolicyDecision.ASK_USER],
+    [false, true, ApprovalMode.YOLO, PolicyDecision.ASK_USER],
+    [true, false, ApprovalMode.DEFAULT, PolicyDecision.ALLOW],
+    [undefined, false, ApprovalMode.YOLO, PolicyDecision.ASK_USER],
+    [undefined, true, ApprovalMode.YOLO, PolicyDecision.ALLOW],
+  ] as const)(
+    'resolves rule %s over global %s in %s',
+    async (override, allowCommandSubstitution, approvalMode, expected) => {
+      const engine = new PolicyEngine({
+        approvalMode,
+        allowCommandSubstitution,
+        rules: [allow('echo', override), allow('pwd')],
+      });
+      expect((await check(engine)).decision).toBe(expected);
+    },
+  );
+
+  it.each([false, undefined])(
+    'keeps inner substitution permission %s independent of the outer rule',
+    async (override) => {
+      const engine = new PolicyEngine({
+        rules: [allow('true', true), allow('echo', override), allow('pwd')],
+      });
+      expect((await check(engine, 'true && echo $(pwd)')).decision).toBe(
+        PolicyDecision.ASK_USER,
+      );
+    },
+  );
+
+  it('reevaluates trust and administrative restrictions for each call', async () => {
+    let trusted = true;
+    let secure = false;
+    const engine = new PolicyEngine({
+      allowCommandSubstitution: true,
+      isTrustedFolder: () => trusted,
+      isSecureModeEnabled: () => secure,
+      rules: [allow('echo'), allow('pwd')],
+    });
+    expect((await check(engine)).decision).toBe(PolicyDecision.ALLOW);
+    trusted = false;
+    expect((await check(engine)).decision).toBe(PolicyDecision.ASK_USER);
+    trusted = true;
+    secure = true;
+    expect((await check(engine)).decision).toBe(PolicyDecision.ASK_USER);
+  });
+
+  it('inspects unmatched substitutions even without the YOLO policy file', async () => {
+    const engine = new PolicyEngine({
+      approvalMode: ApprovalMode.YOLO,
+      rules: [blocked, allow('echo', false)],
+    });
+    expect((await check(engine, 'printf $(blocked_cmd)')).rule).toBe(blocked);
+    expect(
+      (await check(engine, "printf $(bash -c 'echo ok && blocked_cmd')")).rule,
+    ).toBe(blocked);
+    expect((await check(engine, 'true && echo $(pwd)')).decision).toBe(
+      PolicyDecision.ASK_USER,
+    );
+  });
+
+  it('retains the reason for an interactive substitution prompt', async () => {
+    const engine = new PolicyEngine({ rules: [allow('echo'), allow('pwd')] });
+    expect(await check(engine)).toMatchObject({
+      decision: PolicyDecision.ASK_USER,
+      substitutionBlock: 'implicit',
+    });
+  });
+
+  it('explains headless substitution denials and retains the original rule', async () => {
+    const rule = allow('echo');
+    const engine = new PolicyEngine({
+      nonInteractive: true,
+      rules: [rule, allow('pwd')],
+    });
+    const result = await check(engine);
+    expect(result.decision).toBe(PolicyDecision.DENY);
+    expect(result.rule).toBe(rule);
+    expect(result.denyReason).toContain('security.allowCommandSubstitution');
+    expect(result.denyReason).toContain('separate plain commands');
+  });
+
+  it.each(['explicit', 'untrusted', 'secure'])(
+    'does not recommend settings for %s restrictions',
+    async (reason) => {
+      const engine = new PolicyEngine({
+        nonInteractive: true,
+        allowCommandSubstitution: true,
+        isTrustedFolder: () => reason !== 'untrusted',
+        isSecureModeEnabled: () => reason === 'secure',
+        rules: [
+          allow('echo', reason === 'explicit' ? false : undefined),
+          allow('pwd'),
+        ],
+      });
+      const result = await check(engine);
+      expect(result.decision).toBe(PolicyDecision.DENY);
+      expect(result.denyReason).toContain('restricted by policy');
+      expect(result.denyReason).not.toContain('settings.json');
+    },
+  );
+
+  it.each(['echo $(pwd) > file', 'echo $(unknown)', 'echo $(pwd) && unknown'])(
+    'omits substitution advice for independent prompts in %s',
+    async (command) => {
+      const engine = new PolicyEngine({
+        nonInteractive: true,
+        defaultDecision: PolicyDecision.ASK_USER,
+        rules: [allow('echo'), allow('pwd')],
+      });
+      const result = await check(engine, command);
+      expect(result.decision).toBe(PolicyDecision.DENY);
+      expect(result.denyReason).toBeUndefined();
+    },
+  );
+
+  it('preserves custom denial guidance on the original ALLOW rule', async () => {
+    const rule = { ...allow('echo'), denyMessage: 'Custom guidance' };
+    const engine = new PolicyEngine({
+      nonInteractive: true,
+      rules: [rule, allow('pwd')],
+    });
+    expect(await check(engine)).toEqual({
+      decision: PolicyDecision.DENY,
+      rule,
+    });
+  });
+
+  it('propagates an explicit inner restriction through a wrapper', async () => {
+    const inner = allow('echo', false);
+    const engine = new PolicyEngine({
+      nonInteractive: true,
+      rules: [allow('bash', true), inner, allow('pwd')],
+    });
+    const result = await check(engine, "bash -c 'echo $(pwd)'");
+    expect(result.rule).toBe(inner);
+    expect(result.denyReason).toContain('restricted by policy');
+  });
+
+  it('keeps the later sibling denial after a nested headless substitution prompt', async () => {
+    const engine = new PolicyEngine({
+      nonInteractive: true,
+      rules: [allow('true', true), allow('echo'), allow('pwd'), blocked],
+    });
+    const result = await check(engine, 'true && echo $(pwd) && blocked_cmd');
+    expect(result).toEqual({ decision: PolicyDecision.DENY, rule: blocked });
   });
 
   const setupEngine = (blockedCmd: string) =>
@@ -329,5 +587,179 @@ describe('PolicyEngine Command Substitution Validation', () => {
       undefined,
     );
     expect(result.decision).toBe(PolicyDecision.ASK_USER);
+  });
+
+  describe('cross-shell wrappers and PowerShell substitution heuristics', () => {
+    const itWindowsOnly = process.platform === 'win32' ? it : it.skip;
+
+    afterEach(() => {
+      mockOsPlatform.mockReturnValue('linux');
+    });
+
+    it('still enforces DENY on a recoverable wrapped payload when outer command fails parsing', async () => {
+      const rmDenyRules = buildArgsPatterns(undefined, 'rm', undefined)
+        .filter((pattern): pattern is string => pattern !== undefined)
+        .map((pattern) => ({
+          toolName: 'run_shell_command',
+          argsPattern: SafeRegExp.compile(pattern),
+          decision: PolicyDecision.DENY,
+          denyMessage: 'rm is denied.',
+          priority: 10,
+        }));
+
+      const engine = new PolicyEngine({
+        rules: [
+          ...rmDenyRules,
+          {
+            toolName: 'run_shell_command',
+            decision: PolicyDecision.ALLOW,
+            allowCommandSubstitution: true,
+            priority: 1,
+          },
+        ],
+        allowCommandSubstitution: true,
+      });
+
+      // Outer command has unclosed `$(`, causing tree-sitter hasError=true, while
+      // wrapped `bash -c "rm -rf /"` is still extractable and must hit DENY.
+      const result = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: 'bash -c "rm -rf /" && echo $(broken' },
+        },
+        undefined,
+      );
+      expect(result.decision).toBe(PolicyDecision.DENY);
+      expect(result.rule?.denyMessage).toBe('rm is denied.');
+    });
+
+    itWindowsOnly(
+      'decomposes PowerShell subexpressions, cross-shell bash -c payloads, and fails closed on unresolved & $cmd',
+      async () => {
+        mockOsPlatform.mockReturnValue('win32');
+
+        const rmDenyRules = buildArgsPatterns(undefined, 'rm', undefined)
+          .filter((pattern): pattern is string => pattern !== undefined)
+          .map((pattern) => ({
+            toolName: 'run_shell_command',
+            argsPattern: SafeRegExp.compile(pattern),
+            decision: PolicyDecision.DENY,
+            priority: 10,
+          }));
+        const writeHostAllowRules = buildArgsPatterns(
+          undefined,
+          'Write-Host',
+          undefined,
+        )
+          .filter((pattern): pattern is string => pattern !== undefined)
+          .map((pattern) => ({
+            toolName: 'run_shell_command',
+            argsPattern: SafeRegExp.compile(pattern),
+            decision: PolicyDecision.ALLOW,
+            allowCommandSubstitution: true,
+            priority: 5,
+          }));
+        const bashAllowRules = buildArgsPatterns(undefined, 'bash', undefined)
+          .filter((pattern): pattern is string => pattern !== undefined)
+          .map((pattern) => ({
+            toolName: 'run_shell_command',
+            argsPattern: SafeRegExp.compile(pattern),
+            decision: PolicyDecision.ALLOW,
+            allowCommandSubstitution: true,
+            priority: 5,
+          }));
+        const echoAllowRules = buildArgsPatterns(undefined, 'echo', undefined)
+          .filter((pattern): pattern is string => pattern !== undefined)
+          .map((pattern) => ({
+            toolName: 'run_shell_command',
+            argsPattern: SafeRegExp.compile(pattern),
+            decision: PolicyDecision.ALLOW,
+            allowCommandSubstitution: true,
+            priority: 5,
+          }));
+
+        const engine = new PolicyEngine({
+          rules: [
+            ...rmDenyRules,
+            ...writeHostAllowRules,
+            ...bashAllowRules,
+            ...echoAllowRules,
+          ],
+          allowCommandSubstitution: true,
+          defaultDecision: PolicyDecision.ASK_USER,
+        });
+
+        // 1. PowerShell $() and @() subexpressions decompose inner denied commands
+        const dollarSub = await engine.check(
+          {
+            name: 'run_shell_command',
+            args: { command: 'Write-Host $(rm -rf /)' },
+          },
+          undefined,
+        );
+        expect(dollarSub.decision).toBe(PolicyDecision.DENY);
+
+        const arraySub = await engine.check(
+          {
+            name: 'run_shell_command',
+            args: { command: 'Write-Host @(rm -rf /)' },
+          },
+          undefined,
+        );
+        expect(arraySub.decision).toBe(PolicyDecision.DENY);
+
+        // 2. Cross-shell bash -c with Bash-only <() process substitution on a Windows host
+        const crossShellBash = await engine.check(
+          {
+            name: 'run_shell_command',
+            args: { command: 'bash -c "echo <(rm -rf /)"' },
+          },
+          undefined,
+        );
+        expect(crossShellBash.decision).toBe(PolicyDecision.DENY);
+
+        // 3. Dynamic call operator `& $cmd` inside $() cannot be statically resolved -> fails closed
+        const unresolvedCall = await engine.check(
+          {
+            name: 'run_shell_command',
+            args: { command: 'Write-Host $(& $cmd)' },
+          },
+          undefined,
+        );
+        expect(unresolvedCall.decision).toBe(PolicyDecision.ASK_USER);
+      },
+      30_000,
+    );
+
+    itWindowsOnly(
+      'does not auto-upgrade known-safe PowerShell commands containing substitution when confirmation is required',
+      async () => {
+        mockOsPlatform.mockReturnValue('win32');
+
+        const config = await createPolicyEngineConfig(
+          {
+            tools: {
+              confirmationRequired: ['run_shell_command'],
+            },
+          },
+          ApprovalMode.DEFAULT,
+        );
+        const engine = new PolicyEngine({
+          ...config,
+          sandboxManager: new NoopSandboxManager(),
+        });
+
+        // Plain known-safe `echo hello` may auto-upgrade when allowed, or keep confirmationRequired,
+        // whereas `echo $(pwd)` MUST remain ASK_USER and never auto-upgrade via applyShellHeuristics.
+        const withSub = await engine.check(
+          {
+            name: 'run_shell_command',
+            args: { command: 'echo $(pwd)' },
+          },
+          undefined,
+        );
+        expect(withSub.decision).toBe(PolicyDecision.ASK_USER);
+      },
+    );
   });
 });

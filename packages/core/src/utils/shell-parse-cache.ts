@@ -18,6 +18,7 @@ export interface CommandParseResult {
   hasError: boolean;
   hasRedirection?: boolean;
   hasCommandSubstitution?: boolean;
+  hasUnresolvedCommand?: boolean;
 }
 
 /**

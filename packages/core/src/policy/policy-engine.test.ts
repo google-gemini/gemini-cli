@@ -492,6 +492,171 @@ describe('PolicyEngine', () => {
       expect(decision).toBe(PolicyDecision.DENY);
     });
 
+    it.each(['disabled', 'untrusted'])(
+      'revokes YOLO rules and fallback when %s',
+      async (reason) => {
+        let revoked = false;
+        const yoloRule: PolicyRule = {
+          toolName: 'run_shell_command',
+          decision: PolicyDecision.ALLOW,
+          modes: [ApprovalMode.YOLO],
+          allowCommandSubstitution: true,
+        };
+        const engine = new PolicyEngine({
+          approvalMode: ApprovalMode.YOLO,
+          isYoloModeDisabled: () => revoked && reason === 'disabled',
+          isTrustedFolder: () => !revoked || reason !== 'untrusted',
+          rules: [
+            yoloRule,
+            {
+              toolName: 'restricted',
+              modes: [ApprovalMode.DEFAULT],
+              decision: PolicyDecision.DENY,
+            },
+          ],
+        });
+        const call = {
+          name: 'run_shell_command',
+          args: { command: 'echo $(unknown)' },
+        };
+        expect((await engine.check(call, undefined)).rule).toBe(yoloRule);
+        revoked = true;
+        expect(await engine.check(call, undefined)).toEqual({
+          decision: PolicyDecision.ASK_USER,
+          rule: undefined,
+        });
+        expect(
+          (await engine.check({ name: 'unknown' }, undefined)).decision,
+        ).toBe(PolicyDecision.ASK_USER);
+        expect(
+          engine.getExcludedTools(undefined, new Set(['restricted'])),
+        ).toContain('restricted');
+      },
+    );
+
+    it.each([
+      [false, false, PolicyDecision.ASK_USER],
+      [false, true, PolicyDecision.DENY],
+      [true, false, PolicyDecision.ASK_USER],
+      [true, true, PolicyDecision.DENY],
+    ] as const)(
+      'fails closed on unparseable YOLO substitution (matched %s, headless %s)',
+      async (matched, nonInteractive, expected) => {
+        vi.mocked(parseCommandDetails).mockReturnValueOnce({
+          details: [],
+          hasError: true,
+        });
+        const engine = new PolicyEngine({
+          approvalMode: ApprovalMode.YOLO,
+          nonInteractive,
+          rules: matched
+            ? [
+                {
+                  toolName: '*',
+                  decision: PolicyDecision.ALLOW,
+                  allowCommandSubstitution: true,
+                },
+              ]
+            : [],
+        });
+        const result = await engine.check(
+          { name: 'run_shell_command', args: { command: 'echo $(unknown)' } },
+          undefined,
+        );
+        expect(result.decision).toBe(expected);
+        if (nonInteractive) {
+          expect(result.denyReason).toContain('separate plain commands');
+          expect(result.denyReason).not.toContain(
+            'security.allowCommandSubstitution',
+          );
+        } else {
+          expect(result.denyReason).toBeUndefined();
+        }
+      },
+    );
+
+    it.each([ApprovalMode.DEFAULT, ApprovalMode.YOLO])(
+      'preserves a recovered sibling prompt after a parse error in %s',
+      async (approvalMode) => {
+        vi.mocked(parseCommandDetails).mockReturnValueOnce({
+          details: [{ name: 'review', text: 'review', startIndex: 0 }],
+          hasError: true,
+        });
+        const prompt = {
+          toolName: 'run_shell_command',
+          decision: PolicyDecision.ASK_USER,
+          argsPattern: safe(/"command":"review"/),
+          priority: 10,
+        };
+        const engine = new PolicyEngine({
+          approvalMode,
+          defaultDecision: PolicyDecision.ALLOW,
+          rules: [
+            prompt,
+            { toolName: 'run_shell_command', decision: PolicyDecision.ALLOW },
+          ],
+        });
+        const result = await engine.check(
+          { name: 'run_shell_command', args: { command: 'review &&' } },
+          undefined,
+        );
+        expect(result.decision).toBe(PolicyDecision.ASK_USER);
+        expect(result.rule).toBe(prompt);
+      },
+    );
+
+    it('never returns ALLOW when parsing fails on a command with substitution even if defaultDecision is ALLOW', async () => {
+      vi.mocked(parseCommandDetails).mockReturnValueOnce({
+        details: [],
+        hasError: true,
+      });
+      const interactiveEngine = new PolicyEngine({
+        defaultDecision: PolicyDecision.ALLOW,
+        allowCommandSubstitution: true,
+        nonInteractive: false,
+      });
+      const interactiveResult = await interactiveEngine.check(
+        { name: 'run_shell_command', args: { command: 'echo $(broken' } },
+        undefined,
+      );
+      expect(interactiveResult.decision).toBe(PolicyDecision.ASK_USER);
+
+      vi.mocked(parseCommandDetails).mockReturnValueOnce({
+        details: [],
+        hasError: true,
+      });
+      const headlessEngine = new PolicyEngine({
+        defaultDecision: PolicyDecision.ALLOW,
+        allowCommandSubstitution: true,
+        nonInteractive: true,
+      });
+      const headlessResult = await headlessEngine.check(
+        { name: 'run_shell_command', args: { command: 'echo $(broken' } },
+        undefined,
+      );
+      expect(headlessResult.decision).toBe(PolicyDecision.DENY);
+      expect(headlessResult.denyReason).toContain('separate plain commands');
+    });
+
+    it('enforces startup secureModeEnabled against allowCommandSubstitution', async () => {
+      const engine = new PolicyEngine({
+        allowCommandSubstitution: true,
+        secureModeEnabled: true,
+        rules: [
+          {
+            toolName: 'run_shell_command',
+            decision: PolicyDecision.ALLOW,
+          },
+        ],
+      });
+      expect(engine.isInSecureMode()).toBe(true);
+      const result = await engine.check(
+        { name: 'run_shell_command', args: { command: 'echo $(whoami)' } },
+        undefined,
+      );
+      expect(result.decision).toBe(PolicyDecision.ASK_USER);
+    });
+
     it('should fail closed in YOLO mode when shell parsing fails for restricted rule', async () => {
       const originalMock = vi
         .mocked(parseCommandDetails)
@@ -2946,6 +3111,37 @@ describe('PolicyEngine', () => {
       const result = await engine.check({ name: 'tool' }, undefined);
       expect(result.decision).toBe(PolicyDecision.ASK_USER);
       expect(mockCheckerRunner.runChecker).toHaveBeenCalled();
+    });
+
+    it('omits substitution guidance when a safety checker also requests confirmation', async () => {
+      const toolName = 'run_shell_command';
+      const engine = new PolicyEngine(
+        {
+          nonInteractive: true,
+          approvalMode: ApprovalMode.YOLO,
+          isYoloModeDisabled: () => true,
+          rules: [{ toolName, decision: PolicyDecision.ALLOW }],
+          checkers: [
+            {
+              toolName,
+              modes: [ApprovalMode.DEFAULT],
+              checker: { type: 'external', name: 'review' },
+            },
+          ],
+        },
+        mockCheckerRunner,
+      );
+      vi.mocked(mockCheckerRunner.runChecker).mockResolvedValue({
+        decision: SafetyCheckDecision.ASK_USER,
+        reason: 'Suspicious path',
+      });
+      const result = await engine.check(
+        { name: toolName, args: { command: 'echo $(pwd)' } },
+        undefined,
+      );
+      expect(mockCheckerRunner.runChecker).toHaveBeenCalled();
+      expect(result.decision).toBe(PolicyDecision.DENY);
+      expect(result.denyReason).toBeUndefined();
     });
 
     it('should downgrade ALLOW to ASK_USER if checker returns ASK_USER', async () => {

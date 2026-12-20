@@ -14,6 +14,8 @@ vi.mock('../utils/shell-utils.js', async (importOriginal) => {
   // Static map of test commands to their expected subcommands
   // This mirrors what the real parser would output for these specific strings
   const commandMap: Record<string, string[]> = {
+    'Write-Host $(Get-Date)': ['Write-Host $(Get-Date)', 'Get-Date'],
+    'Write-Host @(Get-Date)': ['Write-Host @(Get-Date)', 'Get-Date'],
     'git log': ['git log'],
     'git log --oneline': ['git log --oneline'],
     'git logout': ['git logout'],
@@ -59,6 +61,10 @@ vi.mock('../utils/shell-utils.js', async (importOriginal) => {
   return {
     ...actual,
     initializeShellParsers: vi.fn(),
+    detectCommandSubstitution: (command: string) =>
+      command.startsWith('Write-Host ')
+        ? actual.detectCommandSubstitution("pwsh -c '" + command + "'")
+        : actual.detectCommandSubstitution(command),
     parseCommandDetails: (command: string) => {
       if (Object.prototype.hasOwnProperty.call(commandMap, command)) {
         const subcommands = commandMap[command];
@@ -505,6 +511,33 @@ describe('Shell Safety Policy', () => {
     const result = await policyWithRedirection.check(toolCall, undefined);
     expect(result.decision).toBe(PolicyDecision.ALLOW);
   });
+
+  it.each(['Write-Host $(Get-Date)', 'Write-Host @(Get-Date)'])(
+    'requires authorization for both PowerShell commands in %s',
+    async (command) => {
+      const outer = createPolicyEngineWithPrefix('Write-Host').getRules()[0];
+      const inner = createPolicyEngineWithPrefix('Get-Date').getRules()[0];
+      const call = { name: 'run_shell_command', args: { command } };
+      for (const allowCommandSubstitution of [false, true]) {
+        const engine = new PolicyEngine({
+          rules: [outer, inner],
+          allowCommandSubstitution,
+        });
+        expect((await engine.check(call, undefined)).decision).toBe(
+          allowCommandSubstitution
+            ? PolicyDecision.ALLOW
+            : PolicyDecision.ASK_USER,
+        );
+      }
+      const engine = new PolicyEngine({
+        rules: [outer],
+        allowCommandSubstitution: true,
+      });
+      expect((await engine.check(call, undefined)).decision).toBe(
+        PolicyDecision.ASK_USER,
+      );
+    },
+  );
 
   it('SHOULD NOT allow PowerShell @(...) usage if it implies code execution', async () => {
     // Bash parser fails on PowerShell syntax @(...) (returns empty subcommands).

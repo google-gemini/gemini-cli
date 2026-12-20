@@ -41,6 +41,8 @@ import {
   getShellConfiguration,
   initializeShellParsers,
   stripShellWrapper,
+  stripShellWrapperForExecution,
+  extractWrappedShellCommands,
   parseCommandDetails,
   parseCommandDetailsAsync,
   isDefaultParseCommandDetails,
@@ -55,6 +57,7 @@ import {
   isKnownInteractiveGeminiCommandSync,
   isDefaultIsInteractiveGeminiCommand,
   INTERACTIVE_GEMINI_SHELL_ERROR,
+  type ShellType,
 } from '../utils/shell-utils.js';
 import {
   CommandParseCache,
@@ -706,21 +709,36 @@ export class ShellToolInvocation extends BaseToolInvocation<
     });
   }
 
-  private async isCommandSubstitutionAllowed(
+  private async evaluateCommandSubstitution(
     options: ExecuteOptions,
-  ): Promise<boolean> {
-    if (
-      (options.isClientInitiated ?? false) ||
-      (options.isUserConfirmed ?? false) ||
-      this.confirmedCommand === this.params.command
-    ) {
-      return true;
-    }
-
+  ): Promise<{ allowed: true } | { allowed: false; message: string }> {
     await this.prepareCommandParseCache(options.abortSignal);
-    if (this.hasTaintedOrBuildFileRisk()) {
-      return false;
-    }
+
+    const prefix = `Command substitution ($(), backticks, <(), >(), or PowerShell subexpressions) was blocked in command: ${this.params.command}.`;
+    const isExplicitlyUserConfirmed =
+      Boolean(options.isUserConfirmed) ||
+      this.confirmedCommand === this.params.command;
+    const isClientInitiatedWithoutEscalation =
+      Boolean(options.isClientInitiated) &&
+      !this.params[PARAM_ADDITIONAL_PERMISSIONS];
+    const hasRisk = this.hasTaintedOrBuildFileRisk();
+    const isInteractive = this.context.config?.isInteractive?.() ?? true;
+
+    const buildRiskBlockMessage = (): string =>
+      isInteractive
+        ? `${prefix} Commands with tainted arguments or modified build files require explicit user confirmation before running with command substitution. Rewrite the task as separate plain commands without command substitution, or ask the user to confirm execution.`
+        : `${prefix} Commands with tainted arguments or modified build files require interactive user confirmation and cannot run in non-interactive mode. Rewrite the task as separate plain commands without command substitution.`;
+
+    const buildAskBlockMessage = (canUseSetting: boolean): string => {
+      if (!canUseSetting) {
+        return isInteractive
+          ? `${prefix} Rewrite the task as separate plain commands without command substitution, or ask the user to confirm execution.`
+          : `${prefix} Rewrite the task as separate plain commands without command substitution.`;
+      }
+      return isInteractive
+        ? `${prefix} Rewrite the task as separate plain commands without command substitution, or ask the user to confirm execution or enable "security.allowCommandSubstitution" in settings.json.`
+        : `${prefix} Rewrite the task as separate plain commands without command substitution, or ask the user to enable "security.allowCommandSubstitution" in settings.json or allow the command via a policy rule with allowCommandSubstitution = true.`;
+    };
 
     const policyEngine = this.context.config?.getPolicyEngine?.();
     if (policyEngine) {
@@ -734,10 +752,156 @@ export class ShellToolInvocation extends BaseToolInvocation<
         this._toolAnnotations,
         getToolCallContext()?.subagent,
       );
-      return checkResult.decision === PolicyDecision.ALLOW;
+
+      if (checkResult.decision === PolicyDecision.DENY) {
+        const policyDetail =
+          checkResult.rule?.denyMessage ?? checkResult.denyReason;
+        const message = policyDetail
+          ? `${prefix} ${policyDetail} Rewrite the task as separate plain commands permitted by policy.`
+          : `${prefix} Command execution is denied by policy. Rewrite the task as separate plain commands permitted by policy.`;
+        return { allowed: false, message };
+      }
+
+      if (hasRisk) {
+        if (isInteractive && isExplicitlyUserConfirmed) {
+          return { allowed: true };
+        }
+        return { allowed: false, message: buildRiskBlockMessage() };
+      }
+
+      if (checkResult.decision === PolicyDecision.ALLOW) {
+        return { allowed: true };
+      }
+
+      if (
+        isInteractive &&
+        (isExplicitlyUserConfirmed || isClientInitiatedWithoutEscalation)
+      ) {
+        return { allowed: true };
+      }
+
+      if (checkResult.substitutionBlock === 'unparseable') {
+        return {
+          allowed: false,
+          message: isInteractive
+            ? `${prefix} Command could not be statically parsed. Rewrite the task as separate plain commands without command substitution, or ask the user to confirm execution.`
+            : `${prefix} Command could not be statically parsed. Rewrite the task as separate plain commands without command substitution.`,
+        };
+      }
+
+      const explicitRuleDisallows =
+        checkResult.rule?.allowCommandSubstitution === false ||
+        checkResult.substitutionBlock === 'explicit';
+      const isFullPolicyEngine =
+        typeof policyEngine.isTrustedFolder === 'function';
+      const hasIndependentPrompt =
+        isFullPolicyEngine && checkResult.substitutionBlock !== 'implicit';
+      const untrustedFolder =
+        (policyEngine.isTrustedFolder?.() ??
+          this.context.config?.isTrustedFolder?.() ??
+          true) === false;
+      const inSecureMode =
+        Boolean(policyEngine.isInSecureMode?.()) ||
+        this.context.config?.getRemoteAdminSettings?.()?.strictModeDisabled ===
+          false;
+
+      return {
+        allowed: false,
+        message: buildAskBlockMessage(
+          !explicitRuleDisallows &&
+            !hasIndependentPrompt &&
+            !untrustedFolder &&
+            !inSecureMode,
+        ),
+      };
     }
 
-    return this.context.config?.getApprovalMode?.() === ApprovalMode.YOLO;
+    if (hasRisk) {
+      if (isInteractive && isExplicitlyUserConfirmed) {
+        return { allowed: true };
+      }
+      return { allowed: false, message: buildRiskBlockMessage() };
+    }
+
+    if (
+      isInteractive &&
+      (isExplicitlyUserConfirmed || isClientInitiatedWithoutEscalation)
+    ) {
+      return { allowed: true };
+    }
+
+    const untrustedFolder =
+      (this.context.config?.isTrustedFolder?.() ?? true) === false;
+    const inSecureMode =
+      this.context.config?.getRemoteAdminSettings?.()?.strictModeDisabled ===
+      false;
+    const isEffectiveYolo =
+      this.context.config?.getApprovalMode?.() === ApprovalMode.YOLO &&
+      !this.context.config?.isYoloModeDisabled?.() &&
+      !untrustedFolder &&
+      !inSecureMode;
+
+    if (isEffectiveYolo) {
+      if (
+        await this.canStaticallyValidateCommand(
+          this.params.command,
+          options.abortSignal,
+        )
+      ) {
+        return { allowed: true };
+      }
+      return {
+        allowed: false,
+        message: `${prefix} Command could not be statically parsed. Rewrite the task as separate plain commands without command substitution.`,
+      };
+    }
+
+    return {
+      allowed: false,
+      message: buildAskBlockMessage(!untrustedFolder && !inSecureMode),
+    };
+  }
+
+  private async canStaticallyValidateCommand(
+    rawCommand: string,
+    abortSignal: AbortSignal,
+    shellHint?: ShellType,
+    depth = 0,
+  ): Promise<boolean> {
+    if (depth > 5) {
+      return false;
+    }
+    const targetShell = shellHint ?? getShellConfiguration().shell;
+    const parsed = isDefaultParseCommandDetails(parseCommandDetails)
+      ? await parseCommandDetailsAsync(
+          rawCommand,
+          this.parseCache,
+          abortSignal,
+          targetShell,
+        )
+      : parseCommandDetails(rawCommand, this.parseCache, targetShell);
+    if (!parsed || parsed.hasError || parsed.details.length === 0) {
+      return false;
+    }
+    if (typeof extractWrappedShellCommands === 'function') {
+      const payloads = extractWrappedShellCommands(rawCommand, targetShell);
+      for (const payload of payloads) {
+        if (payload.uninspectable) {
+          return false;
+        }
+        if (
+          !(await this.canStaticallyValidateCommand(
+            payload.command,
+            abortSignal,
+            payload.shell,
+            depth + 1,
+          ))
+        ) {
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   async execute(options: ExecuteOptions): Promise<ToolResult> {
@@ -752,6 +916,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
       setExecutionIdCallback,
     } = options;
     const strippedCommand = stripShellWrapper(this.params.command);
+    const executionCommand = stripShellWrapperForExecution(this.params.command);
 
     let isInteractiveGemini: boolean;
     if (!isDefaultIsInteractiveGeminiCommand(isInteractiveGeminiCommand)) {
@@ -785,18 +950,22 @@ export class ShellToolInvocation extends BaseToolInvocation<
     }
 
     if (
-      detectCommandSubstitution(strippedCommand) &&
-      !(await this.isCommandSubstitutionAllowed(options))
+      detectCommandSubstitution(this.params.command) ||
+      detectCommandSubstitution(strippedCommand)
     ) {
-      return {
-        llmContent:
-          'Command injection detected: command substitution syntax ' +
-          '($(), backticks, <() or >()) found in command arguments. ' +
-          'On PowerShell, @() array subexpressions and $() subexpressions are also blocked. ' +
-          'This is a security risk and the command was blocked.',
-        returnDisplay:
-          'Blocked: command substitution detected in shell command.',
-      };
+      const substitutionDecision =
+        await this.evaluateCommandSubstitution(options);
+      if (!substitutionDecision.allowed) {
+        return {
+          llmContent: substitutionDecision.message,
+          returnDisplay:
+            'Blocked: command substitution detected in shell command.',
+          error: {
+            message: substitutionDecision.message,
+            type: ToolErrorType.POLICY_VIOLATION,
+          },
+        };
+      }
     }
 
     if (signal.aborted) {
@@ -826,7 +995,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
 
       // Windows shells do not support the POSIX jobs output used here.
       const commandToExecute = this.wrapCommandForBackgroundPIDs(
-        strippedCommand,
+        executionCommand,
         tempFilePath,
         isWindows,
       );

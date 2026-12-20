@@ -348,9 +348,16 @@ export interface PolicyEngineConfig {
    * Callback or boolean indicating whether the current workspace is trusted.
    */
   isTrustedFolder?: () => boolean;
+  isYoloModeDisabled?: () => boolean;
+  isSecureModeEnabled?: () => boolean;
+  secureModeEnabled?: boolean;
+  /** Default for ALLOW rules that omit allowCommandSubstitution. */
+  allowCommandSubstitution?: boolean;
 }
 
 export interface PolicySettings {
+  allowCommandSubstitution?: boolean;
+  secureModeEnabled?: boolean;
   mcp?: {
     excluded?: string[];
     allowed?: string[];
@@ -374,6 +381,10 @@ export interface PolicySettings {
 export interface CheckResult {
   decision: PolicyDecision;
   rule?: PolicyRule;
+  /** Denial detail when the matched rule has no custom message. */
+  denyReason?: string;
+  /** Present only when command substitution is the sole cause of an ASK_USER downgrade. */
+  substitutionBlock?: 'implicit' | 'explicit' | 'unparseable';
 }
 
 /**

@@ -668,6 +668,10 @@ export async function createPolicyEngineConfig(
     nonInteractive: !interactive,
     approvalMode,
     disableAlwaysAllow: settings.disableAlwaysAllow,
+    allowCommandSubstitution: settings.allowCommandSubstitution,
+    ...(settings.secureModeEnabled !== undefined
+      ? { secureModeEnabled: settings.secureModeEnabled }
+      : {}),
   };
 }
 interface TomlRule {

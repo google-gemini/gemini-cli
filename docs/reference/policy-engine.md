@@ -390,10 +390,13 @@ interactive = true
 # individual command rule must permit redirection if it's used.
 allowRedirection = true
 
-# (Optional) If true, lets shell commands use command substitution
-# ($(), backticks, <(), >(), or PowerShell @()). By default, the policy
-# engine asks for confirmation when substitution syntax is detected, even if
-# inner subcommands are also allowed.
+# (Optional) Controls whether shell commands matching this rule can use command
+# substitution ($(), backticks, <(), >(), or PowerShell $() and @()). Set to
+# true to allow substitution for matching commands, or false to always require
+# confirmation. When omitted, Gemini CLI falls back to
+# security.allowCommandSubstitution in settings.json (in trusted folders when
+# administrative secure mode isn't enabled) or YOLO mode for rules without
+# argsPattern.
 allowCommandSubstitution = true
 ```
 
@@ -436,6 +439,53 @@ This rule will ask for user confirmation before executing any `git` command.
 toolName = "run_shell_command"
 commandPrefix = "git"
 decision = "ask_user"
+priority = 100
+```
+
+#### Command substitution in shell rules
+
+Gemini CLI inspects shell commands for command substitution syntax, including
+`$()`, backticks (`` `...` ``), process substitution (`<()` and `>()`), and
+PowerShell subexpressions (`$()` and `@()`). You can control how `allow` rules
+handle substitution syntax using the optional boolean `allowCommandSubstitution`
+property on a policy rule or the `security.allowCommandSubstitution` setting in
+[`settings.json`](./configuration.md).
+
+The policy engine evaluates `allowCommandSubstitution` on matching `allow` rules
+as follows:
+
+- **Default behavior:** By default, `allow` rules downgrade commands containing
+  command substitution to `ask_user` in interactive sessions, or `deny` in
+  non-interactive mode.
+- **`allowCommandSubstitution = true`:** Permits substitution syntax for
+  commands matching that rule without an extra confirmation prompt.
+- **`allowCommandSubstitution = false`:** Always requires confirmation when
+  substitution syntax is present, even in YOLO mode or when
+  `security.allowCommandSubstitution` is enabled in `settings.json`.
+- **Omitted:** Falls back to `security.allowCommandSubstitution` in
+  `settings.json` (in trusted folders when administrative secure mode isn't
+  enabled), or to YOLO mode for unrestricted rules that omit `argsPattern`,
+  `commandPrefix`, and `commandRegex` (because `commandPrefix` and
+  `commandRegex` compile to an `argsPattern`, they still require
+  `allowCommandSubstitution = true` or `security.allowCommandSubstitution`).
+
+<!-- prettier-ignore -->
+> [!IMPORTANT]
+> Allowing command substitution doesn't bypass policy checks for nested
+> commands. Gemini CLI decomposes inner commands and wrapped shell payloads
+> (such as `bash -c` or `powershell -Command`) and evaluates every nested
+> command recursively against your policy rules, so `deny` and `ask_user` rules
+> still apply.
+
+For example, this rule lets `git commit` commands use substitution syntax for
+commit messages while keeping default substitution checks on other commands:
+
+```toml
+[[rule]]
+toolName = "run_shell_command"
+commandPrefix = "git commit"
+allowCommandSubstitution = true
+decision = "allow"
 priority = 100
 ```
 

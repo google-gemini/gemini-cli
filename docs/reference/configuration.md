@@ -1954,6 +1954,15 @@ their corresponding top-level category object in your `settings.json` file.
   - **Default:** `false`
   - **Requires restart:** Yes
 
+- **`security.allowCommandSubstitution`** (boolean):
+
+  - **Description:** Allow command substitution ($(), backticks, <(), >(), and
+    PowerShell subexpressions) in otherwise-approved shell commands without
+    extra confirmation. Nested commands remain subject to policy checks, and
+    this setting is ignored in untrusted folders or secure mode.
+  - **Default:** `false`
+  - **Requires restart:** Yes
+
 - **`security.enablePermanentToolApproval`** (boolean):
 
   - **Description:** Enable the "Allow for all future sessions" option in tool
