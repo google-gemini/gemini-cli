@@ -7,6 +7,7 @@
 import type { Config as CoreConfig } from '@google/gemini-cli-core';
 import type { AgentFilesystem } from './types.js';
 import fs from 'node:fs/promises';
+import path from 'node:path';
 
 /**
  * SDK implementation of {@link AgentFilesystem} that enforces path-based
@@ -18,25 +19,31 @@ import fs from 'node:fs/promises';
 export class SdkAgentFilesystem implements AgentFilesystem {
   constructor(private readonly config: CoreConfig) {}
 
-  async readFile(path: string): Promise<string | null> {
-    const error = this.config.validatePathAccess(path, 'read');
+  private resolvePath(filePath: string): string {
+    return path.resolve(this.config.getWorkingDir(), filePath);
+  }
+
+  async readFile(filePath: string): Promise<string | null> {
+    const resolvedPath = this.resolvePath(filePath);
+    const error = this.config.validatePathAccess(resolvedPath, 'read');
     if (error) {
       // For now, if access is denied, we can either throw or return null.
       // Returning null makes sense for "file not found or readable".
       return null;
     }
     try {
-      return await fs.readFile(path, 'utf-8');
+      return await fs.readFile(resolvedPath, 'utf-8');
     } catch {
       return null;
     }
   }
 
-  async writeFile(path: string, content: string): Promise<void> {
-    const error = this.config.validatePathAccess(path, 'write');
+  async writeFile(filePath: string, content: string): Promise<void> {
+    const resolvedPath = this.resolvePath(filePath);
+    const error = this.config.validatePathAccess(resolvedPath, 'write');
     if (error) {
       throw new Error(error);
     }
-    await fs.writeFile(path, content, 'utf-8');
+    await fs.writeFile(resolvedPath, content, 'utf-8');
   }
 }
