@@ -80,6 +80,9 @@ export const ToolConfirmationQueue: React.FC<ToolConfirmationQueueProps> = ({
 
   const safeMainAreaWidth = Math.max(0, Math.floor(mainAreaWidth || 0));
   const safeContentWidth = Math.max(0, safeMainAreaWidth - 4);
+  const sanitizedDescription = tool.description
+    ? sanitizeForDisplay(tool.description)
+    : '';
 
   if (isShell || isEdit) {
     // Use the new simplified layout for Shell and Edit tools
@@ -91,7 +94,6 @@ export const ToolConfirmationQueue: React.FC<ToolConfirmationQueueProps> = ({
     const toolLabel = sanitizeForDisplay(
       getConfirmationLabel(tool.name, tool.confirmationDetails),
     );
-    const sanitizedDescription = sanitizeForDisplay(tool.description);
 
     return (
       <Box
@@ -188,7 +190,7 @@ export const ToolConfirmationQueue: React.FC<ToolConfirmationQueueProps> = ({
               <ToolInfo
                 name={sanitizeForDisplay(tool.name)}
                 status={tool.status}
-                description={sanitizeForDisplay(tool.description)}
+                description={sanitizedDescription}
                 emphasis="high"
               />
             </Box>
