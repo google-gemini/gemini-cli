@@ -523,6 +523,60 @@ describe('deleteSession', () => {
     expect(mockDeleteSession).not.toHaveBeenCalled();
   });
 
+  it('should not treat a UUID-like identifier as a session index', async () => {
+    // Arrange
+    const now = new Date('2025-01-20T12:00:00.000Z');
+    const mockSessions: SessionInfo[] = [
+      {
+        id: 'session-1',
+        file: 'session-file-1',
+        fileName: 'session-file-1.json',
+        startTime: now.toISOString(),
+        lastUpdated: now.toISOString(),
+        messageCount: 5,
+        displayName: 'First session',
+        firstUserMessage: 'First session',
+        isCurrentSession: false,
+        index: 1,
+      },
+      {
+        id: 'session-2',
+        file: 'session-file-2',
+        fileName: 'session-file-2.json',
+        startTime: now.toISOString(),
+        lastUpdated: now.toISOString(),
+        messageCount: 5,
+        displayName: 'Second session',
+        firstUserMessage: 'Second session',
+        isCurrentSession: false,
+        index: 2,
+      },
+      {
+        id: 'session-3',
+        file: 'session-file-3',
+        fileName: 'session-file-3.json',
+        startTime: now.toISOString(),
+        lastUpdated: now.toISOString(),
+        messageCount: 5,
+        displayName: 'Third session',
+        firstUserMessage: 'Third session',
+        isCurrentSession: false,
+        index: 3,
+      },
+    ];
+
+    mockListSessions.mockResolvedValue(mockSessions);
+
+    // Act
+    await deleteSession(mockConfig, '3f9a1c2e-0000-4000-8000-000000000000');
+
+    // Assert
+    expect(mocks.writeToStderr).toHaveBeenCalledWith(
+      'Invalid session identifier "3f9a1c2e-0000-4000-8000-000000000000". Use --list-sessions to see available sessions.',
+    );
+    expect(mockDeleteSession).not.toHaveBeenCalled();
+  });
+
   it('should display error for invalid session identifier (zero)', async () => {
     // Arrange
     const now = new Date('2025-01-20T12:00:00.000Z');

@@ -68,20 +68,27 @@ export async function deleteSession(
     (a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime(),
   );
 
+  const trimmedIdentifier = sessionIndex.trim();
+
   let sessionToDelete: SessionInfo;
 
   // Try to find by UUID first
   const sessionByUuid = sortedSessions.find(
-    (session) => session.id === sessionIndex,
+    (session) => session.id === trimmedIdentifier,
   );
   if (sessionByUuid) {
     sessionToDelete = sessionByUuid;
   } else {
     // Parse session index
-    const index = parseInt(sessionIndex, 10);
-    if (isNaN(index) || index < 1 || index > sessions.length) {
+    const index = parseInt(trimmedIdentifier, 10);
+    if (
+      isNaN(index) ||
+      index.toString() !== trimmedIdentifier ||
+      index < 1 ||
+      index > sortedSessions.length
+    ) {
       writeToStderr(
-        `Invalid session identifier "${sessionIndex}". Use --list-sessions to see available sessions.`,
+        `Invalid session identifier "${trimmedIdentifier}". Use --list-sessions to see available sessions.`,
       );
       return;
     }
