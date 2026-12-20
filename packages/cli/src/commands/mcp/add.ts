@@ -113,10 +113,10 @@ async function addMcpServer(
         env: env?.reduce(
           (acc, curr) => {
             const separatorIndex = curr.indexOf('=');
-            if (separatorIndex > 0) {
-              acc[curr.slice(0, separatorIndex)] = curr.slice(
-                separatorIndex + 1,
-              );
+            if (separatorIndex < 1) return acc;
+            const key = curr.slice(0, separatorIndex).trim();
+            if (key && key !== '__proto__') {
+              acc[key] = curr.slice(separatorIndex + 1);
             }
             return acc;
           },

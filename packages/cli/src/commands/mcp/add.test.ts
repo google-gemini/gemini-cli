@@ -107,10 +107,24 @@ describe('mcp add command', () => {
     );
   });
 
-  it('should keep everything after the first = in env values', async () => {
-    await parser.parseAsync(
-      'add -e TOKEN=abc=def== my-server /path/to/server',
-    );
+  it('keeps empty values, spaces and additional equals signs in env entries', async () => {
+    await parser.parseAsync([
+      'add',
+      '-e',
+      'TOKEN=abc=def==',
+      '-e',
+      'EMPTY=',
+      '-e',
+      ' KEY = value ',
+      '-e',
+      'MISSING',
+      '-e',
+      ' =invalid',
+      '-e',
+      '__proto__=invalid',
+      'my-server',
+      '/path/to/server',
+    ]);
 
     expect(mockSetValue).toHaveBeenCalledWith(
       SettingScope.Workspace,
@@ -119,23 +133,7 @@ describe('mcp add command', () => {
         'my-server': {
           command: '/path/to/server',
           args: [],
-          env: { TOKEN: 'abc=def==' },
-        },
-      },
-    );
-  });
-
-  it('should keep env vars with empty values', async () => {
-    await parser.parseAsync('add -e EMPTY= my-server /path/to/server');
-
-    expect(mockSetValue).toHaveBeenCalledWith(
-      SettingScope.Workspace,
-      'mcpServers',
-      {
-        'my-server': {
-          command: '/path/to/server',
-          args: [],
-          env: { EMPTY: '' },
+          env: { TOKEN: 'abc=def==', EMPTY: '', KEY: ' value ' },
         },
       },
     );
