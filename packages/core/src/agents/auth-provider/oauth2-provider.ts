@@ -304,6 +304,12 @@ export class OAuth2AuthProvider extends BaseA2AAuthProvider {
         return;
       }
 
+      if (typeof metadata.issuer !== 'string' || !metadata.issuer) {
+        throw new OAuthSecurityError(
+          'Authorization server metadata is missing the required "issuer" field.',
+        );
+      }
+
       // RFC 8414 Section 3.3: the issuer MUST match the authorization server
       // the metadata was retrieved for.
       const expectedIssuer = this.issuerFromMetadataUrl(metadataUrl);
@@ -313,7 +319,7 @@ export class OAuth2AuthProvider extends BaseA2AAuthProvider {
           extractOAuthUrlOrigin(metadataUrl, 'oauth2MetadataUrl');
       if (!issuerMatches) {
         throw new OAuthSecurityError(
-          `Authorization server metadata issuer "${String(metadata.issuer ?? '')}" does not match metadata URL "${metadataUrl}".`,
+          `Authorization server metadata issuer "${metadata.issuer}" does not match metadata URL "${metadataUrl}".`,
         );
       }
 
