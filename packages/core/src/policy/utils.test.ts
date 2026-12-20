@@ -463,6 +463,15 @@ describe('policy/utils', () => {
   });
 
   describe('buildParamArgsPattern', () => {
+    it('matches JSON-escaped parameter names and literal values', () => {
+      const key = 'field"name';
+      const value = 'src/a+b.ts';
+      const regex = SafeRegExp.compile(buildParamArgsPattern(key, value));
+
+      expect(regex.test(stableStringify({ [key]: value }))).toBe(true);
+      expect(regex.test(stableStringify({ [key]: 'src/ab.ts' }))).toBe(false);
+    });
+
     it('should anchor to the top-level parameter boundary in stableStringify output', () => {
       const regex = SafeRegExp.compile(
         buildParamArgsPattern('file_path', 'src/index.ts'),
