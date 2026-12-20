@@ -65,6 +65,10 @@ import {
 } from '../utils/shell-parse-cache.js';
 import { SHELL_TOOL_NAME } from './tool-names.js';
 import { PARAM_ADDITIONAL_PERMISSIONS } from './definitions/base-declarations.js';
+import {
+  COMMAND_SUBSTITUTION_LABEL,
+  COMMAND_SUBSTITUTION_GUIDANCE,
+} from '../policy/command-substitution-messages.js';
 import { ApprovalMode, PolicyDecision } from '../policy/types.js';
 import type { MessageBus } from '../confirmation-bus/message-bus.js';
 import { getToolCallContext } from '../utils/toolCallContext.js';
@@ -95,6 +99,7 @@ export const LIVE_OUTPUT_MAX_BUFFER_CHARS = 100_000;
 
 // Delay so user does not see the output of the process before the process is moved to the background.
 const BACKGROUND_DELAY_MS = 200;
+const SUBSTITUTION_PARSE_FAILURE = 'Command could not be statically parsed.';
 const SHOW_NL_DESCRIPTION_THRESHOLD = 150;
 const LOW_SURROGATE_START = 0xdc00;
 const LOW_SURROGATE_END = 0xdfff;
@@ -714,7 +719,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
   ): Promise<{ allowed: true } | { allowed: false; message: string }> {
     await this.prepareCommandParseCache(options.abortSignal);
 
-    const prefix = `Command substitution ($(), backticks, <(), >(), or PowerShell subexpressions) was blocked in command: ${this.params.command}.`;
+    const prefix = `${COMMAND_SUBSTITUTION_LABEL} was blocked in command: ${this.params.command}.`;
     const isExplicitlyUserConfirmed =
       Boolean(options.isUserConfirmed) ||
       this.confirmedCommand === this.params.command;
@@ -724,20 +729,25 @@ export class ShellToolInvocation extends BaseToolInvocation<
     const hasRisk = this.hasTaintedOrBuildFileRisk();
     const isInteractive = this.context.config?.isInteractive?.() ?? true;
 
-    const buildRiskBlockMessage = (): string =>
-      isInteractive
-        ? `${prefix} Commands with tainted arguments or modified build files require explicit user confirmation before running with command substitution. Rewrite the task as separate plain commands without command substitution, or ask the user to confirm execution.`
-        : `${prefix} Commands with tainted arguments or modified build files require interactive user confirmation and cannot run in non-interactive mode. Rewrite the task as separate plain commands without command substitution.`;
+    const guidance = isInteractive
+      ? `${COMMAND_SUBSTITUTION_GUIDANCE}, or ask the user to confirm execution.`
+      : `${COMMAND_SUBSTITUTION_GUIDANCE}.`;
+
+    const buildRiskBlockMessage = (): string => {
+      const reason = isInteractive
+        ? 'Commands with tainted arguments or modified build files require explicit user confirmation before running with command substitution.'
+        : 'Commands with tainted arguments or modified build files require interactive user confirmation and cannot run in non-interactive mode.';
+      return `${prefix} ${reason} ${guidance}`;
+    };
 
     const buildAskBlockMessage = (canUseSetting: boolean): string => {
       if (!canUseSetting) {
-        return isInteractive
-          ? `${prefix} Rewrite the task as separate plain commands without command substitution, or ask the user to confirm execution.`
-          : `${prefix} Rewrite the task as separate plain commands without command substitution.`;
+        return `${prefix} ${guidance}`;
       }
-      return isInteractive
-        ? `${prefix} Rewrite the task as separate plain commands without command substitution, or ask the user to confirm execution or enable "security.allowCommandSubstitution" in settings.json.`
-        : `${prefix} Rewrite the task as separate plain commands without command substitution, or ask the user to enable "security.allowCommandSubstitution" in settings.json or allow the command via a policy rule with allowCommandSubstitution = true.`;
+      const suggestion = isInteractive
+        ? 'confirm execution or enable "security.allowCommandSubstitution" in settings.json.'
+        : 'enable "security.allowCommandSubstitution" in settings.json or allow the command via a policy rule with allowCommandSubstitution = true.';
+      return `${prefix} ${COMMAND_SUBSTITUTION_GUIDANCE}, or ask the user to ${suggestion}`;
     };
 
     const policyEngine = this.context.config?.getPolicyEngine?.();
@@ -756,9 +766,8 @@ export class ShellToolInvocation extends BaseToolInvocation<
       if (checkResult.decision === PolicyDecision.DENY) {
         const policyDetail =
           checkResult.rule?.denyMessage ?? checkResult.denyReason;
-        const message = policyDetail
-          ? `${prefix} ${policyDetail} Rewrite the task as separate plain commands permitted by policy.`
-          : `${prefix} Command execution is denied by policy. Rewrite the task as separate plain commands permitted by policy.`;
+        const reason = policyDetail || 'Command execution is denied by policy.';
+        const message = `${prefix} ${reason} Rewrite the task as separate plain commands permitted by policy.`;
         return { allowed: false, message };
       }
 
@@ -783,9 +792,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
       if (checkResult.substitutionBlock === 'unparseable') {
         return {
           allowed: false,
-          message: isInteractive
-            ? `${prefix} Command could not be statically parsed. Rewrite the task as separate plain commands without command substitution, or ask the user to confirm execution.`
-            : `${prefix} Command could not be statically parsed. Rewrite the task as separate plain commands without command substitution.`,
+          message: `${prefix} ${SUBSTITUTION_PARSE_FAILURE} ${guidance}`,
         };
       }
 
@@ -852,7 +859,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
       }
       return {
         allowed: false,
-        message: `${prefix} Command could not be statically parsed. Rewrite the task as separate plain commands without command substitution.`,
+        message: `${prefix} ${SUBSTITUTION_PARSE_FAILURE} ${COMMAND_SUBSTITUTION_GUIDANCE}.`,
       };
     }
 

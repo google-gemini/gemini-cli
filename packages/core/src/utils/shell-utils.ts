@@ -4295,19 +4295,20 @@ export function stripShellWrapper(command: string): string {
   return current;
 }
 
+function getEffectiveShellType(shellOverride?: ShellType): ShellType {
+  const rawShell = shellOverride ?? getShellConfiguration().shell;
+  const name = typeof rawShell === 'string' ? rawShell.toLowerCase() : '';
+  if (name.includes('powershell') || name.includes('pwsh')) {
+    return 'powershell';
+  }
+  return rawShell === 'cmd' ? 'cmd' : 'bash';
+}
+
 export function unwrapShellWrapperWithTarget(
   command: string,
   hostShell?: ShellType,
 ): { command: string; shell: ShellType } {
-  const rawShell = hostShell ?? getShellConfiguration().shell;
-  let currentShell: ShellType =
-    typeof rawShell === 'string' &&
-    (rawShell.toLowerCase().includes('powershell') ||
-      rawShell.toLowerCase().includes('pwsh'))
-      ? 'powershell'
-      : rawShell === 'cmd'
-        ? 'cmd'
-        : 'bash';
+  let currentShell = getEffectiveShellType(hostShell);
   let current = trimShellCommand(command, currentShell);
   for (let depth = 0; depth < MAX_SHELL_WRAPPER_DEPTH; depth++) {
     const { command: next, shell: nextShell } =
@@ -4325,15 +4326,7 @@ export function stripShellWrapperForExecution(
   command: string,
   hostShell?: ShellType,
 ): string {
-  const rawShell = hostShell ?? getShellConfiguration().shell;
-  const effectiveHostShell: ShellType =
-    typeof rawShell === 'string' &&
-    (rawShell.toLowerCase().includes('powershell') ||
-      rawShell.toLowerCase().includes('pwsh'))
-      ? 'powershell'
-      : rawShell === 'cmd'
-        ? 'cmd'
-        : 'bash';
+  const effectiveHostShell = getEffectiveShellType(hostShell);
   let current = trimShellCommand(command, effectiveHostShell);
   for (let depth = 0; depth < MAX_SHELL_WRAPPER_DEPTH; depth++) {
     const { command: next, shell: nextShell } =
@@ -4614,16 +4607,12 @@ export function detectCommandSubstitution(
   command: string,
   shellOverride?: ShellType,
 ): boolean {
-  const shell = shellOverride ?? getShellConfiguration().shell;
-  const isPowerShell =
-    typeof shell === 'string' &&
-    (shell.toLowerCase().includes('powershell') ||
-      shell.toLowerCase().includes('pwsh'));
+  const shell = getEffectiveShellType(shellOverride);
   // Scan what the host actually executes. Keep cross-shell wrappers intact
   // because their arguments may expand before the target sees the payload.
   return detectCommandSubstitutionInternal(
     stripShellWrapperForExecution(command, shell),
-    isPowerShell ? 'powershell' : 'bash',
+    shell === 'powershell' ? 'powershell' : 'bash',
     0,
     new Set<string>(),
   );

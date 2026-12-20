@@ -37,6 +37,10 @@ import {
   type CheckResult,
   ALWAYS_ALLOW_PRIORITY_FRACTION,
 } from './types.js';
+import {
+  COMMAND_SUBSTITUTION_LABEL,
+  COMMAND_SUBSTITUTION_GUIDANCE,
+} from './command-substitution-messages.js';
 import { stableStringify } from './stable-stringify.js';
 import { SafeRegExp } from './safe-regex.js';
 import { debugLogger } from '../utils/debugLogger.js';
@@ -285,15 +289,6 @@ function ruleMatches(
   return true;
 }
 
-function hasDetectedSubstitution(
-  command: string,
-  shellHint?: ShellType,
-): boolean {
-  return shellHint
-    ? detectCommandSubstitution(command, shellHint)
-    : detectCommandSubstitution(command);
-}
-
 export class PolicyEngine {
   private rules: PolicyRule[];
   private checkers: SafetyCheckerRule[];
@@ -453,7 +448,7 @@ export class PolicyEngine {
     rule?: PolicyRule,
     shellHint?: ShellType,
   ): boolean {
-    if (!hasDetectedSubstitution(command, shellHint)) {
+    if (!detectCommandSubstitution(command, shellHint)) {
       return false;
     }
     if (allowCommandSubstitution !== undefined) {
@@ -542,7 +537,7 @@ export class PolicyEngine {
         // arguments that the shell rewrites or executes before the command runs.
         if (
           hasUnresolvedShellExpansion(command) ||
-          hasDetectedSubstitution(command, shellHint)
+          detectCommandSubstitution(command, shellHint)
         ) {
           debugLogger.debug(
             `[PolicyEngine.check] Command contains unresolved shell expansion or substitution, preserving ASK_USER: ${command}`,
@@ -611,7 +606,10 @@ export class PolicyEngine {
         : parseCommandDetails(command);
     const subCommands = parsed?.details ?? [];
 
-    const commandHasSubstitution = hasDetectedSubstitution(command, shellHint);
+    const commandHasSubstitution = detectCommandSubstitution(
+      command,
+      shellHint,
+    );
 
     // Start with the decision from the rule or heuristics.
     // If the tool call was already downgraded (e.g. by heuristics), we start there.
@@ -1054,12 +1052,12 @@ export class PolicyEngine {
     if (substitutionBlock && !rule?.denyMessage) {
       const denyReason =
         substitutionBlock === 'unparseable'
-          ? 'Command substitution ($(), backticks, <(), >(), or PowerShell subexpressions) could not be safely parsed in non-interactive mode. Rewrite the task as separate plain commands without command substitution.'
+          ? `${COMMAND_SUBSTITUTION_LABEL} could not be safely parsed in non-interactive mode. ${COMMAND_SUBSTITUTION_GUIDANCE}.`
           : substitutionBlock === 'implicit' &&
               this.isTrustedFolder() &&
               !this.isInSecureMode()
-            ? 'Command substitution ($(), backticks, <(), >(), or PowerShell subexpressions) is not allowed in non-interactive mode without explicit authorization. Rewrite the task as separate plain commands without command substitution, or ask the user to enable "security.allowCommandSubstitution" in settings.json (or allowCommandSubstitution = true in a policy rule).'
-            : 'Command substitution ($(), backticks, <(), >(), or PowerShell subexpressions) is restricted by policy in this environment. Rewrite the task as separate plain commands without command substitution.';
+            ? `${COMMAND_SUBSTITUTION_LABEL} is not allowed in non-interactive mode without explicit authorization. ${COMMAND_SUBSTITUTION_GUIDANCE}, or ask the user to enable "security.allowCommandSubstitution" in settings.json (or allowCommandSubstitution = true in a policy rule).`
+            : `${COMMAND_SUBSTITUTION_LABEL} is restricted by policy in this environment. ${COMMAND_SUBSTITUTION_GUIDANCE}.`;
       return { decision: PolicyDecision.DENY, rule, denyReason };
     }
     return { decision: PolicyDecision.DENY, rule };
@@ -1226,7 +1224,7 @@ export class PolicyEngine {
         toolName &&
         (!yolo ||
           wrapperDepth > 0 ||
-          (command && hasDetectedSubstitution(command, shellHint)))
+          (command && detectCommandSubstitution(command, shellHint)))
       ) {
         let heuristicDecision = decision;
         let hasTopLevelHeuristicDowngrade = false;
