@@ -124,8 +124,8 @@ export function parseJudgeVerdict(raw: string): 'YES' | 'NO' | 'OTHER' {
   }
 
   const words = new Set(clean.split(' '));
-  const hasYes = words.has('YES');
-  const hasNo = words.has('NO');
+  const hasYes = words.has('YES') && !/\bNOT\s+YES\b/.test(clean);
+  const hasNo = words.has('NO') && !/\bNOT\s+NO\b/.test(clean);
   if (hasYes && !hasNo) {
     return 'YES';
   }

@@ -49,6 +49,26 @@ describe('LLMJudge', () => {
     });
   });
 
+  it('treats standalone "NOT YES" and "NOT NO" responses as OTHER', async () => {
+    const notYesJudge = new LLMJudge(
+      createMockLlmClient(['The answer is not YES']),
+    );
+    await expect(notYesJudge.judgeYesNo('Did it pass?')).resolves.toMatchObject(
+      {
+        verdict: false,
+        votes: { yes: 0, no: 0, other: 1 },
+      },
+    );
+
+    const notNoJudge = new LLMJudge(
+      createMockLlmClient(['The answer is not NO']),
+    );
+    await expect(notNoJudge.judgeYesNo('Did it pass?')).resolves.toMatchObject({
+      verdict: false,
+      votes: { yes: 0, no: 0, other: 1 },
+    });
+  });
+
   it('treats API error responses containing "NO" as OTHER instead of a NO vote', async () => {
     const judge = new LLMJudge(
       createMockLlmClient([new Error('NO candidates returned')]),
