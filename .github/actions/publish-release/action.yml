@@ -124,6 +124,7 @@ runs:
       working-directory: '${{ inputs.working-directory }}'
       shell: 'bash'
       run: |
+        npm run generate
         npm run build:packages
         npm run prepare:package
 
