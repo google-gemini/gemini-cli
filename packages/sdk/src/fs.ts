@@ -27,8 +27,6 @@ export class SdkAgentFilesystem implements AgentFilesystem {
     const resolvedPath = this.resolvePath(filePath);
     const error = this.config.validatePathAccess(resolvedPath, 'read');
     if (error) {
-      // For now, if access is denied, we can either throw or return null.
-      // Returning null makes sense for "file not found or readable".
       return null;
     }
     try {

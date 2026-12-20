@@ -12,12 +12,15 @@ import type { Config } from '@google/gemini-cli-core';
 import { SdkAgentFilesystem } from './fs.js';
 
 describe('SdkAgentFilesystem', () => {
+  let root: string;
   let workingDir: string;
   let validatePathAccess: ReturnType<typeof vi.fn>;
   let filesystem: SdkAgentFilesystem;
 
   beforeEach(async () => {
-    workingDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sdk-fs-'));
+    root = await fs.mkdtemp(path.join(os.tmpdir(), 'sdk-fs-'));
+    workingDir = path.join(root, 'session');
+    await fs.mkdir(workingDir);
     validatePathAccess = vi.fn().mockReturnValue(null);
     filesystem = new SdkAgentFilesystem({
       getWorkingDir: () => workingDir,
@@ -26,7 +29,7 @@ describe('SdkAgentFilesystem', () => {
   });
 
   afterEach(async () => {
-    await fs.rm(workingDir, { recursive: true, force: true });
+    await fs.rm(root, { recursive: true, force: true });
   });
 
   it('reads relative paths from the agent working directory', async () => {
@@ -54,19 +57,26 @@ describe('SdkAgentFilesystem', () => {
     );
   });
 
-  it('returns null when the path policy denies a read', async () => {
-    await fs.writeFile(path.join(workingDir, 'note.txt'), 'agent');
-    validatePathAccess.mockReturnValue('denied');
-
-    await expect(filesystem.readFile('note.txt')).resolves.toBeNull();
+  it('keeps already absolute paths unchanged', async () => {
+    const file = path.join(root, 'absolute.txt');
+    await filesystem.writeFile(file, 'contents');
+    await expect(filesystem.readFile(file)).resolves.toBe('contents');
+    expect(validatePathAccess).toHaveBeenCalledWith(file, 'write');
+    expect(validatePathAccess).toHaveBeenCalledWith(file, 'read');
   });
 
-  it('throws when the path policy denies a write', async () => {
+  it('checks the resolved parent path before reading or writing', async () => {
+    const relative = path.join('..', 'note.txt');
+    const file = path.join(root, 'note.txt');
+    await fs.writeFile(file, 'original');
     validatePathAccess.mockReturnValue('denied');
 
-    await expect(filesystem.writeFile('note.txt', 'agent')).rejects.toThrow(
+    await expect(filesystem.readFile(relative)).resolves.toBeNull();
+    await expect(filesystem.writeFile(relative, 'updated')).rejects.toThrow(
       'denied',
     );
-    await expect(fs.stat(path.join(workingDir, 'note.txt'))).rejects.toThrow();
+    expect(validatePathAccess).toHaveBeenCalledWith(file, 'read');
+    expect(validatePathAccess).toHaveBeenCalledWith(file, 'write');
+    await expect(fs.readFile(file, 'utf-8')).resolves.toBe('original');
   });
 });
