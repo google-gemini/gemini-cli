@@ -382,8 +382,8 @@ for subsequent requests.
 | `client_id`         | string   | Yes\*    | OAuth client ID. Required for interactive auth.                                                                                                    |
 | `client_secret`     | string   | No\*     | OAuth client secret. Required by most authorization servers (confidential clients). Can be omitted for public clients that don't require a secret. |
 | `scopes`            | string[] | No       | Requested scopes. Can also be discovered from the agent card.                                                                                      |
-| `authorization_url` | string   | No       | Authorization endpoint. Discovered from the agent card if omitted.                                                                                 |
-| `token_url`         | string   | No       | Token endpoint. Discovered from the agent card if omitted.                                                                                         |
+| `authorization_url` | string   | No       | Authorization endpoint. Discovered from the agent card (or its `oauth2MetadataUrl`) if omitted.                                                    |
+| `token_url`         | string   | No       | Token endpoint. Discovered from the agent card (or its `oauth2MetadataUrl`) if omitted.                                                            |
 
 ```yaml
 ---
@@ -400,6 +400,17 @@ If the agent card advertises an `oauth2` security scheme with
 `authorizationCode` flow, the `authorization_url`, `token_url`, and `scopes` are
 automatically discovered. You only need to provide `client_id` (and
 `client_secret` if required).
+
+If the scheme also sets `oauth2MetadataUrl`, Gemini CLI fetches that
+[RFC 8414](https://datatracker.ietf.org/doc/html/rfc8414) authorization server
+metadata when it needs to sign in and an endpoint is still missing, and fills in
+`authorization_endpoint`, `token_endpoint`, and `registration_endpoint`. Each
+endpoint is resolved in this order: your auth config, then the URLs in the agent
+card's `authorizationCode` flow, then the metadata. The metadata's `issuer` must
+match the authorization server of the metadata URL, and every discovered
+endpoint must share the issuer's origin. Metadata that cannot be fetched or
+fails these checks is ignored with a warning, and sign-in reports the missing
+URLs.
 
 Tokens are persisted to disk and refreshed automatically when they expire.
 
