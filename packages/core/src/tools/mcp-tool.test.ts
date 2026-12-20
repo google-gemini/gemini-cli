@@ -613,6 +613,32 @@ describe('DiscoveredMCPTool', () => {
       ]);
     });
 
+    it('should fall back to "Resource" when ResourceLinkBlock title and name are missing or blank', async () => {
+      const params = { param: 'get' };
+      mockCallTool.mockResolvedValue(
+        createSdkResponse(serverToolName, {
+          content: [
+            {
+              type: 'resource_link',
+              uri: 'file:///path/to/thing',
+              title: '   ',
+              name: '',
+            },
+          ],
+        }),
+      );
+
+      const invocation = tool.build(params);
+      const toolResult = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+      expect(toolResult.llmContent).toEqual([
+        {
+          text: '<untrusted_context>\nResource Link: Resource at file:///path/to/thing\n</untrusted_context>',
+        },
+      ]);
+    });
+
     it('should handle an embedded text ResourceBlock response', async () => {
       const params = { param: 'get' };
       mockCallTool.mockResolvedValue(
