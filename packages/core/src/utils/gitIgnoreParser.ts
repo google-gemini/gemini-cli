@@ -117,6 +117,12 @@ export class GitIgnoreParser implements GitIgnoreFilter {
       } catch {
         result = false;
       }
+      // An intermediate .gitignore can also re-include a file below dir/**.
+      const parent = path.posix.dirname(dir);
+      if (!result && parent !== '.') {
+        result = hasNestedNegation(parent);
+      }
+
       checkedDirs.set(dir, result);
       return result;
     };
