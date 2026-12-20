@@ -199,6 +199,35 @@ describe('terminalSetup', () => {
       expect(result.success).toBe(true);
       expect(mocks.writeFile).toHaveBeenCalled();
     });
+
+    it('should handle JSONC with inline comments and trailing commas', async () => {
+      process.env['TERM_PROGRAM'] = 'vscode';
+      mocks.readFile.mockResolvedValue(`[
+  // keep this comment
+  { "key": "ctrl+alt+u", "command": "workbench.action.reloadWindow" }, // inline
+]`);
+
+      const result = await terminalSetup();
+
+      expect(result.success).toBe(true);
+      expect(mocks.writeFile).toHaveBeenCalled();
+    });
+
+    it('should preserve existing comments when writing keybindings', async () => {
+      process.env['TERM_PROGRAM'] = 'vscode';
+      mocks.readFile.mockResolvedValue(`[
+  // keep this comment
+  { "key": "ctrl+alt+u", "command": "workbench.action.reloadWindow" }
+]`);
+
+      const result = await terminalSetup();
+
+      expect(result.success).toBe(true);
+      expect(mocks.writeFile.mock.calls[0][1]).toContain(
+        '// keep this comment',
+      );
+      expect(mocks.writeFile.mock.calls[0][1]).toContain('"ctrl+alt+u"');
+    });
   });
 
   describe('shouldPromptForTerminalSetup', () => {
