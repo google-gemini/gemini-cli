@@ -111,6 +111,31 @@ describe('handleSlashCommand (non-interactive)', () => {
     expect(result).toBe('Use the skill my-skill');
   });
 
+  it('includes the skill name in the prompt when arguments are provided', async () => {
+    mockCommands([
+      {
+        name: 'my-skill',
+        description: 'Activate the my-skill skill',
+        kind: CommandKind.SKILL,
+        autoExecute: true,
+        action: async (_context: unknown, args: string) => ({
+          type: 'tool',
+          toolName: 'activate_skill',
+          toolArgs: { name: 'my-skill' },
+          postSubmitPrompt: args.trim(),
+        }),
+      },
+    ] as unknown as SlashCommand[]);
+
+    const result = await handleSlashCommand(
+      '/my-skill fix the flaky test',
+      abortController,
+      mockConfig,
+      mockSettings,
+    );
+    expect(result).toBe('Use the skill my-skill. fix the flaky test');
+  });
+
   it('throws for a tool action without a postSubmitPrompt', async () => {
     mockCommands([
       {

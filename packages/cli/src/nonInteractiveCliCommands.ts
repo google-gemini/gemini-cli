@@ -7,6 +7,7 @@
 import type { PartListUnion } from '@google/genai';
 import { parseSlashCommand } from './utils/commands.js';
 import {
+  ACTIVATE_SKILL_TOOL_NAME,
   FatalInputError,
   Logger,
   uiTelemetryService,
@@ -103,6 +104,21 @@ export const handleSlashCommand = async (
               throw new FatalInputError(
                 'Exiting due to a tool action without a follow-up prompt, which is not supported in non-interactive mode.',
               );
+            }
+            // The skill loader sends only the user's arguments as the prompt
+            // when they are provided (`/my-skill fix the test` -> "fix the
+            // test"). The interactive UI activates the skill itself, but here
+            // the model must do it, so make sure the skill name always reaches
+            // the model.
+            if (
+              result.toolName === ACTIVATE_SKILL_TOOL_NAME &&
+              typeof result.toolArgs?.['name'] === 'string'
+            ) {
+              const skillName = result.toolArgs['name'];
+              const skillPrompt = `Use the skill ${skillName}`;
+              if (result.postSubmitPrompt !== skillPrompt) {
+                return `${skillPrompt}. ${result.postSubmitPrompt}`;
+              }
             }
             return result.postSubmitPrompt;
           case 'confirm_shell_commands':
