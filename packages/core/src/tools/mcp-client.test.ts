@@ -3574,6 +3574,54 @@ describe('connectToMcpServer with OAuth', () => {
       serverUrl,
     );
   });
+
+  it('should preserve explicit cross-origin tokenUrl when discovered metadata omits tokenUrl', async () => {
+    const serverUrl = 'https://mcp.example.com/mcp';
+    const wwwAuthHeader =
+      'Bearer realm="test", resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource"';
+
+    vi.mocked(mockedClient.connect)
+      .mockRejectedValueOnce(
+        new StreamableHTTPError(
+          401,
+          `Unauthorized\nwww-authenticate: ${wwwAuthHeader}`,
+        ),
+      )
+      .mockResolvedValueOnce(undefined);
+
+    vi.mocked(OAuthUtils.discoverOAuthFromWWWAuthenticate).mockResolvedValue({
+      issuer: 'https://auth.example.com',
+      authorizationUrl: 'https://auth.example.com/authorize',
+      tokenUrl: '',
+      scopes: ['read'],
+    });
+
+    await connectToMcpServer(
+      '0.0.1',
+      'test-server',
+      {
+        httpUrl: serverUrl,
+        oauth: {
+          enabled: true,
+          tokenUrl: 'https://oauth2.googleapis.com/token',
+        },
+      },
+      false,
+      workspaceContext,
+      MOCK_CONTEXT,
+    );
+
+    expect(mockAuthProvider.authenticate).toHaveBeenCalledWith(
+      'test-server',
+      expect.objectContaining({
+        enabled: true,
+        issuer: 'https://auth.example.com',
+        authorizationUrl: 'https://auth.example.com/authorize',
+        tokenUrl: 'https://oauth2.googleapis.com/token',
+      }),
+      serverUrl,
+    );
+  });
 });
 
 describe('connectToMcpServer - HTTP→SSE fallback', () => {

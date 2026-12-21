@@ -1069,13 +1069,13 @@ function mergeDiscoveredOAuthConfig(
   }> = [
     {
       configuredUrl: configured?.authorizationUrl,
-      discoveredUrl: discovered.authorizationUrl ?? discoveredAnchorUrl,
+      discoveredUrl: discovered.authorizationUrl,
       label: 'authorization_endpoint',
       field: 'authorizationUrl',
     },
     {
       configuredUrl: configured?.tokenUrl,
-      discoveredUrl: discovered.tokenUrl ?? discoveredAnchorUrl,
+      discoveredUrl: discovered.tokenUrl,
       label: 'token_endpoint',
       field: 'tokenUrl',
     },
