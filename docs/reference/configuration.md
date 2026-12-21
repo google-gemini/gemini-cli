@@ -2822,8 +2822,11 @@ the `advanced.excludedEnvVars` setting in your `settings.json` file.
     allows network.
   - `strict-proxied`: Same as `strict-open` but routes network through proxy.
   - `<profile_name>`: Uses a custom profile. To define a custom profile, create
-    a file named `sandbox-macos-<profile_name>.sb` in your project's `.gemini/`
-    directory (for example, `my-project/.gemini/sandbox-macos-custom.sb`).
+    a file named `sandbox-macos-<profile_name>.sb` in your user `~/.gemini/`
+    directory or in your project's `.gemini/` directory (for example,
+    `my-project/.gemini/sandbox-macos-custom.sb`). Gemini CLI checks
+    `~/.gemini/` first, and it uses a project-level profile only when the folder
+    is [trusted](../cli/trusted-folders.md).
 - **`DEBUG` or `DEBUG_MODE`** (often used by underlying libraries or the CLI
   itself):
   - Set to `true` or `1` to enable verbose debug logging, which can be helpful

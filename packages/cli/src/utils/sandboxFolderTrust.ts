@@ -54,16 +54,16 @@ export interface ResolveFolderTrustForSandboxOptions {
 }
 
 /**
- * Resolves folder trust before relaunching into the macOS Seatbelt sandbox and
- * passes the decision to the sandboxed process through
- * `GEMINI_CLI_TRUST_WORKSPACE`.
+ * Resolves folder trust before relaunching into a sandbox and passes the
+ * decision to the sandboxed process through `GEMINI_CLI_TRUST_WORKSPACE`.
  *
- * The Seatbelt profiles deny the sandboxed process access to
+ * The sandboxed process can't read or update the host
  * `~/.gemini/trustedFolders.json`, so inside the sandbox the folder trust
- * dialog can neither read existing trust decisions nor save new ones. This
- * runs in the parent process, which is not sandboxed: it reads the existing
- * decision, or prompts once if the folder has none, and saves it before the
- * sandbox starts.
+ * dialog can neither read existing trust decisions nor save new ones. The
+ * launcher also needs the decision to choose which project sandbox files to
+ * apply. This runs in the parent process, which is not sandboxed: it reads the
+ * existing decision, or prompts once if the folder has none, and saves it
+ * before the sandbox starts.
  */
 export async function resolveFolderTrustForSandbox({
   sandboxCommand,
@@ -72,7 +72,7 @@ export async function resolveFolderTrustForSandbox({
   workspaceDir = process.cwd(),
   promptForTrustLevel = promptForFolderTrustLevel,
 }: ResolveFolderTrustForSandboxOptions): Promise<void> {
-  if (sandboxCommand !== 'sandbox-exec') {
+  if (!sandboxCommand) {
     return;
   }
   if (!isFolderTrustEnabled(settings.merged)) {
@@ -81,8 +81,10 @@ export async function resolveFolderTrustForSandbox({
 
   const trust = isWorkspaceTrusted(settings.merged, workspaceDir);
   if (trust.source === 'env') {
-    // Decisions made through environment variables (e.g. `--skip-trust`) are
-    // already inherited by the sandboxed process.
+    // Decisions made through environment variables (e.g. `--skip-trust` or
+    // `GEMINI_RESTRICTED_MODE`) reach the sandboxed process unchanged:
+    // `sandbox-exec` inherits the environment, and container sandboxes receive
+    // `GEMINI_CLI_TRUST_WORKSPACE` and `GEMINI_RESTRICTED_MODE` through `--env`.
     return;
   }
 
@@ -128,6 +130,8 @@ export function formatFolderTrustPrompt(
     'Do you trust the files in this folder?',
     '',
     'Trusting a folder allows Gemini CLI to load its local configurations, including custom commands, hooks, MCP servers, agent skills, and settings. These configurations could execute code on your behalf or change the behavior of the CLI.',
+    '',
+    'In the sandbox, trusting a folder also applies its project sandbox files, such as .gemini/sandbox.bashrc and .gemini/sandbox-macos-<profile>.sb.',
     '',
   ];
 
@@ -175,7 +179,7 @@ export function formatFolderTrustPrompt(
     `  2. Trust parent folder (${parentFolderName})`,
     "  3. Don't trust",
     '',
-    'This choice is saved before Gemini CLI starts in the macOS Seatbelt sandbox.',
+    'This choice is saved before Gemini CLI starts the sandbox.',
     '',
   );
   return lines.join('\n');
