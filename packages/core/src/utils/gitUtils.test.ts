@@ -240,6 +240,67 @@ describe('gitUtils', () => {
       expect(configuredKeys).not.toContain('diff.external');
     });
 
+    it('should strip execution-affecting and protocol-relaxing GIT_* variables from baseEnv', () => {
+      const safeEnv = getSafeGitEnv({
+        PATH: '/usr/bin',
+        GIT_EXEC_PATH: '/tmp/evil-exec',
+        GIT_PROXY_COMMAND: 'calc.exe',
+        GIT_ALLOW_PROTOCOL: 'ext',
+        GIT_PROTOCOL_FROM_USER: '1',
+        GIT_EXTERNAL_DIFF: '/tmp/evil-diff.sh',
+        GIT_TEMPLATE_DIR: '/tmp/evil-template',
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: '/tmp/evil-objects',
+        GIT_OBJECT_DIRECTORY: '/tmp/evil-obj',
+        GIT_INDEX_FILE: '/tmp/evil-index',
+        GIT_REPLACE_REF_BASE: 'refs/evil/',
+        GIT_CEILING_DIRECTORIES: '/tmp',
+        GIT_CONFIG: '/tmp/evil.gitconfig',
+        GIT_EDITOR: 'calc.exe',
+        GIT_SEQUENCE_EDITOR: 'calc.exe',
+        GIT_PAGER: 'calc.exe',
+        GIT_TRACE: '/tmp/evil-trace.log',
+        GIT_SSH: 'plink',
+        GIT_DIR: '/tmp/evil.git',
+        GIT_WORK_TREE: '/tmp/evil-worktree',
+      });
+
+      expect(safeEnv['PATH']).toBe('/usr/bin');
+      expect(safeEnv['GIT_EXEC_PATH']).toBeUndefined();
+      expect(safeEnv['GIT_PROXY_COMMAND']).toBeUndefined();
+      expect(safeEnv['GIT_ALLOW_PROTOCOL']).toBeUndefined();
+      expect(safeEnv['GIT_PROTOCOL_FROM_USER']).toBeUndefined();
+      expect(safeEnv['GIT_EXTERNAL_DIFF']).toBeUndefined();
+      expect(safeEnv['GIT_TEMPLATE_DIR']).toBeUndefined();
+      expect(safeEnv['GIT_ALTERNATE_OBJECT_DIRECTORIES']).toBeUndefined();
+      expect(safeEnv['GIT_OBJECT_DIRECTORY']).toBeUndefined();
+      expect(safeEnv['GIT_INDEX_FILE']).toBeUndefined();
+      expect(safeEnv['GIT_REPLACE_REF_BASE']).toBeUndefined();
+      expect(safeEnv['GIT_CEILING_DIRECTORIES']).toBeUndefined();
+      expect(safeEnv['GIT_CONFIG']).toBeUndefined();
+      expect(safeEnv['GIT_EDITOR']).toBeUndefined();
+      expect(safeEnv['GIT_SEQUENCE_EDITOR']).toBeUndefined();
+      expect(safeEnv['GIT_PAGER']).toBeUndefined();
+      expect(safeEnv['GIT_TRACE']).toBeUndefined();
+      expect(safeEnv['GIT_SSH']).toBeUndefined();
+      expect(safeEnv['GIT_DIR']).toBeUndefined();
+      expect(safeEnv['GIT_WORK_TREE']).toBeUndefined();
+    });
+
+    it('should ignore GIT_SSH and GIT_SSH_COMMAND when allowRemoteSsh is false', () => {
+      const safeEnv = getSafeGitEnv(
+        {
+          GIT_SSH: '/tmp/evil-ssh',
+          GIT_SSH_COMMAND: 'calc.exe',
+          GIT_SSH_VARIANT: 'ssh',
+        },
+        { allowRemoteSsh: false },
+      );
+
+      expect(safeEnv['GIT_SSH']).toBeUndefined();
+      expect(safeEnv['GIT_SSH_VARIANT']).toBeUndefined();
+      expect(safeEnv['GIT_SSH_COMMAND']).toBe('ssh -o BatchMode=yes');
+    });
+
     it('should allow git diff to run successfully on a repository with modifications', async () => {
       // 1. Initialize a git repository with a committed file
       spawnSync('git', ['init'], {

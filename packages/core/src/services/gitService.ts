@@ -94,7 +94,9 @@ export class GitService {
 
   static async verifyGitAvailability(): Promise<boolean> {
     try {
-      await spawnAsync('git', ['--version'], { env: getSafeGitEnv() });
+      await spawnAsync('git', ['--version'], {
+        env: getSafeGitEnv(process.env, { allowRemoteSsh: false }),
+      });
       return true;
     } catch {
       return false;
@@ -112,6 +114,7 @@ export class GitService {
             enableEnvironmentVariableRedaction: true,
           }),
         ),
+        { allowRemoteSsh: false },
       ),
       // Prevent git from using the user's global git config.
       GIT_CONFIG_GLOBAL: gitConfigPath,
@@ -144,7 +147,7 @@ export class GitService {
       const { stdout } = await spawnAsync(
         'git',
         ['config', '--global', '--path', '--get', 'core.excludesFile'],
-        { env: getSafeGitEnv() },
+        { env: getSafeGitEnv(process.env, { allowRemoteSsh: false }) },
       );
       const trimmed = stdout.trim();
       if (
@@ -216,7 +219,10 @@ export class GitService {
       const { stdout } = await spawnAsync(
         'git',
         ['rev-parse', '--path-format=absolute', '--git-common-dir'],
-        { cwd: realProjectRoot, env: getSafeGitEnv() },
+        {
+          cwd: realProjectRoot,
+          env: getSafeGitEnv(process.env, { allowRemoteSsh: false }),
+        },
       );
       const trimmed = stdout.trim();
       if (
@@ -232,7 +238,10 @@ export class GitService {
         const { stdout } = await spawnAsync(
           'git',
           ['rev-parse', '--git-common-dir'],
-          { cwd: realProjectRoot, env: getSafeGitEnv() },
+          {
+            cwd: realProjectRoot,
+            env: getSafeGitEnv(process.env, { allowRemoteSsh: false }),
+          },
         );
         const trimmed = stdout.trim();
         if (
@@ -252,7 +261,10 @@ export class GitService {
       const { stdout } = await spawnAsync(
         'git',
         ['rev-parse', '--absolute-git-dir'],
-        { cwd: realProjectRoot, env: getSafeGitEnv() },
+        {
+          cwd: realProjectRoot,
+          env: getSafeGitEnv(process.env, { allowRemoteSsh: false }),
+        },
       );
       const trimmed = stdout.trim();
       if (
@@ -277,7 +289,10 @@ export class GitService {
       const { stdout } = await spawnAsync(
         'git',
         ['rev-parse', '--path-format=absolute', '--git-path', 'info/exclude'],
-        { cwd: realProjectRoot, env: getSafeGitEnv() },
+        {
+          cwd: realProjectRoot,
+          env: getSafeGitEnv(process.env, { allowRemoteSsh: false }),
+        },
       );
       const trimmed = stdout.trim();
       if (
@@ -296,7 +311,10 @@ export class GitService {
         const { stdout } = await spawnAsync(
           'git',
           ['rev-parse', '--git-path', 'info/exclude'],
-          { cwd: realProjectRoot, env: getSafeGitEnv() },
+          {
+            cwd: realProjectRoot,
+            env: getSafeGitEnv(process.env, { allowRemoteSsh: false }),
+          },
         );
         const trimmed = stdout.trim();
         if (
