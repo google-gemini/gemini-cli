@@ -74,6 +74,7 @@ import type { PromptRegistry } from '../prompts/prompt-registry.js';
 import {
   getErrorMessage,
   isAuthenticationError,
+  isNodeError,
   UnauthorizedError,
 } from '../utils/errors.js';
 import type {
@@ -103,6 +104,8 @@ import {
 } from '../services/shellExecutionService.js';
 
 export const MCP_DEFAULT_TIMEOUT_MSEC = 10 * 60 * 1000; // default to 10 minutes
+export const MCP_DEFAULT_CONNECT_TIMEOUT_MSEC = 60 * 1000; // default to 60 seconds for server handshake/connect
+export const MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC = 10 * 1000; // default to 10 seconds for discovery RPCs
 
 export type DiscoveredMCPPrompt = Prompt & {
   serverName: string;
@@ -161,7 +164,6 @@ export interface RegistrySet {
  */
 export class McpClient implements McpProgressReporter {
   private client: Client | undefined;
-  private transport: Transport | undefined;
   private status: MCPServerStatus = MCPServerStatus.DISCONNECTED;
   private isRefreshingTools: boolean = false;
   private pendingToolRefresh: boolean = false;
@@ -171,6 +173,14 @@ export class McpClient implements McpProgressReporter {
   private pendingPromptRefresh: boolean = false;
 
   private readonly registeredRegistries = new Set<RegistrySet>();
+  private readonly activeDiscoveryAbortControllers = new Set<AbortController>();
+
+  private abortActiveDiscoveries(reason?: unknown): void {
+    for (const controller of this.activeDiscoveryAbortControllers) {
+      controller.abort(reason);
+    }
+    this.activeDiscoveryAbortControllers.clear();
+  }
 
   /**
    * Map of progress tokens to tool call IDs.
@@ -201,6 +211,9 @@ export class McpClient implements McpProgressReporter {
         `Can only connect when the client is disconnected, current state is ${this.status}`,
       );
     }
+    if (this.client) {
+      await this.disconnect();
+    }
     this.updateStatus(MCPServerStatus.CONNECTING);
     try {
       this.client = await connectToMcpServer(
@@ -227,7 +240,23 @@ export class McpClient implements McpProgressReporter {
           this.serverName,
         );
         this.updateStatus(MCPServerStatus.DISCONNECTED);
+        this.abortActiveDiscoveries(error);
       };
+
+      const originalOnClose = this.client.onclose;
+      this.client.onclose = () => {
+        if (originalOnClose) originalOnClose();
+        if (this.status === MCPServerStatus.CONNECTED) {
+          this.updateStatus(MCPServerStatus.DISCONNECTED);
+        }
+        this.abortActiveDiscoveries(
+          new McpError(
+            ErrorCode.ConnectionClosed,
+            `Connection to MCP server '${this.serverName}' closed`,
+          ),
+        );
+      };
+
       this.updateStatus(MCPServerStatus.CONNECTED);
     } catch (error) {
       this.updateStatus(MCPServerStatus.DISCONNECTED);
@@ -245,41 +274,59 @@ export class McpClient implements McpProgressReporter {
     this.assertConnected();
     this.registeredRegistries.add(registries);
 
-    const prompts = await this.fetchPrompts();
-    const tools = await this.discoverTools(
-      cliConfig,
-      registries.toolRegistry.getMessageBus(),
-    );
-    const resources = await this.discoverResources();
-    this.updateResourceRegistry(resources, registries.resourceRegistry);
+    const abortController = new AbortController();
+    this.activeDiscoveryAbortControllers.add(abortController);
 
-    if (prompts.length === 0 && tools.length === 0 && resources.length === 0) {
-      throw new Error('No prompts, tools, or resources found on the server.');
-    }
-
-    for (const prompt of prompts) {
-      registries.promptRegistry.registerPrompt(prompt);
-    }
-    for (const tool of tools) {
-      registries.toolRegistry.registerTool(tool);
-    }
-    registries.toolRegistry.sortTools();
-
-    // Validate MCP tool names in policy rules against discovered tools
     try {
-      const discoveredToolNames = tools.map((t) => t.serverToolName);
-      const policyRules = cliConfig.getPolicyEngine?.()?.getRules() ?? [];
-      const warnings = validateMcpPolicyToolNames(
-        this.serverName,
-        discoveredToolNames,
-        policyRules,
+      const prompts = await this.fetchPrompts({
+        signal: abortController.signal,
+      });
+      const tools = await this.discoverTools(
+        cliConfig,
+        registries.toolRegistry.getMessageBus(),
+        {
+          signal: abortController.signal,
+        },
       );
-      for (const warning of warnings) {
-        coreEvents.emitFeedback('warning', warning);
+      const resources = await this.discoverResources({
+        signal: abortController.signal,
+      });
+      this.updateResourceRegistry(resources, registries.resourceRegistry);
+
+      if (
+        prompts.length === 0 &&
+        tools.length === 0 &&
+        resources.length === 0
+      ) {
+        throw new Error('No prompts, tools, or resources found on the server.');
       }
-    } catch {
-      // Policy engine may not be available in all contexts (e.g. tests).
-      // Validation is best-effort; skip silently if unavailable.
+
+      for (const prompt of prompts) {
+        registries.promptRegistry.registerPrompt(prompt);
+      }
+      for (const tool of tools) {
+        registries.toolRegistry.registerTool(tool);
+      }
+      registries.toolRegistry.sortTools();
+
+      // Validate MCP tool names in policy rules against discovered tools
+      try {
+        const discoveredToolNames = tools.map((t) => t.serverToolName);
+        const policyRules = cliConfig.getPolicyEngine?.()?.getRules() ?? [];
+        const warnings = validateMcpPolicyToolNames(
+          this.serverName,
+          discoveredToolNames,
+          policyRules,
+        );
+        for (const warning of warnings) {
+          coreEvents.emitFeedback('warning', warning);
+        }
+      } catch {
+        // Policy engine may not be available in all contexts (e.g. tests).
+        // Validation is best-effort; skip silently if unavailable.
+      }
+    } finally {
+      this.activeDiscoveryAbortControllers.delete(abortController);
     }
   }
 
@@ -295,24 +342,54 @@ export class McpClient implements McpProgressReporter {
    * Disconnects from the MCP server.
    */
   async disconnect(): Promise<void> {
-    if (this.status !== MCPServerStatus.CONNECTED) {
+    this.abortActiveDiscoveries(
+      new McpError(
+        ErrorCode.ConnectionClosed,
+        `Client '${this.serverName}' is disconnecting`,
+      ),
+    );
+
+    if (
+      this.status === MCPServerStatus.DISCONNECTING ||
+      (this.status === MCPServerStatus.DISCONNECTED &&
+        !this.client &&
+        this.registeredRegistries.size === 0)
+    ) {
       return;
     }
-    for (const registries of this.registeredRegistries) {
+
+    const registriesToClean = Array.from(this.registeredRegistries);
+    this.registeredRegistries.clear();
+    for (const registries of registriesToClean) {
       registries.toolRegistry.removeMcpToolsByServer(this.serverName);
       registries.promptRegistry.removePromptsByServer(this.serverName);
       registries.resourceRegistry.removeResourcesByServer(this.serverName);
     }
-    this.updateStatus(MCPServerStatus.DISCONNECTING);
+
+    const wasConnected = this.status === MCPServerStatus.CONNECTED;
+    if (wasConnected) {
+      this.updateStatus(MCPServerStatus.DISCONNECTING);
+    }
+
     const client = this.client;
     this.client = undefined;
-    if (this.transport) {
-      await this.transport.close();
+
+    try {
+      if (client) {
+        try {
+          await client.close();
+        } catch (err) {
+          debugLogger.error(
+            `Error closing client for ${this.serverName}:`,
+            err,
+          );
+        }
+      }
+    } finally {
+      if (this.status !== MCPServerStatus.DISCONNECTED) {
+        this.updateStatus(MCPServerStatus.DISCONNECTED);
+      }
     }
-    if (client) {
-      await client.close();
-    }
-    this.updateStatus(MCPServerStatus.DISCONNECTED);
   }
 
   /**
@@ -341,6 +418,10 @@ export class McpClient implements McpProgressReporter {
     options?: { timeout?: number; signal?: AbortSignal },
   ): Promise<DiscoveredMCPTool[]> {
     this.assertConnected();
+    const timeout =
+      options?.timeout ??
+      this.serverConfig.timeout ??
+      MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC;
     return discoverTools(
       this.serverName,
       this.serverConfig,
@@ -348,29 +429,41 @@ export class McpClient implements McpProgressReporter {
       cliConfig,
       messageBus,
       {
-        ...(options ?? {
-          timeout: this.serverConfig.timeout ?? MCP_DEFAULT_TIMEOUT_MSEC,
-        }),
         progressReporter: this,
+        ...options,
+        timeout,
       },
     );
   }
 
   private async fetchPrompts(options?: {
+    timeout?: number;
     signal?: AbortSignal;
   }): Promise<DiscoveredMCPPrompt[]> {
     this.assertConnected();
-    return discoverPrompts(
-      this.serverName,
-      this.client!,
-      this.cliConfig,
-      options,
-    );
+    const timeout =
+      options?.timeout ??
+      this.serverConfig.timeout ??
+      MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC;
+    return discoverPrompts(this.serverName, this.client!, this.cliConfig, {
+      ...options,
+      timeout,
+    });
   }
 
-  private async discoverResources(): Promise<Resource[]> {
+  private async discoverResources(options?: {
+    timeout?: number;
+    signal?: AbortSignal;
+  }): Promise<Resource[]> {
     this.assertConnected();
-    return discoverResources(this.serverName, this.client!, this.cliConfig);
+    const timeout =
+      options?.timeout ??
+      this.serverConfig.timeout ??
+      MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC;
+    return discoverResources(this.serverName, this.client!, this.cliConfig, {
+      ...options,
+      timeout,
+    });
   }
 
   private updateResourceRegistry(
@@ -521,13 +614,16 @@ export class McpClient implements McpProgressReporter {
 
         if (this.status !== MCPServerStatus.CONNECTED || !this.client) break;
 
-        const timeoutMs = this.serverConfig.timeout ?? MCP_DEFAULT_TIMEOUT_MSEC;
+        const timeoutMs =
+          this.serverConfig.timeout ?? MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC;
         const abortController = new AbortController();
         const timeoutId = setTimeout(() => abortController.abort(), timeoutMs);
 
         let newResources;
         try {
-          newResources = await this.discoverResources();
+          newResources = await this.discoverResources({
+            signal: abortController.signal,
+          });
 
           for (const registries of this.registeredRegistries) {
             // Verification Retry: If no resources are found or resources didn't change,
@@ -548,7 +644,9 @@ export class McpClient implements McpProgressReporter {
               );
               const retryDelay = 500;
               await new Promise((resolve) => setTimeout(resolve, retryDelay));
-              newResources = await this.discoverResources();
+              newResources = await this.discoverResources({
+                signal: abortController.signal,
+              });
             }
 
             this.updateResourceRegistry(
@@ -620,7 +718,8 @@ export class McpClient implements McpProgressReporter {
 
         if (this.status !== MCPServerStatus.CONNECTED || !this.client) break;
 
-        const timeoutMs = this.serverConfig.timeout ?? MCP_DEFAULT_TIMEOUT_MSEC;
+        const timeoutMs =
+          this.serverConfig.timeout ?? MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC;
         const abortController = new AbortController();
         const timeoutId = setTimeout(() => abortController.abort(), timeoutMs);
 
@@ -719,7 +818,8 @@ export class McpClient implements McpProgressReporter {
 
         if (this.status !== MCPServerStatus.CONNECTED || !this.client) break;
 
-        const timeoutMs = this.serverConfig.timeout ?? MCP_DEFAULT_TIMEOUT_MSEC;
+        const timeoutMs =
+          this.serverConfig.timeout ?? MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC;
         const abortController = new AbortController();
         const timeoutId = setTimeout(() => abortController.abort(), timeoutMs);
 
@@ -1389,14 +1489,18 @@ export async function connectAndDiscover(
     };
 
     // Attempt to discover both prompts and tools
-    const prompts = await discoverPrompts(mcpServerName, mcpClient, cliConfig);
+    const prompts = await discoverPrompts(mcpServerName, mcpClient, cliConfig, {
+      timeout: mcpServerConfig.timeout ?? MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC,
+    });
     const tools = await discoverTools(
       mcpServerName,
       mcpServerConfig,
       mcpClient,
       cliConfig,
       toolRegistry.messageBus,
-      { timeout: mcpServerConfig.timeout ?? MCP_DEFAULT_TIMEOUT_MSEC },
+      {
+        timeout: mcpServerConfig.timeout ?? MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC,
+      },
     );
 
     // If we have neither prompts nor tools, it's a failed discovery
@@ -1660,7 +1764,7 @@ export async function discoverPrompts(
   mcpServerName: string,
   mcpClient: Client,
   cliConfig: McpContext,
-  options?: { signal?: AbortSignal },
+  options?: { timeout?: number; signal?: AbortSignal },
 ): Promise<DiscoveredMCPPrompt[]> {
   // Only request prompts if the server supports them.
   if (mcpClient.getServerCapabilities()?.prompts == null) return [];
@@ -1699,12 +1803,18 @@ export async function discoverResources(
   mcpServerName: string,
   mcpClient: Client,
   cliConfig: McpContext,
+  options?: { timeout?: number; signal?: AbortSignal },
 ): Promise<Resource[]> {
   if (mcpClient.getServerCapabilities()?.resources == null) {
     return [];
   }
 
-  const resources = await listResources(mcpServerName, mcpClient, cliConfig);
+  const resources = await listResources(
+    mcpServerName,
+    mcpClient,
+    cliConfig,
+    options,
+  );
   return resources;
 }
 
@@ -1712,6 +1822,7 @@ async function listResources(
   mcpServerName: string,
   mcpClient: Client,
   cliConfig: McpContext,
+  options?: { timeout?: number; signal?: AbortSignal },
 ): Promise<Resource[]> {
   const resources: Resource[] = [];
   let cursor: string | undefined;
@@ -1723,6 +1834,7 @@ async function listResources(
           params: cursor ? { cursor } : {},
         },
         ListResourcesResultSchema,
+        options,
       );
       resources.push(...(response.resources ?? []));
       cursor = response.nextCursor ?? undefined;
@@ -1863,9 +1975,18 @@ async function connectWithSSETransport(
   accessToken?: string | null,
 ): Promise<void> {
   const transport = createSSETransportWithAuth(config, accessToken);
-  await client.connect(transport, {
-    timeout: config.timeout ?? MCP_DEFAULT_TIMEOUT_MSEC,
-  });
+  try {
+    await client.connect(transport, {
+      timeout: config.timeout ?? MCP_DEFAULT_CONNECT_TIMEOUT_MSEC,
+    });
+  } catch (error) {
+    try {
+      await transport.close();
+    } catch (closeError) {
+      debugLogger.error('Error closing transport:', closeError);
+    }
+    throw error;
+  }
 }
 
 /**
@@ -1941,7 +2062,7 @@ async function retryWithOAuth(
 
   try {
     await client.connect(httpTransport, {
-      timeout: config.timeout ?? MCP_DEFAULT_TIMEOUT_MSEC,
+      timeout: config.timeout ?? MCP_DEFAULT_CONNECT_TIMEOUT_MSEC,
     });
     debugLogger.log(
       `Successfully connected to '${serverName}' using HTTP with OAuth.`,
@@ -2078,7 +2199,7 @@ export async function connectToMcpServer(
     );
     try {
       await mcpClient.connect(transport, {
-        timeout: mcpServerConfig.timeout ?? MCP_DEFAULT_TIMEOUT_MSEC,
+        timeout: mcpServerConfig.timeout ?? MCP_DEFAULT_CONNECT_TIMEOUT_MSEC,
       });
       return mcpClient;
     } catch (error) {
@@ -2346,11 +2467,24 @@ export async function connectToMcpServer(
               );
             }
 
-            await mcpClient.connect(oauthTransport, {
-              timeout: mcpServerConfig.timeout ?? MCP_DEFAULT_TIMEOUT_MSEC,
-            });
-            // Connection successful with OAuth
-            return mcpClient;
+            try {
+              await mcpClient.connect(oauthTransport, {
+                timeout:
+                  mcpServerConfig.timeout ?? MCP_DEFAULT_CONNECT_TIMEOUT_MSEC,
+              });
+              // Connection successful with OAuth
+              return mcpClient;
+            } catch (error) {
+              try {
+                await oauthTransport.close();
+              } catch (closeError) {
+                debugLogger.error(
+                  `Error closing OAuth transport for ${mcpServerName}:`,
+                  closeError,
+                );
+              }
+              throw error;
+            }
           } else {
             throw new Error(
               `OAuth configuration failed for '${mcpServerName}'. Please authenticate manually with /mcp auth ${mcpServerName}`,
@@ -2365,9 +2499,54 @@ export async function connectToMcpServer(
     } else {
       // Handle other connection errors
       // Re-throw the original error to preserve its structure
-      throw error;
+      throw enhanceMissingSandboxNpmError(mcpServerConfig, error);
     }
   }
+}
+
+const CONTAINER_SANDBOX_NPM_DOCS_URL =
+  'https://geminicli.com/docs/cli/sandbox/#using-npm-or-npx-inside-the-container-sandbox';
+
+/**
+ * Enhances ENOENT spawn errors for npm/npx MCP servers running inside a
+ * container sandbox with guidance on how to enable npm/npx in a custom image.
+ */
+export function enhanceMissingSandboxNpmError(
+  mcpServerConfig: MCPServerConfig,
+  error: unknown,
+): unknown {
+  const sandboxEnv = process.env['SANDBOX']?.trim();
+  if (
+    !sandboxEnv ||
+    sandboxEnv === '0' ||
+    sandboxEnv === 'false' ||
+    sandboxEnv === 'sandbox-exec'
+  ) {
+    return error;
+  }
+
+  const command = mcpServerConfig.command
+    ? basename(mcpServerConfig.command).toLowerCase()
+    : '';
+  if (command !== 'npm' && command !== 'npx') {
+    return error;
+  }
+
+  const message = getErrorMessage(error);
+  const isEnoent =
+    (isNodeError(error) && error.code === 'ENOENT') ||
+    message.includes('ENOENT');
+  if (!isEnoent) {
+    return error;
+  }
+
+  const enhanced: NodeJS.ErrnoException = new Error(
+    `${message}. The default container sandbox image does not preinstall ${command}. ` +
+      `To use ${command} inside the container sandbox, see ${CONTAINER_SANDBOX_NPM_DOCS_URL}`,
+    { cause: error },
+  );
+  enhanced.code = 'ENOENT';
+  return enhanced;
 }
 
 /**

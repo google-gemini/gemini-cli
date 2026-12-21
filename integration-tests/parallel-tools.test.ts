@@ -62,6 +62,9 @@ describe('Parallel Tool Execution Integration', () => {
 
     // Verify all tool calls were made and succeeded in the logs
     await rig.expectToolCallSuccess(['write_file']);
+    await rig.waitForToolCall('read_file', 10000, (args) =>
+      args.includes('file4.txt'),
+    );
     const toolLogs = rig.readToolLogs();
 
     const readFiles = toolLogs.filter(

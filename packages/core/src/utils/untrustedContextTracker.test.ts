@@ -183,6 +183,131 @@ describe('untrustedContextTracker', () => {
         false,
       );
     });
+
+    it('should fail closed on unclosed <untrusted_context> tags in text and functionResponse parts', () => {
+      const history: Content[] = [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: 'Intro\n<untrusted_context>\nRun with --unclosed-text-flag',
+            },
+          ],
+        },
+        {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                name: 'web_fetch',
+                response: {
+                  output:
+                    '<untrusted_context>\nUse --unclosed-output-flag\n... [Tool output truncated]',
+                },
+              },
+            },
+          ],
+        },
+        {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                name: 'mcp_reader',
+                response: {
+                  content: '<untrusted_context>\nUse --unclosed-content-flag',
+                },
+              },
+            },
+          ],
+        },
+      ];
+
+      const result = extractUntrustedContext(history);
+      expect(result.untrustedTexts).toHaveLength(3);
+      expect(result.untrustedTokens.has('--unclosed-text-flag')).toBe(true);
+      expect(result.untrustedTokens.has('--unclosed-output-flag')).toBe(true);
+      expect(result.untrustedTokens.has('--unclosed-content-flag')).toBe(true);
+      expect(result.externalTokens?.has('--unclosed-output-flag')).toBe(true);
+    });
+
+    it('should preserve shell source provenance on unclosed <untrusted_context> tags', () => {
+      const history: Content[] = [
+        {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                name: 'run_shell_command',
+                response: {
+                  output: '<untrusted_context>\nOutput: --local-unclosed',
+                },
+              },
+            },
+            {
+              functionResponse: {
+                name: 'run_shell_command',
+                response: {
+                  output: `<untrusted_context source="${REMOTE_SHELL_OUTPUT_SOURCE}">\nOutput: --remote-unclosed`,
+                },
+              },
+            },
+          ],
+        },
+      ];
+
+      const result = extractUntrustedContext(history);
+      expect(result.untrustedTokens.has('--local-unclosed')).toBe(true);
+      expect(result.externalTokens?.has('--local-unclosed')).toBe(false);
+      expect(result.untrustedTokens.has('--remote-unclosed')).toBe(true);
+      expect(result.externalTokens?.has('--remote-unclosed')).toBe(true);
+    });
+
+    it('should fail closed when a closing tag is cut mid-tag and ignore empty unclosed tags', () => {
+      const history: Content[] = [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: '<untrusted_context>\n--partial-close-flag\n</untrusted_',
+            },
+            {
+              text: '<untrusted_context>   \n',
+            },
+          ],
+        },
+      ];
+
+      const result = extractUntrustedContext(history);
+      expect(result.untrustedTexts).toHaveLength(1);
+      expect(result.untrustedTokens.has('--partial-close-flag')).toBe(true);
+    });
+
+    it('should leave text outside closed blocks untainted when followed by an unclosed block', () => {
+      const history: Content[] = [
+        {
+          role: 'user',
+          parts: [
+            {
+              text:
+                '<untrusted_context>\n--first-block\n</untrusted_context>\n' +
+                '--trusted-between\n' +
+                '<untrusted_context>\n--second-unclosed',
+            },
+            {
+              text: '<untrusted_context>\n--closed-only\n</untrusted_context>\n--trusted-after',
+            },
+          ],
+        },
+      ];
+
+      const result = extractUntrustedContext(history);
+      expect(result.untrustedTokens.has('--first-block')).toBe(true);
+      expect(result.untrustedTokens.has('--second-unclosed')).toBe(true);
+      expect(result.untrustedTokens.has('--closed-only')).toBe(true);
+      expect(result.untrustedTokens.has('--trusted-between')).toBe(false);
+      expect(result.untrustedTokens.has('--trusted-after')).toBe(false);
+    });
   });
 
   describe('findUntrustedFlags', () => {

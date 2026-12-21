@@ -168,8 +168,10 @@ Each server configuration supports the following properties:
   reference environment variables using `$VAR_NAME` or `${VAR_NAME}` syntax (all
   platforms), or `%VAR_NAME%` (Windows only).
 - **`cwd`** (string): Working directory for Stdio transport
-- **`timeout`** (number): Request timeout in milliseconds (default: 600,000ms =
-  10 minutes)
+- **`timeout`** (number): Request timeout in milliseconds for this server.
+  Overrides the defaults for connection handshake (default: 60,000ms = 1
+  minute), tool, prompt, and resource discovery (default: 10,000ms = 10
+  seconds), and tool execution (default: 600,000ms = 10 minutes).
 - **`trust`** (boolean): When `true`, bypasses all tool call confirmations for
   this server (default: `false`)
 - **`includeTools`** (string[]): List of tool names to include from this MCP
@@ -942,7 +944,11 @@ defaults:
 
 1. **Docker-based servers:** Use Docker containers that include all dependencies
 2. **Path accessibility:** Ensure server executables are available in the
-   sandbox
+   sandbox. Note that the default container sandbox image includes Node.js 22
+   without global `npm`/`npx`; if your MCP server uses `npx`, either build a
+   custom sandbox image with `npm`/`npx` (see
+   [Using npm or npx inside the container sandbox](../cli/sandbox.md#using-npm-or-npx-inside-the-container-sandbox))
+   or invoke the server entrypoint directly with `node`
 3. **Network access:** Configure sandbox to allow necessary network connections
 4. **Environment variables:** Verify required environment variables are passed
    through

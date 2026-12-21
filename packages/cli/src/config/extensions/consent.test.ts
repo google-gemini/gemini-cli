@@ -1460,6 +1460,34 @@ describe('consent', () => {
         expect(text).toContain('    Description: 42');
         expect(text).toContain('    Include tools: x, 7');
       });
+
+      it('requests consent even when configs and summaries are identical if requireConsent is true', async () => {
+        const requestConsent = vi.fn().mockResolvedValue(true);
+        const config: ExtensionConfig = {
+          name: 'test-ext',
+          version: '1.0.0',
+          mcpServers: {
+            srv: { command: 'node', args: ['server.js'] },
+          },
+        };
+
+        await maybeRequestConsentOrFail(
+          config,
+          requestConsent,
+          false,
+          config,
+          false,
+          [],
+          [],
+          false,
+          undefined,
+          undefined,
+          { current: {}, previous: {} },
+          true,
+        );
+
+        expect(requestConsent).toHaveBeenCalledTimes(1);
+      });
     });
   });
 

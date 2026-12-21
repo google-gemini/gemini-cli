@@ -360,8 +360,10 @@ export async function shouldUseCurrentUserInSandbox(): Promise<boolean> {
 }
 
 export function parseImageName(image: string): string {
-  const [fullName, tag] = image.split(':');
-  const name = fullName.split('/').at(-1) ?? 'unknown-image';
+  // Only the last path segment can carry a tag; a colon in an earlier segment
+  // is a registry port (e.g. `localhost:5000/my-image:v1` -> `my-image-v1`).
+  const lastSegment = image.split('/').at(-1) ?? 'unknown-image';
+  const [name, tag] = lastSegment.split(':');
   return tag ? `${name}-${tag}` : name;
 }
 
@@ -372,7 +374,16 @@ export function ports(): string[] {
     .map((p) => p.trim());
 }
 
-export function entrypoint(workdir: string, cliArgs: string[]): string[] {
+export interface EntrypointOptions {
+  /** Whether the workspace is trusted. Defaults to `false`. */
+  isWorkspaceTrusted?: boolean;
+}
+
+export function entrypoint(
+  workdir: string,
+  cliArgs: string[],
+  options: EntrypointOptions = {},
+): string[] {
   const isWindows = os.platform() === 'win32';
   const containerWorkdir = getContainerPath(workdir);
   const shellCmds = [];
@@ -410,8 +421,12 @@ export function entrypoint(workdir: string, cliArgs: string[]): string[] {
     shellCmds.push(`export PYTHONPATH="$PYTHONPATH${pythonPathSuffix}";`);
   }
 
+  // Project sandbox configuration applies only to trusted workspaces.
   const projectSandboxBashrc = `${GEMINI_DIR}/sandbox.bashrc`;
-  if (fs.existsSync(projectSandboxBashrc)) {
+  if (
+    options.isWorkspaceTrusted === true &&
+    fs.existsSync(projectSandboxBashrc)
+  ) {
     shellCmds.push(`source ${getContainerPath(projectSandboxBashrc)};`);
   }
 

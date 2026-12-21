@@ -27,6 +27,7 @@ import {
   homedir,
   isNodeError,
   resolveToRealPath,
+  writeToStderr,
 } from '@google/gemini-cli-core';
 import { ConsolePatcher } from '../ui/utils/ConsolePatcher.js';
 import { randomBytes } from 'node:crypto';
@@ -115,6 +116,19 @@ function hasUsernsFlag(flags: string[]): boolean {
   return flags.some(
     (flag) => flag === '--userns' || flag.startsWith('--userns='),
   );
+}
+
+/**
+ * Prints a one-line notice when the project `.gemini/sandbox.bashrc` exists
+ * but the sandbox command skips it because the workspace isn't trusted.
+ */
+function printSkippedBashrcNotice(isWorkspaceTrusted: boolean): void {
+  const projectSandboxBashrc = `${GEMINI_DIR}/sandbox.bashrc`;
+  if (!isWorkspaceTrusted && fs.existsSync(projectSandboxBashrc)) {
+    writeToStderr(
+      `Skipping ${projectSandboxBashrc} because this folder isn't trusted.\n`,
+    );
+  }
 }
 
 export async function start_sandbox(
@@ -216,10 +230,16 @@ export async function start_sandbox(
           ? path.join(userHome, GEMINI_DIR, fileName)
           : '';
         const projectProfileFile = path.join(GEMINI_DIR, fileName);
-        profileFile =
-          userProfileFile && fs.existsSync(userProfileFile)
-            ? userProfileFile
-            : projectProfileFile;
+        if (userProfileFile && fs.existsSync(userProfileFile)) {
+          profileFile = userProfileFile;
+        } else if (cliConfig?.isTrustedFolder() === true) {
+          // Project sandbox configuration applies only to trusted workspaces.
+          profileFile = projectProfileFile;
+        } else {
+          throw new FatalSandboxError(
+            `Seatbelt profile '${safeProfile}' wasn't found in ~/${GEMINI_DIR}. Project-level profiles load only in trusted folders.`,
+          );
+        }
       } else {
         // For builtin profiles, if the file doesn't exist on disk (e.g. bundled or bazel environments),
         // write the embedded profile content to a temporary file.
@@ -279,10 +299,14 @@ export async function start_sandbox(
         sandboxTmpDir = resolvedTmpDir;
 
         const userHome = homedir();
-        if (userHome) {
-          const seatbeltCacheDir = path.join(userHome, '.cache', GEMINI_DIR);
+        const npmCacheDir = userHome
+          ? path.join(userHome, '.cache', GEMINI_DIR, 'npm')
+          : '';
+        if (npmCacheDir) {
           try {
-            fs.mkdirSync(seatbeltCacheDir, { recursive: true });
+            // Keep the npm cache in a directory owned by the sandbox. The
+            // recursive call also creates the parent ~/.cache/.gemini.
+            fs.mkdirSync(npmCacheDir, { recursive: true });
           } catch {
             // Silently ignore directory creation failures
           }
@@ -394,6 +418,10 @@ export async function start_sandbox(
         sandboxEnv['TMPDIR'] = resolvedTmpDir;
         sandboxEnv['TMP'] = resolvedTmpDir;
         sandboxEnv['TEMP'] = resolvedTmpDir;
+        if (npmCacheDir) {
+          sandboxEnv['npm_config_cache'] = npmCacheDir;
+          sandboxEnv['NPM_CONFIG_CACHE'] = npmCacheDir;
+        }
         if (proxyCommand) {
           const proxy =
             process.env['HTTPS_PROXY'] ||
@@ -471,7 +499,12 @@ export async function start_sandbox(
     }
 
     if (config.command === 'lxc') {
-      return await start_lxc_sandbox(config, nodeArgs, cliArgs);
+      return await start_lxc_sandbox(
+        config,
+        nodeArgs,
+        cliArgs,
+        cliConfig?.isTrustedFolder() ?? false,
+      );
     }
 
     // runsc uses docker with --runtime=runsc
@@ -568,8 +601,14 @@ export async function start_sandbox(
       args.push('-t');
     }
 
-    // allow access to host.docker.internal
-    args.push('--add-host', 'host.docker.internal:host-gateway');
+    const proxyCommand = process.env['GEMINI_SANDBOX_PROXY_COMMAND'];
+    // The container joins the internal network when network access is off or a proxy is set.
+    const useInternalNetwork = !config.networkAccess || !!proxyCommand;
+
+    // allow access to host.docker.internal on the default network
+    if (!useInternalNetwork) {
+      args.push('--add-host', 'host.docker.internal:host-gateway');
+    }
 
     // mount current directory as working directory in sandbox (set via --workdir)
     if (isSensitiveHostPath(workdir)) {
@@ -730,8 +769,6 @@ export async function start_sandbox(
     // copy proxy environment variables, replacing localhost with SANDBOX_PROXY_NAME
     // copy as both upper-case and lower-case as is required by some utilities
     // GEMINI_SANDBOX_PROXY_COMMAND implies HTTPS_PROXY unless HTTP_PROXY is set
-    const proxyCommand = process.env['GEMINI_SANDBOX_PROXY_COMMAND'];
-
     if (proxyCommand) {
       let proxy =
         process.env['HTTPS_PROXY'] ||
@@ -754,9 +791,8 @@ export async function start_sandbox(
     }
 
     // handle network access and proxy configuration
-    if (!config.networkAccess || proxyCommand) {
-      const isInternal = !config.networkAccess || !!proxyCommand;
-      const networkFlags = isInternal ? '--internal' : '';
+    if (useInternalNetwork) {
+      const networkFlags = '--internal';
 
       execSync(
         `${command} network inspect ${SANDBOX_NETWORK_NAME} || ${command} network create ${networkFlags} ${SANDBOX_NETWORK_NAME}`,
@@ -862,6 +898,21 @@ export async function start_sandbox(
     // copy GEMINI_MODEL
     if (process.env['GEMINI_MODEL']) {
       args.push('--env', `GEMINI_MODEL=${process.env['GEMINI_MODEL']}`);
+    }
+
+    // copy the folder trust decision made before the sandbox started, and
+    // GEMINI_RESTRICTED_MODE, which takes precedence over it
+    if (process.env['GEMINI_CLI_TRUST_WORKSPACE']) {
+      args.push(
+        '--env',
+        `GEMINI_CLI_TRUST_WORKSPACE=${process.env['GEMINI_CLI_TRUST_WORKSPACE']}`,
+      );
+    }
+    if (process.env['GEMINI_RESTRICTED_MODE']) {
+      args.push(
+        '--env',
+        `GEMINI_RESTRICTED_MODE=${process.env['GEMINI_RESTRICTED_MODE']}`,
+      );
     }
 
     // copy TERM and COLORTERM to try to maintain terminal setup
@@ -992,7 +1043,11 @@ export async function start_sandbox(
     // Determine if the current user's UID/GID should be passed to the sandbox.
     // See shouldUseCurrentUserInSandbox for more details.
     let userFlag = '';
-    const finalEntrypoint = entrypoint(workdir, cliArgs);
+    const isWorkspaceTrusted = cliConfig?.isTrustedFolder() ?? false;
+    printSkippedBashrcNotice(isWorkspaceTrusted);
+    const finalEntrypoint = entrypoint(workdir, cliArgs, {
+      isWorkspaceTrusted,
+    });
 
     if (process.env['GEMINI_CLI_INTEGRATION_TEST'] === 'true') {
       args.push('--user', 'root');
@@ -1197,6 +1252,7 @@ async function start_lxc_sandbox(
   config: SandboxConfig,
   nodeArgs: string[] = [],
   cliArgs: string[] = [],
+  isWorkspaceTrusted = false,
 ): Promise<number> {
   const containerName = config.image || 'gemini-sandbox';
   const workdir = path.resolve(process.cwd());
@@ -1362,6 +1418,8 @@ async function start_lxc_sandbox(
       GOOGLE_CLOUD_PROJECT_ID: process.env['GOOGLE_CLOUD_PROJECT_ID'],
       GOOGLE_CLOUD_LOCATION: process.env['GOOGLE_CLOUD_LOCATION'],
       GEMINI_MODEL: process.env['GEMINI_MODEL'],
+      GEMINI_CLI_TRUST_WORKSPACE: process.env['GEMINI_CLI_TRUST_WORKSPACE'],
+      GEMINI_RESTRICTED_MODE: process.env['GEMINI_RESTRICTED_MODE'],
       TERM: process.env['TERM'],
       COLORTERM: process.env['COLORTERM'],
       GEMINI_CLI_IDE_SERVER_PORT: process.env['GEMINI_CLI_IDE_SERVER_PORT'],
@@ -1404,7 +1462,10 @@ async function start_lxc_sandbox(
     envArgs.push('--env', `SANDBOX=${containerName}`);
 
     // Build the command entrypoint (same logic as Docker path).
-    const finalEntrypoint = entrypoint(workdir, cliArgs);
+    printSkippedBashrcNotice(isWorkspaceTrusted);
+    const finalEntrypoint = entrypoint(workdir, cliArgs, {
+      isWorkspaceTrusted,
+    });
 
     // Build the full lxc exec command args.
     const args = [

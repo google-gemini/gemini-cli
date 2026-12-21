@@ -58,6 +58,7 @@ export async function updateExtension(
     const status = await extensionManager.verifyExtensionIntegrity(
       extension.name,
       installMetadata,
+      installMetadata?.type === 'link' ? undefined : extension.path,
     );
 
     if (status === IntegrityDataStatus.INVALID) {

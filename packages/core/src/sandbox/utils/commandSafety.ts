@@ -11,6 +11,7 @@ import {
   extractStringFromParseEntry,
   hasUnresolvedShellExpansion,
   initializeShellParsers,
+  normalizeCommand,
   splitCommands,
   stripShellWrapper,
 } from '../../utils/shell-utils.js';
@@ -18,20 +19,60 @@ import {
   isSubpath,
   isTrustedSystemPath,
   resolveToRealPath,
+  stripExtendedLengthPrefix,
 } from '../../utils/paths.js';
 
+function getPlatformPath(): path.PlatformPath {
+  return process.platform === 'win32' ? path.win32 : path;
+}
+
 function isRipgrepCommand(cmd: string): boolean {
-  const cmdBasename = path.basename(cmd);
+  const cmdBasename = getPlatformPath().basename(cmd);
   return cmdBasename === 'rg' || cmdBasename === 'rg.exe';
 }
 
-function isTrustedCommandPath(cmd: string): boolean {
-  if (!path.isAbsolute(cmd)) {
+const TRUSTED_RIPGREP_EXECUTABLES = new Set(['rg', 'rg.exe']);
+const TRUSTED_BASE64_EXECUTABLES = new Set([
+  'base64',
+  'gbase64',
+  'coreutils',
+  'busybox',
+  'bintrans',
+  'toybox',
+]);
+
+function isTrustedCommandPath(
+  cmd: string,
+  allowedRealBasenames: ReadonlySet<string>,
+): boolean {
+  const pathModule = getPlatformPath();
+  if (!pathModule.isAbsolute(cmd)) {
+    return false;
+  }
+  const segments =
+    process.platform === 'win32' ? cmd.split(/[/\\]/) : cmd.split('/');
+  if (segments.includes('..')) {
     return false;
   }
   try {
-    const realPath = resolveToRealPath(cmd);
-    return isTrustedSystemPath(realPath);
+    const resolved = pathModule.resolve(cmd);
+    const realpathFn =
+      process.platform === 'win32' && fs.realpathSync.native
+        ? fs.realpathSync.native
+        : fs.realpathSync;
+    // Intentionally avoid `resolveToRealPath` so literal `%2f..%2f` segments
+    // are never URI-decoded and missing paths never fall back to ancestors.
+    const realPath = stripExtendedLengthPrefix(realpathFn(resolved));
+    if (!isTrustedSystemPath(resolved) || !isTrustedSystemPath(realPath)) {
+      return false;
+    }
+    const parentRealPath = stripExtendedLengthPrefix(
+      realpathFn(pathModule.dirname(resolved)),
+    );
+    if (!isTrustedSystemPath(parentRealPath)) {
+      return false;
+    }
+    return allowedRealBasenames.has(pathModule.basename(realPath));
   } catch {
     return false;
   }
@@ -95,6 +136,69 @@ export async function isStrictlyApproved(
 }
 
 /**
+ * Resolves a path component-by-component, following symlinks before collapsing
+ * `..` segments so an in-workspace symlink (e.g. `a/b/link -> workspace`)
+ * followed by `../outside` cannot escape the workspace via lexical resolution.
+ * Returns `null` if a symlink cannot be resolved (fail closed).
+ */
+function resolvePathFollowingSymlinks(arg: string, cwd: string): string | null {
+  const isWindowsPath = path.sep === '\\';
+  if (isWindowsPath && /^[A-Za-z]:(?![/\\])/.test(arg)) {
+    return null;
+  }
+
+  let base: string;
+  let rest: string;
+  if (
+    arg === '~' ||
+    arg.startsWith('~/') ||
+    (isWindowsPath && arg.startsWith('~\\'))
+  ) {
+    base = os.homedir();
+    rest = arg.slice(2);
+  } else if (path.isAbsolute(arg)) {
+    const parsed = path.parse(arg);
+    base = parsed.root;
+    rest = arg.slice(parsed.root.length);
+  } else {
+    base = cwd;
+    rest = arg;
+  }
+
+  let curr = base;
+  try {
+    const baseStat = fs.lstatSync(curr, { throwIfNoEntry: false });
+    if (baseStat?.isSymbolicLink()) {
+      curr = fs.realpathSync(curr);
+    }
+  } catch {
+    return null;
+  }
+
+  const segments = isWindowsPath ? rest.split(/[/\\]+/) : rest.split(/\/+/);
+  for (const seg of segments) {
+    if (!seg || seg === '.') {
+      continue;
+    }
+    if (seg === '..') {
+      curr = path.dirname(curr);
+      continue;
+    }
+    curr = path.join(curr, seg);
+    try {
+      const stat = fs.lstatSync(curr, { throwIfNoEntry: false });
+      if (stat?.isSymbolicLink()) {
+        curr = fs.realpathSync(curr);
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  return curr;
+}
+
+/**
  * Checks whether an argument provided to a file-reading command points outside the workspace
  * or resolves via symbolic link to a target outside the workspace.
  */
@@ -110,49 +214,35 @@ function isPathEscapingWorkspace(
     return true;
   }
 
-  let target: string;
-  if (arg === '~' || arg.startsWith('~/') || arg.startsWith('~\\')) {
-    const homeDir = os.homedir();
-    target = path.resolve(homeDir, arg.slice(2));
-    if (!isSubpath(workspaceRoot, target)) {
-      return true;
-    }
-  } else if (arg.startsWith('~')) {
-    return true;
-  } else if (path.isAbsolute(arg)) {
-    target = path.resolve(arg);
-    if (!isSubpath(workspaceRoot, target)) {
-      return true;
-    }
-  } else {
-    target = path.resolve(cwd, arg);
-    if (!isSubpath(workspaceRoot, target)) {
-      return true;
-    }
-  }
-
-  // Check if target or any parent directory resolves through a symlink to outside the workspace
-  let curr = target;
-  while (
-    curr &&
-    isSubpath(workspaceRoot, curr) &&
-    curr !== path.dirname(curr)
+  if (
+    arg.startsWith('~') &&
+    arg !== '~' &&
+    !arg.startsWith('~/') &&
+    !(path.sep === '\\' && arg.startsWith('~\\'))
   ) {
-    try {
-      const stat = fs.lstatSync(curr, { throwIfNoEntry: false });
-      if (stat?.isSymbolicLink()) {
-        const real = fs.realpathSync(curr);
-        if (!isSubpath(workspaceRoot, real)) {
-          return true;
-        }
-      }
-    } catch {
-      // ignore
-    }
-    curr = path.dirname(curr);
+    return true;
   }
 
-  return false;
+  const resolved = resolvePathFollowingSymlinks(arg, cwd);
+  if (resolved === null) {
+    return true;
+  }
+
+  if (isSubpath(workspaceRoot, resolved)) {
+    return false;
+  }
+
+  // Handle cases where workspaceRoot itself has a symlink ancestor (e.g. /var -> /private/var on macOS)
+  try {
+    const realWorkspace = fs.realpathSync(workspaceRoot);
+    if (realWorkspace !== workspaceRoot && isSubpath(realWorkspace, resolved)) {
+      return false;
+    }
+  } catch {
+    // workspaceRoot does not exist on disk; rely on lexical workspaceRoot check above.
+  }
+
+  return true;
 }
 
 /**
@@ -445,28 +535,19 @@ function isSafeToCallWithExec(
     return true;
   }
 
-  if (cmd === 'base64') {
-    const unsafeOptions = new Set(['-o', '--output']);
-    if (
-      args
-        .slice(1)
-        .some(
-          (arg) =>
-            unsafeOptions.has(arg) ||
-            arg.startsWith('--output=') ||
-            (arg.startsWith('-o') && arg !== '-o'),
-        )
-    ) {
-      return false;
-    }
-    for (let i = 1; i < args.length; i++) {
-      const arg = args[i];
-      if (arg.startsWith('-')) continue;
-      if (isPathEscapingWorkspace(arg, effectiveWorkspace, effectiveCwd)) {
-        return false;
-      }
-    }
-    return true;
+  // Intentionally require exact lowercase `base64` (unlike `isDangerousCommand`,
+  // which uses `normalizeCommand`) so mixed-case and `.exe` variants fail
+  // closed even on case-insensitive macOS APFS via `isTrustedCommandPath`;
+  // Windows routes separately via `windows/commandSafety.ts` without `base64`.
+  if (
+    cmd === 'base64' ||
+    (getPlatformPath().basename(cmd) === 'base64' &&
+      isTrustedCommandPath(cmd, TRUSTED_BASE64_EXECUTABLES))
+  ) {
+    return isBase64CommandSafe(args, {
+      cwd: effectiveCwd,
+      workspaceRoot: effectiveWorkspace,
+    });
   }
 
   if (cmd === 'find') {
@@ -495,7 +576,7 @@ function isSafeToCallWithExec(
   }
 
   if (isRipgrepCommand(cmd)) {
-    if (!isTrustedCommandPath(cmd)) return false;
+    if (!isTrustedCommandPath(cmd, TRUSTED_RIPGREP_EXECUTABLES)) return false;
 
     const unsafeWithArgs = new Set(['--pre', '--hostname-bin']);
     const unsafeWithoutArgs = new Set(['--search-zip', '-z']);
@@ -565,35 +646,26 @@ function isSafeToCallWithExec(
   }
 
   if (cmd === 'git') {
-    if (gitHasConfigOverrideGlobalOption(args)) {
-      return false;
-    }
-
-    const { idx, subcommand } = findGitSubcommand(args, [
-      'status',
-      'log',
-      'diff',
-      'show',
-      'branch',
-    ]);
-    if (!subcommand) {
-      return false;
-    }
-
-    const subcommandArgs = args.slice(idx + 1);
-
-    if (['status', 'log', 'diff', 'show'].includes(subcommand)) {
-      return gitSubcommandArgsAreReadOnly(subcommandArgs);
-    }
-
-    if (subcommand === 'branch') {
-      return (
-        gitSubcommandArgsAreReadOnly(subcommandArgs) &&
-        gitBranchIsReadOnly(subcommandArgs)
-      );
-    }
-
-    return false;
+    return isSafeGitCommand(args, {
+      isPathEscaping: (arg, currentCwd) =>
+        isPathEscapingWorkspace(
+          arg,
+          effectiveWorkspace,
+          currentCwd ?? effectiveCwd,
+        ),
+      resolveNextCwd: (dirArg, currentCwd) => {
+        const base = currentCwd ?? effectiveCwd;
+        const next =
+          resolvePathFollowingSymlinks(dirArg, base) ??
+          path.resolve(base, dirArg);
+        try {
+          return resolveToRealPath(next);
+        } catch {
+          return next;
+        }
+      },
+      initialCwd: effectiveCwd,
+    });
   }
 
   if (cmd === 'sed') {
@@ -614,84 +686,294 @@ function isSafeToCallWithExec(
   return false;
 }
 
-/**
- * Helper to identify which git subcommand is being executed, skipping over
- * global git options like `-c` or `--git-dir`.
- *
- * @param args - The full git command arguments.
- * @param subcommands - A list of subcommands to look for.
- * @returns An object containing the index of the subcommand and its name.
- */
-function findGitSubcommand(
-  args: string[],
-  subcommands: string[],
-): { idx: number; subcommand: string | null } {
-  let skipNext = false;
+type ReadOnlyGitSubcommand = 'status' | 'log' | 'diff' | 'show' | 'branch';
 
-  for (let idx = 1; idx < args.length; idx++) {
-    if (skipNext) {
-      skipNext = false;
-      continue;
-    }
+const READ_ONLY_GIT_SUBCOMMANDS: ReadonlySet<string> = new Set<string>([
+  'status',
+  'log',
+  'diff',
+  'show',
+  'branch',
+]);
 
-    const arg = args[idx];
-
-    if (
-      arg.startsWith('--config-env=') ||
-      arg.startsWith('--exec-path=') ||
-      arg.startsWith('--git-dir=') ||
-      arg.startsWith('--namespace=') ||
-      arg.startsWith('--super-prefix=') ||
-      arg.startsWith('--work-tree=') ||
-      ((arg.startsWith('-C') || arg.startsWith('-c')) && arg.length > 2)
-    ) {
-      continue;
-    }
-
-    if (
-      arg === '-C' ||
-      arg === '-c' ||
-      arg === '--config-env' ||
-      arg === '--exec-path' ||
-      arg === '--git-dir' ||
-      arg === '--namespace' ||
-      arg === '--super-prefix' ||
-      arg === '--work-tree'
-    ) {
-      skipNext = true;
-      continue;
-    }
-
-    if (arg === '--' || arg.startsWith('-')) {
-      continue;
-    }
-
-    if (subcommands.includes(arg)) {
-      return { idx, subcommand: arg };
-    }
-
-    return { idx: -1, subcommand: null };
-  }
-
-  return { idx: -1, subcommand: null };
+function isReadOnlyGitSubcommand(
+  value: string,
+): value is ReadOnlyGitSubcommand {
+  return READ_ONLY_GIT_SUBCOMMANDS.has(value);
 }
 
 /**
- * Checks if a git command contains global configuration override flags
- * (e.g., `-c` or `--config-env`) which could be used maliciously to
- * execute arbitrary code via git config.
- *
- * @param args - The git command arguments.
- * @returns true if config overrides are present.
+ * Checks whether a command token refers to the `git` executable regardless of
+ * directory prefix or Windows executable extension (`.exe`, `.cmd`, `.bat`).
  */
-function gitHasConfigOverrideGlobalOption(args: string[]): boolean {
-  return args.some(
-    (arg) =>
+export function isGitCommand(cmd: string): boolean {
+  const slashIdx = Math.max(cmd.lastIndexOf('/'), cmd.lastIndexOf('\\'));
+  const base = cmd.slice(slashIdx + 1).toLowerCase();
+  return (
+    base === 'git' ||
+    base === 'git.exe' ||
+    base === 'git.cmd' ||
+    base === 'git.bat'
+  );
+}
+
+export interface SafeGitCommandOptions {
+  isPathEscaping: (arg: string, currentCwd?: string) => boolean;
+  resolveNextCwd?: (dirArg: string, currentCwd?: string) => string;
+  initialCwd?: string;
+}
+
+interface ParsedGitInvocation {
+  idx: number;
+  subcommand: ReadOnlyGitSubcommand | null;
+  hasUnsafeGlobalOption: boolean;
+  hasPathEscape: boolean;
+  finalCwd: string | undefined;
+}
+
+/**
+ * Parses global git options preceding the subcommand, detecting unsafe global
+ * options (such as `-c`, `--config-env`, `--exec-path`, `-p`/`--paginate`,
+ * `--attr-source`) and optionally validating path-taking global options
+ * (`-C`, `--git-dir`, `--work-tree`) against workspace boundaries.
+ *
+ * Mirrors real `git` semantics by applying all `-C` directory changes before
+ * validating relative `--git-dir` and `--work-tree` values against the final
+ * working directory.
+ */
+function parseGitInvocation(
+  args: readonly string[],
+  options?: SafeGitCommandOptions,
+): ParsedGitInvocation {
+  const isPathEscaping = options?.isPathEscaping;
+  const resolveNextCwd = options?.resolveNextCwd;
+  let hasUnsafeGlobalOption = false;
+  let hasPathEscape = false;
+  let runningCwd = options?.initialCwd;
+  const deferredGlobalPaths: string[] = [];
+
+  const finalize = (
+    idx: number,
+    subcommand: ReadOnlyGitSubcommand | null,
+  ): ParsedGitInvocation => {
+    if (isPathEscaping) {
+      for (const pathArg of deferredGlobalPaths) {
+        if (isPathEscaping(pathArg, runningCwd)) {
+          hasPathEscape = true;
+          break;
+        }
+      }
+    }
+    return {
+      idx,
+      subcommand,
+      hasUnsafeGlobalOption,
+      hasPathEscape,
+      finalCwd: runningCwd,
+    };
+  };
+
+  for (let idx = 1; idx < args.length; idx++) {
+    const arg = args[idx];
+
+    if (
       arg === '-c' ||
       arg === '--config-env' ||
+      arg === '--exec-path' ||
+      arg === '--attr-source'
+    ) {
+      hasUnsafeGlobalOption = true;
+      idx++;
+      continue;
+    }
+
+    if (
       (arg.startsWith('-c') && arg.length > 2) ||
-      arg.startsWith('--config-env='),
-  );
+      arg.startsWith('--config-env=') ||
+      arg.startsWith('--exec-path=') ||
+      arg.startsWith('--attr-source=') ||
+      arg === '-p' ||
+      arg === '--paginate'
+    ) {
+      hasUnsafeGlobalOption = true;
+      continue;
+    }
+
+    if (arg === '-C' || (arg.startsWith('-C') && arg.length > 2)) {
+      const dirArg = arg.length > 2 ? arg.slice(2) : args[++idx];
+      if (!dirArg) {
+        hasPathEscape = true;
+      } else if (isPathEscaping) {
+        if (isPathEscaping(dirArg, runningCwd)) {
+          hasPathEscape = true;
+        } else if (resolveNextCwd) {
+          runningCwd = resolveNextCwd(dirArg, runningCwd);
+        }
+      }
+      continue;
+    }
+
+    if (
+      arg === '--git-dir' ||
+      arg.startsWith('--git-dir=') ||
+      arg === '--work-tree' ||
+      arg.startsWith('--work-tree=')
+    ) {
+      const eqIdx = arg.indexOf('=');
+      const pathArg = eqIdx !== -1 ? arg.slice(eqIdx + 1) : args[++idx];
+      if (!pathArg) {
+        hasPathEscape = true;
+      } else {
+        deferredGlobalPaths.push(pathArg);
+      }
+      continue;
+    }
+
+    if (arg === '--namespace' || arg === '--super-prefix') {
+      idx++;
+      continue;
+    }
+
+    if (
+      arg.startsWith('--namespace=') ||
+      arg.startsWith('--super-prefix=') ||
+      arg.startsWith('-')
+    ) {
+      continue;
+    }
+
+    const lowerSub = arg.toLowerCase();
+    if (isReadOnlyGitSubcommand(lowerSub)) {
+      return finalize(idx, lowerSub);
+    }
+
+    return finalize(-1, null);
+  }
+
+  return finalize(-1, null);
+}
+
+/**
+ * Checks whether non-flag / post-`--` arguments (or `-O`/`--orderfile` values)
+ * passed to read-only git subcommands point outside the workspace — closing
+ * implicit `git diff --no-index` reads of external files.
+ */
+function gitSubcommandPathsEscapeWorkspace(
+  subcommandArgs: readonly string[],
+  isPathEscaping: (arg: string, currentCwd?: string) => boolean,
+  finalCwd: string | undefined,
+): boolean {
+  let passedDoubleDash = false;
+  for (let i = 0; i < subcommandArgs.length; i++) {
+    const arg = subcommandArgs[i];
+    if (!passedDoubleDash) {
+      if (arg === '--') {
+        passedDoubleDash = true;
+        continue;
+      }
+      if (arg === '-O' || arg === '--orderfile') {
+        const orderFile = subcommandArgs[++i];
+        if (!orderFile || isPathEscaping(orderFile, finalCwd)) {
+          return true;
+        }
+        continue;
+      }
+      if (arg.startsWith('-O') && arg.length > 2) {
+        if (isPathEscaping(arg.slice(2), finalCwd)) {
+          return true;
+        }
+        continue;
+      }
+      if (arg.startsWith('--orderfile=')) {
+        const orderFile = arg.slice('--orderfile='.length);
+        if (!orderFile || isPathEscaping(orderFile, finalCwd)) {
+          return true;
+        }
+        continue;
+      }
+      if (arg.startsWith('-')) {
+        continue;
+      }
+    }
+    if (isPathEscaping(arg, finalCwd)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Validates that a `git` command is strictly read-only, has no unsafe global
+ * options, and does not access paths outside the workspace via `-C`,
+ * `--git-dir`, `--work-tree`, or subcommand file arguments (including implicit
+ * `git diff --no-index`). Shared between POSIX and Windows classifiers.
+ */
+export function isSafeGitCommand(
+  args: readonly string[],
+  options: SafeGitCommandOptions,
+): boolean {
+  const { idx, subcommand, hasUnsafeGlobalOption, hasPathEscape, finalCwd } =
+    parseGitInvocation(args, options);
+
+  if (hasUnsafeGlobalOption || hasPathEscape || !subcommand) {
+    return false;
+  }
+
+  const subcommandArgs = args.slice(idx + 1);
+
+  if (['status', 'log', 'diff', 'show'].includes(subcommand)) {
+    return (
+      gitSubcommandArgsAreReadOnly(subcommandArgs) &&
+      !subcommandArgs.includes('--no-index') &&
+      !gitSubcommandPathsEscapeWorkspace(
+        subcommandArgs,
+        options.isPathEscaping,
+        finalCwd,
+      )
+    );
+  }
+
+  if (subcommand === 'branch') {
+    return (
+      gitSubcommandArgsAreReadOnly(subcommandArgs) &&
+      gitBranchIsReadOnly(subcommandArgs)
+    );
+  }
+
+  return false;
+}
+
+/**
+ * Checks whether a `git` command contains explicitly dangerous global options
+ * or mutating/code-executing subcommand flags. Shared between POSIX and
+ * Windows classifiers.
+ */
+export function isDangerousGitCommand(args: readonly string[]): boolean {
+  const { idx, subcommand, hasUnsafeGlobalOption } = parseGitInvocation(args);
+
+  if (hasUnsafeGlobalOption) {
+    return true;
+  }
+
+  if (!subcommand) {
+    // It's a git command we don't recognize as explicitly safe.
+    return false;
+  }
+
+  const subcommandArgs = args.slice(idx + 1);
+
+  if (['status', 'log', 'diff', 'show'].includes(subcommand)) {
+    return !gitSubcommandArgsAreReadOnly(subcommandArgs);
+  }
+
+  if (subcommand === 'branch') {
+    return !(
+      gitSubcommandArgsAreReadOnly(subcommandArgs) &&
+      gitBranchIsReadOnly(subcommandArgs)
+    );
+  }
+
+  return false;
 }
 
 /**
@@ -702,7 +984,7 @@ function gitHasConfigOverrideGlobalOption(args: string[]): boolean {
  * @param args - Arguments passed to the git subcommand.
  * @returns true if the arguments only represent read-only operations.
  */
-function gitSubcommandArgsAreReadOnly(args: string[]): boolean {
+function gitSubcommandArgsAreReadOnly(args: readonly string[]): boolean {
   const unsafeFlags = new Set([
     '--output',
     '--ext-diff',
@@ -726,7 +1008,7 @@ function gitSubcommandArgsAreReadOnly(args: string[]): boolean {
  * @param args - Arguments passed to `git branch`.
  * @returns true if it's purely a listing/read-only branch command.
  */
-function gitBranchIsReadOnly(args: string[]): boolean {
+function gitBranchIsReadOnly(args: readonly string[]): boolean {
   if (args.length === 0) return true;
 
   let sawReadOnlyFlag = false;
@@ -778,6 +1060,187 @@ function isValidSedNArg(arg: string | undefined): boolean {
     return a.length > 0 && b.length > 0 && /^\d+$/.test(a) && /^\d+$/.test(b);
   }
 
+  return false;
+}
+
+/**
+ * Validates BSD and GNU `base64` arguments, failing closed on any output or
+ * unknown option and checking all input path operands (attached, separate,
+ * or after `--`) against the workspace boundary.
+ */
+function isBase64CommandSafe(
+  args: string[],
+  options: { cwd: string; workspaceRoot: string },
+): boolean {
+  const { cwd: effectiveCwd, workspaceRoot: effectiveWorkspace } = options;
+  let passedDoubleDash = false;
+  const isAllowedInputOperand = (val: string): boolean =>
+    val === '-' ||
+    !isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd);
+
+  for (let i = 1; i < args.length; i++) {
+    const arg = args[i];
+
+    if (passedDoubleDash) {
+      if (!isAllowedInputOperand(arg)) {
+        return false;
+      }
+      continue;
+    }
+
+    if (arg === '--') {
+      passedDoubleDash = true;
+      continue;
+    }
+
+    if (arg === '-') {
+      continue;
+    }
+
+    if (arg.startsWith('--')) {
+      if (
+        arg === '--decode' ||
+        arg === '--ignore-garbage' ||
+        arg === '--help' ||
+        arg === '--version'
+      ) {
+        continue;
+      }
+      if (arg === '--input' || arg.startsWith('--input=')) {
+        const val =
+          arg === '--input' ? args[++i] : arg.slice('--input='.length);
+        if (
+          !val ||
+          (val.startsWith('-') && val !== '-') ||
+          !isAllowedInputOperand(val)
+        ) {
+          return false;
+        }
+        continue;
+      }
+      if (
+        arg === '--wrap' ||
+        arg === '--break' ||
+        arg.startsWith('--wrap=') ||
+        arg.startsWith('--break=')
+      ) {
+        const eqIdx = arg.indexOf('=');
+        const val = eqIdx === -1 ? args[++i] : arg.slice(eqIdx + 1);
+        if (!val || !/^\d+$/.test(val)) {
+          return false;
+        }
+        continue;
+      }
+      // Fail closed on --output, abbreviated getopt_long flags, or unknown long flags
+      return false;
+    }
+
+    if (arg.startsWith('-')) {
+      for (let j = 1; j < arg.length; j++) {
+        const ch = arg[j];
+        if (ch === 'd' || ch === 'D' || ch === 'h') {
+          continue;
+        }
+        if (ch === 'b' || ch === 'w') {
+          const rest = arg.slice(j + 1);
+          const val = rest.length > 0 ? rest : args[++i];
+          if (!val || !/^\d+$/.test(val)) {
+            return false;
+          }
+          break;
+        }
+        if (ch === 'i') {
+          const rest = arg.slice(j + 1);
+          if (rest.length > 0) {
+            if (
+              (rest.startsWith('-') && rest !== '-') ||
+              !isAllowedInputOperand(rest)
+            ) {
+              return false;
+            }
+          } else {
+            const nextArg = args[i + 1];
+            // On BSD base64, `-i` unconditionally consumes the next token as
+            // its input filename (even `--` or `-d`). Fail closed on empty or
+            // dash-prefixed next tokens other than literal stdin `-`.
+            // When `nextArg === undefined`, trailing `-i` is intentionally
+            // allowed so GNU `--ignore-garbage` pipelines (`base64 -d -i`)
+            // pass while BSD fails safely at runtime with no escaping operand.
+            if (nextArg !== undefined) {
+              if (
+                !nextArg ||
+                (nextArg.startsWith('-') && nextArg !== '-') ||
+                !isAllowedInputOperand(nextArg)
+              ) {
+                return false;
+              }
+              i++;
+            }
+          }
+          break;
+        }
+        // Fail closed on 'o' (output) or any unknown short flag
+        return false;
+      }
+      continue;
+    }
+
+    if (!isAllowedInputOperand(arg)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Checks whether a `base64` invocation uses an output-writing option
+ * (`-o`, `--output`, clustered `-o`, or abbreviated `--o...`) before `--`.
+ */
+function isBase64CommandDangerous(args: string[]): boolean {
+  for (let i = 1; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--') {
+      break;
+    }
+    if (arg === '-') {
+      continue;
+    }
+    if (arg.startsWith('--')) {
+      // Non-dash tokens are ignored on the next iteration; only consume `--`
+      // when a value-taking option (including getopt_long abbreviations)
+      // consumes `--` as its operand instead of terminating option parsing.
+      if (
+        arg.length >= 3 &&
+        ('--input'.startsWith(arg) ||
+          '--wrap'.startsWith(arg) ||
+          '--break'.startsWith(arg))
+      ) {
+        if (args[i + 1] === '--') {
+          i++;
+        }
+        continue;
+      }
+      if (arg.startsWith('--o')) {
+        return true;
+      }
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      for (let j = 1; j < arg.length; j++) {
+        const ch = arg[j];
+        if (ch === 'o') {
+          return true;
+        }
+        if (ch === 'i' || ch === 'b' || ch === 'w') {
+          if (j + 1 === arg.length && args[i + 1] === '--') {
+            i++;
+          }
+          break;
+        }
+      }
+    }
+  }
   return false;
 }
 
@@ -849,49 +1312,12 @@ export function isDangerousCommand(
     });
   }
 
-  if (cmd === 'git') {
-    if (gitHasConfigOverrideGlobalOption(args)) {
-      return true;
-    }
-
-    const { idx, subcommand } = findGitSubcommand(args, [
-      'status',
-      'log',
-      'diff',
-      'show',
-      'branch',
-    ]);
-    if (!subcommand) {
-      // It's a git command we don't recognize as explicitly safe.
-      return false;
-    }
-
-    const subcommandArgs = args.slice(idx + 1);
-
-    if (['status', 'log', 'diff', 'show'].includes(subcommand)) {
-      return !gitSubcommandArgsAreReadOnly(subcommandArgs);
-    }
-
-    if (subcommand === 'branch') {
-      return !(
-        gitSubcommandArgsAreReadOnly(subcommandArgs) &&
-        gitBranchIsReadOnly(subcommandArgs)
-      );
-    }
-
-    return false;
+  if (isGitCommand(cmd)) {
+    return isDangerousGitCommand(args);
   }
 
-  if (cmd === 'base64') {
-    const unsafeOptions = new Set(['-o', '--output']);
-    return args
-      .slice(1)
-      .some(
-        (arg) =>
-          unsafeOptions.has(arg) ||
-          arg.startsWith('--output=') ||
-          (arg.startsWith('-o') && arg !== '-o'),
-      );
+  if (normalizeCommand(cmd) === 'base64') {
+    return isBase64CommandDangerous(args);
   }
 
   return false;

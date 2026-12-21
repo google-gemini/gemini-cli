@@ -82,6 +82,10 @@ import {
   initializeApp,
   type InitializationResult,
 } from './core/initializer.js';
+import {
+  applyIdeTrustToSettings,
+  syncInitialIdeTrust,
+} from './core/ideTrust.js';
 import { validateAuthMethod } from './config/auth.js';
 import { runAcpClient } from './acp/acpStdioTransport.js';
 import { validateNonInteractiveAuth } from './validateNonInterActiveAuth.js';
@@ -100,7 +104,10 @@ import { createPolicyUpdater } from './config/policy.js';
 import { setupTerminalAndTheme } from './utils/terminalTheme.js';
 import { runDeferredCommand } from './deferred.js';
 import { handleList as handleListModels } from './commands/models/list.js';
-import { cleanupBackgroundLogs } from './utils/logCleanup.js';
+import {
+  cleanupBackgroundLogs,
+  cleanupErrorReports,
+} from './utils/logCleanup.js';
 import { SlashCommandConflictHandler } from './services/SlashCommandConflictHandler.js';
 import { formatCliError } from './utils/formatError.js';
 
@@ -512,6 +519,7 @@ export async function main() {
     cleanupCheckpoints(),
     cleanupToolOutputFiles(settings.merged),
     cleanupBackgroundLogs(),
+    cleanupErrorReports(),
   ])
     .catch((e) => {
       debugLogger.error('Early cleanup failed:', e);
@@ -613,6 +621,16 @@ export async function main() {
         AuthType.COMPUTE_ADC,
       );
     }
+  }
+
+  if (
+    !argv.listExtensions &&
+    !argv.listSessions &&
+    !argv.deleteSession &&
+    !argv.listModels
+  ) {
+    await syncInitialIdeTrust(settings.merged);
+    applyIdeTrustToSettings(settings);
   }
 
   const partialConfig = await loadCliConfig(settings.merged, sessionId, argv, {
@@ -752,11 +770,12 @@ export async function main() {
 
       const sandboxArgs = injectStdinIntoArgs(process.argv, stdinData);
 
-      // Resolve folder trust before entering the sandbox, because the macOS
-      // Seatbelt profiles deny the sandboxed process access to the trusted
-      // folders file. A cancelled prompt or failed save throws a FatalError,
-      // which the main().catch handler in index.ts prints before exiting with
-      // its exit code.
+      // Resolve folder trust before entering the sandbox, for every sandbox
+      // method: the sandboxed process can't read or update the host trusted
+      // folders file, and the launcher needs the decision to choose which
+      // project sandbox files to apply. A cancelled prompt or failed save
+      // throws a FatalError, which the main().catch handler in index.ts prints
+      // before exiting with its exit code.
       await resolveFolderTrustForSandbox({
         sandboxCommand: sandboxConfig.command,
         settings,
@@ -778,6 +797,10 @@ export async function main() {
   // to run Gemini CLI. It is now safe to perform expensive initialization that
   // may have side effects.
   {
+    if (!argv.listExtensions && !argv.listSessions && !argv.deleteSession) {
+      applyIdeTrustToSettings(settings);
+    }
+
     const loadConfigHandle = startupProfiler.start('load_cli_config');
     config = await loadCliConfig(settings.merged, sessionId, argv, {
       projectHooks: settings.workspace.settings.hooks,

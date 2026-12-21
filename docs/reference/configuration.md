@@ -2822,8 +2822,11 @@ the `advanced.excludedEnvVars` setting in your `settings.json` file.
     allows network.
   - `strict-proxied`: Same as `strict-open` but routes network through proxy.
   - `<profile_name>`: Uses a custom profile. To define a custom profile, create
-    a file named `sandbox-macos-<profile_name>.sb` in your project's `.gemini/`
-    directory (for example, `my-project/.gemini/sandbox-macos-custom.sb`).
+    a file named `sandbox-macos-<profile_name>.sb` in your user `~/.gemini/`
+    directory or in your project's `.gemini/` directory (for example,
+    `my-project/.gemini/sandbox-macos-custom.sb`). Gemini CLI checks
+    `~/.gemini/` first, and it uses a project-level profile only when the folder
+    is [trusted](../cli/trusted-folders.md).
 - **`DEBUG` or `DEBUG_MODE`** (often used by underlying libraries or the CLI
   itself):
   - Set to `true` or `1` to enable verbose debug logging, which can be helpful
@@ -3097,6 +3100,13 @@ Sandboxing is disabled by default, but you can enable it in a few ways:
 - Sandbox is enabled when using `--yolo` or `--approval-mode=yolo` by default.
 
 By default, it uses a pre-built `gemini-cli-sandbox` Docker image.
+
+<!-- prettier-ignore -->
+> [!NOTE]
+> The default container sandbox image includes Node.js 22 and the `gemini` CLI
+> without preinstalled global `npm` or `npx`. If your workflows or MCP servers
+> require `npm`/`npx` inside the container, see
+> [Using npm or npx inside the container sandbox](../cli/sandbox.md#using-npm-or-npx-inside-the-container-sandbox).
 
 For project-specific sandboxing needs, you can create a custom Dockerfile at
 `.gemini/sandbox.Dockerfile` in your project's root directory. This Dockerfile

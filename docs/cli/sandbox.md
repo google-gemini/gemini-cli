@@ -78,6 +78,23 @@ Enable sandboxing using one of the following methods (in order of precedence):
 3. **Settings file**: `"sandbox": true` in the `tools` object of your
    `settings.json` file (for example, `{"tools": {"sandbox": true}}`).
 
+### Project sandbox files and folder trust
+
+A project can customize its sandbox with files in its `.gemini/` directory.
+Gemini CLI applies these files only when the folder is
+[trusted](./trusted-folders.md):
+
+- **`.gemini/sandbox.bashrc`:** Container sandboxes (Docker, Podman, gVisor, and
+  LXC) source this script before Gemini CLI starts. In a folder that isn't
+  trusted, Gemini CLI skips the script and prints a notice.
+- **`.gemini/sandbox-macos-<profile>.sb`:** The macOS Seatbelt sandbox uses this
+  custom profile when you set `SEATBELT_PROFILE=<profile>` and
+  `~/.gemini/sandbox-macos-<profile>.sb` doesn't exist. In a folder that isn't
+  trusted, Gemini CLI stops with an error instead.
+
+Gemini CLI resolves folder trust before it starts any sandbox. For details, see
+[Trust prompt before a sandbox starts](./trusted-folders.md#trust-prompt-before-a-sandbox-starts).
+
 ## Sandboxing methods
 
 Your ideal method of sandboxing may differ depending on your platform and your
@@ -99,6 +116,10 @@ Built-in profiles (set via `SEATBELT_PROFILE` env var):
 - `restrictive-proxied`: Strict restrictions, network via proxy
 - `strict-open`: Read and write restrictions, network allowed
 - `strict-proxied`: Read and write restrictions, network via proxy
+
+Under Seatbelt, Gemini CLI sets the npm cache to `~/.cache/.gemini/npm`, and the
+profiles don't allow writes to `~/.npm`. The first `npm` or `npx` command that
+you run in the sandbox fills this new cache, so it can take longer than usual.
 
 ### 2. Container-based (Docker/Podman)
 
@@ -125,6 +146,15 @@ bridges the IDE companion connection into the container over `docker exec` (or
 `podman exec`). The companion's port and authentication token stay on the host;
 only the IDE calls that Gemini CLI needs are relayed. For details, see
 [Using with sandboxing](../ide-integration/index.md#using-with-sandboxing).
+
+**How it works (Host access):**
+
+Gemini CLI adds the `host.docker.internal` host name (with
+`--add-host host.docker.internal:host-gateway`) only when the sandbox uses the
+default network, which is when network access is on and
+`GEMINI_SANDBOX_PROXY_COMMAND` isn't set. If you set `"networkAccess": false` in
+the `tools.sandbox` object or set `GEMINI_SANDBOX_PROXY_COMMAND`, the container
+joins an internal network, and Gemini CLI doesn't add this host name.
 
 **Quick setup:**
 
@@ -185,6 +215,67 @@ and Gemini CLI will build the image automatically.
 ```bash
 BUILD_SANDBOX=1 GEMINI_SANDBOX=docker gemini -p "run my custom build"
 ```
+
+#### Using npm or npx inside the container sandbox
+
+To keep the default container sandbox image minimal, it ships **Node.js 22** and
+the bundled `gemini` CLI without preinstalled global `npm` or `npx`.
+
+If your workflow runs `npm` commands (`npm install`, `npm test`, `npm run`) or
+uses `npx`-based MCP servers inside a Docker/Podman sandbox, choose one of the
+following options:
+
+1. **Extend the default sandbox image (recommended for npm-installed CLI):**
+
+   Create `.gemini/sandbox.Dockerfile` in your project root to copy `npm` and
+   `npx` from the matching official Node.js 22 image:
+
+   ```dockerfile
+   # Replace <version> with your installed Gemini CLI version (check `gemini --version`)
+   FROM us-docker.pkg.dev/gemini-code-dev/gemini-cli/sandbox:<version>
+
+   USER root
+   COPY --from=docker.io/library/node:22-bookworm-slim /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+   RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+     && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+   USER node
+   ```
+
+   Build the image and configure Gemini CLI to use it:
+
+   ```bash
+   docker build -t gemini-cli-sandbox-with-npm -f .gemini/sandbox.Dockerfile .
+   export GEMINI_SANDBOX_IMAGE="gemini-cli-sandbox-with-npm"
+   GEMINI_SANDBOX=docker gemini
+   ```
+
+   You can also set this image permanently in your `settings.json`:
+
+   ```json
+   {
+     "tools": {
+       "sandbox": {
+         "command": "docker",
+         "image": "gemini-cli-sandbox-with-npm"
+       }
+     }
+   }
+   ```
+
+2. **Build from a Gemini CLI source checkout:**
+
+   Pass `--build-arg INCLUDE_NPM=true` when building the sandbox image locally:
+
+   ```bash
+   BUILD_SANDBOX_FLAGS="--build-arg INCLUDE_NPM=true" npm run build:sandbox
+   ```
+
+3. **Run without global `npm`/`npx` inside the container:**
+
+   Node.js 22 is included in the default sandbox image, so scripts and MCP
+   servers can invoke local Node entrypoints directly with `node`. If you prefer
+   using your host's installed toolchain, consider macOS Seatbelt
+   (`sandbox-exec`) or [tool sandboxing](#tool-sandboxing) where appropriate.
 
 ### 3. Windows Native Sandbox (Windows only)
 
@@ -447,11 +538,15 @@ $env:SANDBOX_SET_UID_GID="false"  # Disable UID/GID mapping
 - Operation requires access outside sandbox.
 - Try more permissive profile or add mount points.
 
-**Missing commands**
+**Missing commands (`npm`, `npx`, or other tools)**
 
-- Add to a custom Dockerfile. Automatic `BUILD_SANDBOX` builds are only
-  available when running Gemini CLI from source; npm installs need a prebuilt
-  image instead.
+- **`npm` or `npx` not found in container sandbox:** The default container
+  sandbox image includes Node.js 22 without global `npm`/`npx`. See
+  [Using npm or npx inside the container sandbox](#using-npm-or-npx-inside-the-container-sandbox)
+  for a custom Dockerfile and build-arg opt-in.
+- Add other required tools to a custom Dockerfile. Automatic `BUILD_SANDBOX`
+  builds are only available when running Gemini CLI from source; npm installs
+  need a prebuilt image instead.
 - Install via `sandbox.bashrc`.
 
 **Network issues**
