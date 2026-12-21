@@ -188,6 +188,36 @@ describe('GeminiAgent - RPC Dispatcher', () => {
     );
   });
 
+  it('forwards authenticated method to sessionManager.newSession', async () => {
+    const newSessionSpy = vi.fn().mockResolvedValue({
+      sessionId: 'sess-1',
+      modes: { availableModes: [], currentModeId: 'default' },
+      models: { availableModels: [], currentModelId: 'auto' },
+    });
+    (
+      agent as unknown as {
+        sessionManager: { newSession: Mock };
+      }
+    ).sessionManager = {
+      newSession: newSessionSpy,
+    };
+
+    await agent.authenticate({
+      methodId: AuthType.USE_GEMINI,
+      _meta: { 'api-key': 'test-api-key' },
+    } as unknown as acp.AuthenticateRequest);
+
+    await agent.newSession({ cwd: '/other-ws', mcpServers: [] });
+
+    expect(newSessionSpy).toHaveBeenCalledWith(
+      { cwd: '/other-ws', mcpServers: [] },
+      expect.objectContaining({
+        authType: AuthType.USE_GEMINI,
+        apiKey: 'test-api-key',
+      }),
+    );
+  });
+
   it('should authenticate correctly with gateway method', async () => {
     await agent.authenticate({
       methodId: AuthType.GATEWAY,

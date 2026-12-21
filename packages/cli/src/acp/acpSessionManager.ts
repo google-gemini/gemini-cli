@@ -26,6 +26,7 @@ import { loadCliConfig, type CliArgs } from '../config/config.js';
 import { startAutoMemoryIfEnabled } from '../utils/autoMemory.js';
 
 export interface AuthDetails {
+  authType?: AuthType;
   apiKey?: string;
   baseUrl?: string;
   customHeaders?: Record<string, string>;
@@ -89,24 +90,73 @@ export class AcpSessionManager {
     return {};
   }
 
+  private resolveSessionAuthType(
+    loadedSettings: LoadedSettings,
+    authDetails: AuthDetails,
+    fallbackAuthType?: AuthType,
+  ): AuthType | undefined {
+    const processAuthOverride =
+      authDetails.authType ?? this.settings.authOverride;
+    const authSettings = loadedSettings.merged.security?.auth;
+    const enforcedType = authSettings?.enforcedType;
+    const useExternal = authSettings?.useExternal;
+    const systemSelectedType =
+      loadedSettings.system?.settings?.security?.auth?.selectedType;
+
+    if (enforcedType) {
+      if (processAuthOverride && enforcedType !== processAuthOverride) {
+        throw new acp.RequestError(
+          -32000,
+          `Authentication is enforced to be ${enforcedType}, which conflicts with active auth method ${processAuthOverride}.`,
+        );
+      }
+      return enforcedType;
+    }
+
+    if (useExternal) {
+      return authSettings?.selectedType || fallbackAuthType;
+    }
+
+    if (systemSelectedType) {
+      if (processAuthOverride && systemSelectedType !== processAuthOverride) {
+        throw new acp.RequestError(
+          -32000,
+          `System configuration selects ${systemSelectedType}, which conflicts with active auth method ${processAuthOverride}.`,
+        );
+      }
+      return systemSelectedType;
+    }
+
+    if (processAuthOverride) {
+      return processAuthOverride;
+    }
+
+    return authSettings?.selectedType || fallbackAuthType;
+  }
+
   async newSession(
     { cwd, mcpServers }: acp.NewSessionRequest,
     authDetails: AuthDetails,
   ): Promise<acp.NewSessionResponse> {
     const sessionId = randomUUID();
     const loadedSettings = loadSettings(cwd);
+    const fallbackAuthType =
+      authDetails.baseUrl || process.env['GOOGLE_GEMINI_BASE_URL']
+        ? AuthType.GATEWAY
+        : AuthType.USE_GEMINI;
+    const authType =
+      this.resolveSessionAuthType(
+        loadedSettings,
+        authDetails,
+        fallbackAuthType,
+      ) ?? fallbackAuthType;
     const config = await this.newSessionConfig(
       sessionId,
       cwd,
       mcpServers,
       loadedSettings,
+      authType,
     );
-
-    const authType =
-      loadedSettings.merged.security.auth.selectedType ||
-      (authDetails.baseUrl || process.env['GOOGLE_GEMINI_BASE_URL']
-        ? AuthType.GATEWAY
-        : AuthType.USE_GEMINI);
 
     let isAuthenticated = false;
     let authErrorMessage = '';
@@ -260,12 +310,14 @@ export class AcpSessionManager {
     let config: Config | undefined;
     let session: Session | undefined;
     try {
-      config = await this.prepareSessionConfig(
-        sessionId,
-        cwd,
-        mcpServers,
-        authDetails,
-      );
+      const { config: preparedConfig, loadedSettings } =
+        await this.prepareSessionConfig(
+          sessionId,
+          cwd,
+          mcpServers,
+          authDetails,
+        );
+      config = preparedConfig;
 
       await config.initialize();
       startupProfiler.flush(config);
@@ -292,7 +344,7 @@ export class AcpSessionManager {
 
       const { availableModels, currentModelId } = buildAvailableModels(
         config,
-        this.settings,
+        loadedSettings,
       );
 
       const response = {
@@ -346,19 +398,30 @@ export class AcpSessionManager {
     cwd: string,
     mcpServers: acp.McpServer[],
     authDetails: AuthDetails,
-  ): Promise<Config> {
-    const selectedAuthType =
-      this.settings.merged.security.auth.selectedType ||
-      (authDetails.baseUrl || process.env['GOOGLE_GEMINI_BASE_URL']
+  ): Promise<{ config: Config; loadedSettings: LoadedSettings }> {
+    const loadedSettings = loadSettings(cwd);
+    const fallbackAuthType =
+      authDetails.baseUrl || process.env['GOOGLE_GEMINI_BASE_URL']
         ? AuthType.GATEWAY
-        : undefined);
+        : undefined;
+    const selectedAuthType = this.resolveSessionAuthType(
+      loadedSettings,
+      authDetails,
+      fallbackAuthType,
+    );
 
     if (!selectedAuthType) {
       throw acp.RequestError.authRequired();
     }
 
     // 1. Create config WITHOUT initializing it (no MCP servers started yet)
-    const config = await this.newSessionConfig(sessionId, cwd, mcpServers);
+    const config = await this.newSessionConfig(
+      sessionId,
+      cwd,
+      mcpServers,
+      loadedSettings,
+      selectedAuthType,
+    );
 
     // 2. Authenticate BEFORE initializing configuration or starting MCP servers.
     // This satisfies the security requirement to verify the user before executing
@@ -401,7 +464,7 @@ export class AcpSessionManager {
       throw e;
     }
 
-    return config;
+    return { config, loadedSettings };
   }
 
   async newSessionConfig(
@@ -409,6 +472,7 @@ export class AcpSessionManager {
     cwd: string,
     mcpServers: acp.McpServer[],
     loadedSettings?: LoadedSettings,
+    authTypeOverride?: AuthType,
   ): Promise<Config> {
     const currentSettings = loadedSettings || this.settings;
     const mergedMcpServers = { ...currentSettings.merged.mcpServers };
@@ -449,6 +513,18 @@ export class AcpSessionManager {
     const settings = {
       ...currentSettings.merged,
       mcpServers: mergedMcpServers,
+      ...(authTypeOverride &&
+      authTypeOverride !== currentSettings.merged.security?.auth?.selectedType
+        ? {
+            security: {
+              ...currentSettings.merged.security,
+              auth: {
+                ...currentSettings.merged.security?.auth,
+                selectedType: authTypeOverride,
+              },
+            },
+          }
+        : {}),
     };
 
     const config = await loadCliConfig(settings, sessionId, this.argv, { cwd });

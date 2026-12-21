@@ -350,6 +350,7 @@ export class LoadedSettings {
     isTrusted: boolean,
     errors: SettingsError[] = [],
     blockedMcpServers: ReadonlySet<string> = new Set(),
+    authOverride?: AuthType,
   ) {
     this.system = system;
     this.systemDefaults = systemDefaults;
@@ -357,6 +358,7 @@ export class LoadedSettings {
     this._workspaceFile = workspace;
     this.isTrusted = isTrusted;
     this._blockedMcpServers = blockedMcpServers;
+    this.authOverride = authOverride;
     this.workspace = isTrusted
       ? workspace
       : this.createEmptyWorkspace(workspace);
@@ -371,6 +373,7 @@ export class LoadedSettings {
   workspace: SettingsFile;
   isTrusted: boolean;
   readonly errors: SettingsError[];
+  readonly authOverride?: AuthType;
 
   private _workspaceFile: SettingsFile;
   private readonly _blockedMcpServers: ReadonlySet<string>;
@@ -2020,6 +2023,7 @@ function _doLoadSettings(workspaceDir: string): LoadedSettings {
     isTrusted,
     settingsErrors,
     blockedSystemMcpServerIds,
+    authOverride,
   );
 
   // Automatically migrate deprecated settings when loading.
