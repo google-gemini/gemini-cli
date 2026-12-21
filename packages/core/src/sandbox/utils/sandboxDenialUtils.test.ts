@@ -20,6 +20,44 @@ describe('parsePosixSandboxDenials', () => {
     expect(parsed?.filePaths).toContain('/root');
   });
 
+  it.each([
+    [
+      "Error: EPERM: operation not permitted, open '/Users/ali/Library/Application Support/App/new.txt'",
+      '/Users/ali/Library/Application Support/App/new.txt',
+    ],
+    [
+      "Error: EPERM: operation not permitted, open '/Users/ali/Документы/new.txt'",
+      '/Users/ali/Документы/new.txt',
+    ],
+    [
+      'Error: EACCES: permission denied, open "/Users/ali/Masaüstü/yeni.txt"',
+      '/Users/ali/Masaüstü/yeni.txt',
+    ],
+    [
+      "touch: cannot touch '/home/ali/My Files/new.txt': Read-only file system",
+      '/home/ali/My Files/new.txt',
+    ],
+    [
+      "touch: cannot touch '/home/ali/Документы/new.txt': Permission denied",
+      '/home/ali/Документы/new.txt',
+    ],
+    [
+      '/usr/local/bin/bash: line 1: /home/ali/Мои документы/new.txt: Permission denied',
+      '/home/ali/Мои документы/new.txt',
+    ],
+    [
+      'mkdir: cannot create directory ‘/home/ali/Documents/new’: Read-only file system',
+      '/home/ali/Documents/new',
+    ],
+    [
+      'npm ERR! code EPERM\nnpm ERR! path /home/ali/My Files/資料\nnpm ERR! syscall open',
+      '/home/ali/My Files/資料',
+    ],
+  ])('extracts only the denied path from %s', (output, expected) => {
+    const parsed = parsePosixSandboxDenials({ output } as ShellExecutionResult);
+    expect(parsed?.filePaths).toEqual([expected]);
+  });
+
   it('should detect network denial', () => {
     const parsed = parsePosixSandboxDenials({
       output: 'curl: (6) Could not resolve host: google.com',
@@ -162,6 +200,13 @@ PermissionError: [Errno 13] Permission denied: '/etc/test_sandbox_denial'`;
       error: null,
     } as unknown as ShellExecutionResult);
     expect(parsed?.filePaths).toContain('/mnt/usb/test');
+  });
+
+  it('does not fall back to a prefix of a rejected quoted path', () => {
+    const output =
+      "Operation not permitted, open '/home/ali/My Files/../secret'";
+    const parsed = parsePosixSandboxDenials({ output } as ShellExecutionResult);
+    expect(parsed?.filePaths).toBeUndefined();
   });
 
   it('should reject paths with directory traversal', () => {
