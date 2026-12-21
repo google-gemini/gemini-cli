@@ -57,6 +57,7 @@ describe('Environment Isolation', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     process.argv = originalArgv;
     process.env = { ...originalEnv };
   });
@@ -547,7 +548,7 @@ describe('Environment Isolation', () => {
       'SSH_ASKPASS',
     ];
     for (const key of gitVars) {
-      delete process.env[key];
+      vi.stubEnv(key, undefined);
     }
 
     const envContent = [
@@ -568,7 +569,7 @@ describe('Environment Isolation', () => {
       path.join(mockWorkspace, '.env'),
       path.join(mockWorkspace, GEMINI_DIR, '.env'),
     ]) {
-      delete process.env['SAFE_WORKSPACE_VAR'];
+      vi.stubEnv('SAFE_WORKSPACE_VAR', undefined);
       vi.mocked(fs.existsSync).mockImplementation(
         (p) => p.toString() === envFile,
       );
@@ -593,7 +594,7 @@ describe('Environment Isolation', () => {
   });
 
   it('should still allow GIT_SSH_COMMAND from user home .gemini/.env', () => {
-    delete process.env['GIT_SSH_COMMAND'];
+    vi.stubEnv('GIT_SSH_COMMAND', undefined);
     const homeGeminiEnv = path.join(mockHome, GEMINI_DIR, '.env');
     vi.mocked(fs.existsSync).mockImplementation(
       (p) => p.toString() === homeGeminiEnv,
