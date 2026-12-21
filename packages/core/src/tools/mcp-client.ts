@@ -1035,88 +1035,72 @@ function mergeDiscoveredOAuthConfig(
       'Discovered OAuth configuration is missing both issuer and authorizationUrl.',
     );
   }
-  const discoveredOrigin = extractOAuthUrlOrigin(
-    discoveredAnchorUrl,
-    discovered.issuer ? 'issuer' : 'authorization_endpoint',
-  );
 
+  // Validate discovered endpoint syntax without requiring endpoints to share
+  // the issuer's origin (RFC 8414 allows distinct origins), while still
+  // rejecting discovered endpoints that conflict with explicit user overrides.
   if (discovered.authorizationUrl) {
-    const discoveredAuthOrigin = extractOAuthUrlOrigin(
+    extractOAuthUrlOrigin(
       discovered.authorizationUrl,
       'authorization_endpoint',
     );
-    if (discoveredAuthOrigin !== discoveredOrigin) {
-      throw new OAuthSecurityError(
-        `Discovered OAuth authorizationUrl origin "${discoveredAuthOrigin}" does not match expected origin "${discoveredOrigin}".`,
-      );
-    }
   }
-
   if (discovered.tokenUrl) {
-    const discoveredTokenOrigin = extractOAuthUrlOrigin(
-      discovered.tokenUrl,
-      'token_endpoint',
-    );
-    if (discoveredTokenOrigin !== discoveredOrigin) {
-      throw new OAuthSecurityError(
-        `Discovered OAuth tokenUrl origin "${discoveredTokenOrigin}" does not match expected origin "${discoveredOrigin}".`,
-      );
-    }
-  }
-
-  if (configured?.authorizationUrl) {
-    const configuredAuthOrigin = extractOAuthUrlOrigin(
-      configured.authorizationUrl,
-      'authorization_endpoint',
-    );
-    if (configuredAuthOrigin !== discoveredOrigin) {
-      throw new OAuthSecurityError(
-        `Configured OAuth authorizationUrl origin "${configuredAuthOrigin}" does not match discovered origin "${discoveredOrigin}".`,
-      );
-    }
-  }
-
-  if (configured?.tokenUrl) {
-    const configuredTokenOrigin = extractOAuthUrlOrigin(
-      configured.tokenUrl,
-      'token_endpoint',
-    );
-    if (configuredTokenOrigin !== discoveredOrigin) {
-      throw new OAuthSecurityError(
-        `Configured OAuth tokenUrl origin "${configuredTokenOrigin}" does not match discovered origin "${discoveredOrigin}".`,
-      );
-    }
+    extractOAuthUrlOrigin(discovered.tokenUrl, 'token_endpoint');
   }
 
   const configuredRegistrationUrl = normalizeOptionalEndpointUrl(
     configured?.registrationUrl,
     'registration_endpoint',
   );
-  if (configuredRegistrationUrl !== undefined) {
-    const configuredRegOrigin = extractOAuthUrlOrigin(
-      configuredRegistrationUrl,
-      'registration_endpoint',
-    );
-    if (configuredRegOrigin !== discoveredOrigin) {
-      throw new OAuthSecurityError(
-        `Configured OAuth registrationUrl origin "${configuredRegOrigin}" does not match discovered origin "${discoveredOrigin}".`,
-      );
-    }
-  }
-
   const discoveredRegistrationUrl = normalizeOptionalEndpointUrl(
     discovered.registrationUrl,
     'registration_endpoint',
   );
   if (discoveredRegistrationUrl !== undefined) {
-    const discoveredRegOrigin = extractOAuthUrlOrigin(
-      discoveredRegistrationUrl,
-      'registration_endpoint',
-    );
-    if (discoveredRegOrigin !== discoveredOrigin) {
-      throw new OAuthSecurityError(
-        `Discovered OAuth registrationUrl origin "${discoveredRegOrigin}" does not match expected origin "${discoveredOrigin}".`,
+    extractOAuthUrlOrigin(discoveredRegistrationUrl, 'registration_endpoint');
+  }
+
+  const endpointOverrides: Array<{
+    configuredUrl: string | undefined;
+    discoveredUrl: string | undefined;
+    label: string;
+    field: string;
+  }> = [
+    {
+      configuredUrl: configured?.authorizationUrl,
+      discoveredUrl: discovered.authorizationUrl ?? discoveredAnchorUrl,
+      label: 'authorization_endpoint',
+      field: 'authorizationUrl',
+    },
+    {
+      configuredUrl: configured?.tokenUrl,
+      discoveredUrl: discovered.tokenUrl ?? discoveredAnchorUrl,
+      label: 'token_endpoint',
+      field: 'tokenUrl',
+    },
+    {
+      configuredUrl: configuredRegistrationUrl,
+      discoveredUrl: discoveredRegistrationUrl,
+      label: 'registration_endpoint',
+      field: 'registrationUrl',
+    },
+  ];
+  for (const override of endpointOverrides) {
+    if (override.configuredUrl && override.discoveredUrl) {
+      const configuredOrigin = extractOAuthUrlOrigin(
+        override.configuredUrl,
+        override.label,
       );
+      const discoveredOrigin = extractOAuthUrlOrigin(
+        override.discoveredUrl,
+        override.label,
+      );
+      if (configuredOrigin !== discoveredOrigin) {
+        throw new OAuthSecurityError(
+          `Configured OAuth ${override.field} origin "${configuredOrigin}" does not match discovered origin "${discoveredOrigin}".`,
+        );
+      }
     }
   }
 

@@ -451,39 +451,21 @@ export class OAuthUtils {
   static metadataToOAuthConfig(
     metadata: OAuthAuthorizationServerMetadata,
   ): MCPOAuthConfig {
-    const pinnedOrigin = extractOAuthUrlOrigin(metadata.issuer, 'issuer');
-    const authOrigin = extractOAuthUrlOrigin(
+    // Validate URL syntax, scheme, and absence of userinfo credentials without
+    // requiring endpoints to share the issuer's origin (RFC 8414 allows separate
+    // authorization, token, and registration origins).
+    extractOAuthUrlOrigin(metadata.issuer, 'issuer');
+    extractOAuthUrlOrigin(
       metadata.authorization_endpoint,
       'authorization_endpoint',
     );
-    if (authOrigin !== pinnedOrigin) {
-      throw new OAuthSecurityError(
-        `OAuth authorization_endpoint origin "${authOrigin}" does not match issuer origin "${pinnedOrigin}".`,
-      );
-    }
-    const tokenOrigin = extractOAuthUrlOrigin(
-      metadata.token_endpoint,
-      'token_endpoint',
-    );
-    if (tokenOrigin !== pinnedOrigin) {
-      throw new OAuthSecurityError(
-        `OAuth token_endpoint origin "${tokenOrigin}" does not match issuer origin "${pinnedOrigin}".`,
-      );
-    }
+    extractOAuthUrlOrigin(metadata.token_endpoint, 'token_endpoint');
     const registrationEndpoint = normalizeOptionalEndpointUrl(
       metadata.registration_endpoint,
       'registration_endpoint',
     );
     if (registrationEndpoint !== undefined) {
-      const registrationOrigin = extractOAuthUrlOrigin(
-        registrationEndpoint,
-        'registration_endpoint',
-      );
-      if (registrationOrigin !== pinnedOrigin) {
-        throw new OAuthSecurityError(
-          `OAuth registration_endpoint origin "${registrationOrigin}" does not match issuer origin "${pinnedOrigin}".`,
-        );
-      }
+      extractOAuthUrlOrigin(registrationEndpoint, 'registration_endpoint');
     }
 
     return {
@@ -601,14 +583,9 @@ export class OAuthUtils {
         );
       }
 
-      const pinnedOrigin = extractOAuthUrlOrigin(
-        authServerMetadata.issuer,
-        'issuer',
-      );
       const endpointValidationOptions: OAuthUrlValidationOptions = {
         allowLoopback: options?.allowLoopback,
         allowPrivateNetwork: options?.allowPrivateNetwork,
-        expectedOrigin: pinnedOrigin,
       };
 
       if (!hasAuthEndpoint) {
