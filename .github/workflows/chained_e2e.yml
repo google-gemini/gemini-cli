@@ -18,20 +18,22 @@ on:
         required: true
 
 concurrency:
-  group: '${{ github.workflow }}-${{ github.head_ref || github.event.workflow_run.head_branch || github.ref }}'
+  group: "${{ github.workflow }}-${{ github.head_ref || (github.event_name == 'workflow_run' && format('{0}-{1}', github.event.workflow_run.head_repository.id, github.event.workflow_run.head_branch)) || github.ref }}"
   cancel-in-progress: |-
     ${{ github.event_name != 'push' && github.event_name != 'merge_group' }}
 
 permissions:
   contents: 'read'
-  statuses: 'write'
 
 jobs:
   merge_queue_skipper:
     name: 'Merge Queue Skipper'
-    permissions: 'read-all'
+    permissions:
+      checks: 'read'
+      contents: 'read'
+      pull-requests: 'read'
     runs-on: 'gemini-cli-ubuntu-16-core'
-    if: "github.repository == 'google-gemini/gemini-cli'"
+    if: "github.repository == 'google-gemini/gemini-cli' && github.event_name == 'merge_group'"
     outputs:
       skip: '${{ steps.merge-queue-e2e-skipper.outputs.skip-check }}'
     steps:
@@ -43,85 +45,207 @@ jobs:
 
   download_repo_name:
     runs-on: 'gemini-cli-ubuntu-16-core'
-    if: "github.repository == 'google-gemini/gemini-cli' && (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_run')"
+    permissions:
+      actions: 'read'
+    if: >-
+      github.repository == 'google-gemini/gemini-cli' &&
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'workflow_dispatch') &&
+      (
+        github.event.workflow_run.event != 'workflow_dispatch' ||
+        (
+          github.event.workflow_run.head_repository.full_name == github.repository &&
+          format('{0}', github.event.workflow_run.head_repository.id) == github.repository_id
+        )
+      )
     outputs:
       repo_name: '${{ steps.output-repo-name.outputs.repo_name }}'
       head_sha: '${{ steps.output-repo-name.outputs.head_sha }}'
     steps:
-      - name: 'Mock Repo Artifact'
-        if: "${{ github.event_name == 'workflow_dispatch' }}"
-        env:
-          REPO_NAME: '${{ github.event.inputs.repo_name }}'
-        run: |
-          mkdir -p ./pr
-          echo "${REPO_NAME}" > ./pr/repo_name
-      - uses: 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' # ratchet:actions/upload-artifact@v4
-        with:
-          name: 'repo_name'
-          path: 'pr/'
       - name: 'Download the repo_name artifact'
         uses: 'actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0' # ratchet:actions/download-artifact@v5
-        env:
-          RUN_ID: "${{ github.event_name == 'workflow_run' && github.event.workflow_run.id || github.run_id  }}"
         with:
           github-token: '${{ secrets.GITHUB_TOKEN }}'
           name: 'repo_name'
-          run-id: '${{ env.RUN_ID }}'
+          run-id: '${{ github.event.workflow_run.id }}'
           path: '${{ runner.temp }}/artifacts'
       - name: 'Output Repo Name and SHA'
         id: 'output-repo-name'
         uses: 'actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd' # ratchet:actions/github-script@v8
+        env:
+          RUNNER_TEMP_DIR: '${{ runner.temp }}'
+          EXPECTED_REPO: '${{ github.repository }}'
+          WORKFLOW_RUN_EVENT: '${{ github.event.workflow_run.event }}'
+          WORKFLOW_RUN_HEAD_REPO: '${{ github.event.workflow_run.head_repository.full_name }}'
+          WORKFLOW_RUN_HEAD_SHA: '${{ github.event.workflow_run.head_sha }}'
         with:
           github-token: '${{ secrets.GITHUB_TOKEN }}'
           script: |
-            const fs = require('fs');
-            const path = require('path');
-            const temp = '${{ runner.temp }}/artifacts';
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const temp = path.join(process.env.RUNNER_TEMP_DIR, 'artifacts');
+            const expectedRepo = process.env.EXPECTED_REPO;
+            const expectedEvent = process.env.WORKFLOW_RUN_EVENT;
+            const expectedHeadRepo = process.env.WORKFLOW_RUN_HEAD_REPO;
+            const expectedHeadSha = process.env.WORKFLOW_RUN_HEAD_SHA;
             const repoPath = path.join(temp, 'repo_name');
-            if (fs.existsSync(repoPath)) {
-              const repo_name = String(fs.readFileSync(repoPath)).trim();
-              core.setOutput('repo_name', repo_name);
-            }
             const shaPath = path.join(temp, 'head_sha');
-            if (fs.existsSync(shaPath)) {
-              const head_sha = String(fs.readFileSync(shaPath)).trim();
-              core.setOutput('head_sha', head_sha);
+            if (!fs.existsSync(repoPath) || !fs.existsSync(shaPath)) {
+              core.setFailed('Missing repo_name or head_sha artifact file.');
+              return;
             }
+            const repo_name = fs.readFileSync(repoPath, 'utf8').trim();
+            const head_sha = fs.readFileSync(shaPath, 'utf8').trim();
+            if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo_name)) {
+              core.setFailed(`Invalid artifact repo_name: ${repo_name}`);
+              return;
+            }
+            if (!/^[0-9a-f]{40}$/i.test(head_sha)) {
+              core.setFailed(`Invalid artifact head_sha: ${head_sha}`);
+              return;
+            }
+            if (expectedEvent === 'pull_request') {
+              if (repo_name !== expectedHeadRepo) {
+                core.setFailed(
+                  `Artifact repo_name (${repo_name}) does not match workflow_run.head_repository (${expectedHeadRepo}).`,
+                );
+                return;
+              }
+              if (head_sha !== expectedHeadSha) {
+                core.setFailed(
+                  `Artifact head_sha (${head_sha}) does not match workflow_run.head_sha (${expectedHeadSha}).`,
+                );
+                return;
+              }
+            } else if (expectedEvent === 'workflow_dispatch') {
+              if (repo_name !== expectedRepo) {
+                core.setFailed(
+                  `Unexpected workflow_dispatch artifact repo_name: ${repo_name}`,
+                );
+                return;
+              }
+            } else {
+              core.setFailed(`Unsupported workflow_run event: ${expectedEvent}`);
+              return;
+            }
+            core.setOutput('repo_name', repo_name);
+            core.setOutput('head_sha', head_sha);
 
   parse_run_context:
     name: 'Parse run context'
     runs-on: 'gemini-cli-ubuntu-16-core'
     needs: 'download_repo_name'
-    if: "github.repository == 'google-gemini/gemini-cli' && always()"
+    if: >-
+      github.repository == 'google-gemini/gemini-cli' &&
+      !cancelled() &&
+      (
+        github.event_name == 'push' ||
+        github.event_name == 'merge_group' ||
+        github.event_name == 'workflow_dispatch' ||
+        (
+          github.event_name == 'workflow_run' &&
+          github.event.workflow_run.conclusion == 'success' &&
+          needs.download_repo_name.result == 'success'
+        )
+      )
     outputs:
       repository: '${{ steps.set_context.outputs.REPO }}'
       sha: '${{ steps.set_context.outputs.SHA }}'
+      is_fork: '${{ steps.set_context.outputs.IS_FORK }}'
     steps:
       - id: 'set_context'
         name: 'Set dynamic repository and SHA'
         env:
-          REPO: '${{ needs.download_repo_name.outputs.repo_name || github.repository }}'
-          SHA: '${{ needs.download_repo_name.outputs.head_sha || github.event.inputs.head_sha || github.event.workflow_run.head_sha || github.sha }}'
+          EVENT_NAME: '${{ github.event_name }}'
+          ARTIFACT_REPO: '${{ needs.download_repo_name.outputs.repo_name }}'
+          ARTIFACT_SHA: '${{ needs.download_repo_name.outputs.head_sha }}'
+          WORKFLOW_RUN_EVENT: '${{ github.event.workflow_run.event }}'
+          WORKFLOW_RUN_HEAD_REPO: '${{ github.event.workflow_run.head_repository.full_name }}'
+          WORKFLOW_RUN_HEAD_REPO_ID: '${{ github.event.workflow_run.head_repository.id }}'
+          GITHUB_REPOSITORY_ID: '${{ github.repository_id }}'
+          INPUT_REPO: '${{ github.event.inputs.repo_name }}'
+          INPUT_SHA: '${{ github.event.inputs.head_sha }}'
+          PUSH_REPO: '${{ github.repository }}'
+          PUSH_SHA: '${{ github.sha }}'
         shell: 'bash'
         run: |
-          echo "REPO=$REPO" >> "$GITHUB_OUTPUT"
-          echo "SHA=$SHA" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          IS_FORK='true'
+          case "$EVENT_NAME" in
+            workflow_run)
+              REPO="$ARTIFACT_REPO"
+              SHA="$ARTIFACT_SHA"
+              if [[ "$WORKFLOW_RUN_EVENT" == 'pull_request' && "$REPO" != "$WORKFLOW_RUN_HEAD_REPO" ]]; then
+                echo "Repository mismatch: $REPO vs $WORKFLOW_RUN_HEAD_REPO" >&2
+                exit 1
+              fi
+              if [[ "$WORKFLOW_RUN_EVENT" == 'workflow_dispatch' && "$REPO" != "$GITHUB_REPOSITORY" ]]; then
+                echo "Unexpected workflow_dispatch repository: $REPO" >&2
+                exit 1
+              fi
+              if [[ -n "$GITHUB_REPOSITORY_ID" && "$REPO" == "$GITHUB_REPOSITORY" && "$WORKFLOW_RUN_HEAD_REPO" == "$GITHUB_REPOSITORY" && "$WORKFLOW_RUN_HEAD_REPO_ID" == "$GITHUB_REPOSITORY_ID" ]]; then
+                IS_FORK='false'
+              fi
+              ;;
+            workflow_dispatch)
+              REPO="$INPUT_REPO"
+              SHA="$INPUT_SHA"
+              if [[ "$REPO" == "$GITHUB_REPOSITORY" ]]; then
+                IS_FORK='false'
+              fi
+              ;;
+            push|merge_group)
+              REPO="$PUSH_REPO"
+              SHA="$PUSH_SHA"
+              if [[ "$REPO" == "$GITHUB_REPOSITORY" ]]; then
+                IS_FORK='false'
+              fi
+              ;;
+            *)
+              echo "Unsupported event: $EVENT_NAME" >&2
+              exit 1
+              ;;
+          esac
+          if [[ ! "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "Invalid repository: $REPO" >&2
+            exit 1
+          fi
+          if [[ ! "$SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "Invalid SHA: $SHA" >&2
+            exit 1
+          fi
+          printf 'REPO=%s\nSHA=%s\nIS_FORK=%s\n' "$REPO" "$SHA" "$IS_FORK" >> "$GITHUB_OUTPUT"
+
+  fork_approval:
+    name: 'Approve Fork E2E'
+    needs: 'parse_run_context'
+    environment: 'eval-gate'
+    if: >-
+      github.repository == 'google-gemini/gemini-cli' &&
+      !cancelled() &&
+      needs.parse_run_context.result == 'success' &&
+      needs.parse_run_context.outputs.is_fork == 'true'
+    runs-on: 'gemini-cli-ubuntu-16-core'
+    steps:
+      - name: 'Confirm maintainer approval'
+        run: 'echo "External fork workflow approved via eval-gate."'
 
   set_pending_status:
     runs-on: 'gemini-cli-ubuntu-16-core'
-    permissions: 'write-all'
+    permissions:
+      statuses: 'write'
     needs:
       - 'parse_run_context'
-    if: "github.repository == 'google-gemini/gemini-cli' && always()"
+    if: "github.repository == 'google-gemini/gemini-cli' && !cancelled() && needs.parse_run_context.result == 'success'"
     steps:
       - name: 'Set pending status'
         uses: 'myrotvorets/set-commit-status-action@16037e056d73b2d3c88e37e393ff369047f70886' # ratchet:myrotvorets/set-commit-status-action@master
-        if: "github.repository == 'google-gemini/gemini-cli' && always()"
         with:
           allowForks: 'true'
           repo: '${{ github.repository }}'
           sha: '${{ needs.parse_run_context.outputs.sha }}'
-          token: '${{ secrets.GEMINI_CLI_ROBOT_GITHUB_PAT }}'
+          token: '${{ secrets.GITHUB_TOKEN }}'
           status: 'pending'
           context: 'E2E (Chained)'
 
@@ -130,9 +254,17 @@ jobs:
     needs:
       - 'merge_queue_skipper'
       - 'parse_run_context'
+      - 'fork_approval'
     runs-on: 'gemini-cli-ubuntu-16-core'
-    if: |
-      github.repository == 'google-gemini/gemini-cli' && always() && (needs.merge_queue_skipper.result !='success' || needs.merge_queue_skipper.outputs.skip != 'true')
+    if: >-
+      github.repository == 'google-gemini/gemini-cli' &&
+      !cancelled() &&
+      needs.parse_run_context.result == 'success' &&
+      (
+        (needs.parse_run_context.outputs.is_fork == 'false' && needs.fork_approval.result == 'skipped') ||
+        (needs.parse_run_context.outputs.is_fork == 'true' && needs.fork_approval.result == 'success')
+      ) &&
+      (needs.merge_queue_skipper.result != 'success' || needs.merge_queue_skipper.outputs.skip != 'true')
     strategy:
       fail-fast: false
       matrix:
@@ -171,10 +303,11 @@ jobs:
           GEMINI_CLI_TRUST_WORKSPACE: true
           KEEP_OUTPUT: 'true'
           VERBOSE: 'true'
-          BUILD_SANDBOX_FLAGS: '--cache-from type=gha --cache-to type=gha,mode=max'
+          MATRIX_SANDBOX: '${{ matrix.sandbox }}'
+          BUILD_SANDBOX_FLAGS: "${{ (github.event_name == 'push' || github.event_name == 'merge_group') && '--cache-from type=gha --cache-to type=gha,mode=max' || '--cache-from type=gha' }}"
         shell: 'bash'
         run: |
-          if [[ "${{ matrix.sandbox }}" == "sandbox:docker" ]]; then
+          if [[ "${MATRIX_SANDBOX}" == "sandbox:docker" ]]; then
             npm run test:integration:sandbox:docker
           else
             npm run test:integration:sandbox:none
@@ -185,9 +318,17 @@ jobs:
     needs:
       - 'merge_queue_skipper'
       - 'parse_run_context'
+      - 'fork_approval'
     runs-on: 'macos-latest-large'
-    if: |
-      github.repository == 'google-gemini/gemini-cli' && always() && (needs.merge_queue_skipper.result !='success' || needs.merge_queue_skipper.outputs.skip != 'true')
+    if: >-
+      github.repository == 'google-gemini/gemini-cli' &&
+      !cancelled() &&
+      needs.parse_run_context.result == 'success' &&
+      (
+        (needs.parse_run_context.outputs.is_fork == 'false' && needs.fork_approval.result == 'skipped') ||
+        (needs.parse_run_context.outputs.is_fork == 'true' && needs.fork_approval.result == 'success')
+      ) &&
+      (needs.merge_queue_skipper.result != 'success' || needs.merge_queue_skipper.outputs.skip != 'true')
     steps:
       - name: 'Checkout'
         uses: 'actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955' # ratchet:actions/checkout@v5
@@ -226,8 +367,16 @@ jobs:
     needs:
       - 'merge_queue_skipper'
       - 'parse_run_context'
-    if: |
-      github.repository == 'google-gemini/gemini-cli' && always() && (needs.merge_queue_skipper.result !='success' || needs.merge_queue_skipper.outputs.skip != 'true')
+      - 'fork_approval'
+    if: >-
+      github.repository == 'google-gemini/gemini-cli' &&
+      !cancelled() &&
+      needs.parse_run_context.result == 'success' &&
+      (
+        (needs.parse_run_context.outputs.is_fork == 'false' && needs.fork_approval.result == 'skipped') ||
+        (needs.parse_run_context.outputs.is_fork == 'true' && needs.fork_approval.result == 'success')
+      ) &&
+      (needs.merge_queue_skipper.result != 'success' || needs.merge_queue_skipper.outputs.skip != 'true')
     runs-on: 'gemini-cli-windows-16-core'
     steps:
       - name: 'Checkout'
@@ -241,7 +390,6 @@ jobs:
         uses: 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020' # ratchet:actions-node@v4
         with:
           node-version: '20.x'
-          cache: 'npm'
 
       - name: 'Configure Windows Defender exclusions'
         run: |
@@ -308,9 +456,17 @@ jobs:
     needs:
       - 'merge_queue_skipper'
       - 'parse_run_context'
+      - 'fork_approval'
     runs-on: 'gemini-cli-ubuntu-16-core'
-    if: |
-      github.repository == 'google-gemini/gemini-cli' && always() && (needs.merge_queue_skipper.result !='success' || needs.merge_queue_skipper.outputs.skip != 'true')
+    if: >-
+      github.repository == 'google-gemini/gemini-cli' &&
+      !cancelled() &&
+      needs.parse_run_context.result == 'success' &&
+      (
+        (needs.parse_run_context.outputs.is_fork == 'false' && needs.fork_approval.result == 'skipped') ||
+        (needs.parse_run_context.outputs.is_fork == 'true' && needs.fork_approval.result == 'success')
+      ) &&
+      (needs.merge_queue_skipper.result != 'success' || needs.merge_queue_skipper.outputs.skip != 'true')
     steps:
       - name: 'Checkout'
         uses: 'actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955' # ratchet:actions/checkout@v5
@@ -351,7 +507,7 @@ jobs:
         run: 'npm run test:always_passing_evals'
 
       - name: 'Upload Reliability Logs'
-        if: "always() && steps.check_evals.outputs.should_run == 'true'"
+        if: "!cancelled() && steps.check_evals.outputs.should_run == 'true'"
         uses: 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' # ratchet:actions/upload-artifact@v4
         with:
           name: 'eval-logs-${{ github.run_id }}-${{ github.run_attempt }}'
@@ -360,14 +516,23 @@ jobs:
 
   e2e:
     name: 'E2E'
-    if: |
-      github.repository == 'google-gemini/gemini-cli' && always() && (needs.merge_queue_skipper.result !='success' || needs.merge_queue_skipper.outputs.skip != 'true')
+    if: >-
+      github.repository == 'google-gemini/gemini-cli' &&
+      !cancelled() &&
+      needs.parse_run_context.result == 'success' &&
+      (
+        (needs.parse_run_context.outputs.is_fork == 'false' && needs.fork_approval.result == 'skipped') ||
+        (needs.parse_run_context.outputs.is_fork == 'true' && needs.fork_approval.result == 'success')
+      ) &&
+      (needs.merge_queue_skipper.result != 'success' || needs.merge_queue_skipper.outputs.skip != 'true')
     needs:
       - 'e2e_linux'
       - 'e2e_mac'
       - 'e2e_windows'
       - 'evals'
       - 'merge_queue_skipper'
+      - 'parse_run_context'
+      - 'fork_approval'
     runs-on: 'gemini-cli-ubuntu-16-core'
     steps:
       - name: 'Check E2E test results'
@@ -388,19 +553,29 @@ jobs:
 
   set_workflow_status:
     runs-on: 'gemini-cli-ubuntu-16-core'
-    permissions: 'write-all'
-    if: "github.repository == 'google-gemini/gemini-cli' && always()"
+    permissions:
+      statuses: 'write'
+    if: >-
+      github.repository == 'google-gemini/gemini-cli' &&
+      !cancelled() &&
+      needs.parse_run_context.result == 'success' &&
+      (
+        needs.fork_approval.result == 'failure' ||
+        (needs.parse_run_context.outputs.is_fork == 'false' && needs.fork_approval.result == 'skipped') ||
+        (needs.parse_run_context.outputs.is_fork == 'true' && needs.fork_approval.result == 'success')
+      )
     needs:
+      - 'merge_queue_skipper'
       - 'parse_run_context'
+      - 'fork_approval'
       - 'e2e'
     steps:
       - name: 'Set workflow status'
         uses: 'myrotvorets/set-commit-status-action@16037e056d73b2d3c88e37e393ff369047f70886' # ratchet:myrotvorets/set-commit-status-action@master
-        if: "github.repository == 'google-gemini/gemini-cli' && always()"
         with:
           allowForks: 'true'
           repo: '${{ github.repository }}'
           sha: '${{ needs.parse_run_context.outputs.sha }}'
           token: '${{ secrets.GITHUB_TOKEN }}'
-          status: '${{ needs.e2e.result }}'
+          status: "${{ (needs.fork_approval.result == 'failure' && 'failure') || (needs.e2e.result == 'skipped' && needs.merge_queue_skipper.outputs.skip == 'true' && 'success') || needs.e2e.result }}"
           context: 'E2E (Chained)'
