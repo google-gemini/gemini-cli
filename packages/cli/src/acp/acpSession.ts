@@ -11,6 +11,7 @@ import {
   coreEvents,
   CoreEvent,
   type ApprovalModeChangedPayload,
+  type RetryAttemptPayload,
   logToolCall,
   convertToFunctionResponse,
   ToolConfirmationOutcome,
@@ -39,6 +40,7 @@ import {
   type ToolConfirmationRequest,
   resolveAtCommandPath,
   type ResolvedAtCommandPath,
+  tokenLimit,
 } from '@google/gemini-cli-core';
 import * as acp from '@agentclientprotocol/sdk';
 import type { Part, FunctionCall } from '@google/genai';
@@ -83,6 +85,7 @@ export class Session {
       CoreEvent.ApprovalModeChanged,
       this.handleApprovalModeChanged,
     );
+    coreEvents.on(CoreEvent.RetryAttempt, this.handleRetryAttempt);
 
     // Subscribe to tool confirmation requests to handle policy checks (e.g. auto-allowing safe shell commands)
     this.context.config
@@ -187,12 +190,37 @@ export class Session {
     }
   };
 
-  dispose(): void {
+  private handleRetryAttempt = (payload: RetryAttemptPayload) => {
+    if (payload.sessionId === this.id) {
+      const delaySec = Math.max(1, Math.round(payload.delayMs / 1000));
+      this.sendUpdate({
+        sessionUpdate: 'agent_thought_chunk',
+        content: {
+          type: 'text',
+          text: `[Retry ${payload.attempt}/${payload.maxAttempts}] ${payload.error || 'Request failed'}. Retrying in ${delaySec}s...`,
+        },
+      }).catch((err) => {
+        debugLogger.error(`Failed to send retry session update: ${err}`);
+      });
+    }
+  };
+
+  async dispose(): Promise<void> {
+    this.pendingPrompt?.abort();
+    this.pendingPrompt = null;
     coreEvents.off(
       CoreEvent.ApprovalModeChanged,
       this.handleApprovalModeChanged,
     );
+    coreEvents.off(CoreEvent.RetryAttempt, this.handleRetryAttempt);
     this.disposeController.abort();
+    if (this.context.config?.dispose) {
+      try {
+        await this.context.config.dispose();
+      } catch (err) {
+        debugLogger.error(`Error disposing config: ${err}`);
+      }
+    }
   }
 
   async cancelPendingPrompt(): Promise<void> {
@@ -314,10 +342,27 @@ export class Session {
     this.pendingPrompt = pendingSend;
 
     await this.context.config.waitForMcpInit();
+    if (pendingSend.signal.aborted) {
+      return { stopReason: 'cancelled' };
+    }
 
     const promptId = Math.random().toString(16).slice(2);
 
-    const parts = await this.#resolvePrompt(params.prompt, pendingSend.signal);
+    let parts: Part[];
+    try {
+      parts = await this.#resolvePrompt(params.prompt, pendingSend.signal);
+    } catch (error) {
+      if (
+        pendingSend.signal.aborted ||
+        (error instanceof Error && error.name === 'AbortError')
+      ) {
+        return { stopReason: 'cancelled' };
+      }
+      throw error;
+    }
+    if (pendingSend.signal.aborted) {
+      return { stopReason: 'cancelled' };
+    }
 
     // Command interception
     let commandText = '';
@@ -349,6 +394,11 @@ export class Session {
       if (handled) {
         return {
           stopReason: 'end_turn',
+          usage: {
+            inputTokens: 0,
+            outputTokens: 0,
+            totalTokens: 0,
+          },
           _meta: {
             quota: {
               token_count: { input_tokens: 0, output_tokens: 0 },
@@ -361,35 +411,49 @@ export class Session {
 
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
+    let totalCachedTokens = 0;
+    let totalThoughtTokens = 0;
     const modelUsageMap = new Map<string, { input: number; output: number }>();
+
+    const buildPromptResponse = (
+      stopReason: acp.StopReason,
+    ): acp.PromptResponse => ({
+      stopReason,
+      usage: {
+        inputTokens: totalInputTokens,
+        outputTokens: totalOutputTokens,
+        cachedReadTokens: totalCachedTokens || undefined,
+        thoughtTokens: totalThoughtTokens || undefined,
+        totalTokens: totalInputTokens + totalOutputTokens,
+      },
+      _meta: {
+        quota: {
+          token_count: {
+            input_tokens: totalInputTokens,
+            output_tokens: totalOutputTokens,
+          },
+          model_usage: Array.from(modelUsageMap.entries()).map(
+            ([modelName, counts]) => ({
+              model: modelName,
+              token_count: {
+                input_tokens: counts.input,
+                output_tokens: counts.output,
+              },
+            }),
+          ),
+        },
+      },
+    });
 
     let currentParts: Part[] = parts;
     let turnCount = 0;
     const maxTurns = this.context.config.getMaxSessionTurns();
+    let isFirstChunkAfterRetry = false;
 
     while (true) {
       turnCount++;
       if (maxTurns >= 0 && turnCount > maxTurns) {
-        return {
-          stopReason: 'max_turn_requests',
-          _meta: {
-            quota: {
-              token_count: {
-                input_tokens: totalInputTokens,
-                output_tokens: totalOutputTokens,
-              },
-              model_usage: Array.from(modelUsageMap.entries()).map(
-                ([modelName, counts]) => ({
-                  model: modelName,
-                  token_count: {
-                    input_tokens: counts.input,
-                    output_tokens: counts.output,
-                  },
-                }),
-              ),
-            },
-          },
-        };
+        return buildPromptResponse('max_turn_requests');
       }
 
       if (pendingSend.signal.aborted) {
@@ -401,6 +465,8 @@ export class Session {
       let turnModelId = this.context.config.getModel();
       let turnInputTokens = 0;
       let turnOutputTokens = 0;
+      let turnCachedTokens = 0;
+      let turnThoughtTokens = 0;
 
       try {
         const responseStream = this.context.geminiClient.sendMessageStream(
@@ -421,10 +487,16 @@ export class Session {
                 text: event.value,
               };
 
-              await this.sendUpdate({
+              const update: acp.SessionUpdate = {
                 sessionUpdate: 'agent_message_chunk',
                 content,
-              });
+                ...(isFirstChunkAfterRetry
+                  ? { _meta: { retry: true, reset: true } }
+                  : {}),
+              };
+              isFirstChunkAfterRetry = false;
+
+              await this.sendUpdate(update);
               break;
             }
 
@@ -434,6 +506,23 @@ export class Session {
                 sessionUpdate: 'agent_thought_chunk',
                 content: { type: 'text', text: thoughtText },
               });
+              break;
+            }
+
+            case GeminiEventType.Retry: {
+              toolCallRequests.length = 0;
+              debugLogger.warn(
+                'Model stream interrupted mid-response; retrying prompt...',
+              );
+              await this.sendUpdate({
+                sessionUpdate: 'agent_thought_chunk',
+                content: {
+                  type: 'text',
+                  text: '_[Stream interrupted. Retrying response...]_',
+                },
+                _meta: { retry: true },
+              });
+              isFirstChunkAfterRetry = true;
               break;
             }
 
@@ -447,6 +536,18 @@ export class Session {
                 turnInputTokens = usage.promptTokenCount ?? turnInputTokens;
                 turnOutputTokens =
                   usage.candidatesTokenCount ?? turnOutputTokens;
+                turnCachedTokens =
+                  usage.cachedContentTokenCount ?? turnCachedTokens;
+                turnThoughtTokens =
+                  usage.thoughtsTokenCount ?? turnThoughtTokens;
+
+                await this.sendUpdate({
+                  sessionUpdate: 'usage_update',
+                  used: turnInputTokens + turnOutputTokens,
+                  size: tokenLimit(
+                    turnModelId || this.context.config.getModel(),
+                  ),
+                });
               }
               break;
             }
@@ -510,30 +611,16 @@ export class Session {
             (error.type === 'NO_RESPONSE_TEXT' ||
               error.type === 'NO_FINISH_REASON' ||
               error.type === 'MALFORMED_FUNCTION_CALL' ||
-              error.type === 'UNEXPECTED_TOOL_CALL'))
+              error.type === 'UNEXPECTED_TOOL_CALL' ||
+              error.type === 'MAX_TOKENS_EXCEEDED' ||
+              error.type === 'SAFETY_BLOCKED' ||
+              error.type === 'RECITATION_BLOCKED' ||
+              error.type === 'OTHER_BLOCKED' ||
+              error.type === 'THINKING_ONLY_RESPONSE'))
         ) {
           // The stream ended with an empty response or malformed tool call.
           // Treat this as a graceful end to the model's turn rather than a crash.
-          return {
-            stopReason: 'end_turn',
-            _meta: {
-              quota: {
-                token_count: {
-                  input_tokens: totalInputTokens,
-                  output_tokens: totalOutputTokens,
-                },
-                model_usage: Array.from(modelUsageMap.entries()).map(
-                  ([modelName, counts]) => ({
-                    model: modelName,
-                    token_count: {
-                      input_tokens: counts.input,
-                      output_tokens: counts.output,
-                    },
-                  }),
-                ),
-              },
-            },
-          };
+          return buildPromptResponse('end_turn');
         }
 
         throw new acp.RequestError(
@@ -544,6 +631,8 @@ export class Session {
 
       totalInputTokens += turnInputTokens;
       totalOutputTokens += turnOutputTokens;
+      totalCachedTokens += turnCachedTokens;
+      totalThoughtTokens += turnThoughtTokens;
 
       if (turnInputTokens > 0 || turnOutputTokens > 0) {
         const existing = modelUsageMap.get(turnModelId) ?? {
@@ -556,26 +645,7 @@ export class Session {
       }
 
       if (stopReason !== 'end_turn') {
-        return {
-          stopReason,
-          _meta: {
-            quota: {
-              token_count: {
-                input_tokens: totalInputTokens,
-                output_tokens: totalOutputTokens,
-              },
-              model_usage: Array.from(modelUsageMap.entries()).map(
-                ([modelName, counts]) => ({
-                  model: modelName,
-                  token_count: {
-                    input_tokens: counts.input,
-                    output_tokens: counts.output,
-                  },
-                }),
-              ),
-            },
-          },
-        };
+        return buildPromptResponse(stopReason);
       }
 
       if (toolCallRequests.length === 0) {
@@ -597,28 +667,7 @@ export class Session {
       currentParts = toolResponseParts;
     }
 
-    const modelUsageArray = Array.from(modelUsageMap.entries()).map(
-      ([modelName, counts]) => ({
-        model: modelName,
-        token_count: {
-          input_tokens: counts.input,
-          output_tokens: counts.output,
-        },
-      }),
-    );
-
-    return {
-      stopReason: 'end_turn',
-      _meta: {
-        quota: {
-          token_count: {
-            input_tokens: totalInputTokens,
-            output_tokens: totalOutputTokens,
-          },
-          model_usage: modelUsageArray,
-        },
-      },
-    };
+    return buildPromptResponse('end_turn');
   }
 
   private async handleCommand(
@@ -738,12 +787,22 @@ export class Session {
           });
         }
 
-        if (content.length === 0 && explanation) {
+        if (explanation) {
           content.push({
             type: 'content',
             content: { type: 'text', text: explanation },
           });
         }
+
+        await this.sendUpdate({
+          sessionUpdate: 'tool_call',
+          toolCallId: callId,
+          status: 'pending',
+          title: displayTitle,
+          content,
+          locations: invocation.toolLocations(),
+          kind: toAcpToolKind(tool.kind),
+        });
 
         const params: acp.RequestPermissionRequest = {
           sessionId: this.id,
@@ -759,6 +818,19 @@ export class Session {
             content,
             locations: invocation.toolLocations(),
             kind: toAcpToolKind(tool.kind),
+            ...(confirmationDetails.type === 'mcp' && {
+              _meta: {
+                'gemini-cli': {
+                  mcp: {
+                    server_name:
+                      confirmationDetails.serverName?.trim() ||
+                      'generic_server',
+                    tool_name:
+                      confirmationDetails.toolName?.trim() || 'generic_tool',
+                  },
+                },
+              },
+            }),
           },
         };
 
@@ -786,10 +858,24 @@ export class Session {
         );
 
         switch (outcome) {
-          case ToolConfirmationOutcome.Cancel:
-            return errorResponse(
-              new Error(`Tool "${fc.name}" was canceled by the user.`),
+          case ToolConfirmationOutcome.Cancel: {
+            const cancelError = new Error(
+              `Tool "${fc.name}" was canceled by the user.`,
             );
+            await this.sendUpdate({
+              sessionUpdate: 'tool_call_update',
+              toolCallId: callId,
+              status: 'failed',
+              content: [
+                {
+                  type: 'content',
+                  content: { type: 'text', text: cancelError.message },
+                },
+              ],
+              kind: toAcpToolKind(tool.kind),
+            });
+            return errorResponse(cancelError);
+          }
           case ToolConfirmationOutcome.ProceedOnce:
           case ToolConfirmationOutcome.ProceedAlways:
           case ToolConfirmationOutcome.ProceedAlwaysAndSave:
@@ -941,6 +1027,10 @@ export class Session {
     message: acp.ContentBlock[],
     abortSignal: AbortSignal,
   ): Promise<Part[]> {
+    if (abortSignal.aborted) {
+      throw new DOMException('The operation was aborted', 'AbortError');
+    }
+
     const FILE_URI_SCHEME = 'file://';
 
     const embeddedContext: acp.EmbeddedResourceResource[] = [];
@@ -987,6 +1077,10 @@ export class Session {
       return parts;
     }
 
+    if (abortSignal.aborted) {
+      throw new DOMException('The operation was aborted', 'AbortError');
+    }
+
     const atPathToResolvedSpecMap = new Map<string, string>();
 
     // Get centralized file discovery service
@@ -1015,6 +1109,9 @@ export class Session {
     }
 
     for (const atPathPart of atPathCommandParts) {
+      if (abortSignal.aborted) {
+        throw new DOMException('The operation was aborted', 'AbortError');
+      }
       const pathName = atPathPart.fileData!.fileUri;
       // Check if path should be ignored
       if (fileDiscovery.shouldIgnoreFile(pathName, fileFilteringOptions)) {
@@ -1025,6 +1122,7 @@ export class Session {
       let currentPathSpec = pathName;
       let resolvedSuccessfully = false;
       let readDirectly = false;
+      let isDirectory = false;
 
       const result = await resolveAtCommandPath(
         pathName,
@@ -1215,18 +1313,10 @@ export class Session {
             const stats = resolved
               ? resolved.stats
               : await fs.stat(absolutePath);
-            if (stats.isDirectory()) {
-              currentPathSpec = pathName.endsWith('/')
-                ? `${pathName}**`
-                : `${pathName}/**`;
-              this.debug(
-                `Path ${pathName} resolved to directory, using glob: ${currentPathSpec}`,
-              );
-            } else {
-              this.debug(
-                `Path ${pathName} resolved to file: ${currentPathSpec}`,
-              );
-            }
+            isDirectory = stats.isDirectory();
+            this.debug(
+              `Path ${pathName} resolved to ${isDirectory ? 'directory' : 'file'}: ${currentPathSpec}`,
+            );
             resolvedSuccessfully = true;
           }
         } else {
@@ -1299,11 +1389,11 @@ export class Session {
         }
       }
       if (resolvedSuccessfully) {
-        if (!readDirectly) {
+        if (!readDirectly && !isDirectory) {
           pathSpecsToRead.push(currentPathSpec);
+          contentLabelsForDisplay.push(pathName);
         }
         atPathToResolvedSpecMap.set(pathName, currentPathSpec);
-        contentLabelsForDisplay.push(pathName);
       }
     }
 
@@ -1367,8 +1457,10 @@ export class Session {
       embeddedContext.length === 0 &&
       directContents.length === 0
     ) {
-      // Fallback for lone "@" or completely invalid @-commands resulting in empty initialQueryText
-      debugLogger.warn('No valid file paths found in @ commands to read.');
+      if (atPathToResolvedSpecMap.size === 0) {
+        // Fallback for lone "@" or completely invalid @-commands resulting in empty initialQueryText
+        debugLogger.warn('No valid file paths found in @ commands to read.');
+      }
       return [{ text: initialQueryText }];
     }
 
@@ -1382,11 +1474,16 @@ export class Session {
       try {
         const invocation = readManyFilesTool.build(toolArgs);
 
+        const displayTitle =
+          typeof invocation.getDisplayTitle === 'function'
+            ? invocation.getDisplayTitle()
+            : invocation.getDescription();
+
         await this.sendUpdate({
           sessionUpdate: 'tool_call',
           toolCallId: callId,
           status: 'in_progress',
-          title: invocation.getDescription(),
+          title: displayTitle,
           content: [],
           locations: invocation.toolLocations(),
           kind: toAcpToolKind(readManyFilesTool.kind),
@@ -1404,7 +1501,7 @@ export class Session {
           sessionUpdate: 'tool_call_update',
           toolCallId: callId,
           status: 'completed',
-          title: invocation.getDescription(),
+          title: displayTitle,
           content: content ? [content] : [],
           locations: invocation.toolLocations(),
           kind: toAcpToolKind(readManyFilesTool.kind),
@@ -1419,11 +1516,13 @@ export class Session {
               const match = fileContentRegex.exec(part);
               if (match) {
                 const filePathSpecInContent = match[1]; // This is a resolved pathSpec
-                const fileActualContent = match[2].trim();
+                const fileActualContent = match[2];
                 processedQueryParts.push({
                   text: `\nContent from @${filePathSpecInContent}:\n`,
                 });
-                processedQueryParts.push({ text: fileActualContent });
+                if (fileActualContent !== '') {
+                  processedQueryParts.push({ text: fileActualContent });
+                }
               } else {
                 processedQueryParts.push({ text: part });
               }

@@ -18,10 +18,12 @@ import { HttpProxyAgent } from 'http-proxy-agent';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import type { Config } from '../config/config.js';
 import { LoggingContentGenerator } from './loggingContentGenerator.js';
+import { ModelMappingContentGenerator } from './modelMappingContentGenerator.js';
 import { loadApiKey } from './apiKeyCredentialStorage.js';
 import { FakeContentGenerator } from './fakeContentGenerator.js';
 import { RecordingContentGenerator } from './recordingContentGenerator.js';
 import { resetVersionCache } from '../utils/version.js';
+import type { LlmRole } from '../telemetry/llmRole.js';
 
 vi.mock('../code_assist/codeAssist.js');
 vi.mock('@google/genai');
@@ -36,6 +38,14 @@ const mockConfig = {
   getProxy: vi.fn().mockReturnValue(undefined),
   getUsageStatisticsEnabled: vi.fn().mockReturnValue(true),
   getClientName: vi.fn().mockReturnValue(undefined),
+  getTelemetryLogPromptsEnabled: vi.fn().mockReturnValue(true),
+  getTelemetryTracesEnabled: vi.fn().mockReturnValue(true),
+  getSessionId: vi.fn().mockReturnValue('test-session-id'),
+  refreshUserQuotaIfStale: vi.fn().mockResolvedValue(undefined),
+  setLatestApiRequest: vi.fn(),
+  getContentGeneratorConfig: vi.fn().mockReturnValue({}),
+  isInteractive: vi.fn().mockReturnValue(false),
+  getExperiments: vi.fn().mockReturnValue(undefined),
 } as unknown as Config;
 
 describe('getAuthTypeFromEnv', () => {
@@ -82,6 +92,7 @@ describe('createContentGenerator', () => {
     resetVersionCache();
     vi.clearAllMocks();
     vi.stubEnv('ANTIGRAVITY_CLI_ALIAS', '');
+    vi.stubEnv('GOOGLE_CLOUD_LOCATION', '');
   });
 
   afterEach(() => {
@@ -142,7 +153,10 @@ describe('createContentGenerator', () => {
     );
     expect(createCodeAssistContentGenerator).toHaveBeenCalled();
     expect(generator).toEqual(
-      new LoggingContentGenerator(mockGenerator, mockConfig),
+      new LoggingContentGenerator(
+        new ModelMappingContentGenerator(mockGenerator, expect.any(Function)),
+        mockConfig,
+      ),
     );
   });
 
@@ -159,7 +173,10 @@ describe('createContentGenerator', () => {
     );
     expect(createCodeAssistContentGenerator).toHaveBeenCalled();
     expect(generator).toEqual(
-      new LoggingContentGenerator(mockGenerator, mockConfig),
+      new LoggingContentGenerator(
+        new ModelMappingContentGenerator(mockGenerator, expect.any(Function)),
+        mockConfig,
+      ),
     );
   });
 
@@ -201,7 +218,13 @@ describe('createContentGenerator', () => {
       }),
     });
     expect(generator).toEqual(
-      new LoggingContentGenerator(mockGenerator.models, mockConfig),
+      new LoggingContentGenerator(
+        new ModelMappingContentGenerator(
+          mockGenerator.models,
+          expect.any(Function),
+        ),
+        mockConfig,
+      ),
     );
   });
 
@@ -466,6 +489,306 @@ describe('createContentGenerator', () => {
     );
   });
 
+  it('should use US REP endpoint for Vertex AI when location is us and no baseUrl is provided', async () => {
+    const mockConfig = {
+      getModel: vi.fn().mockReturnValue('gemini-pro'),
+      getProxy: vi.fn().mockReturnValue(undefined),
+      getUsageStatisticsEnabled: () => false,
+      getClientName: vi.fn().mockReturnValue(undefined),
+    } as unknown as Config;
+
+    const mockGenerator = {
+      models: {},
+    } as unknown as GoogleGenAI;
+    vi.mocked(GoogleGenAI).mockImplementation(() => mockGenerator as never);
+
+    vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'us');
+
+    await createContentGenerator(
+      {
+        apiKey: 'test-api-key',
+        vertexai: true,
+        authType: AuthType.USE_VERTEX_AI,
+      },
+      mockConfig,
+    );
+
+    expect(GoogleGenAI).toHaveBeenCalledWith(
+      expect.objectContaining({
+        googleAuthOptions: expect.objectContaining({
+          clientOptions: expect.objectContaining({
+            apiEndpoint: 'https://aiplatform.us.rep.googleapis.com',
+          }),
+        }),
+        httpOptions: expect.objectContaining({
+          baseUrl: 'https://aiplatform.us.rep.googleapis.com',
+        }),
+      }),
+    );
+  });
+
+  it('should use EU REP endpoint for Vertex AI when location is eu and no baseUrl is provided', async () => {
+    const mockConfig = {
+      getModel: vi.fn().mockReturnValue('gemini-pro'),
+      getProxy: vi.fn().mockReturnValue(undefined),
+      getUsageStatisticsEnabled: () => false,
+      getClientName: vi.fn().mockReturnValue(undefined),
+    } as unknown as Config;
+
+    const mockGenerator = {
+      models: {},
+    } as unknown as GoogleGenAI;
+    vi.mocked(GoogleGenAI).mockImplementation(() => mockGenerator as never);
+
+    vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'eu');
+
+    await createContentGenerator(
+      {
+        apiKey: 'test-api-key',
+        vertexai: true,
+        authType: AuthType.USE_VERTEX_AI,
+      },
+      mockConfig,
+    );
+
+    expect(GoogleGenAI).toHaveBeenCalledWith(
+      expect.objectContaining({
+        googleAuthOptions: expect.objectContaining({
+          clientOptions: expect.objectContaining({
+            apiEndpoint: 'https://aiplatform.eu.rep.googleapis.com',
+          }),
+        }),
+        httpOptions: expect.objectContaining({
+          baseUrl: 'https://aiplatform.eu.rep.googleapis.com',
+        }),
+      }),
+    );
+  });
+
+  it('should use US and EU REP endpoints case-insensitively and accept uppercase region identifiers', async () => {
+    const mockConfig = {
+      getModel: vi.fn().mockReturnValue('gemini-pro'),
+      getProxy: vi.fn().mockReturnValue(undefined),
+      getUsageStatisticsEnabled: () => false,
+      getClientName: vi.fn().mockReturnValue(undefined),
+    } as unknown as Config;
+
+    const mockGenerator = {
+      models: {},
+    } as unknown as GoogleGenAI;
+    vi.mocked(GoogleGenAI).mockImplementation(() => mockGenerator as never);
+
+    vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'US');
+    await createContentGenerator(
+      {
+        apiKey: 'test-api-key',
+        vertexai: true,
+        authType: AuthType.USE_VERTEX_AI,
+      },
+      mockConfig,
+    );
+    expect(GoogleGenAI).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        httpOptions: expect.objectContaining({
+          baseUrl: 'https://aiplatform.us.rep.googleapis.com',
+        }),
+      }),
+    );
+
+    vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'EU');
+    await createContentGenerator(
+      {
+        apiKey: 'test-api-key',
+        vertexai: true,
+        authType: AuthType.USE_VERTEX_AI,
+      },
+      mockConfig,
+    );
+    expect(GoogleGenAI).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        httpOptions: expect.objectContaining({
+          baseUrl: 'https://aiplatform.eu.rep.googleapis.com',
+        }),
+      }),
+    );
+
+    vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'US-CENTRAL1');
+    await createContentGenerator(
+      {
+        apiKey: 'test-api-key',
+        vertexai: true,
+        authType: AuthType.USE_VERTEX_AI,
+      },
+      mockConfig,
+    );
+    const expressCallArg = vi.mocked(GoogleGenAI).mock.calls[2][0] as Record<
+      string,
+      unknown
+    >;
+    expect(expressCallArg).toEqual(
+      expect.objectContaining({
+        apiKey: 'test-api-key',
+        vertexai: true,
+      }),
+    );
+    expect(expressCallArg).not.toHaveProperty('location');
+    expect(expressCallArg).not.toHaveProperty('project');
+
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'my-project');
+    vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'US-CENTRAL1');
+    await createContentGenerator(
+      {
+        vertexai: true,
+        authType: AuthType.USE_VERTEX_AI,
+      },
+      mockConfig,
+    );
+    const regionalCallArg = vi.mocked(GoogleGenAI).mock.calls[3][0] as Record<
+      string,
+      unknown
+    >;
+    expect(regionalCallArg).toEqual(
+      expect.objectContaining({
+        vertexai: true,
+        location: 'us-central1',
+      }),
+    );
+    expect(regionalCallArg).not.toHaveProperty('project');
+
+    vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'GLOBAL');
+    await createContentGenerator(
+      {
+        vertexai: true,
+        authType: AuthType.USE_VERTEX_AI,
+      },
+      mockConfig,
+    );
+    expect(GoogleGenAI).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        vertexai: true,
+        location: 'global',
+      }),
+    );
+  });
+
+  it('should honor gcConfig.env GOOGLE_CLOUD_LOCATION overrides when initializing Vertex AI client and REP endpoint', async () => {
+    const mockConfigWithEnv = {
+      getModel: vi.fn().mockReturnValue('gemini-pro'),
+      getProxy: vi.fn().mockReturnValue(undefined),
+      getUsageStatisticsEnabled: () => false,
+      getClientName: vi.fn().mockReturnValue(undefined),
+      env: {
+        GOOGLE_CLOUD_LOCATION: 'EU',
+      },
+    } as unknown as Config;
+
+    const mockGenerator = {
+      models: {},
+    } as unknown as GoogleGenAI;
+    vi.mocked(GoogleGenAI).mockImplementation(() => mockGenerator as never);
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'my-project');
+    vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'us-central1');
+
+    await createContentGenerator(
+      {
+        vertexai: true,
+        authType: AuthType.USE_VERTEX_AI,
+      },
+      mockConfigWithEnv,
+    );
+
+    expect(GoogleGenAI).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        vertexai: true,
+        location: 'eu',
+        httpOptions: expect.objectContaining({
+          baseUrl: 'https://aiplatform.eu.rep.googleapis.com',
+        }),
+      }),
+    );
+  });
+
+  it('should reset Vertex location to global and omit REP baseUrl when gcConfig.env overrides GOOGLE_CLOUD_LOCATION to empty string', async () => {
+    const mockConfigWithEmptyOverride = {
+      getModel: vi.fn().mockReturnValue('gemini-pro'),
+      getProxy: vi.fn().mockReturnValue(undefined),
+      getUsageStatisticsEnabled: () => false,
+      getClientName: vi.fn().mockReturnValue(undefined),
+      env: {
+        GOOGLE_CLOUD_LOCATION: '',
+      },
+    } as unknown as Config;
+
+    const mockGenerator = {
+      models: {},
+    } as unknown as GoogleGenAI;
+    vi.mocked(GoogleGenAI).mockImplementation(() => mockGenerator as never);
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'my-project');
+    vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'us');
+
+    await createContentGenerator(
+      {
+        vertexai: true,
+        authType: AuthType.USE_VERTEX_AI,
+      },
+      mockConfigWithEmptyOverride,
+    );
+
+    const standardCallArg = vi.mocked(GoogleGenAI).mock.calls[0][0] as {
+      vertexai?: boolean;
+      location?: string;
+      httpOptions?: { baseUrl?: string };
+    };
+    expect(standardCallArg.vertexai).toBe(true);
+    expect(standardCallArg.location).toBe('global');
+    expect(standardCallArg.httpOptions).not.toHaveProperty('baseUrl');
+
+    await createContentGenerator(
+      {
+        apiKey: 'test-api-key',
+        vertexai: true,
+        authType: AuthType.USE_VERTEX_AI,
+      },
+      mockConfigWithEmptyOverride,
+    );
+
+    const expressCallArg = vi.mocked(GoogleGenAI).mock.calls[1][0] as Record<
+      string,
+      unknown
+    >;
+    expect(expressCallArg['apiKey']).toBe('test-api-key');
+    expect(expressCallArg).not.toHaveProperty('location');
+    expect(expressCallArg).not.toHaveProperty('project');
+  });
+
+  it.each([
+    'attacker.example.com/v1',
+    'evil.attacker.com',
+    'us-central1@attacker.com',
+    'us central1',
+    '-us-central1',
+    ' us-central1 ',
+    'us-central1\r\n',
+    '   ',
+  ])(
+    'should reject invalid GOOGLE_CLOUD_LOCATION value "%s" in createContentGenerator',
+    async (invalidLocation) => {
+      vi.stubEnv('GOOGLE_API_KEY', '');
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'env-gcp-project');
+      vi.stubEnv('GOOGLE_CLOUD_LOCATION', invalidLocation);
+
+      await expect(
+        createContentGenerator(
+          {
+            vertexai: true,
+            authType: AuthType.USE_VERTEX_AI,
+          },
+          mockConfig,
+        ),
+      ).rejects.toThrow(/GOOGLE_CLOUD_LOCATION/);
+    },
+  );
+
   it('should inject HttpsProxyAgent into googleAuthOptions when proxy URL uses https://', async () => {
     const mockConfigWithProxy = {
       getModel: vi.fn().mockReturnValue('gemini-pro'),
@@ -491,13 +814,13 @@ describe('createContentGenerator', () => {
 
     expect(GoogleGenAI).toHaveBeenCalledWith(
       expect.objectContaining({
-        googleAuthOptions: {
-          clientOptions: {
-            transporterOptions: {
+        googleAuthOptions: expect.objectContaining({
+          clientOptions: expect.objectContaining({
+            transporterOptions: expect.objectContaining({
               agent: expect.any(HttpsProxyAgent),
-            },
-          },
-        },
+            }),
+          }),
+        }),
       }),
     );
   });
@@ -527,13 +850,13 @@ describe('createContentGenerator', () => {
 
     expect(GoogleGenAI).toHaveBeenCalledWith(
       expect.objectContaining({
-        googleAuthOptions: {
-          clientOptions: {
-            transporterOptions: {
+        googleAuthOptions: expect.objectContaining({
+          clientOptions: expect.objectContaining({
+            transporterOptions: expect.objectContaining({
               agent: expect.any(HttpsProxyAgent),
-            },
-          },
-        },
+            }),
+          }),
+        }),
       }),
     );
   });
@@ -565,13 +888,13 @@ describe('createContentGenerator', () => {
 
     expect(GoogleGenAI).toHaveBeenCalledWith(
       expect.objectContaining({
-        googleAuthOptions: {
-          clientOptions: {
-            transporterOptions: {
+        googleAuthOptions: expect.objectContaining({
+          clientOptions: expect.objectContaining({
+            transporterOptions: expect.objectContaining({
               agent: expect.any(HttpProxyAgent),
-            },
-          },
-        },
+            }),
+          }),
+        }),
       }),
     );
   });
@@ -601,13 +924,13 @@ describe('createContentGenerator', () => {
 
     expect(GoogleGenAI).toHaveBeenCalledWith(
       expect.objectContaining({
-        googleAuthOptions: {
-          clientOptions: {
-            transporterOptions: {
+        googleAuthOptions: expect.objectContaining({
+          clientOptions: expect.objectContaining({
+            transporterOptions: expect.objectContaining({
               agent: expect.any(HttpsProxyAgent),
-            },
-          },
-        },
+            }),
+          }),
+        }),
       }),
     );
   });
@@ -738,7 +1061,13 @@ describe('createContentGenerator', () => {
       }),
     });
     expect(generator).toEqual(
-      new LoggingContentGenerator(mockGenerator.models, mockConfig),
+      new LoggingContentGenerator(
+        new ModelMappingContentGenerator(
+          mockGenerator.models,
+          expect.any(Function),
+        ),
+        mockConfig,
+      ),
     );
   });
 
@@ -953,6 +1282,68 @@ describe('createContentGenerator', () => {
     );
   });
 
+  it('should pass GOOGLE_CLOUD_PROJECT_ID and GOOGLE_CLOUD_LOCATION to GoogleGenAI for Vertex AI when GOOGLE_CLOUD_PROJECT is unset', async () => {
+    const mockConfig = {
+      getModel: vi.fn().mockReturnValue('gemini-pro'),
+      getProxy: vi.fn().mockReturnValue(undefined),
+      getUsageStatisticsEnabled: () => false,
+      getClientName: vi.fn().mockReturnValue(undefined),
+    } as unknown as Config;
+
+    const mockGenerator = {
+      models: {},
+    } as unknown as GoogleGenAI;
+    vi.mocked(GoogleGenAI).mockImplementation(() => mockGenerator as never);
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', '');
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT_ID', 'my-project-id');
+    vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'us-central1');
+
+    const config = await createContentGeneratorConfig(
+      mockConfig,
+      AuthType.USE_VERTEX_AI,
+    );
+    await createContentGenerator(config, mockConfig);
+
+    expect(GoogleGenAI).toHaveBeenCalledWith(
+      expect.objectContaining({
+        apiKey: undefined,
+        vertexai: true,
+        project: 'my-project-id',
+        location: 'us-central1',
+      }),
+    );
+  });
+
+  it('should not pass project override when GOOGLE_CLOUD_PROJECT is set alongside GOOGLE_CLOUD_PROJECT_ID', async () => {
+    const mockConfig = {
+      getModel: vi.fn().mockReturnValue('gemini-pro'),
+      getProxy: vi.fn().mockReturnValue(undefined),
+      getUsageStatisticsEnabled: () => false,
+      getClientName: vi.fn().mockReturnValue(undefined),
+    } as unknown as Config;
+
+    const mockGenerator = {
+      models: {},
+    } as unknown as GoogleGenAI;
+    vi.mocked(GoogleGenAI).mockImplementation(() => mockGenerator as never);
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'primary-project');
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT_ID', 'fallback-project');
+    vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'us-central1');
+
+    const config = await createContentGeneratorConfig(
+      mockConfig,
+      AuthType.USE_VERTEX_AI,
+    );
+    await createContentGenerator(config, mockConfig);
+
+    const callArg = vi.mocked(GoogleGenAI).mock.calls[0][0] as Record<
+      string,
+      unknown
+    >;
+    expect(callArg['vertexai']).toBe(true);
+    expect(callArg).not.toHaveProperty('project');
+  });
+
   it('should prefer GOOGLE_VERTEX_BASE_URL when authType is USE_VERTEX_AI without inferred vertex credentials', async () => {
     const mockConfig = {
       getModel: vi.fn().mockReturnValue('gemini-pro'),
@@ -981,6 +1372,38 @@ describe('createContentGenerator', () => {
         vertexai: true,
         httpOptions: expect.objectContaining({
           baseUrl: 'https://vertex.test.local',
+        }),
+      }),
+    );
+  });
+
+  it('should inject apiEndpoint into googleAuthOptions.clientOptions when GOOGLE_VERTEX_BASE_URL is set', async () => {
+    const mockConfig = {
+      getModel: vi.fn().mockReturnValue('gemini-pro'),
+      getProxy: vi.fn().mockReturnValue(undefined),
+      getUsageStatisticsEnabled: () => false,
+      getClientName: vi.fn().mockReturnValue(undefined),
+    } as unknown as Config;
+
+    const mockGenerator = {
+      models: {},
+    } as unknown as GoogleGenAI;
+    vi.mocked(GoogleGenAI).mockImplementation(() => mockGenerator as never);
+    vi.stubEnv('GOOGLE_VERTEX_BASE_URL', 'https://vertex.test.local');
+
+    await createContentGenerator(
+      {
+        authType: AuthType.USE_VERTEX_AI,
+      },
+      mockConfig,
+    );
+
+    expect(GoogleGenAI).toHaveBeenCalledWith(
+      expect.objectContaining({
+        googleAuthOptions: expect.objectContaining({
+          clientOptions: expect.objectContaining({
+            apiEndpoint: 'https://vertex.test.local',
+          }),
         }),
       }),
     );
@@ -1095,6 +1518,178 @@ describe('createContentGenerator', () => {
       }),
     );
   });
+
+  it('should not apply model mapping for Vertex AI', async () => {
+    const mockModels = {
+      generateContent: vi.fn().mockResolvedValue({}),
+    };
+    const mockGenerator = {
+      models: mockModels,
+    } as unknown as GoogleGenAI;
+    vi.mocked(GoogleGenAI).mockImplementation(() => mockGenerator as never);
+
+    const generator = await createContentGenerator(
+      {
+        apiKey: 'test-api-key',
+        authType: AuthType.USE_VERTEX_AI,
+        vertexai: true,
+      },
+      mockConfig,
+    );
+
+    await generator.generateContent(
+      {
+        model: 'gemini-3-flash',
+        contents: [],
+      },
+      'prompt-id',
+      'user' as LlmRole,
+    );
+
+    expect(mockModels.generateContent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        model: 'gemini-3-flash',
+      }),
+      'prompt-id',
+      'user',
+    );
+  });
+
+  it('should not apply model mapping for Gemini API', async () => {
+    const mockModels = {
+      generateContent: vi.fn().mockResolvedValue({}),
+    };
+    const mockGenerator = {
+      models: mockModels,
+    } as unknown as GoogleGenAI;
+    vi.mocked(GoogleGenAI).mockImplementation(() => mockGenerator as never);
+
+    const generator = await createContentGenerator(
+      {
+        apiKey: 'test-api-key',
+        authType: AuthType.USE_GEMINI,
+      },
+      mockConfig,
+    );
+
+    await generator.generateContent(
+      {
+        model: 'gemini-3-flash',
+        contents: [],
+      },
+      'prompt-id',
+      'user' as LlmRole,
+    );
+
+    expect(mockModels.generateContent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        model: 'gemini-3-flash',
+      }),
+      'prompt-id',
+      'user',
+    );
+  });
+
+  it('should not apply model mapping for GATEWAY', async () => {
+    const mockModels = {
+      generateContent: vi.fn().mockResolvedValue({}),
+    };
+    const mockGenerator = {
+      models: mockModels,
+    } as unknown as GoogleGenAI;
+    vi.mocked(GoogleGenAI).mockImplementation(() => mockGenerator as never);
+
+    const generator = await createContentGenerator(
+      {
+        apiKey: 'test-api-key',
+        authType: AuthType.GATEWAY,
+      },
+      mockConfig,
+    );
+
+    await generator.generateContent(
+      {
+        model: 'gemini-3.5-flash',
+        contents: [],
+      },
+      'prompt-id',
+      'user' as LlmRole,
+    );
+
+    expect(mockModels.generateContent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        model: 'gemini-3.5-flash',
+      }),
+      'prompt-id',
+      'user',
+    );
+  });
+
+  it('should apply model mapping for LOGIN_WITH_GOOGLE', async () => {
+    const mockInnerGenerator = {
+      generateContent: vi.fn().mockResolvedValue({}),
+    } as unknown as ContentGenerator;
+    vi.mocked(createCodeAssistContentGenerator).mockResolvedValue(
+      mockInnerGenerator as never,
+    );
+
+    const generator = await createContentGenerator(
+      {
+        authType: AuthType.LOGIN_WITH_GOOGLE,
+      },
+      mockConfig,
+    );
+
+    await generator.generateContent(
+      {
+        model: 'gemini-3.5-flash',
+        contents: [],
+      },
+      'prompt-id',
+      'user' as LlmRole,
+    );
+
+    expect(mockInnerGenerator.generateContent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        model: 'gemini-3-flash',
+      }),
+      'prompt-id',
+      'user',
+    );
+  });
+
+  it('should apply model mapping for COMPUTE_ADC', async () => {
+    const mockInnerGenerator = {
+      generateContent: vi.fn().mockResolvedValue({}),
+    } as unknown as ContentGenerator;
+    vi.mocked(createCodeAssistContentGenerator).mockResolvedValue(
+      mockInnerGenerator as never,
+    );
+
+    const generator = await createContentGenerator(
+      {
+        authType: AuthType.COMPUTE_ADC,
+      },
+      mockConfig,
+    );
+
+    await generator.generateContent(
+      {
+        model: 'gemini-3.5-flash',
+        contents: [],
+      },
+      'prompt-id',
+      'user' as LlmRole,
+    );
+
+    expect(mockInnerGenerator.generateContent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        model: 'gemini-3-flash',
+      }),
+      'prompt-id',
+      'user',
+    );
+  });
 });
 
 describe('createContentGeneratorConfig', () => {
@@ -1188,9 +1783,23 @@ describe('createContentGeneratorConfig', () => {
     expect(config.apiKey).toBeUndefined();
   });
 
+  it('should configure for Vertex AI using GOOGLE_CLOUD_PROJECT_ID and location when GOOGLE_CLOUD_PROJECT is unset', async () => {
+    vi.stubEnv('GOOGLE_API_KEY', '');
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', '');
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT_ID', 'env-gcp-project-id');
+    vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'env-gcp-location');
+    const config = await createContentGeneratorConfig(
+      mockConfig,
+      AuthType.USE_VERTEX_AI,
+    );
+    expect(config.vertexai).toBe(true);
+    expect(config.apiKey).toBeUndefined();
+  });
+
   it('should not configure for Vertex AI if required env vars are empty', async () => {
     vi.stubEnv('GOOGLE_API_KEY', '');
     vi.stubEnv('GOOGLE_CLOUD_PROJECT', '');
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT_ID', '');
     vi.stubEnv('GOOGLE_CLOUD_LOCATION', '');
     const config = await createContentGeneratorConfig(
       mockConfig,
@@ -1199,6 +1808,43 @@ describe('createContentGeneratorConfig', () => {
     expect(config.apiKey).toBeUndefined();
     expect(config.vertexai).toBeUndefined();
   });
+
+  it.each([
+    'attacker.example.com/v1',
+    'evil.attacker.com',
+    'us-central1@attacker.com',
+    'us central1',
+    '-us-central1',
+    ' us-central1 ',
+    'us-central1\r\n',
+    '   ',
+  ])(
+    'should reject invalid GOOGLE_CLOUD_LOCATION value "%s" for Vertex AI in createContentGeneratorConfig',
+    async (invalidLocation) => {
+      vi.stubEnv('GOOGLE_API_KEY', '');
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'env-gcp-project');
+      vi.stubEnv('GOOGLE_CLOUD_LOCATION', invalidLocation);
+
+      await expect(
+        createContentGeneratorConfig(mockConfig, AuthType.USE_VERTEX_AI),
+      ).rejects.toThrow(/GOOGLE_CLOUD_LOCATION/);
+    },
+  );
+
+  it.each(['US', 'EU', 'US-CENTRAL1', 'GLOBAL'])(
+    'should accept uppercase GOOGLE_CLOUD_LOCATION value "%s" in createContentGeneratorConfig',
+    async (validLocation) => {
+      vi.stubEnv('GOOGLE_API_KEY', '');
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'env-gcp-project');
+      vi.stubEnv('GOOGLE_CLOUD_LOCATION', validLocation);
+
+      const config = await createContentGeneratorConfig(
+        mockConfig,
+        AuthType.USE_VERTEX_AI,
+      );
+      expect(config.vertexai).toBe(true);
+    },
+  );
   it('should configure for GATEWAY using provided apiKey if available', async () => {
     const config = await createContentGeneratorConfig(
       mockConfig,

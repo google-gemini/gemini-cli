@@ -14,7 +14,12 @@ import {
   type Mock,
 } from 'vitest';
 
-import type { Content, GenerateContentResponse, Part } from '@google/genai';
+import {
+  FinishReason,
+  type Content,
+  type GenerateContentResponse,
+  type Part,
+} from '@google/genai';
 import { GeminiClient } from './client.js';
 import {
   AuthType,
@@ -39,7 +44,11 @@ import { tokenLimit } from './tokenLimits.js';
 import { ideContextStore } from '../ide/ideContext.js';
 import type { ModelRouterService } from '../routing/modelRouterService.js';
 import { uiTelemetryService } from '../telemetry/uiTelemetry.js';
-import { ChatCompressionService } from '../context/chatCompressionService.js';
+import {
+  ChatCompressionService,
+  COLLAPSE_HISTORY_BYTE_THRESHOLD,
+  RECENT_TURNS_PROTECTED,
+} from '../context/chatCompressionService.js';
 import type { ChatRecordingService } from '../services/chatRecordingService.js';
 import { createAvailabilityServiceMock } from '../availability/testUtils.js';
 import type { ModelAvailabilityService } from '../availability/modelAvailabilityService.js';
@@ -51,7 +60,12 @@ import { ClearcutLogger } from '../telemetry/clearcut-logger/clearcut-logger.js'
 import * as policyCatalog from '../availability/policyCatalog.js';
 import { LlmRole, LoopType } from '../telemetry/types.js';
 import { partToString } from '../utils/partUtils.js';
-import { coreEvents, CoreEvent } from '../utils/events.js';
+import {
+  coreEvents,
+  CoreEvent,
+  type RetryAttemptPayload,
+} from '../utils/events.js';
+import { promptIdContext } from '../utils/promptIdContext.js';
 import type { MessageBus } from '../confirmation-bus/message-bus.js';
 
 // Mock fs module to prevent actual file system operations during tests
@@ -91,6 +105,7 @@ vi.mock('node:fs', () => {
 // --- Mocks ---
 interface MockTurnContext {
   getResponseText: Mock<() => string>;
+  pendingToolCalls: unknown[];
 }
 
 const mockTurnRunFn = vi.fn();
@@ -212,7 +227,7 @@ describe('Gemini Client (client.ts)', () => {
         .fn()
         .mockReturnValue(contentGeneratorConfig),
       getToolRegistry: vi.fn().mockReturnValue(mockToolRegistry),
-      getModel: vi.fn().mockReturnValue('test-model'),
+      getModel: vi.fn().mockReturnValue('gemini-1.5-pro'),
       getUserTier: vi.fn().mockReturnValue(undefined),
       getEmbeddingModel: vi.fn().mockReturnValue('test-embedding-model'),
       getApiKey: vi.fn().mockReturnValue('test-key'),
@@ -341,13 +356,60 @@ describe('Gemini Client (client.ts)', () => {
   });
 
   describe('setHistory', () => {
-    it('should update telemetry token count when history is set', () => {
+    it('should update telemetry token count and clear currentSequenceModel when history is set', () => {
+      client['currentSequenceModel'] = 'gemini-3-flash-preview';
       const history: Content[] = [
         { role: 'user', parts: [{ text: 'some message' }] },
       ];
       client.setHistory(history);
 
       expect(uiTelemetryService.setLastPromptTokenCount).toHaveBeenCalled();
+      expect(client.getCurrentSequenceModel()).toBeNull();
+    });
+  });
+
+  describe('discardTrailingUnansweredToolCallTurn', () => {
+    it('should return false without throwing when the chat is not initialized', () => {
+      const uninitializedClient = new GeminiClient(
+        mockConfig as unknown as AgentLoopContext,
+      );
+
+      expect(uninitializedClient.isInitialized()).toBe(false);
+      expect(() =>
+        uninitializedClient.discardTrailingUnansweredToolCallTurn(),
+      ).not.toThrow();
+      expect(uninitializedClient.discardTrailingUnansweredToolCallTurn()).toBe(
+        false,
+      );
+    });
+
+    it('should delegate to the chat and update telemetry when a turn is removed', () => {
+      const mockChat = {
+        discardTrailingUnansweredToolCallTurn: vi.fn().mockReturnValue(true),
+        getLastPromptTokenCount: vi.fn().mockReturnValue(0),
+        setTools: vi.fn(),
+      } as unknown as GeminiChat;
+      client['chat'] = mockChat;
+      vi.mocked(uiTelemetryService.setLastPromptTokenCount).mockClear();
+
+      expect(client.discardTrailingUnansweredToolCallTurn()).toBe(true);
+      expect(
+        mockChat.discardTrailingUnansweredToolCallTurn,
+      ).toHaveBeenCalledTimes(1);
+      expect(uiTelemetryService.setLastPromptTokenCount).toHaveBeenCalled();
+    });
+
+    it('should not update telemetry when no turn is removed', () => {
+      const mockChat = {
+        discardTrailingUnansweredToolCallTurn: vi.fn().mockReturnValue(false),
+        getLastPromptTokenCount: vi.fn().mockReturnValue(0),
+        setTools: vi.fn(),
+      } as unknown as GeminiChat;
+      client['chat'] = mockChat;
+      vi.mocked(uiTelemetryService.setLastPromptTokenCount).mockClear();
+
+      expect(client.discardTrailingUnansweredToolCallTurn()).toBe(false);
+      expect(uiTelemetryService.setLastPromptTokenCount).not.toHaveBeenCalled();
     });
   });
 
@@ -428,6 +490,82 @@ describe('Gemini Client (client.ts)', () => {
       expect(history[1]).toEqual(extraHistory[0]);
       expect(history[2]).toEqual(extraHistory[1]);
     });
+  });
+
+  describe('tryMaskToolOutputs', () => {
+    it.each([
+      { maskedCount: 0, oldBytes: 4096, rewrites: false },
+      { maskedCount: 1, oldBytes: 4096, rewrites: true },
+      { maskedCount: 0, oldBytes: 128 * 1024 + 4096, rewrites: true },
+    ])(
+      'issue #30537 batches with $maskedCount masked and $oldBytes older bytes',
+      async ({ maskedCount, oldBytes, rewrites }) => {
+        const oldTurn: Content = {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                name: 'shell',
+                response: { output: 'a'.repeat(oldBytes) },
+              },
+            },
+          ],
+        };
+        const history: Content[] = [
+          oldTurn,
+          ...Array.from({ length: RECENT_TURNS_PROTECTED }, () => ({
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: 'shell',
+                  response: { output: 'recent' },
+                },
+              },
+            ],
+          })),
+          {
+            role: 'model',
+            parts: [{ text: 'p'.repeat(COLLAPSE_HISTORY_BYTE_THRESHOLD) }],
+          },
+        ];
+        const newHistory =
+          maskedCount > 0
+            ? [
+                ...history.slice(0, -1),
+                {
+                  role: 'model',
+                  parts: [
+                    { text: 'm'.repeat(COLLAPSE_HISTORY_BYTE_THRESHOLD) },
+                  ],
+                },
+              ]
+            : history;
+        vi.spyOn(client['toolOutputMaskingService'], 'mask').mockResolvedValue({
+          maskedCount,
+          tokensSaved: 0,
+          newHistory,
+        });
+        const setHistory = vi
+          .spyOn(client.getChat(), 'setHistory')
+          .mockImplementation(() => {});
+
+        await client['tryMaskToolOutputs'](history);
+
+        expect(setHistory).toHaveBeenCalledTimes(rewrites ? 1 : 0);
+        if (rewrites) {
+          const first = setHistory.mock.calls[0][0][0];
+          const turn = 'content' in first ? first.content : first;
+          expect(
+            turn.parts?.[0]?.functionResponse?.response?.['output'],
+          ).toContain('Tool output collapsed');
+          const last = setHistory.mock.calls[0][0].at(-1)!;
+          expect('content' in last ? last.content : last).toBe(
+            newHistory.at(-1),
+          );
+        }
+      },
+    );
   });
 
   describe('tryCompressChat', () => {
@@ -712,6 +850,32 @@ describe('Gemini Client (client.ts)', () => {
         },
       );
     });
+
+    it('prefers non-blocking getConversationAsync over synchronous getConversation during compression', async () => {
+      const { client, mockOriginalChat } = setup({
+        compressionStatus: CompressionStatus.COMPRESSED,
+      });
+
+      const mockConversation = { sessionId: 'async-session', messages: [] };
+      const mockFilePath = '/tmp/session.jsonl';
+      const syncSpy = vi.fn();
+      const asyncSpy = vi.fn().mockResolvedValue(mockConversation);
+
+      vi.mocked(mockOriginalChat.getChatRecordingService!).mockReturnValue({
+        getConversation: syncSpy,
+        getConversationAsync: asyncSpy,
+        getConversationFilePath: vi.fn().mockReturnValue(mockFilePath),
+      } as unknown as ChatRecordingService);
+
+      await client.tryCompressChat('prompt-id', false);
+
+      expect(asyncSpy).toHaveBeenCalledOnce();
+      expect(syncSpy).not.toHaveBeenCalled();
+      expect(client['startChat']).toHaveBeenCalledWith(expect.anything(), {
+        conversation: mockConversation,
+        filePath: mockFilePath,
+      });
+    });
   });
 
   describe('sendMessageStream', () => {
@@ -749,6 +913,60 @@ describe('Gemini Client (client.ts)', () => {
       expect(manageHistorySpy).toHaveBeenCalledWith(
         expect.any(Array),
         expect.any(AbortSignal),
+      );
+    });
+
+    it('includes all hardened turns from pendingApiHistory in apiHistoryOverride so requests never end on a model turn', async () => {
+      mockConfig.getContextManagementConfig = vi
+        .fn()
+        .mockReturnValue({ enabled: true });
+
+      const renderHistorySpy = vi.fn().mockResolvedValue({
+        history: [],
+        apiHistory: [
+          { role: 'user', parts: [{ text: 'Earlier prompt' }] },
+          { role: 'model', parts: [{ text: 'Earlier answer' }] },
+        ],
+        pendingApiHistory: [
+          { role: 'user', parts: [{ text: 'Processed prompt' }] },
+          { role: 'model', parts: [{ text: 'Injected model context' }] },
+          { role: 'user', parts: [{ text: 'Please continue.' }] },
+        ],
+        baseUnits: 42,
+      });
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (client as any).contextManager = {
+        renderHistory: renderHistorySpy,
+      };
+
+      mockTurnRunFn.mockReturnValue(
+        (async function* () {
+          yield { type: 'content', value: 'Hello' };
+        })(),
+      );
+
+      const stream = client.sendMessageStream(
+        [{ text: 'Raw prompt' }],
+        new AbortController().signal,
+        'prompt-cm-multi-pending',
+      );
+      await fromAsync(stream);
+
+      expect(renderHistorySpy).toHaveBeenCalledOnce();
+      expect(mockTurnRunFn).toHaveBeenCalledWith(
+        expect.anything(),
+        [{ text: 'Processed prompt' }],
+        expect.any(AbortSignal),
+        expect.objectContaining({
+          apiHistoryOverride: [
+            { role: 'user', parts: [{ text: 'Earlier prompt' }] },
+            { role: 'model', parts: [{ text: 'Earlier answer' }] },
+            { role: 'user', parts: [{ text: 'Processed prompt' }] },
+            { role: 'model', parts: [{ text: 'Injected model context' }] },
+            { role: 'user', parts: [{ text: 'Please continue.' }] },
+          ],
+        }),
       );
     });
 
@@ -814,9 +1032,10 @@ describe('Gemini Client (client.ts)', () => {
       );
     });
 
-    it('yields UserCancelled when processTurn throws AbortError', async () => {
+    it('yields UserCancelled and clears sequence/turn state when processTurn throws AbortError', async () => {
       const abortError = new Error('Aborted');
       abortError.name = 'AbortError';
+      client['currentSequenceModel'] = 'gemini-3-flash-preview';
       vi.spyOn(client['loopDetector'], 'turnStarted').mockRejectedValueOnce(
         abortError,
       );
@@ -824,11 +1043,13 @@ describe('Gemini Client (client.ts)', () => {
       const stream = client.sendMessageStream(
         [{ text: 'Hi' }],
         new AbortController().signal,
-        'prompt-id-abort-error',
+        'test-session-id',
       );
       const events = await fromAsync(stream);
 
       expect(events).toEqual([{ type: GeminiEventType.UserCancelled }]);
+      expect(client.getCurrentSequenceModel()).toBeNull();
+      expect(mockConfig.resetTurn).toHaveBeenCalledTimes(2);
     });
 
     it.each([
@@ -2094,6 +2315,257 @@ ${JSON.stringify(
       expect(mockTurnRunFn).toHaveBeenCalledTimes(1);
     });
 
+    it('should not call checkNextSpeaker or loop with "Please continue." when turn.run() yields InvalidStream', async () => {
+      // Arrange: skipNextSpeakerCheck is false (default in mockConfig) and
+      // checkNextSpeaker reports 'model' (as it does when history ends on a
+      // functionResponse or INTERRUPTED_RESPONSE_PLACEHOLDER).
+      const { checkNextSpeaker } = await import(
+        '../utils/nextSpeakerChecker.js'
+      );
+      const mockCheckNextSpeaker = vi.mocked(checkNextSpeaker);
+      mockCheckNextSpeaker.mockResolvedValue({
+        reasoning:
+          'The last message was a function response, so the model should speak next.',
+        next_speaker: 'model',
+      });
+
+      const invalidStreamEvent = {
+        type: GeminiEventType.InvalidStream,
+        value: {
+          type: 'THINKING_ONLY_RESPONSE' as const,
+          message:
+            'Model stream ended with empty response text but contained reasoning thoughts.',
+        },
+      };
+      mockTurnRunFn.mockImplementation(async function* () {
+        yield invalidStreamEvent;
+      });
+
+      const mockChat: Partial<GeminiChat> = {
+        addHistory: vi.fn(),
+        setTools: vi.fn(),
+        getHistory: vi.fn().mockReturnValue([]),
+        getLastPromptTokenCount: vi.fn(),
+      };
+      client['chat'] = mockChat as GeminiChat;
+
+      // Act: cap boundedTurns at 5 so any regression terminates quickly
+      // instead of looping 100 times.
+      const stream = client.sendMessageStream(
+        [
+          {
+            functionResponse: {
+              id: 'call_1',
+              name: 'list_directory',
+              response: { output: 'file1.txt' },
+            },
+          },
+        ],
+        new AbortController().signal,
+        'prompt-id-invalid-stream-loop',
+        5,
+      );
+      const events = await fromAsync(stream);
+
+      // Assert: InvalidStream must terminate the turn immediately without
+      // invoking checkNextSpeaker or recursing with "Please continue.".
+      expect(mockCheckNextSpeaker).not.toHaveBeenCalled();
+      expect(mockTurnRunFn).toHaveBeenCalledTimes(1);
+      expect(events).toEqual([
+        { type: GeminiEventType.ModelInfo, value: 'default-routed-model' },
+        invalidStreamEvent,
+      ]);
+    });
+
+    it('should not call checkNextSpeaker when turn.run() yields content followed by InvalidStream', async () => {
+      const { checkNextSpeaker } = await import(
+        '../utils/nextSpeakerChecker.js'
+      );
+      const mockCheckNextSpeaker = vi.mocked(checkNextSpeaker);
+      mockCheckNextSpeaker.mockResolvedValue({
+        reasoning: 'Incomplete response, model should speak next.',
+        next_speaker: 'model',
+      });
+
+      const invalidStreamEvent = {
+        type: GeminiEventType.InvalidStream,
+        value: {
+          type: 'NO_FINISH_REASON' as const,
+          message: 'Model stream ended without a finish reason.',
+        },
+      };
+      mockTurnRunFn.mockImplementation(async function* () {
+        yield { type: GeminiEventType.Content, value: 'Partial output...' };
+        yield invalidStreamEvent;
+      });
+
+      const mockChat: Partial<GeminiChat> = {
+        addHistory: vi.fn(),
+        setTools: vi.fn(),
+        getHistory: vi.fn().mockReturnValue([]),
+        getLastPromptTokenCount: vi.fn(),
+      };
+      client['chat'] = mockChat as GeminiChat;
+
+      const events = await fromAsync(
+        client.sendMessageStream(
+          [{ text: 'Hi' }],
+          new AbortController().signal,
+          'prompt-id-partial-invalid-stream',
+          5,
+        ),
+      );
+
+      expect(mockCheckNextSpeaker).not.toHaveBeenCalled();
+      expect(mockTurnRunFn).toHaveBeenCalledTimes(1);
+      expect(events).toEqual([
+        { type: GeminiEventType.ModelInfo, value: 'default-routed-model' },
+        { type: GeminiEventType.Content, value: 'Partial output...' },
+        invalidStreamEvent,
+      ]);
+    });
+
+    it('should stop recursing if a "Please continue." turn triggered by checkNextSpeaker yields InvalidStream', async () => {
+      const { checkNextSpeaker } = await import(
+        '../utils/nextSpeakerChecker.js'
+      );
+      const mockCheckNextSpeaker = vi.mocked(checkNextSpeaker);
+      mockCheckNextSpeaker.mockResolvedValue({
+        reasoning:
+          'The last message was a filler model message with no content (nothing for user to act on), model should speak next.',
+        next_speaker: 'model',
+      });
+
+      const invalidStreamEvent = {
+        type: GeminiEventType.InvalidStream,
+        value: {
+          type: 'NO_RESPONSE_TEXT' as const,
+          message: 'Model stream ended with empty response text.',
+        },
+      };
+      mockTurnRunFn
+        .mockImplementationOnce(async function* () {
+          // Turn 1: empty STOP after tool response -> allowed, triggers checkNextSpeaker
+          yield {
+            type: GeminiEventType.Finished,
+            value: { reason: FinishReason.STOP, usageMetadata: undefined },
+          };
+        })
+        .mockImplementation(async function* () {
+          // Turn 2 ("Please continue."): yields InvalidStream -> must stop here
+          yield invalidStreamEvent;
+        });
+
+      const mockChat: Partial<GeminiChat> = {
+        addHistory: vi.fn(),
+        setTools: vi.fn(),
+        getHistory: vi.fn().mockReturnValue([]),
+        getLastPromptTokenCount: vi.fn(),
+      };
+      client['chat'] = mockChat as GeminiChat;
+
+      const events = await fromAsync(
+        client.sendMessageStream(
+          [
+            {
+              functionResponse: {
+                id: 'call_1',
+                name: 'list_directory',
+                response: { output: 'file1.txt' },
+              },
+            },
+          ],
+          new AbortController().signal,
+          'prompt-id-continue-then-invalid-stream',
+          5,
+        ),
+      );
+
+      expect(mockCheckNextSpeaker).toHaveBeenCalledTimes(1);
+      expect(mockTurnRunFn).toHaveBeenCalledTimes(2);
+      expect(mockTurnRunFn).toHaveBeenNthCalledWith(
+        2,
+        { model: 'default-routed-model', isChatModel: true },
+        [{ text: 'Please continue.' }],
+        expect.any(AbortSignal),
+        expect.anything(),
+      );
+      expect(events).toEqual([
+        { type: GeminiEventType.ModelInfo, value: 'default-routed-model' },
+        {
+          type: GeminiEventType.Finished,
+          value: { reason: FinishReason.STOP, usageMetadata: undefined },
+        },
+        invalidStreamEvent,
+      ]);
+    });
+
+    it.each([
+      {
+        name: 'AgentExecutionStopped',
+        event: {
+          type: GeminiEventType.AgentExecutionStopped,
+          value: { reason: 'Stopped by BeforeModel hook' },
+        },
+      },
+      {
+        name: 'AgentExecutionBlocked',
+        event: {
+          type: GeminiEventType.AgentExecutionBlocked,
+          value: { reason: 'Blocked by BeforeModel hook' },
+        },
+      },
+    ])(
+      'should not call checkNextSpeaker or loop with "Please continue." when turn.run() yields $name',
+      async ({ event }) => {
+        const { checkNextSpeaker } = await import(
+          '../utils/nextSpeakerChecker.js'
+        );
+        const mockCheckNextSpeaker = vi.mocked(checkNextSpeaker);
+        mockCheckNextSpeaker.mockResolvedValue({
+          reasoning:
+            'The last message was a function response, so the model should speak next.',
+          next_speaker: 'model',
+        });
+
+        mockTurnRunFn.mockImplementation(async function* () {
+          yield event;
+        });
+
+        const mockChat: Partial<GeminiChat> = {
+          addHistory: vi.fn(),
+          setTools: vi.fn(),
+          getHistory: vi.fn().mockReturnValue([]),
+          getLastPromptTokenCount: vi.fn(),
+        };
+        client['chat'] = mockChat as GeminiChat;
+
+        const events = await fromAsync(
+          client.sendMessageStream(
+            [
+              {
+                functionResponse: {
+                  id: 'call_1',
+                  name: 'list_directory',
+                  response: { output: 'file1.txt' },
+                },
+              },
+            ],
+            new AbortController().signal,
+            'prompt-id-agent-stopped-or-blocked',
+            5,
+          ),
+        );
+
+        expect(mockCheckNextSpeaker).not.toHaveBeenCalled();
+        expect(mockTurnRunFn).toHaveBeenCalledTimes(1);
+        expect(events).toEqual([
+          { type: GeminiEventType.ModelInfo, value: 'default-routed-model' },
+          event,
+        ]);
+      },
+    );
+
     describe('Editor context delta', () => {
       const mockStream = (async function* () {
         yield { type: 'content', value: 'Hello' };
@@ -3193,6 +3665,154 @@ ${JSON.stringify(
       );
     });
 
+    it('should include role, promptId, and updated model policy maxAttempts in RetryAttempt events', async () => {
+      vi.useFakeTimers();
+      const contents = [{ role: 'user', parts: [{ text: 'test retry' }] }];
+      vi.spyOn(policyCatalog, 'getModelPolicyChain').mockReturnValue([
+        {
+          model: 'test-model',
+          maxAttempts: 3,
+          actions: { terminal: 'prompt', transient: 'prompt' },
+          stateTransitions: { terminal: 'terminal', transient: 'sticky_retry' },
+        },
+        {
+          model: 'fallback-model',
+          maxAttempts: 5,
+          actions: { terminal: 'prompt', transient: 'prompt' },
+          stateTransitions: { terminal: 'terminal', transient: 'terminal' },
+        },
+      ]);
+
+      let activeModel = 'test-model';
+      vi.mocked(mockConfig.getModel).mockReturnValue(DEFAULT_GEMINI_MODEL_AUTO);
+      vi.mocked(mockConfig.getActiveModel).mockImplementation(
+        () => activeModel,
+      );
+      const mockAvailabilityService = createAvailabilityServiceMock();
+      vi.mocked(
+        mockAvailabilityService.selectFirstAvailable,
+      ).mockImplementation((models: readonly string[]) => ({
+        selectedModel: models[0],
+        attempts: models[0] === 'test-model' ? 3 : 5,
+        skipped: [],
+      }));
+      vi.mocked(mockConfig.getModelAvailabilityService).mockReturnValue(
+        mockAvailabilityService,
+      );
+
+      const error503 = Object.assign(new Error('Service Unavailable'), {
+        status: 503,
+      });
+      mockGenerateContentFn
+        .mockImplementationOnce(async () => {
+          throw error503;
+        })
+        .mockImplementationOnce(async () => {
+          throw error503;
+        })
+        .mockResolvedValueOnce({
+          candidates: [{ content: { parts: [{ text: 'ok' }] } }],
+        });
+
+      const retryPayloads: RetryAttemptPayload[] = [];
+      const onRetryAttempt = (payload: RetryAttemptPayload) => {
+        retryPayloads.push(payload);
+        if (retryPayloads.length === 1) {
+          activeModel = 'fallback-model';
+        }
+      };
+      coreEvents.on(CoreEvent.RetryAttempt, onRetryAttempt);
+
+      try {
+        const promise = promptIdContext.run('prompt-client-1', () =>
+          client.generateContent(
+            { model: 'test-model' },
+            contents,
+            new AbortController().signal,
+            LlmRole.SUBAGENT,
+          ),
+        );
+
+        await vi.runAllTimersAsync();
+        await promise;
+
+        expect(retryPayloads).toHaveLength(2);
+        expect(retryPayloads[0]).toEqual(
+          expect.objectContaining({
+            attempt: 1,
+            maxAttempts: 3,
+            model: 'test-model',
+            role: LlmRole.SUBAGENT,
+            promptId: 'prompt-client-1',
+          }),
+        );
+        expect(retryPayloads[1]).toEqual(
+          expect.objectContaining({
+            attempt: 2,
+            maxAttempts: 5,
+            model: 'fallback-model',
+            role: LlmRole.SUBAGENT,
+            promptId: 'prompt-client-1',
+          }),
+        );
+      } finally {
+        coreEvents.off(CoreEvent.RetryAttempt, onRetryAttempt);
+        vi.useRealTimers();
+      }
+    });
+
+    it('should stop retrying when the abort signal fires during a retry wait', async () => {
+      vi.useFakeTimers();
+      const contents = [{ role: 'user', parts: [{ text: 'test abort' }] }];
+      const error503 = Object.assign(new Error('Service Unavailable'), {
+        status: 503,
+      });
+      mockGenerateContentFn.mockImplementation(async () => {
+        throw error503;
+      });
+      const abortController = new AbortController();
+
+      try {
+        const promise = client.generateContent(
+          { model: 'test-model' },
+          contents,
+          abortController.signal,
+          LlmRole.UTILITY_TOOL,
+        );
+
+        // The first attempt fails and the wait before the retry begins.
+        await vi.advanceTimersByTimeAsync(0);
+        expect(mockGenerateContentFn).toHaveBeenCalledTimes(1);
+
+        abortController.abort();
+
+        await expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+        expect(vi.getTimerCount()).toBe(0);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(mockGenerateContentFn).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('should reject immediately without calling the API when the abort signal is already aborted', async () => {
+      const contents = [
+        { role: 'user', parts: [{ text: 'test pre-aborted' }] },
+      ];
+      const abortController = new AbortController();
+      abortController.abort();
+
+      await expect(
+        client.generateContent(
+          { model: 'test-model' },
+          contents,
+          abortController.signal,
+          LlmRole.UTILITY_TOOL,
+        ),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      expect(mockGenerateContentFn).not.toHaveBeenCalled();
+    });
+
     describe('Hook System', () => {
       let mockMessageBus: { publish: Mock; subscribe: Mock };
 
@@ -3530,6 +4150,92 @@ ${JSON.stringify(
         expect(resetChatSpy).toHaveBeenCalledTimes(1);
 
         resetChatSpy.mockRestore();
+      });
+
+      it('should preserve cumulativeResponse for AfterAgent without calling checkNextSpeaker when AgentExecutionBlocked emits a syntheticResponse', async () => {
+        const { checkNextSpeaker } = await import(
+          '../utils/nextSpeakerChecker.js'
+        );
+        const mockCheckNextSpeaker = vi.mocked(checkNextSpeaker);
+        mockCheckNextSpeaker.mockResolvedValue({
+          reasoning:
+            'The last message was a function response, so the model should speak next.',
+          next_speaker: 'model',
+        });
+
+        const promptId = 'test-prompt-blocked-synthetic';
+        const signal = new AbortController().signal;
+
+        // Turn 1: produces text + a tool call, keeping hookState alive across turns
+        mockTurnRunFn.mockImplementationOnce(async function* (
+          this: MockTurnContext,
+        ) {
+          this.getResponseText.mockReturnValue('Turn 1 text');
+          this.pendingToolCalls.push({
+            callId: 'call_1',
+            name: 'list_directory',
+            args: {},
+          });
+          yield { type: GeminiEventType.Content, value: 'Turn 1 text' };
+        });
+
+        await fromAsync(
+          client.sendMessageStream([{ text: 'Run tool' }], signal, promptId),
+        );
+        expect(mockHookSystem.fireAfterAgentEvent).not.toHaveBeenCalled();
+
+        // Turn 2 (same promptId): BeforeModel/AfterModel blocks with a syntheticResponse
+        mockTurnRunFn.mockImplementation(async function* (
+          this: MockTurnContext,
+        ) {
+          this.getResponseText.mockReturnValue('Blocked synthetic response');
+          yield {
+            type: GeminiEventType.AgentExecutionBlocked,
+            value: { reason: 'Blocked by BeforeModel hook' },
+          };
+          yield {
+            type: GeminiEventType.Content,
+            value: 'Blocked synthetic response',
+          };
+          yield {
+            type: GeminiEventType.Finished,
+            value: { reason: FinishReason.STOP, usageMetadata: undefined },
+          };
+        });
+
+        const turn2Events = await fromAsync(
+          client.sendMessageStream(
+            [
+              {
+                functionResponse: {
+                  id: 'call_1',
+                  name: 'list_directory',
+                  response: { output: 'file1.txt' },
+                },
+              },
+            ],
+            signal,
+            promptId,
+            5,
+          ),
+        );
+
+        expect(mockCheckNextSpeaker).not.toHaveBeenCalled();
+        expect(mockTurnRunFn).toHaveBeenCalledTimes(2);
+        expect(turn2Events).toContainEqual({
+          type: GeminiEventType.AgentExecutionBlocked,
+          value: { reason: 'Blocked by BeforeModel hook' },
+        });
+        expect(turn2Events).toContainEqual({
+          type: GeminiEventType.Content,
+          value: 'Blocked synthetic response',
+        });
+        expect(mockHookSystem.fireAfterAgentEvent).toHaveBeenCalledTimes(1);
+        expect(mockHookSystem.fireAfterAgentEvent).toHaveBeenCalledWith(
+          'Run tool',
+          'Turn 1 text\nBlocked synthetic response',
+          false,
+        );
       });
     });
   });

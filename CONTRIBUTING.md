@@ -421,9 +421,9 @@ To debug the CLI's React-based UI, you can use React DevTools.
 
 On macOS, `gemini` uses Seatbelt (`sandbox-exec`) under a `permissive-open`
 profile (see `packages/cli/src/utils/sandbox-macos-permissive-open.sb`) that
-restricts writes to the project folder but otherwise allows all other operations
-and outbound network traffic ("open") by default. You can switch to a
-`strict-open` profile (see
+denies operations by default, confining writes to the project folder while
+allowing broad file reads and outbound network traffic ("open") by default. You
+can switch to a `strict-open` profile (see
 `packages/cli/src/utils/sandbox-macos-strict-open.sb`) that restricts both reads
 and writes to the working directory while allowing outbound network traffic by
 setting `SEATBELT_PROFILE=strict-open` in your environment or `.env` file.
@@ -431,8 +431,9 @@ Available built-in profiles are `permissive-{open,proxied}`,
 `restrictive-{open,proxied}`, and `strict-{open,proxied}` (see below for proxied
 networking). You can also switch to a custom profile
 `SEATBELT_PROFILE=<profile>` if you also create a file
-`.gemini/sandbox-macos-<profile>.sb` under your project settings directory
-`.gemini`.
+`sandbox-macos-<profile>.sb` under your user settings directory `~/.gemini` or
+under your project settings directory `.gemini`. A project-level profile loads
+only when the folder is trusted.
 
 #### Container-based sandboxing (all platforms)
 
@@ -455,7 +456,8 @@ additional mounts, ports, or environment variables by setting
 for your projects by creating the files `.gemini/sandbox.Dockerfile` and/or
 `.gemini/sandbox.bashrc` under your project settings directory (`.gemini`) and
 running `gemini` with `BUILD_SANDBOX=1` to trigger building of your custom
-sandbox.
+sandbox. The sandbox sources `.gemini/sandbox.bashrc` only when the folder is
+trusted.
 
 #### Proxied networking
 

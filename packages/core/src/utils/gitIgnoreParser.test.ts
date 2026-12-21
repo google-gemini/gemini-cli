@@ -103,6 +103,44 @@ describe('GitIgnoreParser', () => {
         parser.isIgnored('ignored-at-root/should-not-work.txt', false),
       ).toBe(true);
     });
+
+    it('should not ignore files re-included by nested .gitignore under dir/** pattern (#29826)', async () => {
+      await createTestFile('.gitignore', 'logs/**');
+      await createTestFile('logs/.gitignore', '!keep.txt');
+      await createTestFile('logs/keep.txt', 'content');
+      await createTestFile('logs/a.txt', 'content');
+      await createTestFile('logs/sub/keep.txt', 'content');
+      parser.clearCache();
+
+      expect(parser.isIgnored('logs', true)).toBe(false);
+      expect(parser.isIgnored('logs/keep.txt', false)).toBe(false);
+      expect(parser.isIgnored('logs/a.txt', false)).toBe(true);
+      // Subdirectories without negations remain ignored
+      expect(parser.isIgnored('logs/sub', true)).toBe(true);
+      expect(parser.isIgnored('logs/sub/keep.txt', false)).toBe(true);
+    });
+
+    it('should continue pruning wildcard directory when nested .gitignore has no negations (#29826)', async () => {
+      await createTestFile('.gitignore', 'build/**');
+      await createTestFile('build/.gitignore', '# only comments\n*.tmp\n');
+      await createTestFile('build/out.js', 'content');
+      parser.clearCache();
+
+      expect(parser.isIgnored('build', true)).toBe(true);
+      expect(parser.isIgnored('build/out.js', false)).toBe(true);
+    });
+
+    it('should handle nested directory wildcard patterns with nested negations (#29826)', async () => {
+      await createTestFile('packages/.gitignore', 'dist/**');
+      await createTestFile('packages/dist/.gitignore', '!bundle.js');
+      await createTestFile('packages/dist/bundle.js', 'content');
+      await createTestFile('packages/dist/other.js', 'content');
+      parser.clearCache();
+
+      expect(parser.isIgnored('packages/dist', true)).toBe(false);
+      expect(parser.isIgnored('packages/dist/bundle.js', false)).toBe(false);
+      expect(parser.isIgnored('packages/dist/other.js', false)).toBe(true);
+    });
   });
 
   describe('Advanced Pattern Matching', () => {
@@ -141,6 +179,47 @@ describe('GitIgnoreParser', () => {
       expect(parser.isIgnored('file.txt', false)).toBe(true);
       expect(parser.isIgnored('important.txt', false)).toBe(false);
       expect(parser.isIgnored('temp/anything.js', false)).toBe(true);
+    });
+  });
+
+  describe('Caching and clearCache', () => {
+    beforeEach(async () => {
+      await setupGitRepo();
+    });
+
+    it('should clear internal caches and reload updated ignore rules', async () => {
+      await createTestFile('.gitignore', '*.log');
+      expect(parser.isIgnored('app.log', false)).toBe(true);
+      expect(parser.isIgnored('app.txt', false)).toBe(false);
+
+      // Update .gitignore on disk
+      await createTestFile('.gitignore', '*.txt');
+
+      // Before clearCache, cached state is used
+      expect(parser.isIgnored('new.log', false)).toBe(true);
+      expect(parser.isIgnored('new.txt', false)).toBe(false);
+
+      // After clearCache, new rules on disk are loaded
+      parser.clearCache();
+      expect(parser.isIgnored('new.log', false)).toBe(false);
+      expect(parser.isIgnored('new.txt', false)).toBe(true);
+    });
+
+    it('should invalidate global exclude file cache when clearCache is called', async () => {
+      const excludePath = path.join('.git', 'info', 'exclude');
+      await createTestFile(excludePath, '*.bak');
+      expect(parser.isIgnored('test.bak', false)).toBe(true);
+      expect(parser.isIgnored('test.tmp', false)).toBe(false);
+
+      await createTestFile(excludePath, '*.tmp');
+
+      // Before clearCache, cached globals are retained
+      expect(parser.isIgnored('file.bak', false)).toBe(true);
+      expect(parser.isIgnored('file.tmp', false)).toBe(false);
+
+      parser.clearCache();
+      expect(parser.isIgnored('file.bak', false)).toBe(false);
+      expect(parser.isIgnored('file.tmp', false)).toBe(true);
     });
   });
 });
