@@ -178,8 +178,16 @@ export class LoadedTrustedFolders {
       const normalizedEffectivePath = normalizePath(realEffectivePath);
 
       if (isSubpath(normalizedEffectivePath, normalizedLocation)) {
-        if (rulePath.length > longestMatchLen) {
-          longestMatchLen = rulePath.length;
+        // Measure specificity by the normalized effective path that actually
+        // matched (not the raw rule key, which is deeper for TRUST_PARENT),
+        // and fail closed to DO_NOT_TRUST on equal-specificity ties.
+        const matchLen = normalizedEffectivePath.length;
+        if (
+          matchLen > longestMatchLen ||
+          (matchLen === longestMatchLen &&
+            trustLevel === TrustLevel.DO_NOT_TRUST)
+        ) {
+          longestMatchLen = matchLen;
           longestMatchTrust = trustLevel;
         }
       }
