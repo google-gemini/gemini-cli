@@ -30,6 +30,10 @@ import type { MessageBus } from '../confirmation-bus/message-bus.js';
 import { debugLogger } from '../utils/debugLogger.js';
 import { coreEvents } from '../utils/events.js';
 import {
+  getMaxFunctionDeclarations,
+  emitToolLimitWarningOnce,
+} from './constants.js';
+import {
   DISCOVERED_TOOL_PREFIX,
   TOOL_LEGACY_ALIASES,
   getToolAliases,
@@ -662,7 +666,6 @@ export class ToolRegistry {
    */
   getFunctionDeclarations(modelId?: string): FunctionDeclaration[] {
     const isPlanMode = this.config.getApprovalMode() === ApprovalMode.PLAN;
-    const plansDir = isPlanMode ? this.config.storage.getPlansDir() : undefined;
 
     const mainAgentTools = this.isMainRegistry
       ? this.config.getMainAgentTools()
@@ -692,29 +695,26 @@ export class ToolRegistry {
       return true;
     });
 
-    const MAX_TOOLS = 128;
+    const effectiveModelId = modelId ?? this.config.getModel();
+    const maxTools = getMaxFunctionDeclarations(effectiveModelId);
     let toolsToInclude = activeTools;
-    if (activeTools.length > MAX_TOOLS) {
-      toolsToInclude = this.smartLimitTools(activeTools, MAX_TOOLS);
+    if (activeTools.length > maxTools) {
+      toolsToInclude = this.smartLimitTools(activeTools, maxTools);
       debugLogger.warn(
-        `More than ${MAX_TOOLS} tools available (${activeTools.length}). Smart-limited to ${MAX_TOOLS}.`,
+        `More than ${maxTools} tools available (${activeTools.length}). Smart-limited to ${maxTools}.`,
+      );
+      emitToolLimitWarningOnce(
+        `More than ${maxTools} tools available (${activeTools.length}). Active tools have been capped to ${maxTools} to comply with model limits.`,
       );
     }
 
     const declarations: FunctionDeclaration[] = [];
-    const seenNames = new Set<string>();
 
     toolsToInclude.forEach((tool) => {
       const toolName =
         tool instanceof DiscoveredMCPTool
           ? tool.getFullyQualifiedName()
           : tool.name;
-
-      if (seenNames.has(toolName)) {
-        return;
-      }
-
-      seenNames.add(toolName);
 
       let schema = tool.getSchema(modelId);
 
@@ -730,6 +730,7 @@ export class ToolRegistry {
         isPlanMode &&
         (toolName === WRITE_FILE_TOOL_NAME || toolName === EDIT_TOOL_NAME)
       ) {
+        const plansDir = this.config.storage.getPlansDir();
         schema = {
           ...schema,
           description: `ONLY FOR PLANS: ${schema.description}. You are currently in Plan Mode and may ONLY use this tool to write or update plans (.md files) in the plans directory: ${plansDir}/. You cannot use this tool to modify source code directly.`,
@@ -774,7 +775,7 @@ export class ToolRegistry {
       mcpByServer.set(t.serverName, list);
     }
 
-    const serverNames = Array.from(mcpByServer.keys());
+    const serverNames = Array.from(mcpByServer.keys()).sort();
     if (serverNames.length === 0) return result;
 
     let added = 0;
@@ -807,22 +808,48 @@ export class ToolRegistry {
     toolNames: string[],
     modelId?: string,
   ): FunctionDeclaration[] {
-    const declarations: FunctionDeclaration[] = [];
+    const tools: AnyDeclarativeTool[] = [];
+    const seen = new Set<string>();
     for (const name of toolNames) {
       const tool = this.getTool(name);
       if (tool) {
-        let schema = tool.getSchema(modelId);
-
-        // Ensure the schema name matches the qualified name for MCP tools
-        if (tool instanceof DiscoveredMCPTool) {
-          schema = {
-            ...schema,
-            name: tool.getFullyQualifiedName(),
-          };
+        const toolName =
+          tool instanceof DiscoveredMCPTool
+            ? tool.getFullyQualifiedName()
+            : tool.name;
+        if (!seen.has(toolName)) {
+          seen.add(toolName);
+          tools.push(tool);
         }
-
-        declarations.push(schema);
       }
+    }
+
+    const effectiveModelId = modelId ?? this.config.getModel();
+    const maxTools = getMaxFunctionDeclarations(effectiveModelId);
+    let toolsToInclude = tools;
+    if (tools.length > maxTools) {
+      toolsToInclude = this.smartLimitTools(tools, maxTools);
+      debugLogger.warn(
+        `More than ${maxTools} tools requested in filtered declarations (${tools.length}). Smart-limited to ${maxTools}.`,
+      );
+      emitToolLimitWarningOnce(
+        `More than ${maxTools} tools available (${tools.length}). Active tools have been capped to ${maxTools} to comply with model limits.`,
+      );
+    }
+
+    const declarations: FunctionDeclaration[] = [];
+    for (const tool of toolsToInclude) {
+      let schema = tool.getSchema(modelId);
+
+      // Ensure the schema name matches the qualified name for MCP tools
+      if (tool instanceof DiscoveredMCPTool) {
+        schema = {
+          ...schema,
+          name: tool.getFullyQualifiedName(),
+        };
+      }
+
+      declarations.push(schema);
     }
     return declarations;
   }

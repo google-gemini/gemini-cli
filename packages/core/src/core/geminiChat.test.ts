@@ -48,6 +48,8 @@ import { type RetryOptions } from '../utils/retry.js';
 import { uiTelemetryService } from '../telemetry/uiTelemetry.js';
 import { createMockMessageBus } from '../test-utils/mock-message-bus.js';
 import { createAvailabilityServiceMock } from '../availability/testUtils.js';
+import { coreEvents } from '../utils/events.js';
+import { resetToolLimitWarningDeduplicationForTesting } from '../tools/constants.js';
 import type { ModelAvailabilityService } from '../availability/modelAvailabilityService.js';
 import * as policyHelpers from '../availability/policyHelpers.js';
 import { makeResolvedModelConfig } from '../services/modelConfigServiceTestUtils.js';
@@ -7438,6 +7440,226 @@ describe('GeminiChat', () => {
         }
       }
       expect(totalFunctions).toBe(50);
+    });
+
+    it('should slice functionDeclarations within a single Tool object to 128', async () => {
+      const singleTool: Tool = {
+        functionDeclarations: Array.from({ length: 150 }, (_, i) => ({
+          name: `tool_${i}`,
+          description: `tool ${i}`,
+        })),
+      };
+
+      chat.setTools([singleTool]);
+
+      vi.mocked(mockContentGenerator.generateContentStream).mockResolvedValue(
+        (async function* () {
+          yield {
+            candidates: [
+              {
+                content: { parts: [{ text: 'Response' }] },
+                finishReason: 'STOP',
+              },
+            ],
+          } as unknown as GenerateContentResponse;
+        })(),
+      );
+
+      const stream = await chat.sendMessageStream(
+        { model: 'test-model' },
+        'hello',
+        'test-id-single',
+        new AbortController().signal,
+        LlmRole.MAIN,
+      );
+      for await (const _ of stream) {
+        // consume stream
+      }
+
+      const lastCall = vi.mocked(mockContentGenerator.generateContentStream)
+        .mock.calls[0];
+      const callConfig = lastCall?.[0]?.config;
+
+      expect(callConfig?.tools).toHaveLength(1);
+      const tool = callConfig?.tools?.[0];
+      expect(
+        tool && 'functionDeclarations' in tool && tool.functionDeclarations,
+      ).toHaveLength(128);
+    });
+
+    it('should preserve non-function tools alongside truncated declarations', async () => {
+      const tools: Tool[] = [
+        { googleSearch: {} },
+        {
+          functionDeclarations: Array.from({ length: 150 }, (_, i) => ({
+            name: `tool_${i}`,
+            description: `tool ${i}`,
+          })),
+        },
+      ];
+
+      chat.setTools(tools);
+
+      vi.mocked(mockContentGenerator.generateContentStream).mockResolvedValue(
+        (async function* () {
+          yield {
+            candidates: [
+              {
+                content: { parts: [{ text: 'Response' }] },
+                finishReason: 'STOP',
+              },
+            ],
+          } as unknown as GenerateContentResponse;
+        })(),
+      );
+
+      const stream = await chat.sendMessageStream(
+        { model: 'test-model' },
+        'hello',
+        'test-id-non-function',
+        new AbortController().signal,
+        LlmRole.MAIN,
+      );
+      for await (const _ of stream) {
+        // consume stream
+      }
+
+      const lastCall = vi.mocked(mockContentGenerator.generateContentStream)
+        .mock.calls[0];
+      const callConfig = lastCall?.[0]?.config;
+
+      expect(callConfig?.tools).toHaveLength(2);
+      expect(callConfig?.tools?.[0]).toEqual({ googleSearch: {} });
+      const funcTool = callConfig?.tools?.[1];
+      expect(
+        funcTool &&
+          'functionDeclarations' in funcTool &&
+          funcTool.functionDeclarations,
+      ).toHaveLength(128);
+    });
+
+    it('should emit a deduplicated warning via coreEvents when tools are truncated', async () => {
+      resetToolLimitWarningDeduplicationForTesting();
+      const emitFeedbackSpy = vi.spyOn(coreEvents, 'emitFeedback');
+
+      const tools: Tool[] = [
+        {
+          functionDeclarations: Array.from({ length: 150 }, (_, i) => ({
+            name: `tool_${i}`,
+            description: `tool ${i}`,
+          })),
+        },
+      ];
+
+      chat.setTools(tools);
+
+      vi.mocked(mockContentGenerator.generateContentStream).mockImplementation(
+        async () =>
+          (async function* () {
+            yield {
+              candidates: [
+                {
+                  content: { parts: [{ text: 'Response' }] },
+                  finishReason: 'STOP',
+                },
+              ],
+            } as unknown as GenerateContentResponse;
+          })(),
+      );
+
+      // First call
+      const stream1 = await chat.sendMessageStream(
+        { model: 'test-model' },
+        'hello',
+        'test-id-warn-1',
+        new AbortController().signal,
+        LlmRole.MAIN,
+      );
+      for await (const _ of stream1) {
+        // consume
+      }
+
+      expect(emitFeedbackSpy).toHaveBeenCalledTimes(1);
+      expect(emitFeedbackSpy).toHaveBeenCalledWith(
+        'warning',
+        expect.stringContaining('Total tools exceed Gemini API limit of 128'),
+      );
+
+      // Second call - should be deduplicated
+      const stream2 = await chat.sendMessageStream(
+        { model: 'test-model' },
+        'hello again',
+        'test-id-warn-2',
+        new AbortController().signal,
+        LlmRole.MAIN,
+      );
+      for await (const _ of stream2) {
+        // consume
+      }
+
+      expect(emitFeedbackSpy).toHaveBeenCalledTimes(1);
+      emitFeedbackSpy.mockRestore();
+    });
+
+    it('should not clobber BeforeToolSelection tool overrides when onModelChanged is provided', async () => {
+      const initialTools: Tool[] = [
+        { functionDeclarations: [{ name: 'initial_tool' }] },
+      ];
+      const modelSpecificTools: Tool[] = [
+        { functionDeclarations: [{ name: 'model_tool' }] },
+      ];
+      const hookSelectedTools: Tool[] = [
+        { functionDeclarations: [{ name: 'hook_filtered_tool' }] },
+      ];
+
+      const onModelChanged = vi.fn().mockResolvedValue(modelSpecificTools);
+      const customChat = new GeminiChat(
+        mockConfig,
+        '',
+        initialTools,
+        [],
+        undefined,
+        onModelChanged,
+      );
+
+      const mockHookSystem = {
+        fireBeforeModelEvent: vi.fn().mockResolvedValue({ blocked: false }),
+        fireAfterModelEvent: vi.fn().mockResolvedValue({ response: {} }),
+        fireBeforeToolSelectionEvent: vi.fn().mockResolvedValue({
+          tools: hookSelectedTools,
+        }),
+      } as unknown as HookSystem;
+      mockConfig.getHookSystem = vi.fn().mockReturnValue(mockHookSystem);
+
+      vi.mocked(mockContentGenerator.generateContentStream).mockResolvedValue(
+        (async function* () {
+          yield {
+            candidates: [
+              {
+                content: { parts: [{ text: 'Response' }] },
+                finishReason: 'STOP',
+              },
+            ],
+          } as unknown as GenerateContentResponse;
+        })(),
+      );
+
+      const stream = await customChat.sendMessageStream(
+        { model: 'test-model' },
+        'hello',
+        'test-id-hooks',
+        new AbortController().signal,
+        LlmRole.MAIN,
+      );
+      for await (const _ of stream) {
+        // consume stream
+      }
+
+      const lastCall = vi.mocked(mockContentGenerator.generateContentStream)
+        .mock.calls[0];
+      const callConfig = lastCall?.[0]?.config;
+
+      expect(callConfig?.tools).toEqual(hookSelectedTools);
     });
   });
 });

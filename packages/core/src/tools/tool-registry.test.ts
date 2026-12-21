@@ -26,6 +26,8 @@ import {
   EXIT_PLAN_MODE_TOOL_NAME,
 } from './tool-names.js';
 import { DiscoveredMCPTool } from './mcp-tool.js';
+import { coreEvents } from '../utils/events.js';
+import { resetToolLimitWarningDeduplicationForTesting } from './constants.js';
 import {
   mcpToTool,
   type FunctionDeclaration,
@@ -268,6 +270,7 @@ describe('ToolRegistry', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
   describe('registerTool', () => {
@@ -799,6 +802,270 @@ describe('ToolRegistry', () => {
 
       const declarations = toolRegistry.getFunctionDeclarations();
       expect(declarations).toHaveLength(50);
+    });
+
+    it('should prioritize DiscoveredTool (non-MCP) over MCP tools', () => {
+      // 10 built-in, 30 DiscoveredTool, 120 MCP tools = 160 tools total
+      for (let i = 0; i < 10; i++) {
+        toolRegistry.registerTool(
+          new MockTool({
+            name: `builtin_${i}`,
+            description: `Built-in tool ${i}`,
+          }),
+        );
+      }
+      for (let i = 0; i < 30; i++) {
+        toolRegistry.registerTool(
+          new DiscoveredTool(
+            config,
+            `disc_${i}`,
+            DISCOVERED_TOOL_PREFIX + `disc_${i}`,
+            `Discovered tool ${i}`,
+            {},
+            mockMessageBus,
+          ),
+        );
+      }
+      for (let i = 0; i < 120; i++) {
+        toolRegistry.registerTool(
+          createMCPTool(
+            'server1',
+            `mcp_${i}`,
+            `MCP tool ${i}`,
+            createMockCallableTool([{ name: `mcp_${i}`, description: '' }]),
+          ),
+        );
+      }
+
+      const declarations = toolRegistry.getFunctionDeclarations();
+      expect(declarations).toHaveLength(128);
+
+      // All 10 built-in present
+      for (let i = 0; i < 10; i++) {
+        expect(declarations.some((d) => d.name === `builtin_${i}`)).toBe(true);
+      }
+      // All 30 discovered present
+      for (let i = 0; i < 30; i++) {
+        expect(
+          declarations.some(
+            (d) => d.name === DISCOVERED_TOOL_PREFIX + `disc_${i}`,
+          ),
+        ).toBe(true);
+      }
+      // Remaining 88 slots for MCP tools
+      const mcpCount = declarations.filter((d) =>
+        d.name?.startsWith('mcp_server1_'),
+      ).length;
+      expect(mcpCount).toBe(88);
+    });
+
+    it('should handle uneven MCP server sizes fairly in round-robin allocation', () => {
+      // 10 built-in, serverSmall with 5 tools, serverLarge with 150 tools
+      for (let i = 0; i < 10; i++) {
+        toolRegistry.registerTool(
+          new MockTool({
+            name: `builtin_${i}`,
+            description: `Built-in tool ${i}`,
+          }),
+        );
+      }
+      for (let i = 0; i < 5; i++) {
+        toolRegistry.registerTool(
+          createMCPTool(
+            'serverSmall',
+            `small_${i}`,
+            `Small tool ${i}`,
+            createMockCallableTool([{ name: `small_${i}`, description: '' }]),
+          ),
+        );
+      }
+      for (let i = 0; i < 150; i++) {
+        toolRegistry.registerTool(
+          createMCPTool(
+            'serverLarge',
+            `large_${i}`,
+            `Large tool ${i}`,
+            createMockCallableTool([{ name: `large_${i}`, description: '' }]),
+          ),
+        );
+      }
+
+      const declarations = toolRegistry.getFunctionDeclarations();
+      expect(declarations).toHaveLength(128);
+
+      // All 5 from serverSmall are included
+      const smallCount = declarations.filter((d) =>
+        d.name?.startsWith('mcp_serverSmall_'),
+      ).length;
+      expect(smallCount).toBe(5);
+
+      // Remaining 128 - 10 (builtin) - 5 (small) = 113 from serverLarge
+      const largeCount = declarations.filter((d) =>
+        d.name?.startsWith('mcp_serverLarge_'),
+      ).length;
+      expect(largeCount).toBe(113);
+    });
+
+    it('should cap at limit and include 0 MCP tools when builtIn and discovered exceed limit', () => {
+      // 70 built-in + 70 discovered = 140 tools (exceeds 128), plus 20 MCP tools
+      for (let i = 0; i < 70; i++) {
+        toolRegistry.registerTool(
+          new MockTool({
+            name: `builtin_${i}`,
+            description: `Built-in tool ${i}`,
+          }),
+        );
+      }
+      for (let i = 0; i < 70; i++) {
+        toolRegistry.registerTool(
+          new DiscoveredTool(
+            config,
+            `disc_${i}`,
+            DISCOVERED_TOOL_PREFIX + `disc_${i}`,
+            `Discovered tool ${i}`,
+            {},
+            mockMessageBus,
+          ),
+        );
+      }
+      for (let i = 0; i < 20; i++) {
+        toolRegistry.registerTool(
+          createMCPTool(
+            'server1',
+            `mcp_${i}`,
+            `MCP tool ${i}`,
+            createMockCallableTool([{ name: `mcp_${i}`, description: '' }]),
+          ),
+        );
+      }
+
+      const declarations = toolRegistry.getFunctionDeclarations();
+      expect(declarations).toHaveLength(128);
+
+      const mcpCount = declarations.filter((d) =>
+        d.name?.startsWith('mcp_'),
+      ).length;
+      expect(mcpCount).toBe(0);
+    });
+
+    it('should distribute slots across MCP servers in deterministic alphabetical order', () => {
+      // 127 built-in, serverZ with 10 tools, serverA with 10 tools
+      // Only 1 slot remains: serverA must get it because of alphabetical sorting
+      for (let i = 0; i < 127; i++) {
+        toolRegistry.registerTool(
+          new MockTool({
+            name: `builtin_${i}`,
+            description: `Built-in tool ${i}`,
+          }),
+        );
+      }
+      for (let i = 0; i < 10; i++) {
+        toolRegistry.registerTool(
+          createMCPTool(
+            'serverZ',
+            `z_${i}`,
+            `Z tool ${i}`,
+            createMockCallableTool([{ name: `z_${i}`, description: '' }]),
+          ),
+        );
+      }
+      for (let i = 0; i < 10; i++) {
+        toolRegistry.registerTool(
+          createMCPTool(
+            'serverA',
+            `a_${i}`,
+            `A tool ${i}`,
+            createMockCallableTool([{ name: `a_${i}`, description: '' }]),
+          ),
+        );
+      }
+
+      const declarations = toolRegistry.getFunctionDeclarations();
+      expect(declarations).toHaveLength(128);
+
+      const aCount = declarations.filter((d) =>
+        d.name?.startsWith('mcp_serverA_'),
+      ).length;
+      const zCount = declarations.filter((d) =>
+        d.name?.startsWith('mcp_serverZ_'),
+      ).length;
+      expect(aCount).toBe(1);
+      expect(zCount).toBe(0);
+    });
+
+    it('should apply tool limiting in getFunctionDeclarationsFiltered', () => {
+      const toolNames: string[] = [];
+      for (let i = 0; i < 150; i++) {
+        const name = `tool_${i}`;
+        toolNames.push(name);
+        toolRegistry.registerTool(
+          new MockTool({
+            name,
+            description: `Tool ${i}`,
+          }),
+        );
+      }
+
+      const declarations =
+        toolRegistry.getFunctionDeclarationsFiltered(toolNames);
+      expect(declarations).toHaveLength(128);
+    });
+
+    it('should allow up to 512 declarations for gemini-3 models', () => {
+      for (let i = 0; i < 200; i++) {
+        toolRegistry.registerTool(
+          new MockTool({
+            name: `tool_${i}`,
+            description: `Tool ${i}`,
+          }),
+        );
+      }
+
+      const declarations = toolRegistry.getFunctionDeclarations(
+        'gemini-3-pro-preview',
+      );
+      expect(declarations).toHaveLength(200);
+    });
+
+    it('should respect GEMINI_MAX_FUNCTION_DECLARATIONS environment variable', () => {
+      vi.stubEnv('GEMINI_MAX_FUNCTION_DECLARATIONS', '50');
+      for (let i = 0; i < 80; i++) {
+        toolRegistry.registerTool(
+          new MockTool({
+            name: `tool_${i}`,
+            description: `Tool ${i}`,
+          }),
+        );
+      }
+
+      const declarations = toolRegistry.getFunctionDeclarations();
+      expect(declarations).toHaveLength(50);
+    });
+
+    it('should emit a deduplicated warning via coreEvents when tools exceed limit', () => {
+      resetToolLimitWarningDeduplicationForTesting();
+      const emitFeedbackSpy = vi.spyOn(coreEvents, 'emitFeedback');
+
+      for (let i = 0; i < 130; i++) {
+        toolRegistry.registerTool(
+          new MockTool({
+            name: `tool_${i}`,
+            description: `Tool ${i}`,
+          }),
+        );
+      }
+
+      toolRegistry.getFunctionDeclarations();
+      expect(emitFeedbackSpy).toHaveBeenCalledTimes(1);
+      expect(emitFeedbackSpy).toHaveBeenCalledWith(
+        'warning',
+        expect.stringContaining('More than 128 tools available (130)'),
+      );
+
+      // Second call should not emit again
+      toolRegistry.getFunctionDeclarations();
+      expect(emitFeedbackSpy).toHaveBeenCalledTimes(1);
+      emitFeedbackSpy.mockRestore();
     });
   });
 
