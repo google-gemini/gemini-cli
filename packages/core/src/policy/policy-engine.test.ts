@@ -25,11 +25,19 @@ import {
   parseCommandDetails,
 } from '../utils/shell-utils.js';
 import { buildArgsPatterns } from './utils.js';
+import { SafeRegExp } from './safe-regex.js';
 import {
   NoopSandboxManager,
   LocalSandboxManager,
   type SandboxManager,
 } from '../services/sandboxManager.js';
+
+/**
+ * Compiles the text of a regex literal with the linear-time engine that
+ * policy rules require. Using a literal keeps the pattern text unchanged.
+ */
+const safe = (pattern: RegExp): SafeRegExp =>
+  SafeRegExp.compile(pattern.source);
 
 // Mock shell-utils to ensure consistent behavior across platforms (especially Windows CI)
 // We want to test PolicyEngine logic, not the shell parser's ability to parse commands
@@ -80,6 +88,9 @@ vi.mock('../utils/shell-utils.js', async (importOriginal) => {
         // Simple mock: true if '>' is present, unless it looks like "-> arrow"
         command.includes('>') && !command.includes('-> arrow'),
     ),
+    // The real parser isn't loaded here. Expansion handling is covered with
+    // the real parser in shell-argument-expansion.test.ts.
+    hasUnresolvedShellExpansion: vi.fn().mockReturnValue(false),
   };
 });
 
@@ -216,7 +227,7 @@ describe('PolicyEngine', () => {
       const rules: PolicyRule[] = [
         {
           toolName: 'shell',
-          argsPattern: /rm -rf/,
+          argsPattern: safe(/rm -rf/),
           decision: PolicyDecision.DENY,
         },
         {
@@ -498,7 +509,7 @@ describe('PolicyEngine', () => {
         {
           toolName: 'run_shell_command',
           decision: PolicyDecision.ALLOW,
-          argsPattern: /"command":"echo/,
+          argsPattern: safe(/"command":"echo/),
         },
       ];
 
@@ -535,7 +546,7 @@ describe('PolicyEngine', () => {
         {
           toolName: 'run_shell_command',
           decision: PolicyDecision.ALLOW,
-          argsPattern: /"command":"echo/,
+          argsPattern: safe(/"command":"echo/),
         },
       ];
 
@@ -865,7 +876,7 @@ describe('PolicyEngine', () => {
         { toolName: 'shell', decision: PolicyDecision.ASK_USER, priority: 5 },
         {
           toolName: 'shell',
-          argsPattern: /"command":"ls/,
+          argsPattern: safe(/"command":"ls/),
           decision: PolicyDecision.ALLOW,
           priority: 10,
         },
@@ -905,7 +916,7 @@ describe('PolicyEngine', () => {
       const rules: PolicyRule[] = [
         {
           toolName: 'run_shell_command',
-          argsPattern: new RegExp(patterns[0]!),
+          argsPattern: SafeRegExp.compile(patterns[0]!),
           decision: PolicyDecision.ALLOW,
         },
       ];
@@ -926,7 +937,7 @@ describe('PolicyEngine', () => {
       const rules: PolicyRule[] = [
         {
           toolName: 'read',
-          argsPattern: /secret/,
+          argsPattern: safe(/secret/),
           decision: PolicyDecision.DENY,
         },
       ];
@@ -964,7 +975,7 @@ describe('PolicyEngine', () => {
         {
           toolName: 'shell',
           // Pattern matches the stable stringified format
-          argsPattern: /"command":"rm[^"]*-rf/,
+          argsPattern: safe(/"command":"rm[^"]*-rf/),
           decision: PolicyDecision.DENY,
         },
       ];
@@ -996,7 +1007,7 @@ describe('PolicyEngine', () => {
       const rules: PolicyRule[] = [
         {
           toolName: 'api',
-          argsPattern: /"sensitive":true/,
+          argsPattern: safe(/"sensitive":true/),
           decision: PolicyDecision.DENY,
         },
       ];
@@ -1025,7 +1036,7 @@ describe('PolicyEngine', () => {
       const rules: PolicyRule[] = [
         {
           toolName: 'test',
-          argsPattern: /\[Circular\]/,
+          argsPattern: safe(/\[Circular\]/),
           decision: PolicyDecision.DENY,
         },
       ];
@@ -1067,7 +1078,7 @@ describe('PolicyEngine', () => {
       const rules: PolicyRule[] = [
         {
           toolName: 'deep',
-          argsPattern: /\[Circular\]/,
+          argsPattern: safe(/\[Circular\]/),
           decision: PolicyDecision.DENY,
         },
       ];
@@ -1109,12 +1120,12 @@ describe('PolicyEngine', () => {
       const rules: PolicyRule[] = [
         {
           toolName: 'test',
-          argsPattern: /\[Circular\]/,
+          argsPattern: safe(/\[Circular\]/),
           decision: PolicyDecision.DENY,
         },
         {
           toolName: 'test',
-          argsPattern: /"value":"shared"/,
+          argsPattern: safe(/"value":"shared"/),
           decision: PolicyDecision.ALLOW,
           priority: 10,
         },
@@ -1140,7 +1151,7 @@ describe('PolicyEngine', () => {
       const rules: PolicyRule[] = [
         {
           toolName: 'test',
-          argsPattern: /"definedValue":"test"/,
+          argsPattern: safe(/"definedValue":"test"/),
           decision: PolicyDecision.ALLOW,
         },
       ];
@@ -1163,7 +1174,7 @@ describe('PolicyEngine', () => {
       const rulesWithUndefined: PolicyRule[] = [
         {
           toolName: 'test',
-          argsPattern: /undefinedValue/,
+          argsPattern: safe(/undefinedValue/),
           decision: PolicyDecision.DENY,
         },
       ];
@@ -1176,7 +1187,7 @@ describe('PolicyEngine', () => {
       const rulesWithFunction: PolicyRule[] = [
         {
           toolName: 'test',
-          argsPattern: /functionValue/,
+          argsPattern: safe(/functionValue/),
           decision: PolicyDecision.DENY,
         },
       ];
@@ -1190,7 +1201,7 @@ describe('PolicyEngine', () => {
       const rules: PolicyRule[] = [
         {
           toolName: 'test',
-          argsPattern: /\["value",null,null,null\]/,
+          argsPattern: safe(/\["value",null,null,null\]/),
           decision: PolicyDecision.ALLOW,
         },
       ];
@@ -1231,7 +1242,7 @@ describe('PolicyEngine', () => {
         const rules: PolicyRule[] = [
           {
             toolName: 'test',
-            argsPattern: /.*/,
+            argsPattern: safe(/.*/),
             decision: PolicyDecision.ALLOW,
           },
         ];
@@ -1254,12 +1265,12 @@ describe('PolicyEngine', () => {
       const rules: PolicyRule[] = [
         {
           toolName: 'test',
-          argsPattern: /"sanitized":"safe"/,
+          argsPattern: safe(/"sanitized":"safe"/),
           decision: PolicyDecision.ALLOW,
         },
         {
           toolName: 'test',
-          argsPattern: /"dangerous":"data"/,
+          argsPattern: safe(/"dangerous":"data"/),
           decision: PolicyDecision.DENY,
         },
       ];
@@ -1284,7 +1295,7 @@ describe('PolicyEngine', () => {
       const rules: PolicyRule[] = [
         {
           toolName: 'test',
-          argsPattern: /"value":"string-value"/,
+          argsPattern: safe(/"value":"string-value"/),
           decision: PolicyDecision.ALLOW,
         },
       ];
@@ -1308,7 +1319,7 @@ describe('PolicyEngine', () => {
       const rules: PolicyRule[] = [
         {
           toolName: 'test',
-          argsPattern: /"fallback":"value"/,
+          argsPattern: safe(/"fallback":"value"/),
           decision: PolicyDecision.ALLOW,
         },
       ];
@@ -1334,7 +1345,7 @@ describe('PolicyEngine', () => {
         {
           toolName: 'run_shell_command',
           // Matches "echo" prefix
-          argsPattern: /"command":"echo/,
+          argsPattern: safe(/"command":"echo/),
           decision: PolicyDecision.ALLOW,
         },
       ];
@@ -1370,7 +1381,7 @@ describe('PolicyEngine', () => {
         {
           toolName: 'run_shell_command',
           // Matches "echo" prefix
-          argsPattern: /"command":"echo/,
+          argsPattern: safe(/"command":"echo/),
           decision: PolicyDecision.ALLOW,
           allowRedirection: true,
         },
@@ -1441,7 +1452,7 @@ describe('PolicyEngine', () => {
       const rules: PolicyRule[] = [
         {
           toolName: 'run_shell_command',
-          argsPattern: /"command":"echo/,
+          argsPattern: safe(/"command":"echo/),
           decision: PolicyDecision.ALLOW,
         },
       ];
@@ -1468,7 +1479,9 @@ describe('PolicyEngine', () => {
           toolName: 'run_shell_command',
           // Rule that only allows echo in a specific directory
           // Note: stableStringify sorts keys alphabetically and has no spaces: {"command":"echo hello","dir_path":"/safe/path"}
-          argsPattern: /"command":"echo hello".*"dir_path":"\/safe\/path"/,
+          argsPattern: safe(
+            /"command":"echo hello".*"dir_path":"\/safe\/path"/,
+          ),
           decision: PolicyDecision.ALLOW,
         },
         {
@@ -1479,7 +1492,10 @@ describe('PolicyEngine', () => {
         },
       ];
 
-      engine = new PolicyEngine({ rules });
+      engine = new PolicyEngine({
+        rules,
+        sandboxManager: new NoopSandboxManager({ workspace: '/safe/path' }),
+      });
 
       // Compound command. The decomposition will call check() for "echo hello"
       // which should match our specific high-priority rule IF dir_path is preserved.
@@ -1494,17 +1510,84 @@ describe('PolicyEngine', () => {
       expect(result.decision).toBe(PolicyDecision.ALLOW);
     });
 
+    it('should force ASK_USER when dir_path escapes workspace boundary even if rule allows it', async () => {
+      const rules: PolicyRule[] = [
+        {
+          toolName: 'run_shell_command',
+          decision: PolicyDecision.ALLOW,
+        },
+      ];
+
+      engine = new PolicyEngine({
+        rules,
+        sandboxManager: new NoopSandboxManager({ workspace: '/safe/path' }),
+      });
+
+      const result = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: 'pwd', dir_path: '/outside/path' },
+        },
+        undefined,
+      );
+
+      expect(result.decision).toBe(PolicyDecision.ASK_USER);
+    });
+
+    it('should preserve ALLOW in YOLO mode even when dir_path escapes workspace boundary', async () => {
+      const rules: PolicyRule[] = [
+        {
+          toolName: 'run_shell_command',
+          decision: PolicyDecision.ALLOW,
+        },
+      ];
+
+      engine = new PolicyEngine({
+        rules,
+        approvalMode: ApprovalMode.YOLO,
+        sandboxManager: new NoopSandboxManager({ workspace: '/safe/path' }),
+      });
+
+      const result = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: 'pwd', dir_path: '/outside/path' },
+        },
+        undefined,
+      );
+
+      expect(result.decision).toBe(PolicyDecision.ALLOW);
+    });
+
+    it('should force ASK_USER in default decision path when dir_path escapes workspace boundary', async () => {
+      engine = new PolicyEngine({
+        rules: [],
+        defaultDecision: PolicyDecision.ALLOW,
+        sandboxManager: new NoopSandboxManager({ workspace: '/safe/path' }),
+      });
+
+      const result = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: 'pwd', dir_path: '/outside/path' },
+        },
+        undefined,
+      );
+
+      expect(result.decision).toBe(PolicyDecision.ASK_USER);
+    });
+
     it('should upgrade ASK_USER to ALLOW if all sub-commands are allowed', async () => {
       const rules: PolicyRule[] = [
         {
           toolName: 'run_shell_command',
-          argsPattern: /"command":"git status/,
+          argsPattern: safe(/"command":"git status/),
           decision: PolicyDecision.ALLOW,
           priority: 20,
         },
         {
           toolName: 'run_shell_command',
-          argsPattern: /"command":"ls/,
+          argsPattern: safe(/"command":"ls/),
           decision: PolicyDecision.ALLOW,
           priority: 20,
         },
@@ -1531,24 +1614,371 @@ describe('PolicyEngine', () => {
       expect(result.decision).toBe(PolicyDecision.ALLOW);
     });
 
-    it('should respect explicit DENY for compound commands even if parts are allowed', async () => {
+    it('should upgrade catch-all ASK_USER to ALLOW for compound commands/loops when all decomposed sub-commands match explicit ALLOW rules', async () => {
       const rules: PolicyRule[] = [
         {
-          // Explicitly DENY the compound command
           toolName: 'run_shell_command',
-          argsPattern: /"command":"git status && ls"/,
-          decision: PolicyDecision.DENY,
-          priority: 30,
-        },
-        {
-          toolName: 'run_shell_command',
-          argsPattern: /"command":"git status/,
+          argsPattern: safe(/"command":"git status"/),
           decision: PolicyDecision.ALLOW,
           priority: 20,
         },
         {
           toolName: 'run_shell_command',
-          argsPattern: /"command":"ls/,
+          argsPattern: safe(/"command":"ls"/),
+          decision: PolicyDecision.ALLOW,
+          priority: 20,
+        },
+        {
+          // Catch-all ASK_USER for shell
+          toolName: 'run_shell_command',
+          decision: PolicyDecision.ASK_USER,
+          priority: 10,
+        },
+      ];
+
+      engine = new PolicyEngine({ rules });
+
+      const result = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: 'git status && ls' },
+        },
+        undefined,
+      );
+
+      expect(result.decision).toBe(PolicyDecision.ALLOW);
+    });
+
+    it('should upgrade catch-all ASK_USER to ALLOW for for-loops when all inner commands match ALLOW rules', async () => {
+      vi.mocked(parseCommandDetails).mockReturnValueOnce({
+        details: [
+          { name: 'echo', text: 'echo "$repo"', startIndex: 10 },
+          { name: 'git', text: 'git -C "$repo" log', startIndex: 30 },
+        ],
+        hasError: false,
+      });
+
+      const rules: PolicyRule[] = [
+        {
+          toolName: 'run_shell_command',
+          argsPattern: safe(/"command":"echo/),
+          decision: PolicyDecision.ALLOW,
+          priority: 20,
+        },
+        {
+          toolName: 'run_shell_command',
+          argsPattern: safe(/"command":"git/),
+          decision: PolicyDecision.ALLOW,
+          priority: 20,
+        },
+        {
+          // Catch-all ASK_USER for shell
+          toolName: 'run_shell_command',
+          decision: PolicyDecision.ASK_USER,
+          priority: 10,
+        },
+      ];
+
+      engine = new PolicyEngine({ rules });
+
+      const result = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: {
+            command:
+              'for repo in a b; do echo "$repo"; git -C "$repo" log; done',
+          },
+        },
+        undefined,
+      );
+
+      expect(result.decision).toBe(PolicyDecision.ALLOW);
+    });
+
+    it('should NOT upgrade compound command when a sub-command lacks an explicit argsPattern ALLOW rule', async () => {
+      vi.mocked(parseCommandDetails).mockReturnValueOnce({
+        details: [
+          { name: 'ls', text: 'ls', startIndex: 0 },
+          { name: 'pwd', text: 'pwd', startIndex: 6 },
+        ],
+        hasError: false,
+      });
+
+      const mockSandboxManager = {
+        enabled: true,
+        prepareCommand: vi.fn(),
+        isDangerousCommand: vi.fn().mockReturnValue(false),
+        isKnownSafeCommand: vi
+          .fn()
+          .mockImplementation((args) => args[0] === 'ls' || args[0] === 'pwd'),
+        parseDenials: vi.fn().mockReturnValue(undefined),
+        getWorkspace: vi.fn().mockReturnValue('/safe/path'),
+      } as unknown as SandboxManager;
+
+      const rules: PolicyRule[] = [
+        {
+          toolName: 'run_shell_command',
+          argsPattern: safe(/"command":"ls"/),
+          decision: PolicyDecision.ALLOW,
+          priority: 20,
+        },
+        {
+          // Catch-all ASK_USER for shell
+          toolName: 'run_shell_command',
+          decision: PolicyDecision.ASK_USER,
+          priority: 10,
+        },
+      ];
+
+      engine = new PolicyEngine({
+        rules,
+        sandboxManager: mockSandboxManager,
+      });
+
+      const result = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: 'ls && pwd' },
+        },
+        undefined,
+      );
+
+      expect(result.decision).toBe(PolicyDecision.ASK_USER);
+    });
+
+    it('should NOT upgrade compound command to ALLOW when dir_path escapes workspace', async () => {
+      const mockSandboxManager = {
+        enabled: true,
+        prepareCommand: vi.fn(),
+        isDangerousCommand: vi.fn().mockReturnValue(false),
+        isKnownSafeCommand: vi.fn().mockReturnValue(true),
+        parseDenials: vi.fn().mockReturnValue(undefined),
+        getWorkspace: vi.fn().mockReturnValue('/safe/path'),
+      } as unknown as SandboxManager;
+
+      const rules: PolicyRule[] = [
+        {
+          toolName: 'run_shell_command',
+          decision: PolicyDecision.ALLOW,
+        },
+      ];
+
+      engine = new PolicyEngine({
+        rules,
+        sandboxManager: mockSandboxManager,
+      });
+
+      const result = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: 'pwd && ls', dir_path: '/outside/path' },
+        },
+        undefined,
+      );
+
+      expect(result.decision).toBe(PolicyDecision.ASK_USER);
+    });
+
+    it('should NOT upgrade compound command to ALLOW when Git is invoked in untrusted workspace', async () => {
+      const isTrustedMock = vi.fn().mockReturnValue(false);
+      const rules: PolicyRule[] = [
+        {
+          toolName: 'run_shell_command',
+          decision: PolicyDecision.ALLOW,
+        },
+      ];
+
+      const engine = new PolicyEngine({
+        rules,
+        isTrustedFolder: isTrustedMock,
+      });
+
+      const result = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: 'echo "hello" && git status' },
+        },
+        undefined,
+      );
+
+      expect(result.decision).toBe(PolicyDecision.ASK_USER);
+    });
+
+    it('should NOT upgrade compound command to ALLOW when a sub-command is dangerous', async () => {
+      const mockSandboxManager = {
+        enabled: true,
+        prepareCommand: vi.fn(),
+        isDangerousCommand: vi
+          .fn()
+          .mockImplementation((args) => args[0] === 'rm'),
+        isKnownSafeCommand: vi.fn().mockReturnValue(false),
+        parseDenials: vi.fn().mockReturnValue(undefined),
+        getWorkspace: vi.fn().mockReturnValue('/safe/path'),
+      } as unknown as SandboxManager;
+
+      const rules: PolicyRule[] = [
+        {
+          toolName: 'run_shell_command',
+          argsPattern: safe(/"command":"echo/),
+          decision: PolicyDecision.ALLOW,
+          priority: 20,
+        },
+        {
+          toolName: 'run_shell_command',
+          decision: PolicyDecision.ASK_USER,
+          priority: 10,
+        },
+      ];
+
+      engine = new PolicyEngine({
+        rules,
+        sandboxManager: mockSandboxManager,
+      });
+
+      const result = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: 'echo hello && rm -rf /' },
+        },
+        undefined,
+      );
+
+      expect(result.decision).toBe(PolicyDecision.ASK_USER);
+    });
+
+    it('should NOT upgrade Git commands to ALLOW in untrusted workspace', async () => {
+      const isTrustedMock = vi.fn().mockReturnValue(false);
+      const engine = new PolicyEngine({
+        isTrustedFolder: isTrustedMock,
+      });
+
+      const result = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: 'git status' },
+        },
+        undefined,
+      );
+
+      expect(result.decision).toBe(PolicyDecision.ASK_USER);
+      expect(isTrustedMock).toHaveBeenCalled();
+    });
+
+    it('should NOT treat commands with git in arguments or URLs as Git commands', async () => {
+      const isTrustedMock = vi.fn().mockReturnValue(false);
+      const engine = new PolicyEngine({
+        isTrustedFolder: isTrustedMock,
+      });
+
+      const result = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: 'echo git' },
+        },
+        undefined,
+      );
+
+      expect(result.decision).toBe(PolicyDecision.ALLOW);
+    });
+
+    it('should detect chained Git commands as Git commands and force ASK_USER in untrusted workspaces', async () => {
+      const isTrustedMock = vi.fn().mockReturnValue(false);
+      const engine = new PolicyEngine({
+        isTrustedFolder: isTrustedMock,
+      });
+
+      const result = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: 'echo "hello" && git status' },
+        },
+        undefined,
+      );
+
+      expect(result.decision).toBe(PolicyDecision.ASK_USER);
+      expect(isTrustedMock).toHaveBeenCalled();
+    });
+
+    it('should detect Git commands prefixed with environment variable assignments', async () => {
+      const isTrustedMock = vi.fn().mockReturnValue(false);
+      const engine = new PolicyEngine({
+        isTrustedFolder: isTrustedMock,
+      });
+
+      const result = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: 'VAR=val git status' },
+        },
+        undefined,
+      );
+
+      expect(result.decision).toBe(PolicyDecision.ASK_USER);
+      expect(isTrustedMock).toHaveBeenCalled();
+    });
+
+    it('should NOT upgrade a DENY decision to ASK_USER for Git commands in untrusted workspaces', async () => {
+      const isTrustedMock = vi.fn().mockReturnValue(false);
+      const rules: PolicyRule[] = [
+        {
+          toolName: 'run_shell_command',
+          argsPattern: safe(/"command":"git status"/),
+          decision: PolicyDecision.DENY,
+          priority: 100,
+        },
+      ];
+      const engine = new PolicyEngine({
+        rules,
+        isTrustedFolder: isTrustedMock,
+      });
+
+      const result = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: 'git status' },
+        },
+        undefined,
+      );
+
+      expect(result.decision).toBe(PolicyDecision.DENY);
+    });
+
+    it('should upgrade Git commands to ALLOW in trusted workspace when heuristics apply', async () => {
+      const isTrustedMock = vi.fn().mockReturnValue(true);
+      const engine = new PolicyEngine({
+        isTrustedFolder: isTrustedMock,
+      });
+
+      const result = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: 'git status' },
+        },
+        undefined,
+      );
+
+      expect(result.decision).toBe(PolicyDecision.ALLOW);
+      expect(isTrustedMock).toHaveBeenCalled();
+    });
+
+    it('should respect explicit DENY for compound commands even if parts are allowed', async () => {
+      const rules: PolicyRule[] = [
+        {
+          // Explicitly DENY the compound command
+          toolName: 'run_shell_command',
+          argsPattern: safe(/"command":"git status && ls"/),
+          decision: PolicyDecision.DENY,
+          priority: 30,
+        },
+        {
+          toolName: 'run_shell_command',
+          argsPattern: safe(/"command":"git status/),
+          decision: PolicyDecision.ALLOW,
+          priority: 20,
+        },
+        {
+          toolName: 'run_shell_command',
+          argsPattern: safe(/"command":"ls/),
           decision: PolicyDecision.ALLOW,
           priority: 20,
         },
@@ -1571,13 +2001,13 @@ describe('PolicyEngine', () => {
       const rules: PolicyRule[] = [
         {
           toolName: 'run_shell_command',
-          argsPattern: /"command":"rm/,
+          argsPattern: safe(/"command":"rm/),
           decision: PolicyDecision.DENY,
           priority: 20,
         },
         {
           toolName: 'run_shell_command',
-          argsPattern: /"command":"echo/,
+          argsPattern: safe(/"command":"echo/),
           decision: PolicyDecision.ALLOW,
           priority: 20,
         },
@@ -1693,6 +2123,7 @@ describe('PolicyEngine', () => {
         {
           toolName: 'run_shell_command',
           decision: PolicyDecision.ALLOW,
+          allowCommandSubstitution: true,
         },
       ];
 
@@ -1715,13 +2146,13 @@ describe('PolicyEngine', () => {
       const rules: PolicyRule[] = [
         {
           toolName: 'run_shell_command',
-          argsPattern: /"command":"mkdir\b/,
+          argsPattern: safe(/"command":"mkdir\b/),
           decision: PolicyDecision.ALLOW,
           priority: 20,
         },
         {
           toolName: 'run_shell_command',
-          argsPattern: /"command":"echo\b/,
+          argsPattern: safe(/"command":"echo\b/),
           decision: PolicyDecision.ALLOW,
           priority: 20,
         },
@@ -1747,13 +2178,13 @@ describe('PolicyEngine', () => {
       const rules: PolicyRule[] = [
         {
           toolName: 'run_shell_command',
-          argsPattern: /"command":"mkdir\b/,
+          argsPattern: safe(/"command":"mkdir\b/),
           decision: PolicyDecision.ALLOW,
           priority: 20,
         },
         {
           toolName: 'run_shell_command',
-          argsPattern: /"command":"echo\b/,
+          argsPattern: safe(/"command":"echo\b/),
           decision: PolicyDecision.ALLOW,
           priority: 20,
         },
@@ -1780,13 +2211,14 @@ describe('PolicyEngine', () => {
       expect(result.decision).toBe(PolicyDecision.ASK_USER);
     });
 
-    it('should allow redirected shell commands in AUTO_EDIT mode if individual commands are allowed', async () => {
+    it('should allow redirected shell commands in AUTO_EDIT mode if allowRedirection is true', async () => {
       const rules: PolicyRule[] = [
         {
           toolName: 'run_shell_command',
-          argsPattern: /"command":"echo\b/,
+          argsPattern: safe(/"command":"echo\b/),
           decision: PolicyDecision.ALLOW,
           priority: 20,
+          allowRedirection: true,
         },
       ];
 
@@ -1807,11 +2239,93 @@ describe('PolicyEngine', () => {
       expect(result.decision).toBe(PolicyDecision.ALLOW);
     });
 
+    it('should downgrade restricted argsPattern shell command with redirection in AUTO_EDIT mode', async () => {
+      const rules: PolicyRule[] = [
+        {
+          toolName: 'run_shell_command',
+          argsPattern: safe(/"command":"echo\b/),
+          decision: PolicyDecision.ALLOW,
+          priority: 20,
+        },
+      ];
+
+      engine = new PolicyEngine({
+        rules,
+        sandboxManager: new LocalSandboxManager(),
+      });
+      engine.setApprovalMode(ApprovalMode.AUTO_EDIT);
+
+      const result = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: 'echo hello > file.txt' },
+        },
+        undefined,
+      );
+
+      expect(result.decision).toBe(PolicyDecision.ASK_USER);
+    });
+
+    it('should downgrade restricted argsPattern shell command with redirection in YOLO mode', async () => {
+      const rules: PolicyRule[] = [
+        {
+          toolName: 'run_shell_command',
+          argsPattern: safe(/"command":"echo\b/),
+          decision: PolicyDecision.ALLOW,
+          priority: 20,
+        },
+      ];
+
+      engine = new PolicyEngine({
+        rules,
+        approvalMode: ApprovalMode.YOLO,
+        sandboxManager: new NoopSandboxManager(),
+      });
+
+      const result = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: 'echo hello > file.txt' },
+        },
+        undefined,
+      );
+
+      expect(result.decision).toBe(PolicyDecision.ASK_USER);
+    });
+
+    it('should return DENY for restricted argsPattern shell command with redirection in nonInteractive YOLO mode', async () => {
+      const rules: PolicyRule[] = [
+        {
+          toolName: 'run_shell_command',
+          argsPattern: safe(/"command":"echo\b/),
+          decision: PolicyDecision.ALLOW,
+          priority: 20,
+        },
+      ];
+
+      engine = new PolicyEngine({
+        rules,
+        approvalMode: ApprovalMode.YOLO,
+        nonInteractive: true,
+        sandboxManager: new NoopSandboxManager(),
+      });
+
+      const result = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: 'echo hello > file.txt' },
+        },
+        undefined,
+      );
+
+      expect(result.decision).toBe(PolicyDecision.DENY);
+    });
+
     it('should allow compound commands with safe operators (&&, ||) if individual commands are allowed', async () => {
       const rules: PolicyRule[] = [
         {
           toolName: 'run_shell_command',
-          argsPattern: /"command":"echo\b/,
+          argsPattern: safe(/"command":"echo\b/),
           decision: PolicyDecision.ALLOW,
           priority: 20,
         },
@@ -2292,7 +2806,7 @@ describe('PolicyEngine', () => {
       const matchingChecker: SafetyCheckerRule = {
         checker: { type: 'external', name: 'matching' },
         toolName: 'tool',
-        argsPattern: /"safe":true/,
+        argsPattern: safe(/"safe":true/),
       };
       const nonMatchingChecker: SafetyCheckerRule = {
         checker: { type: 'external', name: 'non-matching' },
@@ -2490,7 +3004,7 @@ describe('PolicyEngine', () => {
           {
             toolName: 'tool1',
             decision: PolicyDecision.ALLOW,
-            argsPattern: /safe/,
+            argsPattern: safe(/safe/),
             priority: 100,
             modes: [ApprovalMode.DEFAULT],
           },
@@ -2602,7 +3116,7 @@ describe('PolicyEngine', () => {
           {
             toolName: 'tool1',
             decision: PolicyDecision.DENY,
-            argsPattern: /something/,
+            argsPattern: safe(/something/),
             modes: [ApprovalMode.DEFAULT],
           },
         ],
@@ -2711,7 +3225,7 @@ describe('PolicyEngine', () => {
             toolName: 'write_file',
             decision: PolicyDecision.ALLOW,
             priority: 70,
-            argsPattern: /plans/,
+            argsPattern: safe(/plans/),
             modes: [ApprovalMode.PLAN],
           },
           {
@@ -3945,6 +4459,206 @@ describe('PolicyEngine', () => {
       expect((await engine.check(call, undefined)).decision).toBe(
         PolicyDecision.ALLOW,
       );
+    });
+  });
+
+  describe('Build File Protection', () => {
+    it('should allow regular files in AUTO_EDIT mode but require ASK_USER for build files', async () => {
+      const rules: PolicyRule[] = [
+        {
+          toolName: 'replace',
+          decision: PolicyDecision.ALLOW,
+          modes: [ApprovalMode.AUTO_EDIT],
+        },
+        {
+          toolName: 'write_file',
+          decision: PolicyDecision.ALLOW,
+          modes: [ApprovalMode.AUTO_EDIT],
+        },
+      ];
+      const engine = new PolicyEngine({
+        rules,
+        approvalMode: ApprovalMode.AUTO_EDIT,
+      });
+
+      // Regular source file should be ALLOWed
+      const regularCheck = await engine.check(
+        {
+          name: 'replace',
+          args: { file_path: 'src/index.ts', instruction: 'edit' },
+        },
+        undefined,
+      );
+      expect(regularCheck.decision).toBe(PolicyDecision.ALLOW);
+
+      // Bazel BUILD file should require ASK_USER
+      const buildCheck = await engine.check(
+        {
+          name: 'replace',
+          args: { file_path: 'pkg/BUILD', instruction: 'edit' },
+        },
+        undefined,
+      );
+      expect(buildCheck.decision).toBe(PolicyDecision.ASK_USER);
+      expect(buildCheck.rule?.source).toBe('Build File Protection');
+
+      // WORKSPACE file should require ASK_USER
+      const workspaceCheck = await engine.check(
+        {
+          name: 'replace',
+          args: { file_path: 'WORKSPACE', instruction: 'edit' },
+        },
+        undefined,
+      );
+      expect(workspaceCheck.decision).toBe(PolicyDecision.ASK_USER);
+
+      // package.json should require ASK_USER
+      const packageJsonCheck = await engine.check(
+        {
+          name: 'write_file',
+          args: { file_path: 'package.json', content: '{}' },
+        },
+        undefined,
+      );
+      expect(packageJsonCheck.decision).toBe(PolicyDecision.ASK_USER);
+
+      // Makefile should require ASK_USER
+      const makefileCheck = await engine.check(
+        {
+          name: 'write_file',
+          args: { file_path: 'Makefile', content: 'all:\n\techo hi' },
+        },
+        undefined,
+      );
+      expect(makefileCheck.decision).toBe(PolicyDecision.ASK_USER);
+    });
+
+    it('should require ASK_USER for build files even in YOLO mode', async () => {
+      const engine = new PolicyEngine({
+        approvalMode: ApprovalMode.YOLO,
+      });
+
+      // Regular file should be ALLOWed in YOLO mode
+      const regularCheck = await engine.check(
+        {
+          name: 'replace',
+          args: { file_path: 'src/main.py', instruction: 'edit' },
+        },
+        undefined,
+      );
+      expect(regularCheck.decision).toBe(PolicyDecision.ALLOW);
+
+      // BUILD.bazel must still require ASK_USER
+      const buildCheck = await engine.check(
+        {
+          name: 'replace',
+          args: { file_path: 'BUILD.bazel', instruction: 'edit' },
+        },
+        undefined,
+      );
+      expect(buildCheck.decision).toBe(PolicyDecision.ASK_USER);
+    });
+
+    it('should return DENY for build files in nonInteractive mode when otherwise ALLOWed', async () => {
+      const rules: PolicyRule[] = [
+        {
+          toolName: 'replace',
+          decision: PolicyDecision.ALLOW,
+        },
+      ];
+      const engine = new PolicyEngine({
+        rules,
+        nonInteractive: true,
+      });
+
+      const buildCheck = await engine.check(
+        {
+          name: 'replace',
+          args: { file_path: 'BUILD', instruction: 'edit' },
+        },
+        undefined,
+      );
+      expect(buildCheck.decision).toBe(PolicyDecision.DENY);
+    });
+  });
+
+  describe('argsPattern evaluation (linear-time matching)', () => {
+    const timedCheck = async (policyEngine: PolicyEngine, value: string) => {
+      const start = performance.now();
+      const result = await policyEngine.check(
+        { name: 'test_tool', args: { value } },
+        undefined,
+      );
+      return { result, elapsed: performance.now() - start };
+    };
+
+    // `firstSize` is checked before the 50-character input so that a slowdown
+    // is reported by an assertion on a short input rather than by a
+    // long-running test.
+    it.each([
+      { pattern: '(a+)+$', firstSize: 26 },
+      { pattern: '(a|aa)+$', firstSize: 38 },
+    ])(
+      'should evaluate the nested quantifier or alternation pattern $pattern in linear time',
+      async ({ pattern, firstSize }) => {
+        const policyEngine = new PolicyEngine({
+          rules: [
+            {
+              toolName: 'test_tool',
+              argsPattern: SafeRegExp.compile(pattern),
+              decision: PolicyDecision.DENY,
+            },
+          ],
+          defaultDecision: PolicyDecision.ALLOW,
+        });
+        await timedCheck(policyEngine, 'warm-up');
+
+        for (const size of [firstSize, 50]) {
+          const { result, elapsed } = await timedCheck(
+            policyEngine,
+            'a'.repeat(size) + '!',
+          );
+
+          expect(elapsed).toBeLessThan(50);
+          // The stringified arguments end with JSON punctuation, so `$` cannot
+          // match after the run of "a"s and the DENY rule does not apply.
+          expect(result.decision).toBe(PolicyDecision.ALLOW);
+        }
+      },
+    );
+
+    it('should reject a native RegExp argsPattern', () => {
+      // Simulates a caller that is not type-checked.
+      const rule = {
+        toolName: 'test_tool',
+        argsPattern: /native-pattern/,
+        decision: PolicyDecision.DENY,
+        source: 'untyped caller',
+      } as unknown as PolicyRule;
+      const checker = {
+        toolName: 'test_tool',
+        argsPattern: /native-pattern/,
+        checker: {
+          type: 'in-process',
+          name: InProcessCheckerType.ALLOWED_PATH,
+        },
+        source: 'untyped caller',
+      } as unknown as SafetyCheckerRule;
+      const expectedMessage =
+        /argsPattern must be created with SafeRegExp\.compile\(\).*Source: untyped caller/;
+
+      expect(() => new PolicyEngine({ rules: [rule] })).toThrow(
+        expectedMessage,
+      );
+      expect(() => new PolicyEngine({ checkers: [checker] })).toThrow(
+        expectedMessage,
+      );
+
+      const policyEngine = new PolicyEngine();
+      expect(() => policyEngine.addRule(rule)).toThrow(expectedMessage);
+      expect(() => policyEngine.addChecker(checker)).toThrow(expectedMessage);
+      expect(policyEngine.getRules()).toHaveLength(0);
+      expect(policyEngine.getCheckers()).toHaveLength(0);
     });
   });
 });

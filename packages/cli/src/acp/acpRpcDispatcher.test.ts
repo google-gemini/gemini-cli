@@ -144,6 +144,9 @@ describe('GeminiAgent - RPC Dispatcher', () => {
       },
     });
     expect(response.agentCapabilities?.loadSession).toBe(true);
+    expect(response.agentCapabilities?.sessionCapabilities).toEqual({
+      close: {},
+    });
   });
 
   it('should authenticate correctly', async () => {
@@ -335,5 +338,35 @@ describe('GeminiAgent - RPC Dispatcher', () => {
         modelId: 'gemini-2.0-pro-exp',
       }),
     ).rejects.toThrow('Session not found: unknown');
+  });
+
+  it('should delegate dispose to sessionManager', async () => {
+    const disposeMock = vi.fn().mockResolvedValue(undefined);
+    (agent as unknown as { sessionManager: { dispose: Mock } }).sessionManager =
+      {
+        dispose: disposeMock,
+      };
+
+    await agent.dispose();
+
+    expect(disposeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('should delegate closeSession to sessionManager (unstable)', async () => {
+    const mockClose = vi.fn().mockResolvedValue({});
+    (
+      agent as unknown as { sessionManager: { closeSession: Mock } }
+    ).sessionManager = {
+      closeSession: mockClose,
+    };
+
+    const result = await agent.unstable_closeSession({
+      sessionId: 'test-session-id',
+    });
+
+    expect(mockClose).toHaveBeenCalledWith({
+      sessionId: 'test-session-id',
+    });
+    expect(result).toEqual({});
   });
 });

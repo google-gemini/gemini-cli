@@ -5,6 +5,7 @@
  */
 
 import type { PartListUnion } from '@google/genai';
+import type { AgentTerminateMode } from '../agents/types.js';
 import type { Status } from '../scheduler/types.js';
 import type { ToolResultDisplay } from '../tools/tools.js';
 import { type ThoughtSummary } from '../utils/thoughtUtils.js';
@@ -87,6 +88,21 @@ export type ConversationRecordExtra =
 export type MessageRecord = BaseMessageRecord & ConversationRecordExtra;
 
 /**
+ * Structured metadata for a recorded subagent session.
+ */
+export interface SubagentRecordingMetadata {
+  agentName: string;
+  parentSessionId?: string;
+  parentCallId?: string;
+  model?: string;
+  objective?: string;
+  terminateReason?: AgentTerminateMode;
+  error?: string;
+  turnCount?: number;
+  durationMs?: number;
+}
+
+/**
  * Complete conversation record stored in session files.
  */
 export interface ConversationRecord {
@@ -101,6 +117,8 @@ export interface ConversationRecord {
   directories?: string[];
   /** The kind of conversation (main agent or subagent) */
   kind?: 'main' | 'subagent';
+  /** Metadata about the subagent execution when kind is 'subagent' */
+  subagentMetadata?: SubagentRecordingMetadata;
 }
 
 /**
@@ -124,8 +142,33 @@ export interface RewindRecord {
   $rewindTo: string;
 }
 
+export interface ToolCallPatch {
+  id: string;
+  result?: PartListUnion | null;
+}
+
+export interface MessagePatch {
+  id: string;
+  content?: PartListUnion;
+  toolCalls?: ToolCallPatch[];
+}
+
+export interface MessagePatchRecord {
+  $patch: {
+    id?: string;
+    content?: PartListUnion;
+    toolCalls?: ToolCallPatch[];
+    updates?: MessagePatch[];
+    removeIds?: string[];
+    orderIds?: string[];
+  };
+}
+
 export interface MetadataUpdateRecord {
-  $set: Partial<ConversationRecord>;
+  $set: Partial<Omit<ConversationRecord, 'messages'>> & {
+    /** @deprecated Legacy full-history checkpoint; use append-only MessageRecord and MessagePatchRecord instead. */
+    messages?: MessageRecord[];
+  };
 }
 
 export interface PartialMetadataRecord {
@@ -137,4 +180,5 @@ export interface PartialMetadataRecord {
   memoryScratchpad?: MemoryScratchpad;
   directories?: string[];
   kind?: 'main' | 'subagent';
+  subagentMetadata?: SubagentRecordingMetadata;
 }

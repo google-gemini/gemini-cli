@@ -8,6 +8,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   AgentTerminateMode,
   SubagentActivityErrorType,
+  SubagentState,
   SUBAGENT_REJECTED_ERROR_PREFIX,
   SUBAGENT_CANCELLED_ERROR_MESSAGE,
   type SubagentProgress,
@@ -199,6 +200,48 @@ describe('LocalSessionInvocation', () => {
       expect(display.result).toBe('Analysis complete.');
       expect(display.terminateReason).toBe(AgentTerminateMode.GOAL);
     });
+
+    it.each([
+      {
+        reason: AgentTerminateMode.TIMEOUT,
+        expectedGuidance: 'Next steps: The subagent hit its time limit',
+      },
+      {
+        reason: AgentTerminateMode.MAX_TURNS,
+        expectedGuidance: 'Next steps: The subagent hit its turn limit',
+      },
+    ])(
+      'should append early termination guidance for $reason',
+      async ({ reason, expectedGuidance }) => {
+        setupMockSession({
+          output: {
+            result: 'Partial progress...',
+            terminate_reason: reason,
+          },
+        });
+        const invocation = new LocalSessionInvocation(
+          testDefinition,
+          mockContext,
+          { query: 'Execute task' },
+          mockMessageBus,
+        );
+
+        const result = await invocation.execute({
+          abortSignal: new AbortController().signal,
+          updateOutput: vi.fn(),
+        });
+
+        const display = result.returnDisplay as SubagentProgress;
+        expect(display.state).toBe('completed');
+        expect(display.result).toBe('Partial progress...');
+        expect(display.terminateReason).toBe(reason);
+        expect(result.llmContent).toEqual([
+          {
+            text: expect.stringContaining(expectedGuidance),
+          },
+        ]);
+      },
+    );
 
     it('should stream THOUGHT_CHUNK activity', async () => {
       const mockSession = setupMockSession({});
@@ -528,9 +571,11 @@ describe('LocalSessionInvocation', () => {
         updateOutput,
       });
 
-      expect(result.llmContent).toBe(
-        `Subagent 'MockAgent' failed. Error: ${error.message}`,
+      expect(result.llmContent).toContain(
+        "Subagent 'MockAgent' was interrupted before completing its task.",
       );
+      expect(result.llmContent).toContain(`Details: ${error.message}`);
+      expect(result.llmContent).toContain('Next steps:');
       const display = result.returnDisplay as SubagentProgress;
       expect(display.isSubagentProgress).toBe(true);
       expect(display.state).toBe('error');
@@ -540,6 +585,123 @@ describe('LocalSessionInvocation', () => {
           content: `Error: ${error.message}`,
           status: 'error',
         }),
+      );
+    });
+
+    it('should parse raw Google API JSON errors and return structured actionable feedback to the main model', async () => {
+      const rawApiError = new Error(
+        `[{
+  "error": {
+    "code": 400,
+    "message": "Request contains an invalid argument.",
+    "errors": [
+      {
+        "message": "Request contains an invalid argument.",
+        "domain": "global",
+        "reason": "badRequest"
+      }
+    ],
+    "status": "INVALID_ARGUMENT"
+  }
+}]`,
+      );
+      setupMockSession({ error: rawApiError });
+      const params = { query: 'investigate codebase' };
+      const signal = new AbortController().signal;
+      const updateOutput = vi.fn();
+      const invocation = new LocalSessionInvocation(
+        testDefinition,
+        mockContext,
+        params,
+        mockMessageBus,
+      );
+
+      const result = await invocation.execute({
+        abortSignal: signal,
+        updateOutput,
+      });
+
+      const llmText =
+        typeof result.llmContent === 'string'
+          ? result.llmContent
+          : Array.isArray(result.llmContent)
+            ? result.llmContent
+                .map((p) => (typeof p === 'string' ? p : (p.text ?? '')))
+                .join('\n')
+            : '';
+
+      expect(llmText).toContain('Request contains an invalid argument.');
+      expect(llmText).toContain('400');
+      expect(llmText).not.toContain('"domain": "global"');
+      expect(llmText).toMatch(
+        /next step|guidance|direct tool|do not blindly retry/i,
+      );
+
+      const display = result.returnDisplay as SubagentProgress;
+      const errorThought = display.recentActivity.find(
+        (item) =>
+          item.status === SubagentState.ERROR && item.type === 'thought',
+      );
+      expect(errorThought?.content).toContain(
+        'Request contains an invalid argument.',
+      );
+      expect(errorThought?.content).not.toContain('"domain": "global"');
+    });
+
+    it('should return structured error feedback when session initialization throws', async () => {
+      MockLocalSubagentSession.mockImplementationOnce(() => {
+        throw new Error('Failed to initialize subagent session.');
+      });
+      const signal = new AbortController().signal;
+      const updateOutput = vi.fn();
+      const invocation = new LocalSessionInvocation(
+        testDefinition,
+        mockContext,
+        { query: 'init failure' },
+        mockMessageBus,
+      );
+
+      const result = await invocation.execute({
+        abortSignal: signal,
+        updateOutput,
+      });
+
+      expect(result.llmContent).toContain(
+        "Subagent 'MockAgent' was interrupted before completing its task.",
+      );
+      expect(result.llmContent).toContain(
+        'Details: Failed to initialize subagent session.',
+      );
+      const display = result.returnDisplay as SubagentProgress;
+      expect(display.state).toBe(SubagentState.ERROR);
+    });
+
+    it('should unsubscribe parent listener in finally if abort listener registration fails', async () => {
+      const unsubscribe = vi.fn();
+      const mockSession = setupMockSession({});
+      mockSession.subscribe.mockReturnValue(unsubscribe);
+
+      const signal = new AbortController().signal;
+      vi.spyOn(signal, 'addEventListener').mockImplementationOnce(() => {
+        throw new Error('Failed to register abort listener.');
+      });
+
+      const invocation = new LocalSessionInvocation(
+        testDefinition,
+        mockContext,
+        { query: 'listener failure' },
+        mockMessageBus,
+        { onAgentEvent: vi.fn() },
+      );
+
+      const result = await invocation.execute({
+        abortSignal: signal,
+        updateOutput: vi.fn(),
+      });
+
+      expect(unsubscribe).toHaveBeenCalledTimes(1);
+      expect(result.llmContent).toContain(
+        'Details: Failed to register abort listener.',
       );
     });
 
@@ -571,6 +733,89 @@ describe('LocalSessionInvocation', () => {
         (p) => p.state === 'cancelled',
       );
       expect(hasCancelledState).toBe(true);
+    });
+
+    it('should fail fast with AbortError without creating session when signal is already aborted', async () => {
+      const controller = new AbortController();
+      controller.abort();
+      const updateOutput = vi.fn();
+      const invocation = new LocalSessionInvocation(
+        testDefinition,
+        mockContext,
+        { query: 'pre-aborted' },
+        mockMessageBus,
+      );
+
+      await expect(
+        invocation.execute({ abortSignal: controller.signal, updateOutput }),
+      ).rejects.toMatchObject({
+        name: 'AbortError',
+        message: 'Operation cancelled by user',
+      });
+
+      expect(MockLocalSubagentSession).not.toHaveBeenCalled();
+      expect(updateOutput).not.toHaveBeenCalled();
+    });
+
+    it('should abort session and clean up subscriber if signal aborts during subscribe', async () => {
+      const controller = new AbortController();
+      const unsubscribe = vi.fn();
+      const mockSession = setupMockSession({});
+      mockSession.subscribe.mockImplementationOnce(() => {
+        controller.abort();
+        return unsubscribe;
+      });
+      const updateOutput = vi.fn();
+      const invocation = new LocalSessionInvocation(
+        testDefinition,
+        mockContext,
+        { query: 'abort during subscribe' },
+        mockMessageBus,
+        { onAgentEvent: vi.fn() },
+      );
+
+      await expect(
+        invocation.execute({ abortSignal: controller.signal, updateOutput }),
+      ).rejects.toMatchObject({
+        name: 'AbortError',
+        message: 'Operation cancelled by user',
+      });
+
+      expect(mockSession.abort).toHaveBeenCalledTimes(1);
+      expect(mockSession.send).not.toHaveBeenCalled();
+      expect(unsubscribe).toHaveBeenCalledTimes(1);
+    });
+
+    it('should swallow rejected session.abort() promises without unhandled rejection', async () => {
+      const controller = new AbortController();
+      const mockSession = setupMockSession({});
+      mockSession.abort.mockRejectedValueOnce(new Error('abort failed'));
+      mockSession.subscribe.mockImplementationOnce(() => {
+        controller.abort();
+        return vi.fn();
+      });
+
+      const invocation = new LocalSessionInvocation(
+        testDefinition,
+        mockContext,
+        { query: 'abort rejection' },
+        mockMessageBus,
+        { onAgentEvent: vi.fn() },
+      );
+
+      await expect(
+        invocation.execute({
+          abortSignal: controller.signal,
+          updateOutput: vi.fn(),
+        }),
+      ).rejects.toMatchObject({
+        name: 'AbortError',
+        message: 'Operation cancelled by user',
+      });
+
+      // Flush microtasks to verify no unhandled rejection escapes
+      await Promise.resolve();
+      expect(mockSession.abort).toHaveBeenCalledTimes(1);
     });
 
     it('should wire abort signal to session.abort', async () => {
@@ -812,6 +1057,46 @@ describe('LocalSessionInvocation', () => {
           status: 'cancelled',
         }),
       );
+    });
+
+    it('should include session.agentId in ToolResult.data on success', async () => {
+      const successSession = setupMockSession({});
+      (successSession as unknown as { agentId?: string }).agentId =
+        'session-agent-1';
+      const successInvocation = new LocalSessionInvocation(
+        testDefinition,
+        mockContext,
+        { query: 'succeed' },
+        mockMessageBus,
+      );
+      const successResult = await successInvocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+      expect(successResult.error).toBeUndefined();
+      expect((successResult.returnDisplay as SubagentProgress).state).toBe(
+        SubagentState.COMPLETED,
+      );
+      expect(successResult.data).toEqual({ agentId: 'session-agent-1' });
+    });
+
+    it('should include session.agentId in ToolResult.data on error', async () => {
+      const errorSession = setupMockSession({ error: new Error('boom') });
+      (errorSession as unknown as { agentId?: string }).agentId =
+        'session-agent-2';
+      const errorInvocation = new LocalSessionInvocation(
+        testDefinition,
+        mockContext,
+        { query: 'fail' },
+        mockMessageBus,
+      );
+      const errorResult = await errorInvocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+      expect(errorResult.llmContent).toContain('boom');
+      expect((errorResult.returnDisplay as SubagentProgress).state).toBe(
+        SubagentState.ERROR,
+      );
+      expect(errorResult.data).toEqual({ agentId: 'session-agent-2' });
     });
   });
 });

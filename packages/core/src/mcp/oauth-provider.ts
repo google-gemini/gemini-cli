@@ -10,7 +10,17 @@ import { openBrowserSecurely } from '../utils/secure-browser-launcher.js';
 import type { OAuthToken } from './token-storage/types.js';
 import { MCPOAuthTokenStorage } from './oauth-token-storage.js';
 import { getErrorMessage, FatalCancellationError } from '../utils/errors.js';
-import { OAuthUtils, ResourceMismatchError } from './oauth-utils.js';
+import {
+  OAuthUtils,
+  ResourceMismatchError,
+  OAuthSecurityError,
+  areIssuersEqual,
+  extractOAuthUrlOrigin,
+  isLoopbackUrl,
+  normalizeOptionalEndpointUrl,
+  trimTrailingSlashes,
+  validateOAuthEndpointUrl,
+} from './oauth-utils.js';
 import { coreEvents } from '../utils/events.js';
 import { debugLogger } from '../utils/debugLogger.js';
 import { getConsentForOauth } from '../utils/authConsent.js';
@@ -21,7 +31,7 @@ import {
   buildAuthorizationUrl,
   exchangeCodeForToken,
   refreshAccessToken as refreshAccessTokenShared,
-  REDIRECT_PATH,
+  getRedirectUri,
   type OAuthFlowConfig,
   type OAuthTokenResponse,
 } from '../utils/oauth-flow.js';
@@ -47,6 +57,8 @@ export interface MCPOAuthConfig {
   redirectUri?: string;
   tokenParamName?: string; // For SSE connections, specifies the query parameter name for the token
   registrationUrl?: string;
+  authorizationResponseIssParameterSupported?: boolean;
+  allowPrivateNetwork?: boolean;
 }
 
 /**
@@ -98,9 +110,22 @@ export class MCPOAuthProvider {
     registrationUrl: string,
     config: MCPOAuthConfig,
     redirectPort: number,
+    mcpServerUrl?: string,
+    expectedOrigin?: string,
   ): Promise<OAuthClientRegistrationResponse> {
-    const redirectUri =
-      config.redirectUri || `http://localhost:${redirectPort}${REDIRECT_PATH}`;
+    const allowLoopback = mcpServerUrl
+      ? isLoopbackUrl(mcpServerUrl)
+      : isLoopbackUrl(registrationUrl);
+    const validatedRegistrationUrl = await validateOAuthEndpointUrl(
+      registrationUrl,
+      {
+        allowLoopback,
+        allowPrivateNetwork: config.allowPrivateNetwork,
+        expectedOrigin,
+      },
+    );
+
+    const redirectUri = getRedirectUri(config, redirectPort);
 
     const registrationRequest: OAuthClientRegistrationRequest = {
       client_name: 'Gemini CLI MCP Client',
@@ -111,7 +136,7 @@ export class MCPOAuthProvider {
       scope: config.scopes?.join(' ') || '',
     };
 
-    const response = await fetch(registrationUrl, {
+    const response = await fetch(validatedRegistrationUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -138,19 +163,25 @@ export class MCPOAuthProvider {
    */
   private async discoverOAuthFromMCPServer(
     mcpServerUrl: string,
+    options?: { allowPrivateNetwork?: boolean },
   ): Promise<MCPOAuthConfig | null> {
     // Use the full URL with path preserved for OAuth discovery
-    return OAuthUtils.discoverOAuthConfig(mcpServerUrl);
+    return OAuthUtils.discoverOAuthConfig(mcpServerUrl, options);
   }
 
   private async discoverAuthServerMetadataForRegistration(
     issuer: string,
+    mcpServerUrl?: string,
+    options?: { allowPrivateNetwork?: boolean },
   ): Promise<{
     issuerUrl: string;
     metadata: NonNullable<
       Awaited<ReturnType<typeof OAuthUtils.discoverAuthorizationServerMetadata>>
     >;
   }> {
+    const allowLoopback = mcpServerUrl
+      ? isLoopbackUrl(mcpServerUrl)
+      : isLoopbackUrl(issuer);
     const authUrl = new URL(issuer);
 
     // Preserve path components for issuers with path-based discovery (e.g., Keycloak)
@@ -165,7 +196,7 @@ export class MCPOAuthProvider {
       '/authorize',
     ];
 
-    let pathname = authUrl.pathname.replace(/\/$/, ''); // Trim trailing slash
+    let pathname = trimTrailingSlashes(authUrl.pathname);
     for (const pattern of oidcPatterns) {
       if (pathname.endsWith(pattern)) {
         pathname = pathname.slice(0, -pattern.length);
@@ -174,8 +205,6 @@ export class MCPOAuthProvider {
     }
 
     const issuerCandidates = new Set<string>();
-    issuerCandidates.add(authUrl.origin);
-
     if (pathname) {
       issuerCandidates.add(`${authUrl.origin}${pathname}`);
 
@@ -191,6 +220,7 @@ export class MCPOAuthProvider {
         }
       }
     }
+    issuerCandidates.add(authUrl.origin);
 
     const attemptedIssuers = Array.from(issuerCandidates);
     let selectedIssuer = attemptedIssuers[0];
@@ -198,12 +228,19 @@ export class MCPOAuthProvider {
       Awaited<ReturnType<typeof OAuthUtils.discoverAuthorizationServerMetadata>>
     > | null = null;
 
-    for (const issuer of attemptedIssuers) {
-      debugLogger.debug(`   Trying issuer URL: ${issuer}`);
-      const metadata =
-        await OAuthUtils.discoverAuthorizationServerMetadata(issuer);
+    for (const issuerCandidate of attemptedIssuers) {
+      debugLogger.debug(`   Trying issuer URL: ${issuerCandidate}`);
+      const metadata = await OAuthUtils.discoverAuthorizationServerMetadata(
+        issuerCandidate,
+        {
+          allowLoopback,
+          ...(options?.allowPrivateNetwork !== undefined
+            ? { allowPrivateNetwork: options.allowPrivateNetwork }
+            : {}),
+        },
+      );
       if (metadata) {
-        selectedIssuer = issuer;
+        selectedIssuer = issuerCandidate;
         discoveredMetadata = metadata;
         break;
       }
@@ -213,6 +250,22 @@ export class MCPOAuthProvider {
       throw new Error(
         `Failed to fetch authorization server metadata for client registration (attempted issuers: ${attemptedIssuers.join(', ')})`,
       );
+    }
+
+    const discoveredRegistrationEndpoint = normalizeOptionalEndpointUrl(
+      discoveredMetadata.registration_endpoint,
+      'registration_endpoint',
+    );
+    if (discoveredRegistrationEndpoint !== undefined) {
+      const registrationOrigin = extractOAuthUrlOrigin(
+        discoveredRegistrationEndpoint,
+        'registration_endpoint',
+      );
+      if (registrationOrigin !== authUrl.origin) {
+        throw new OAuthSecurityError(
+          `OAuth registration_endpoint origin "${registrationOrigin}" does not match expected origin "${authUrl.origin}".`,
+        );
+      }
     }
 
     debugLogger.debug(`   Selected issuer URL: ${selectedIssuer}`);
@@ -257,6 +310,12 @@ export class MCPOAuthProvider {
       throw new Error('Missing required clientId for token refresh');
     }
 
+    const pinnedRefreshUrl =
+      config.tokenUrl ?? config.issuer ?? config.authorizationUrl;
+    const expectedOrigin = pinnedRefreshUrl
+      ? extractOAuthUrlOrigin(pinnedRefreshUrl, 'token_endpoint')
+      : undefined;
+
     return refreshAccessTokenShared(
       {
         clientId: config.clientId,
@@ -267,6 +326,10 @@ export class MCPOAuthProvider {
       refreshToken,
       tokenUrl,
       this.buildResourceParam(mcpServerUrl),
+      {
+        allowPrivateNetwork: config.allowPrivateNetwork,
+        expectedOrigin,
+      },
     );
   }
 
@@ -289,12 +352,58 @@ export class MCPOAuthProvider {
       coreEvents.emitFeedback('info', message);
     };
 
-    // If no authorization URL is provided, try to discover OAuth configuration
-    if (!config.authorizationUrl && mcpServerUrl) {
+    const hadExplicitAuthUrl = Boolean(config.authorizationUrl);
+    const hadExplicitTokenUrl = Boolean(config.tokenUrl);
+    const hadExplicitClientId = Boolean(config.clientId);
+    let usedDiscovery = false;
+
+    const mergeDiscoveredConfig = (
+      current: MCPOAuthConfig,
+      discovered: MCPOAuthConfig,
+    ): MCPOAuthConfig => {
+      if (
+        current.issuer &&
+        (!discovered.issuer ||
+          !areIssuersEqual(discovered.issuer, current.issuer))
+      ) {
+        throw new OAuthSecurityError(
+          `Discovered OAuth issuer "${discovered.issuer ?? ''}" does not match configured issuer "${current.issuer}".`,
+        );
+      }
+      const mergedRegistrationUrl =
+        normalizeOptionalEndpointUrl(
+          current.registrationUrl,
+          'registration_endpoint',
+        ) ??
+        normalizeOptionalEndpointUrl(
+          discovered.registrationUrl,
+          'registration_endpoint',
+        );
+      return {
+        ...current,
+        authorizationUrl:
+          current.authorizationUrl || discovered.authorizationUrl,
+        issuer: current.issuer || discovered.issuer,
+        tokenUrl: current.tokenUrl || discovered.tokenUrl,
+        scopes: current.scopes || discovered.scopes || [],
+        registrationUrl: mergedRegistrationUrl,
+        authorizationResponseIssParameterSupported:
+          current.authorizationResponseIssParameterSupported ??
+          discovered.authorizationResponseIssParameterSupported,
+        // Preserve existing client credentials
+        clientId: current.clientId,
+        clientSecret: current.clientSecret,
+      };
+    };
+
+    // If authorization URL or token URL is missing, try to discover OAuth configuration
+    if ((!config.authorizationUrl || !config.tokenUrl) && mcpServerUrl) {
+      usedDiscovery = true;
       debugLogger.debug(`Starting OAuth for MCP server "${serverName}"…
-✓ No authorization URL; using OAuth discovery`);
+✓ Incomplete OAuth endpoints; using OAuth discovery`);
 
       // First check if the server requires authentication via WWW-Authenticate header
+      let discoveredViaWWWAuth = false;
       try {
         const headers: HeadersInit = OAuthUtils.isSSEEndpoint(mcpServerUrl)
           ? { Accept: 'text/event-stream' }
@@ -313,25 +422,20 @@ export class MCPOAuthProvider {
               await OAuthUtils.discoverOAuthFromWWWAuthenticate(
                 wwwAuthenticate,
                 mcpServerUrl,
+                { allowPrivateNetwork: config.allowPrivateNetwork },
               );
             if (discoveredConfig) {
-              // Merge discovered config with existing config, preserving clientId and clientSecret
-              config = {
-                ...config,
-                authorizationUrl: discoveredConfig.authorizationUrl,
-                issuer: discoveredConfig.issuer,
-                tokenUrl: discoveredConfig.tokenUrl,
-                scopes: config.scopes || discoveredConfig.scopes || [],
-                // Preserve existing client credentials
-                clientId: config.clientId,
-                clientSecret: config.clientSecret,
-              };
+              config = mergeDiscoveredConfig(config, discoveredConfig);
+              discoveredViaWWWAuth = true;
             }
           }
         }
       } catch (error) {
         // Re-throw security validation errors
-        if (error instanceof ResourceMismatchError) {
+        if (
+          error instanceof ResourceMismatchError ||
+          error instanceof OAuthSecurityError
+        ) {
           throw error;
         }
 
@@ -340,29 +444,98 @@ export class MCPOAuthProvider {
         );
       }
 
-      // If we still don't have OAuth config, try the standard discovery
-      if (!config.authorizationUrl) {
-        const discoveredConfig =
-          await this.discoverOAuthFromMCPServer(mcpServerUrl);
+      // If we still don't have full OAuth config, try the standard discovery
+      if (
+        !discoveredViaWWWAuth &&
+        (!config.authorizationUrl || !config.tokenUrl)
+      ) {
+        const discoveredConfig = await this.discoverOAuthFromMCPServer(
+          mcpServerUrl,
+          { allowPrivateNetwork: config.allowPrivateNetwork },
+        );
         if (discoveredConfig) {
-          // Merge discovered config with existing config, preserving clientId and clientSecret
-          config = {
-            ...config,
-            authorizationUrl: discoveredConfig.authorizationUrl,
-            tokenUrl: discoveredConfig.tokenUrl,
-            issuer: discoveredConfig.issuer,
-            scopes: config.scopes || discoveredConfig.scopes || [],
-            registrationUrl: discoveredConfig.registrationUrl,
-            // Preserve existing client credentials
-            clientId: config.clientId,
-            clientSecret: config.clientSecret,
-          };
+          config = mergeDiscoveredConfig(config, discoveredConfig);
         } else {
           throw new Error(
             'Failed to discover OAuth configuration from MCP server',
           );
         }
       }
+    }
+
+    // Validate authorization, token, and registration endpoint URLs and enforce
+    // origin pinning before requesting user consent or starting local listeners
+    if (!config.authorizationUrl || !config.tokenUrl) {
+      throw new Error(
+        'Missing required OAuth configuration after discovery and registration',
+      );
+    }
+
+    const allowLoopback = mcpServerUrl
+      ? isLoopbackUrl(mcpServerUrl)
+      : isLoopbackUrl(config.authorizationUrl) ||
+        isLoopbackUrl(config.tokenUrl);
+
+    const issuerOrigin = config.issuer
+      ? extractOAuthUrlOrigin(config.issuer, 'issuer')
+      : undefined;
+
+    // Explicit manual multi-origin configurations (e.g., Google OAuth where
+    // authorizationUrl is accounts.google.com and tokenUrl is oauth2.googleapis.com)
+    // are permitted only when authorizationUrl, tokenUrl, and clientId were all
+    // explicitly provided upfront without remote discovery. Even then, if an
+    // explicit issuer is configured, authorizationUrl must still match issuerOrigin.
+    const allowExplicitCrossOriginTokenUrl =
+      !usedDiscovery &&
+      hadExplicitAuthUrl &&
+      hadExplicitTokenUrl &&
+      hadExplicitClientId;
+
+    const validatedAuthUrl = await validateOAuthEndpointUrl(
+      config.authorizationUrl,
+      {
+        allowLoopback,
+        allowPrivateNetwork: config.allowPrivateNetwork,
+        expectedOrigin: issuerOrigin,
+      },
+    );
+    const authOrigin = new URL(validatedAuthUrl).origin;
+
+    const expectedTokenOrigin = allowExplicitCrossOriginTokenUrl
+      ? undefined
+      : (issuerOrigin ?? authOrigin);
+    const validatedTokenUrl = await validateOAuthEndpointUrl(config.tokenUrl, {
+      allowLoopback,
+      allowPrivateNetwork: config.allowPrivateNetwork,
+      expectedOrigin: expectedTokenOrigin,
+    });
+    const tokenOrigin = new URL(validatedTokenUrl).origin;
+
+    const pinnedRegistrationOrigin = issuerOrigin ?? authOrigin;
+    const configuredRegistrationUrl = normalizeOptionalEndpointUrl(
+      config.registrationUrl,
+      'registration_endpoint',
+    );
+    config = { ...config, registrationUrl: configuredRegistrationUrl };
+    if (configuredRegistrationUrl !== undefined) {
+      await validateOAuthEndpointUrl(configuredRegistrationUrl, {
+        allowLoopback,
+        allowPrivateNetwork: config.allowPrivateNetwork,
+        expectedOrigin: pinnedRegistrationOrigin,
+      });
+    }
+
+    // Obtain user consent displaying target origin(s) strictly BEFORE starting
+    // the callback server or performing Dynamic Client Registration
+    const originDetails =
+      tokenOrigin !== authOrigin
+        ? `Authorization origin: ${authOrigin}, Token origin: ${tokenOrigin}`
+        : `Authorization origin: ${authOrigin}`;
+    const userConsent = await getConsentForOauth(
+      `Authentication required for MCP Server: '${serverName}' (${originDetails}).`,
+    );
+    if (!userConsent) {
+      throw new FatalCancellationError('Authentication cancelled by user.');
     }
 
     // Generate PKCE parameters
@@ -372,87 +545,112 @@ export class MCPOAuthProvider {
     const preferredPort = getPortFromUrl(config.redirectUri);
 
     // Start callback server first to allocate port
-    // This ensures we only create one server and eliminates race conditions
-    const callbackServer = startCallbackServer(pkceParams.state, preferredPort);
+    // Pass config.issuer for RFC 9207 Authorization Server Issuer Identification / Mix-Up defense
+    debugLogger.debug(
+      `Starting callback server for "${serverName}" (expected issuer: ${config.issuer || 'none'})...`,
+    );
+    // RFC 9207: discovered metadata (or an explicit user setting) provides an
+    // explicit boolean. When the issuer was configured explicitly without
+    // discovery metadata, the "iss" parameter remains required by default.
+    const requireIssInResponse =
+      config.authorizationResponseIssParameterSupported ??
+      Boolean(config.issuer);
+    const callbackServer = startCallbackServer(
+      pkceParams.state,
+      preferredPort,
+      config.issuer,
+      requireIssInResponse,
+    );
+    callbackServer.response.catch(() => {});
 
-    // Wait for server to start and get the allocated port
-    // We need this port for client registration and auth URL building
-    const redirectPort = await callbackServer.port;
-    debugLogger.debug(`Callback server listening on port ${redirectPort}`);
+    let code: string;
+    let redirectPort: number;
+    let flowConfig: OAuthFlowConfig;
+    let resource: string | undefined;
 
-    // If no client ID is provided, try dynamic client registration
-    if (!config.clientId) {
-      let registrationUrl = config.registrationUrl;
+    try {
+      // Wait for server to start and get the allocated port
+      // We need this port for client registration and auth URL building
+      redirectPort = await callbackServer.port;
+      debugLogger.debug(`Callback server listening on port ${redirectPort}`);
 
-      // If no registration URL was previously discovered, try to discover it
-      if (!registrationUrl) {
-        // Use the issuer to discover registration endpoint
-        if (!config.issuer) {
-          throw new Error('Cannot perform dynamic registration without issuer');
+      // If no client ID is provided, try dynamic client registration
+      if (!config.clientId) {
+        let registrationUrl = config.registrationUrl;
+
+        // If no registration URL was previously discovered, try to discover it
+        if (!registrationUrl) {
+          // Use the issuer to discover registration endpoint
+          if (!config.issuer) {
+            throw new Error(
+              'Cannot perform dynamic registration without issuer',
+            );
+          }
+
+          debugLogger.debug('→ Attempting dynamic client registration...');
+          const { metadata: authServerMetadata } =
+            await this.discoverAuthServerMetadataForRegistration(
+              config.issuer,
+              mcpServerUrl,
+              { allowPrivateNetwork: config.allowPrivateNetwork },
+            );
+          registrationUrl = normalizeOptionalEndpointUrl(
+            authServerMetadata.registration_endpoint,
+            'registration_endpoint',
+          );
         }
 
-        debugLogger.debug('→ Attempting dynamic client registration...');
-        const { metadata: authServerMetadata } =
-          await this.discoverAuthServerMetadataForRegistration(config.issuer);
-        registrationUrl = authServerMetadata.registration_endpoint;
+        // Register client if registration endpoint is available
+        if (registrationUrl) {
+          const clientRegistration = await this.registerClient(
+            registrationUrl,
+            config,
+            redirectPort,
+            mcpServerUrl,
+            pinnedRegistrationOrigin,
+          );
+
+          config.clientId = clientRegistration.client_id;
+          if (clientRegistration.client_secret) {
+            config.clientSecret = clientRegistration.client_secret;
+          }
+
+          debugLogger.debug('✓ Dynamic client registration successful');
+        } else {
+          throw new Error(
+            'No client ID provided and dynamic registration not supported',
+          );
+        }
       }
 
-      // Register client if registration endpoint is available
-      if (registrationUrl) {
-        const clientRegistration = await this.registerClient(
-          registrationUrl,
-          config,
-          redirectPort,
-        );
-
-        config.clientId = clientRegistration.client_id;
-        if (clientRegistration.client_secret) {
-          config.clientSecret = clientRegistration.client_secret;
-        }
-
-        debugLogger.debug('✓ Dynamic client registration successful');
-      } else {
+      // Validate configuration
+      if (!config.clientId || !config.authorizationUrl || !config.tokenUrl) {
         throw new Error(
-          'No client ID provided and dynamic registration not supported',
+          'Missing required OAuth configuration after discovery and registration',
         );
       }
-    }
 
-    // Validate configuration
-    if (!config.clientId || !config.authorizationUrl || !config.tokenUrl) {
-      throw new Error(
-        'Missing required OAuth configuration after discovery and registration',
+      // Build flow config for shared utilities
+      flowConfig = {
+        clientId: config.clientId,
+        clientSecret: config.clientSecret,
+        authorizationUrl: config.authorizationUrl,
+        tokenUrl: config.tokenUrl,
+        scopes: config.scopes,
+        audiences: config.audiences,
+        redirectUri: config.redirectUri,
+      };
+
+      // Build authorization URL
+      resource = this.buildResourceParam(mcpServerUrl);
+      const authUrl = buildAuthorizationUrl(
+        flowConfig,
+        pkceParams,
+        redirectPort,
+        resource,
       );
-    }
 
-    // Build flow config for shared utilities
-    const flowConfig: OAuthFlowConfig = {
-      clientId: config.clientId,
-      clientSecret: config.clientSecret,
-      authorizationUrl: config.authorizationUrl,
-      tokenUrl: config.tokenUrl,
-      scopes: config.scopes,
-      audiences: config.audiences,
-      redirectUri: config.redirectUri,
-    };
-
-    // Build authorization URL
-    const resource = this.buildResourceParam(mcpServerUrl);
-    const authUrl = buildAuthorizationUrl(
-      flowConfig,
-      pkceParams,
-      redirectPort,
-      resource,
-    );
-
-    const userConsent = await getConsentForOauth(
-      `Authentication required for MCP Server: '${serverName}.'`,
-    );
-    if (!userConsent) {
-      throw new FatalCancellationError('Authentication cancelled by user.');
-    }
-
-    displayMessage(`→ Opening your browser for OAuth sign-in...
+      displayMessage(`→ Opening your browser for OAuth sign-in...
 
 If the browser does not open, copy and paste this URL into your browser:
 ${authUrl}
@@ -460,18 +658,22 @@ ${authUrl}
 💡 TIP: Triple-click to select the entire URL, then copy and paste it into your browser.
 ⚠️  Make sure to copy the COMPLETE URL - it may wrap across multiple lines.`);
 
-    // Open browser securely (callback server is already running)
-    try {
-      await openBrowserSecurely(authUrl);
-    } catch (error) {
-      debugLogger.warn(
-        'Failed to open browser automatically:',
-        getErrorMessage(error),
-      );
-    }
+      // Open browser securely (callback server is already running)
+      try {
+        await openBrowserSecurely(authUrl);
+      } catch (error) {
+        debugLogger.warn(
+          'Failed to open browser automatically:',
+          getErrorMessage(error),
+        );
+      }
 
-    // Wait for callback
-    const { code } = await callbackServer.response;
+      // Wait for callback
+      ({ code } = await callbackServer.response);
+    } catch (error) {
+      callbackServer.cancel?.(error instanceof Error ? error : undefined);
+      throw error;
+    }
 
     debugLogger.debug(
       '✓ Authorization code received, exchanging for tokens...',
@@ -484,6 +686,10 @@ ${authUrl}
       pkceParams.codeVerifier,
       redirectPort,
       resource,
+      {
+        allowPrivateNetwork: config.allowPrivateNetwork,
+        expectedOrigin: tokenOrigin,
+      },
     );
 
     // Convert to our token format
@@ -568,15 +774,18 @@ ${authUrl}
       return token.accessToken;
     }
 
-    // Try to refresh if we have a refresh token
-    if (token.refreshToken && config.clientId && credentials.tokenUrl) {
+    // Try to refresh if we have a refresh token. Fall back to the client ID
+    // persisted during dynamic client registration when the static config
+    // does not provide one.
+    const clientId = config.clientId ?? credentials.clientId;
+    if (token.refreshToken && clientId && credentials.tokenUrl) {
       try {
         debugLogger.log(
           `Refreshing expired token for MCP server: ${serverName}`,
         );
 
         const newTokenResponse = await this.refreshAccessToken(
-          config,
+          { ...config, clientId },
           token.refreshToken,
           credentials.tokenUrl,
           credentials.mcpServerUrl,
@@ -597,7 +806,7 @@ ${authUrl}
         await this.tokenStorage.saveToken(
           serverName,
           newToken,
-          config.clientId,
+          clientId,
           credentials.tokenUrl,
           credentials.mcpServerUrl,
         );
@@ -636,7 +845,7 @@ ${authUrl}
       if (current.refreshToken && clientId && credentials.tokenUrl) {
         try {
           const newTokenResponse = await this.refreshAccessToken(
-            config,
+            { ...config, clientId },
             current.refreshToken,
             credentials.tokenUrl,
             credentials.mcpServerUrl,

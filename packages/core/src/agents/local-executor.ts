@@ -8,7 +8,11 @@ import { type AgentLoopContext } from '../config/agent-loop-context.js';
 import { reportError } from '../utils/errorReporting.js';
 import { randomUUID } from 'node:crypto';
 import { ApprovalMode } from '../policy/types.js';
-import { GeminiChat, StreamEventType } from '../core/geminiChat.js';
+import {
+  GeminiChat,
+  InvalidStreamError,
+  StreamEventType,
+} from '../core/geminiChat.js';
 import {
   type Content,
   type Part,
@@ -30,8 +34,24 @@ import {
   MCP_TOOL_PREFIX,
 } from '../tools/mcp-tool.js';
 import { CompressionStatus } from '../core/turn.js';
-import { type ToolCallRequestInfo } from '../scheduler/types.js';
-import { ChatCompressionService } from '../context/chatCompressionService.js';
+import {
+  CoreToolCallStatus,
+  type CompletedToolCall,
+  type ToolCallRequestInfo,
+} from '../scheduler/types.js';
+import {
+  ChatCompressionService,
+  calculateHistoryByteSize,
+  COLLAPSE_HISTORY_BYTE_THRESHOLD,
+  COLLAPSE_MIN_RECLAIMABLE_BYTES,
+  collapseOlderFunctionResponses,
+  DEFAULT_COMPRESSION_TOKEN_THRESHOLD,
+} from '../context/chatCompressionService.js';
+import { MAX_STORED_TOOL_OUTPUT_BYTES } from '../utils/constants.js';
+import {
+  truncateFunctionResponsePart,
+  truncateToolOutput,
+} from '../utils/tool-utils.js';
 import { getDirectoryContextString } from '../utils/environmentContext.js';
 import { renderUserMemory, renderAgentSkills } from '../prompts/snippets.js';
 import { promptIdContext } from '../utils/promptIdContext.js';
@@ -59,9 +79,11 @@ import {
   type OutputObject,
   type SubagentActivityEvent,
 } from './types.js';
-import { getErrorMessage } from '../utils/errors.js';
-import { templateString } from './utils.js';
+import { getErrorMessage, isAbortError } from '../utils/errors.js';
+import { formatSubagentErrorSummary, templateString } from './utils.js';
 import { DEFAULT_GEMINI_MODEL, isAutoModel } from '../config/models.js';
+import { tokenLimit } from '../core/tokenLimits.js';
+import { estimateTokenCountSync } from '../utils/tokenCalculation.js';
 import type { RoutingContext } from '../routing/routingStrategy.js';
 import { LRUCache } from 'mnemonist';
 import { parseThought } from '../utils/thoughtUtils.js';
@@ -94,6 +116,15 @@ import {
 export type ActivityCallback = (activity: SubagentActivityEvent) => void;
 
 const GRACE_PERIOD_MS = 60 * 1000; // 1 min
+
+const RECOVERABLE_STREAM_ERRORS = new Set<InvalidStreamError['type']>([
+  'MALFORMED_FUNCTION_CALL',
+  'UNEXPECTED_TOOL_CALL',
+  'THINKING_ONLY_RESPONSE',
+  'NO_RESPONSE_TEXT',
+  'NO_FINISH_REASON',
+  'MAX_TOKENS_EXCEEDED',
+]);
 
 /** The possible outcomes of a single agent turn. */
 type AgentTurnResult =
@@ -129,6 +160,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
   private readonly compressionService: ChatCompressionService;
   private readonly parentCallId?: string;
   private hasFailedCompressionAttempt = false;
+  private lastResolvedModel?: string;
   private cache: LRUCache<string, string>;
 
   private get executionContext(): AgentLoopContext {
@@ -336,7 +368,18 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
   ): Promise<AgentTurnResult> {
     const promptId = `${this.agentId}#${turnCounter}`;
 
-    await this.tryCompressChat(chat, promptId, combinedSignal);
+    try {
+      await this.tryCompressChat(chat, promptId, combinedSignal);
+    } catch (error) {
+      if (combinedSignal.aborted || isAbortError(error)) {
+        throw error;
+      }
+      this.hasFailedCompressionAttempt = true;
+      debugLogger.warn(
+        `[LocalAgentExecutor] Chat compression failed for agent '${this.definition.name}', continuing without compression:`,
+        error,
+      );
+    }
 
     // Allow the agent definition to modify history before the model call
     // (e.g., superseding stale tool outputs to reclaim context tokens).
@@ -414,7 +457,9 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     reason:
       | AgentTerminateMode.TIMEOUT
       | AgentTerminateMode.MAX_TURNS
-      | AgentTerminateMode.ERROR_NO_COMPLETE_TASK_CALL,
+      | AgentTerminateMode.ERROR_NO_COMPLETE_TASK_CALL
+      | AgentTerminateMode.ERROR,
+    errorDetail?: string,
   ): string {
     let explanation = '';
     switch (reason) {
@@ -426,6 +471,11 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
         break;
       case AgentTerminateMode.ERROR_NO_COMPLETE_TASK_CALL:
         explanation = 'You have stopped calling tools without finishing.';
+        break;
+      case AgentTerminateMode.ERROR:
+        explanation = errorDetail
+          ? `Your previous turn failed due to a model stream error (${errorDetail}).`
+          : 'Your previous turn encountered a recoverable error.';
         break;
       default:
         throw new Error(`Unknown terminate reason: ${reason}`);
@@ -445,12 +495,17 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     reason:
       | AgentTerminateMode.TIMEOUT
       | AgentTerminateMode.MAX_TURNS
-      | AgentTerminateMode.ERROR_NO_COMPLETE_TASK_CALL,
+      | AgentTerminateMode.ERROR_NO_COMPLETE_TASK_CALL
+      | AgentTerminateMode.ERROR,
     externalSignal: AbortSignal, // The original signal passed to run()
     onWaitingForConfirmation?: (waiting: boolean) => void,
+    errorDetail?: string,
   ): Promise<string | null> {
     this.emitActivity('THOUGHT_CHUNK', {
-      text: `Execution limit reached (${reason}). Attempting one final recovery turn with a grace period.`,
+      text:
+        reason === AgentTerminateMode.ERROR
+          ? 'Recoverable stream error encountered. Attempting one final recovery turn with a grace period.'
+          : `Execution limit reached (${reason}). Attempting one final recovery turn with a grace period.`,
     });
 
     const recoveryStartTime = Date.now();
@@ -466,14 +521,17 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     try {
       const recoveryMessage: Content = {
         role: 'user',
-        parts: [{ text: this.getFinalWarningMessage(reason) }],
+        parts: [{ text: this.getFinalWarningMessage(reason, errorDetail) }],
       };
 
       // We monitor both the external signal and our new grace period timeout
-      const combinedSignal = AbortSignal.any([
-        externalSignal,
-        graceTimeoutController.signal,
-      ]);
+      /* eslint-disable @typescript-eslint/no-unsafe-type-assertion */
+      const combinedSignal = (
+        AbortSignal as unknown as {
+          any: (signals: AbortSignal[]) => AbortSignal;
+        }
+      ).any([externalSignal, graceTimeoutController.signal]);
+      /* eslint-enable @typescript-eslint/no-unsafe-type-assertion */
 
       const turnResult = await this.executeTurn(
         chat,
@@ -506,7 +564,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     } catch (error) {
       // This catch block will likely catch the 'Grace period timed out' error.
       this.emitActivity('ERROR', {
-        error: `Graceful recovery attempt failed: ${String(error)}`,
+        error: `Graceful recovery attempt failed: ${formatSubagentErrorSummary(error)}`,
         context: 'recovery_turn',
         errorType: SubagentActivityErrorType.GENERIC,
       });
@@ -573,6 +631,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     let turnCounter = 0;
     let terminateReason: AgentTerminateMode = AgentTerminateMode.ERROR;
     let finalResult: string | null = null;
+    let lastError: string | undefined;
 
     const maxTimeMinutes =
       this.definition.runConfig.maxTimeMinutes ?? DEFAULT_MAX_TIME_MINUTES;
@@ -593,7 +652,11 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     };
 
     // Combine the external signal with the internal timeout signal.
-    const combinedSignal = AbortSignal.any([signal, deadlineTimer.signal]);
+    /* eslint-disable @typescript-eslint/no-unsafe-type-assertion */
+    const combinedSignal = (
+      AbortSignal as unknown as { any: (signals: AbortSignal[]) => AbortSignal }
+    ).any([signal, deadlineTimer.signal]);
+    /* eslint-enable @typescript-eslint/no-unsafe-type-assertion */
 
     logAgentStart(
       this.context.config,
@@ -616,6 +679,18 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       const query = this.definition.promptConfig.query
         ? templateString(this.definition.promptConfig.query, augmentedInputs)
         : DEFAULT_QUERY_STRING;
+
+      try {
+        chat?.getChatRecordingService?.()?.saveSubagentMetadata?.({
+          agentName: this.definition.name,
+          parentSessionId: this.executionContext.parentSessionId,
+          parentCallId: this.parentCallId,
+          model: this.definition.modelConfig.model,
+          objective: query,
+        });
+      } catch (error) {
+        debugLogger.warn('Failed to save initial subagent metadata.', error);
+      }
 
       const pendingHintsQueue: string[] = [];
       const pendingBgCompletionsQueue: string[] = [];
@@ -875,19 +950,92 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
         };
       }
 
+      if (
+        error instanceof InvalidStreamError &&
+        RECOVERABLE_STREAM_ERRORS.has(error.type) &&
+        turnCounter > 1 &&
+        !combinedSignal.aborted &&
+        chat &&
+        tools
+      ) {
+        const recoveryResult = await this.executeFinalWarningTurn(
+          chat,
+          turnCounter,
+          AgentTerminateMode.ERROR,
+          signal,
+          onWaitingForConfirmation,
+          error.message,
+        );
+
+        if (recoveryResult !== null) {
+          terminateReason = AgentTerminateMode.GOAL;
+          finalResult = recoveryResult;
+
+          try {
+            const summary = this.getTruncatedSummary(finalResult);
+            chat.getChatRecordingService()?.saveSummary(summary);
+          } catch (summaryError) {
+            debugLogger.warn(
+              'Failed to save subagent session summary during recovery.',
+              summaryError,
+            );
+          }
+
+          return {
+            result: finalResult,
+            terminate_reason: terminateReason,
+            turn_count: turnCounter,
+            duration_ms: Date.now() - startTime,
+          };
+        }
+
+        if (signal.aborted) {
+          terminateReason = AgentTerminateMode.ABORTED;
+          const abortError = new Error('Operation cancelled by user');
+          abortError.name = 'AbortError';
+          throw abortError;
+        }
+      }
+
+      lastError = formatSubagentErrorSummary(error);
       this.emitActivity('ERROR', {
-        error: String(error),
+        error: lastError,
         errorType: SubagentActivityErrorType.GENERIC,
       });
       throw error; // Re-throw other errors or external aborts.
     } finally {
       deadlineTimer.abort();
+      const durationMs = Date.now() - startTime;
+      const recordedTerminateReason =
+        terminateReason === AgentTerminateMode.ERROR && signal.aborted
+          ? AgentTerminateMode.ABORTED
+          : terminateReason;
+      const recordedError =
+        lastError ??
+        (recordedTerminateReason !== AgentTerminateMode.GOAL &&
+        recordedTerminateReason !== AgentTerminateMode.ABORTED &&
+        finalResult
+          ? finalResult
+          : undefined);
+      if (chat) {
+        try {
+          chat.getChatRecordingService?.()?.saveSubagentMetadata?.({
+            model: this.lastResolvedModel ?? this.definition.modelConfig.model,
+            terminateReason: recordedTerminateReason,
+            ...(recordedError ? { error: recordedError } : {}),
+            turnCount: turnCounter,
+            durationMs,
+          });
+        } catch (error) {
+          debugLogger.warn('Failed to save final subagent metadata.', error);
+        }
+      }
       logAgentFinish(
         this.context.config,
         new AgentFinishEvent(
           this.agentId,
           this.definition.name,
-          Date.now() - startTime,
+          durationMs,
           turnCounter,
           terminateReason,
         ),
@@ -901,6 +1049,40 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     abortSignal?: AbortSignal,
   ): Promise<void> {
     const model = this.definition.modelConfig.model ?? DEFAULT_GEMINI_MODEL;
+    const threshold =
+      (await this.context.config.getCompressionThreshold()) ??
+      DEFAULT_COMPRESSION_TOKEN_THRESHOLD;
+    const modelLimit = tokenLimit(model);
+
+    const lastPromptTokenCount = chat.getLastPromptTokenCount();
+    const currentHistory = chat.getHistory(false);
+    const originalTokenCount =
+      lastPromptTokenCount > 0
+        ? lastPromptTokenCount
+        : estimateTokenCountSync(currentHistory.flatMap((c) => c.parts || []));
+
+    const isOverTokenThreshold = originalTokenCount >= threshold * modelLimit;
+
+    // Only collapse older function responses when under context or memory pressure
+    if (
+      isOverTokenThreshold ||
+      calculateHistoryByteSize(currentHistory) >=
+        COLLAPSE_HISTORY_BYTE_THRESHOLD
+    ) {
+      const collapsedHistory = collapseOlderFunctionResponses(currentHistory, {
+        minReclaimableBytes: isOverTokenThreshold
+          ? 0
+          : COLLAPSE_MIN_RECLAIMABLE_BYTES,
+      });
+      if (collapsedHistory !== currentHistory) {
+        const existingTurns = chat.getHistoryTurns?.(false) ?? [];
+        const turns = collapsedHistory.map((c, idx) => ({
+          id: existingTurns[idx]?.id ?? randomUUID(),
+          content: c,
+        }));
+        chat.setHistory(turns);
+      }
+    }
 
     const { newHistory, info } = await this.compressionService.compress(
       chat,
@@ -919,8 +1101,9 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       this.hasFailedCompressionAttempt = true;
     } else if (info.compressionStatus === CompressionStatus.COMPRESSED) {
       if (newHistory) {
-        const turns = newHistory.map((c) => ({
-          id: randomUUID(),
+        const existingTurns = chat.getHistoryTurns?.(false) ?? [];
+        const turns = newHistory.map((c, idx) => ({
+          id: existingTurns[idx]?.id ?? randomUUID(),
           content: c,
         }));
         chat.setHistory(turns);
@@ -928,8 +1111,9 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       }
     } else if (info.compressionStatus === CompressionStatus.CONTENT_TRUNCATED) {
       if (newHistory) {
-        const turns = newHistory.map((c) => ({
-          id: randomUUID(),
+        const existingTurns = chat.getHistoryTurns?.(false) ?? [];
+        const turns = newHistory.map((c, idx) => ({
+          id: existingTurns[idx]?.id ?? randomUUID(),
           content: c,
         }));
         chat.setHistory(turns);
@@ -991,6 +1175,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     } else {
       modelToUse = requestedModel;
     }
+    this.lastResolvedModel = modelToUse;
 
     const role = LlmRole.SUBAGENT;
 
@@ -1005,11 +1190,23 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       role,
     );
 
+    const shouldDeduplicateFunctionCalls =
+      this.context.config.isContextManagementEnabled?.() ?? false;
     const functionCalls: FunctionCall[] = [];
+    const functionCallIndexById = new Map<string, number>();
     let textResponse = '';
 
     for await (const resp of responseStream) {
       if (signal.aborted) break;
+
+      if (resp.type === StreamEventType.RETRY) {
+        // Discard partial output and tool calls from the failed stream attempt
+        // before the retry begins so stale calls do not corrupt chat history.
+        functionCalls.length = 0;
+        functionCallIndexById.clear();
+        textResponse = '';
+        continue;
+      }
 
       if (resp.type === StreamEventType.CHUNK) {
         const chunk = resp.value;
@@ -1023,9 +1220,22 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
           this.emitActivity('THOUGHT_CHUNK', { text: subject });
         }
 
-        // Collect any function calls requested by the model.
+        // Collect any function calls requested by the model. When context
+        // management is enabled, GeminiChat deduplicates calls by ID via
+        // finalFunctionCallsMap, so mirror that here; in legacy mode,
+        // GeminiChat retains all streamed calls without deduplication.
         if (chunk.functionCalls) {
-          functionCalls.push(...chunk.functionCalls);
+          for (const fc of chunk.functionCalls) {
+            if (shouldDeduplicateFunctionCalls && fc.id) {
+              const existingIndex = functionCallIndexById.get(fc.id);
+              if (existingIndex !== undefined) {
+                functionCalls[existingIndex] = fc;
+                continue;
+              }
+              functionCallIndexById.set(fc.id, functionCalls.length);
+            }
+            functionCalls.push(fc);
+          }
         }
 
         // Handle text response (non-thought text)
@@ -1118,7 +1328,9 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     // Map to keep track of tool name by callId for activity emission
     const toolNameMap = new Map<string, string>();
     // Synchronous results (like unauthorized calls)
-    const syncResults = new Map<string, Part>();
+    const syncResults = new Map<string, Part[]>();
+    // Synchronous errored tool calls (parse errors / unauthorized calls) to persist in recording
+    const syncErrorCalls: CompletedToolCall[] = [];
 
     for (const [index, functionCall] of functionCalls.entries()) {
       const callId = functionCall.id ?? `${promptId}-${index}`;
@@ -1126,18 +1338,39 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
 
       if (parseError) {
         debugLogger.warn(`[LocalAgentExecutor] ${parseError}`);
+        const fallbackName = functionCall.name?.trim() || 'generic_tool';
 
-        syncResults.set(callId, {
-          functionResponse: {
-            name: functionCall.name,
-            id: callId,
-            response: { error: parseError },
+        const parseErrorParts: Part[] = [
+          {
+            functionResponse: {
+              name: fallbackName,
+              id: callId,
+              response: { error: parseError },
+            },
+          },
+        ];
+        syncResults.set(callId, parseErrorParts);
+        syncErrorCalls.push({
+          status: CoreToolCallStatus.Error,
+          request: {
+            callId,
+            name: fallbackName,
+            args: {},
+            isClientInitiated: false,
+            prompt_id: promptId,
+          },
+          response: {
+            callId,
+            responseParts: parseErrorParts,
+            resultDisplay: parseError,
+            error: new Error(parseError),
+            errorType: undefined,
           },
         });
 
         this.emitActivity('ERROR', {
           context: 'tool_call',
-          name: functionCall.name,
+          name: fallbackName,
           callId,
           error: parseError,
           errorType: SubagentActivityErrorType.GENERIC,
@@ -1175,11 +1408,31 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
         const error = createUnauthorizedToolError(toolName);
         debugLogger.warn(`[LocalAgentExecutor] Blocked call: ${error}`);
 
-        syncResults.set(callId, {
-          functionResponse: {
+        const unauthorizedParts: Part[] = [
+          {
+            functionResponse: {
+              name: toolName,
+              id: callId,
+              response: { error },
+            },
+          },
+        ];
+        syncResults.set(callId, unauthorizedParts);
+        syncErrorCalls.push({
+          status: CoreToolCallStatus.Error,
+          request: {
+            callId,
             name: toolName,
-            id: callId,
-            response: { error },
+            args,
+            isClientInitiated: false,
+            prompt_id: promptId,
+          },
+          response: {
+            callId,
+            responseParts: unauthorizedParts,
+            resultDisplay: error,
+            error: new Error(error),
+            errorType: undefined,
           },
         });
 
@@ -1206,23 +1459,59 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
 
     // Execute standard tool calls using the new scheduler
     if (toolRequests.length > 0) {
-      const completedCalls = await scheduleAgentTools(
-        this.context.config,
-        toolRequests,
-        {
-          schedulerId: promptId,
-          subagent: this.definition.name,
-          parentCallId: this.parentCallId,
-          toolRegistry: this.toolRegistry,
-          promptRegistry: this.promptRegistry,
-          resourceRegistry: this.resourceRegistry,
-          signal,
-          onWaitingForConfirmation,
-        },
-      );
+      let completedCalls: CompletedToolCall[];
+      try {
+        completedCalls = await scheduleAgentTools(
+          this.context.config,
+          toolRequests,
+          {
+            schedulerId: promptId,
+            subagent: this.definition.name,
+            parentCallId: this.parentCallId,
+            toolRegistry: this.toolRegistry,
+            promptRegistry: this.promptRegistry,
+            resourceRegistry: this.resourceRegistry,
+            signal,
+            onWaitingForConfirmation,
+          },
+        );
+      } catch (error) {
+        if (syncErrorCalls.length > 0) {
+          chat?.recordCompletedToolCalls(model, syncErrorCalls);
+        }
+        throw error;
+      }
+
+      // Truncate response parts and display results before recording to prevent unbounded memory growth
+      for (const call of completedCalls) {
+        const outputFile = call.response?.outputFile;
+        if (call.response?.responseParts) {
+          call.response.responseParts = call.response.responseParts.map((p) =>
+            truncateFunctionResponsePart(
+              p,
+              MAX_STORED_TOOL_OUTPUT_BYTES,
+              outputFile,
+            ),
+          );
+        }
+        if (
+          typeof call.response?.resultDisplay === 'string' &&
+          Buffer.byteLength(call.response.resultDisplay, 'utf8') >
+            MAX_STORED_TOOL_OUTPUT_BYTES
+        ) {
+          call.response.resultDisplay = truncateToolOutput(
+            call.response.resultDisplay,
+            MAX_STORED_TOOL_OUTPUT_BYTES,
+            outputFile,
+          );
+        }
+      }
 
       // Record completed tool calls for persistent chat history
-      chat.recordCompletedToolCalls(model, completedCalls);
+      chat?.recordCompletedToolCalls(model, [
+        ...syncErrorCalls,
+        ...completedCalls,
+      ]);
 
       for (const call of completedCalls) {
         const toolName =
@@ -1274,13 +1563,15 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
             // Soft rejection: we do NOT set aborted=true, allowing the agent to rethink.
 
             // Provide the direct instruction to the model as the tool error response.
-            syncResults.set(call.request.callId, {
-              functionResponse: {
-                name: toolName,
-                id: call.request.callId,
-                response: { error },
+            syncResults.set(call.request.callId, [
+              {
+                functionResponse: {
+                  name: toolName,
+                  id: call.request.callId,
+                  response: { error },
+                },
               },
-            });
+            ]);
             continue; // Skip the generic syncResults.set below
           } else {
             // Hard abort (Ctrl+C)
@@ -1296,18 +1587,24 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
         }
 
         // Add result to syncResults for other statuses (success, error, hard abort)
-        syncResults.set(call.request.callId, call.response.responseParts[0]);
+        syncResults.set(call.request.callId, call.response.responseParts);
       }
+    } else if (syncErrorCalls.length > 0) {
+      chat?.recordCompletedToolCalls(model, syncErrorCalls);
     }
 
-    // Ensure exactly one response per function call to satisfy the Gemini API protocol.
+    // Ensure at least one response per function call to satisfy the Gemini API protocol.
     const toolResponseParts: Part[] = [];
     for (const [index, functionCall] of functionCalls.entries()) {
       const callId = functionCall.id ?? `${promptId}-${index}`;
-      const part = syncResults.get(callId);
+      const parts = syncResults.get(callId);
 
-      if (part) {
-        toolResponseParts.push(part);
+      if (parts && parts.length > 0) {
+        for (const part of parts) {
+          toolResponseParts.push(
+            truncateFunctionResponsePart(part, MAX_STORED_TOOL_OUTPUT_BYTES),
+          );
+        }
         continue;
       }
 
@@ -1496,6 +1793,13 @@ Important Rules:
     args: Record<string, unknown>;
     error?: string;
   } {
+    if (!functionCall.name || functionCall.name.trim().length === 0) {
+      return {
+        args: {},
+        error: 'Function call is missing a tool name.',
+      };
+    }
+
     const args: Record<string, unknown> = {};
     if (typeof functionCall.args === 'string') {
       try {
