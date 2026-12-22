@@ -1799,6 +1799,223 @@ EOF`;
       // Should be regular exec confirmation, not expansion
       expect(details.type).toBe('exec');
     });
+
+    it('should NOT trigger sandbox expansion for backgrounded command with exitCode null', async () => {
+      const sandboxManager = {
+        parseDenials: vi.fn().mockReturnValue({
+          network: true,
+        }),
+        prepareCommand: vi.fn(),
+        isKnownSafeCommand: vi.fn(),
+        isDangerousCommand: vi.fn(),
+      } as unknown as SandboxManager;
+      mockSandboxManager = sandboxManager;
+
+      const invocation = shellTool.build({ command: 'node server.js' });
+      const promise = invocation.execute({ abortSignal: mockAbortSignal });
+
+      resolveExecutionPromise({
+        exitCode: null,
+        output: 'connect ECONNREFUSED 127.0.0.1:5432',
+        executionMethod: 'child_process',
+        signal: null,
+        error: null,
+        aborted: false,
+        pid: 12345,
+        backgrounded: true,
+        rawOutput: Buffer.from('connect ECONNREFUSED 127.0.0.1:5432'),
+      });
+
+      const result = await promise;
+
+      expect(result.error?.type).toBeUndefined();
+      expect(result.llmContent).toContain(
+        'Command moved to background (PID: 12345)',
+      );
+    });
+
+    it('should NOT trigger sandbox expansion for is_background command promoted with exitCode null', async () => {
+      vi.useFakeTimers();
+      try {
+        const sandboxManager = {
+          parseDenials: vi.fn().mockReturnValue({
+            network: true,
+          }),
+          prepareCommand: vi.fn(),
+          isKnownSafeCommand: vi.fn(),
+          isDangerousCommand: vi.fn(),
+        } as unknown as SandboxManager;
+        mockSandboxManager = sandboxManager;
+
+        mockShellBackground.mockImplementationOnce(() => {
+          resolveExecutionPromise({
+            output: 'connect ECONNREFUSED 127.0.0.1:5432',
+            rawOutput: Buffer.from('connect ECONNREFUSED 127.0.0.1:5432'),
+            exitCode: null,
+            signal: null,
+            error: null,
+            aborted: false,
+            pid: 12345,
+            executionMethod: 'child_process',
+            backgrounded: true,
+          });
+        });
+
+        const invocation = shellTool.build({
+          command: 'node dev-server.js',
+          is_background: true,
+        });
+        const promise = invocation.execute({ abortSignal: mockAbortSignal });
+
+        await vi.advanceTimersByTimeAsync(250);
+        const result = await promise;
+
+        expect(result.error?.type).toBeUndefined();
+        expect(result.llmContent).toContain(
+          'Command moved to background (PID: 12345)',
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('should NOT trigger sandbox expansion when exitCode is 0 even if output matches denial keyword', async () => {
+      const sandboxManager = {
+        parseDenials: vi.fn().mockReturnValue({
+          filePaths: ['/tmp/forbidden'],
+        }),
+        prepareCommand: vi.fn(),
+        isKnownSafeCommand: vi.fn(),
+        isDangerousCommand: vi.fn(),
+      } as unknown as SandboxManager;
+      mockSandboxManager = sandboxManager;
+
+      const invocation = shellTool.build({
+        command: 'grep -rn "permission denied" .',
+      });
+      const promise = invocation.execute({ abortSignal: mockAbortSignal });
+
+      resolveExecutionPromise({
+        exitCode: 0,
+        output: 'found match: permission denied',
+        executionMethod: 'child_process',
+        signal: null,
+        error: null,
+        aborted: false,
+        pid: 12345,
+        rawOutput: Buffer.from('found match: permission denied'),
+      });
+
+      const result = await promise;
+
+      expect(result.error?.type).toBeUndefined();
+      expect(sandboxManager.parseDenials).not.toHaveBeenCalled();
+    });
+
+    it('should trigger sandbox expansion when command is killed by signal with exitCode null', async () => {
+      const homeDir = path.join(tempRootDir, 'home');
+      fs.mkdirSync(homeDir, { recursive: true });
+      mockHomedir.mockReturnValue(homeDir);
+
+      const sandboxManager = {
+        parseDenials: vi.fn().mockReturnValue({
+          network: true,
+          filePaths: [path.join(homeDir, '.cache')],
+        }),
+        prepareCommand: vi.fn(),
+        isKnownSafeCommand: vi.fn(),
+        isDangerousCommand: vi.fn(),
+      } as unknown as SandboxManager;
+      mockSandboxManager = sandboxManager;
+
+      const invocation = shellTool.build({ command: 'npm install' });
+      const promise = invocation.execute({ abortSignal: mockAbortSignal });
+
+      resolveExecutionPromise({
+        exitCode: null,
+        signal: 9,
+        output: 'Killed: Operation not permitted',
+        executionMethod: 'child_process',
+        error: null,
+        aborted: false,
+        pid: 12345,
+        rawOutput: Buffer.from('Killed: Operation not permitted'),
+      });
+
+      const result = await promise;
+
+      expect(result.error?.type).toBe(ToolErrorType.SANDBOX_EXPANSION_REQUIRED);
+    });
+
+    it('should trigger sandbox expansion when command is aborted and output matches denial', async () => {
+      const homeDir = path.join(tempRootDir, 'home');
+      fs.mkdirSync(homeDir, { recursive: true });
+      mockHomedir.mockReturnValue(homeDir);
+
+      const sandboxManager = {
+        parseDenials: vi.fn().mockReturnValue({
+          network: true,
+          filePaths: [path.join(homeDir, '.cache')],
+        }),
+        prepareCommand: vi.fn(),
+        isKnownSafeCommand: vi.fn(),
+        isDangerousCommand: vi.fn(),
+      } as unknown as SandboxManager;
+      mockSandboxManager = sandboxManager;
+
+      const invocation = shellTool.build({ command: 'npm install' });
+      const promise = invocation.execute({ abortSignal: mockAbortSignal });
+
+      resolveExecutionPromise({
+        exitCode: null,
+        signal: null,
+        output: 'Operation not permitted',
+        executionMethod: 'child_process',
+        error: null,
+        aborted: true,
+        pid: 12345,
+        rawOutput: Buffer.from('Operation not permitted'),
+      });
+
+      const result = await promise;
+
+      expect(result.error?.type).toBe(ToolErrorType.SANDBOX_EXPANSION_REQUIRED);
+    });
+
+    it('should trigger sandbox expansion when command has error and output matches denial', async () => {
+      const homeDir = path.join(tempRootDir, 'home');
+      fs.mkdirSync(homeDir, { recursive: true });
+      mockHomedir.mockReturnValue(homeDir);
+
+      const sandboxManager = {
+        parseDenials: vi.fn().mockReturnValue({
+          network: true,
+          filePaths: [path.join(homeDir, '.cache')],
+        }),
+        prepareCommand: vi.fn(),
+        isKnownSafeCommand: vi.fn(),
+        isDangerousCommand: vi.fn(),
+      } as unknown as SandboxManager;
+      mockSandboxManager = sandboxManager;
+
+      const invocation = shellTool.build({ command: 'npm install' });
+      const promise = invocation.execute({ abortSignal: mockAbortSignal });
+
+      resolveExecutionPromise({
+        exitCode: null,
+        signal: null,
+        output: 'spawn EACCES',
+        executionMethod: 'child_process',
+        error: new Error('EACCES: permission denied'),
+        aborted: false,
+        pid: 12345,
+        rawOutput: Buffer.from('spawn EACCES'),
+      });
+
+      const result = await promise;
+
+      expect(result.error?.type).toBe(ToolErrorType.SANDBOX_EXPANSION_REQUIRED);
+    });
   });
 
   describe('getSchema', () => {
