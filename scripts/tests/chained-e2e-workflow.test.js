@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import {
@@ -34,23 +34,31 @@ function runShellWithEnv(script, env) {
   const outputFile = join(tempDir, 'github_output');
   try {
     writeFileSync(outputFile, '', 'utf8');
-    execFileSync('bash', ['-c', script], {
-      cwd: tempDir,
-      env: {
-        PATH: process.env.PATH,
-        GITHUB_OUTPUT: outputFile,
-        GITHUB_REPOSITORY: 'google-gemini/gemini-cli',
-        GITHUB_SHA: 'b'.repeat(40),
-        ...env,
+    execFileSync(
+      'bash',
+      ['--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', script],
+      {
+        cwd: tempDir,
+        env: {
+          PATH: process.env.PATH,
+          GITHUB_OUTPUT: outputFile,
+          GITHUB_REPOSITORY: 'google-gemini/gemini-cli',
+          GITHUB_SHA: 'b'.repeat(40),
+          ...env,
+        },
+        encoding: 'utf8',
+        stdio: 'pipe',
+        timeout: 10000,
       },
-      encoding: 'utf8',
-      stdio: 'pipe',
-    });
+    );
     return {
       success: true,
       output: readFileSync(outputFile, 'utf8'),
     };
   } catch (error) {
+    if (error?.code === 'ETIMEDOUT' || typeof error?.status !== 'number') {
+      throw error;
+    }
     return {
       success: false,
       stderr: error.stderr || '',
@@ -80,13 +88,21 @@ async function runGithubScript(script, env) {
       failures.push(msg);
     },
   };
-  // Intentionally let vm.runInNewContext and script execution errors propagate
-  // to Vitest with full stack traces: `failures` only records explicit
-  // `core.setFailed(...)` calls so unexpected crashes cannot pass negative tests.
+  // Intentionally expose only `core` and `require` (plus standard Node globals
+  // and isolated `process.env`) and omit empty `{}` stubs for `github`/`context`/
+  // `glob`/`io`/`exec`: if a workflow script starts reading `context` or `github` without
+  // explicit test mocks, `ReferenceError` fails loudly rather than silently returning
+  // `undefined` and letting negative `failures` assertions pass for the wrong reason.
+  // Also let vm.runInNewContext and script execution errors propagate to Vitest with
+  // full stack traces: `failures` only records explicit `core.setFailed(...)` calls.
   const fn = vm.runInNewContext(`(async (core, require) => {\n${script}\n})`, {
     process: { env: { ...env } },
     Buffer,
     console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
   });
   await fn(core, require);
   return { outputs, failures };
@@ -532,12 +548,33 @@ describe('chained_e2e and trigger_e2e workflow validation', () => {
     );
   });
 
-  it('cleans up temporary directories created by runShellWithEnv on success and failure', () => {
-    const isolatedTmp = mkdtempSync(join(tmpdir(), 'shell-cleanup-check-'));
-    expect(readdirSync(isolatedTmp)).toEqual([]);
-    try {
+  describe('runShellWithEnv temporary directory cleanup', () => {
+    let isolatedTmp;
+
+    beforeEach(() => {
+      isolatedTmp = mkdtempSync(join(tmpdir(), 'shell-cleanup-check-'));
+      vi.stubEnv('TMPDIR', isolatedTmp);
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      const dirToRemove = isolatedTmp;
+      isolatedTmp = undefined;
+      if (dirToRemove) {
+        try {
+          rmSync(dirToRemove, { recursive: true, force: true, maxRetries: 3 });
+        } catch (cleanupError) {
+          console.warn(
+            `Failed to clean up temporary directory ${dirToRemove}:`,
+            cleanupError,
+          );
+        }
+      }
+    });
+
+    it('cleans up temporary directories created by runShellWithEnv on success and failure', () => {
+      expect(readdirSync(isolatedTmp)).toEqual([]);
       if (process.platform !== 'win32') {
-        vi.stubEnv('TMPDIR', isolatedTmp);
         const okRes = runShellWithEnv('echo "VALUE=1" >> "$GITHUB_OUTPUT"', {});
         expect(okRes.success).toBe(true);
         expect(okRes.output).toBe('VALUE=1\n');
@@ -546,17 +583,11 @@ describe('chained_e2e and trigger_e2e workflow validation', () => {
         const failRes = runShellWithEnv('exit 1', {});
         expect(failRes.success).toBe(false);
         expect(readdirSync(isolatedTmp)).toEqual([]);
+
+        const pipefailRes = runShellWithEnv('false | true', {});
+        expect(pipefailRes.success).toBe(false);
+        expect(readdirSync(isolatedTmp)).toEqual([]);
       }
-    } finally {
-      vi.unstubAllEnvs();
-      try {
-        rmSync(isolatedTmp, { recursive: true, force: true, maxRetries: 3 });
-      } catch (cleanupError) {
-        console.warn(
-          `Failed to clean up temporary directory ${isolatedTmp}:`,
-          cleanupError,
-        );
-      }
-    }
+    });
   });
 });
