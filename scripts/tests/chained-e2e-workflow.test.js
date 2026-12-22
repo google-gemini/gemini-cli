@@ -13,6 +13,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -203,6 +204,12 @@ describe('chained_e2e and trigger_e2e workflow validation', () => {
     expect(pendingStatusJob.steps[0].with.token).toBe(
       '${{ secrets.GITHUB_TOKEN }}',
     );
+    expect(String(pendingStatusJob.steps[0].with.description)).toContain(
+      "needs.parse_run_context.outputs.is_fork == 'true'",
+    );
+    expect(String(pendingStatusJob.steps[0].with.description)).toContain(
+      'eval-gate',
+    );
 
     const statusJob = parsed.jobs.set_workflow_status;
     expect(statusJob.needs).toContain('merge_queue_skipper');
@@ -215,7 +222,10 @@ describe('chained_e2e and trigger_e2e workflow validation', () => {
       "needs.fork_approval.result == 'failure'",
     );
     expect(String(statusStep.with.status)).toContain(
-      "needs.e2e.result == 'skipped' && needs.merge_queue_skipper.outputs.skip == 'true' && 'success'",
+      "needs.e2e.result == 'skipped' && needs.merge_queue_skipper.result == 'success' && needs.merge_queue_skipper.outputs.skip == 'true' && 'success'",
+    );
+    expect(String(statusStep.with.status)).toContain(
+      "(needs.e2e.result == 'success' && 'success') || 'failure'",
     );
   });
 
@@ -359,6 +369,23 @@ describe('chained_e2e and trigger_e2e workflow validation', () => {
       });
       expect(multilineShaRes.success).toBe(false);
       expect(multilineShaRes.output).toBe('');
+
+      // Unexpected workflow_run.event must fail in parse_run_context
+      const unexpectedEventRes = runShellWithEnv(setContextStep.run, {
+        EVENT_NAME: 'workflow_run',
+        ARTIFACT_REPO: 'google-gemini/gemini-cli',
+        ARTIFACT_SHA: validSha,
+        WORKFLOW_RUN_EVENT: 'push',
+        WORKFLOW_RUN_HEAD_REPO: 'google-gemini/gemini-cli',
+        WORKFLOW_RUN_HEAD_REPO_ID: '100',
+        GITHUB_REPOSITORY_ID: '100',
+        INPUT_REPO: '',
+        INPUT_SHA: '',
+        PUSH_REPO: 'google-gemini/gemini-cli',
+        PUSH_SHA: validSha,
+      });
+      expect(unexpectedEventRes.success).toBe(false);
+      expect(unexpectedEventRes.output).toBe('');
     }
   });
 
@@ -456,6 +483,54 @@ describe('chained_e2e and trigger_e2e workflow validation', () => {
         repo_name: 'contributor/gemini-cli',
         head_sha: validSha,
       });
+
+      // Oversized artifact file fails before reading into memory
+      const repoArtifactPath = join(artifactsDir, 'repo_name');
+      writeFileSync(repoArtifactPath, 'a'.repeat(257));
+      const oversizedRes = await runGithubScript(outputStep.with.script, {
+        RUNNER_TEMP_DIR: tempRunnerDir,
+        EXPECTED_REPO: 'google-gemini/gemini-cli',
+        WORKFLOW_RUN_EVENT: 'pull_request',
+        WORKFLOW_RUN_HEAD_REPO: 'contributor/gemini-cli',
+        WORKFLOW_RUN_HEAD_SHA: validSha,
+      });
+      expect(oversizedRes.failures.length).toBeGreaterThan(0);
+      expect(oversizedRes.outputs).toEqual({});
+
+      // Directory artifact fails non-file lstatSync check
+      rmSync(repoArtifactPath, { recursive: true, force: true });
+      mkdirSync(repoArtifactPath);
+      const directoryArtifactRes = await runGithubScript(
+        outputStep.with.script,
+        {
+          RUNNER_TEMP_DIR: tempRunnerDir,
+          EXPECTED_REPO: 'google-gemini/gemini-cli',
+          WORKFLOW_RUN_EVENT: 'pull_request',
+          WORKFLOW_RUN_HEAD_REPO: 'contributor/gemini-cli',
+          WORKFLOW_RUN_HEAD_SHA: validSha,
+        },
+      );
+      expect(directoryArtifactRes.failures.length).toBeGreaterThan(0);
+      expect(directoryArtifactRes.outputs).toEqual({});
+
+      if (process.platform !== 'win32') {
+        const symlinkTarget = join(tempRunnerDir, 'symlink-target');
+        writeFileSync(symlinkTarget, 'contributor/gemini-cli\n');
+        rmSync(repoArtifactPath, { recursive: true, force: true });
+        symlinkSync(symlinkTarget, repoArtifactPath);
+        const symlinkArtifactRes = await runGithubScript(
+          outputStep.with.script,
+          {
+            RUNNER_TEMP_DIR: tempRunnerDir,
+            EXPECTED_REPO: 'google-gemini/gemini-cli',
+            WORKFLOW_RUN_EVENT: 'pull_request',
+            WORKFLOW_RUN_HEAD_REPO: 'contributor/gemini-cli',
+            WORKFLOW_RUN_HEAD_SHA: validSha,
+          },
+        );
+        expect(symlinkArtifactRes.failures.length).toBeGreaterThan(0);
+        expect(symlinkArtifactRes.outputs).toEqual({});
+      }
     } finally {
       try {
         rmSync(tempRunnerDir, { recursive: true, force: true, maxRetries: 3 });
@@ -468,6 +543,9 @@ describe('chained_e2e and trigger_e2e workflow validation', () => {
     }
 
     const { parsed: trigger } = loadWorkflow('trigger_e2e.yml');
+    expect(
+      String(trigger.on.workflow_dispatch.inputs.repo_name.description),
+    ).not.toContain('owner/repo');
     const saveStep = trigger.jobs.save_repo_name.steps[0];
     expect(saveStep).toBeDefined();
     if (process.platform !== 'win32') {

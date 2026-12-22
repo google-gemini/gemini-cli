@@ -91,12 +91,29 @@ jobs:
             const expectedHeadSha = process.env.WORKFLOW_RUN_HEAD_SHA;
             const repoPath = path.join(temp, 'repo_name');
             const shaPath = path.join(temp, 'head_sha');
-            if (!fs.existsSync(repoPath) || !fs.existsSync(shaPath)) {
-              core.setFailed('Missing repo_name or head_sha artifact file.');
+            const MAX_ARTIFACT_BYTES = 256;
+            const readArtifactFile = (filePath, label) => {
+              const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+              if (!stat || !stat.isFile()) {
+                core.setFailed(`Missing or non-file ${label} artifact.`);
+                return null;
+              }
+              if (stat.size > MAX_ARTIFACT_BYTES) {
+                core.setFailed(
+                  `Artifact ${label} exceeds maximum size (${stat.size} > ${MAX_ARTIFACT_BYTES} bytes).`,
+                );
+                return null;
+              }
+              return fs.readFileSync(filePath, 'utf8').trim();
+            };
+            const repo_name = readArtifactFile(repoPath, 'repo_name');
+            if (repo_name === null) {
               return;
             }
-            const repo_name = fs.readFileSync(repoPath, 'utf8').trim();
-            const head_sha = fs.readFileSync(shaPath, 'utf8').trim();
+            const head_sha = readArtifactFile(shaPath, 'head_sha');
+            if (head_sha === null) {
+              return;
+            }
             if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo_name)) {
               core.setFailed(`Invalid artifact repo_name: ${repo_name}`);
               return;
@@ -176,14 +193,24 @@ jobs:
             workflow_run)
               REPO="$ARTIFACT_REPO"
               SHA="$ARTIFACT_SHA"
-              if [[ "$WORKFLOW_RUN_EVENT" == 'pull_request' && "$REPO" != "$WORKFLOW_RUN_HEAD_REPO" ]]; then
-                echo "Repository mismatch: $REPO vs $WORKFLOW_RUN_HEAD_REPO" >&2
-                exit 1
-              fi
-              if [[ "$WORKFLOW_RUN_EVENT" == 'workflow_dispatch' && "$REPO" != "$GITHUB_REPOSITORY" ]]; then
-                echo "Unexpected workflow_dispatch repository: $REPO" >&2
-                exit 1
-              fi
+              case "$WORKFLOW_RUN_EVENT" in
+                pull_request)
+                  if [[ "$REPO" != "$WORKFLOW_RUN_HEAD_REPO" ]]; then
+                    echo "Repository mismatch: $REPO vs $WORKFLOW_RUN_HEAD_REPO" >&2
+                    exit 1
+                  fi
+                  ;;
+                workflow_dispatch)
+                  if [[ "$REPO" != "$GITHUB_REPOSITORY" ]]; then
+                    echo "Unexpected workflow_dispatch repository: $REPO" >&2
+                    exit 1
+                  fi
+                  ;;
+                *)
+                  echo "Unsupported workflow_run event: $WORKFLOW_RUN_EVENT" >&2
+                  exit 1
+                  ;;
+              esac
               if [[ -n "$GITHUB_REPOSITORY_ID" && "$REPO" == "$GITHUB_REPOSITORY" && "$WORKFLOW_RUN_HEAD_REPO" == "$GITHUB_REPOSITORY" && "$WORKFLOW_RUN_HEAD_REPO_ID" == "$GITHUB_REPOSITORY_ID" ]]; then
                 IS_FORK='false'
               fi
@@ -247,6 +274,7 @@ jobs:
           sha: '${{ needs.parse_run_context.outputs.sha }}'
           token: '${{ secrets.GITHUB_TOKEN }}'
           status: 'pending'
+          description: "${{ needs.parse_run_context.outputs.is_fork == 'true' && 'Waiting for eval-gate approval (review fork diff before approving)' || 'E2E checks queued' }}"
           context: 'E2E (Chained)'
 
   e2e_linux:
@@ -577,5 +605,5 @@ jobs:
           repo: '${{ github.repository }}'
           sha: '${{ needs.parse_run_context.outputs.sha }}'
           token: '${{ secrets.GITHUB_TOKEN }}'
-          status: "${{ (needs.fork_approval.result == 'failure' && 'failure') || (needs.e2e.result == 'skipped' && needs.merge_queue_skipper.outputs.skip == 'true' && 'success') || needs.e2e.result }}"
+          status: "${{ (needs.fork_approval.result == 'failure' && 'failure') || (needs.e2e.result == 'skipped' && needs.merge_queue_skipper.result == 'success' && needs.merge_queue_skipper.outputs.skip == 'true' && 'success') || (needs.e2e.result == 'success' && 'success') || 'failure' }}"
           context: 'E2E (Chained)'

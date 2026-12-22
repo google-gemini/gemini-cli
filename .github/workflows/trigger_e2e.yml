@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       repo_name:
-        description: 'Repository name (e.g., owner/repo)'
+        description: 'Repository name (must match current repository)'
         required: false
         type: 'string'
       head_sha:
