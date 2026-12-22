@@ -22,6 +22,7 @@ vi.mock('@google/gemini-cli-core', async () => {
 });
 
 import { uiTelemetryService, type GeminiClient } from '@google/gemini-cli-core';
+import { MessageType } from '../types.js';
 
 describe('clearCommand', () => {
   let mockContext: CommandContext;
@@ -115,5 +116,96 @@ describe('clearCommand', () => {
     expect(uiTelemetryService.clear).toHaveBeenCalled();
     expect(uiTelemetryService.clear).toHaveBeenCalledTimes(1);
     expect(nullConfigContext.ui.clear).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('clearCommand SessionStart additionalContext (#30998)', () => {
+  let mockContext: CommandContext;
+  let mockResetChat: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockResetChat = vi.fn().mockResolvedValue(undefined);
+    mockContext = createMockCommandContext({
+      services: {
+        agentContext: {
+          config: {
+            getEnableHooks: vi.fn().mockReturnValue(false),
+            resetNewSessionState: vi.fn(),
+            getMessageBus: vi.fn().mockReturnValue(undefined),
+            getHookSystem: vi.fn().mockReturnValue({
+              fireSessionEndEvent: vi.fn().mockResolvedValue(undefined),
+              fireSessionStartEvent: vi.fn().mockResolvedValue(undefined),
+            }),
+            injectionService: { clear: vi.fn() },
+          },
+          geminiClient: {
+            resetChat: mockResetChat,
+          } as unknown as GeminiClient,
+        },
+      },
+    });
+  });
+
+  it('adds the hook additionalContext to the fresh chat history after /clear', async () => {
+    if (!clearCommand.action) {
+      throw new Error('clearCommand must have an action.');
+    }
+    const mockAddHistory = vi.fn().mockResolvedValue(undefined);
+    const agentContext = mockContext.services.agentContext!;
+    (agentContext.config.getEnableHooks as ReturnType<typeof vi.fn>).mockReturnValue(true);
+    (agentContext.config.getHookSystem as ReturnType<typeof vi.fn>).mockReturnValue({
+      fireSessionEndEvent: vi.fn().mockResolvedValue(undefined),
+      fireSessionStartEvent: vi.fn().mockResolvedValue({
+        systemMessage: 'hook ran',
+        getAdditionalContext: () => 'The project codename is BLUE-FALCON.',
+      }),
+    });
+    agentContext.geminiClient = {
+      resetChat: mockResetChat,
+      addHistory: mockAddHistory,
+      getChat: () => ({ getChatRecordingService: vi.fn() }),
+    } as unknown as GeminiClient;
+
+    await clearCommand.action(mockContext, '');
+
+    expect(mockAddHistory).toHaveBeenCalledTimes(1);
+    expect(mockAddHistory).toHaveBeenCalledWith({
+      role: 'user',
+      parts: [{ text: '<hook_context>The project codename is BLUE-FALCON.</hook_context>' }],
+    });
+    // The context must land after resetChat so it survives into the new chat.
+    expect(mockAddHistory.mock.invocationCallOrder[0]).toBeGreaterThan(
+      mockResetChat.mock.invocationCallOrder[0],
+    );
+  });
+
+  it('still shows the systemMessage and skips addHistory when there is no additionalContext', async () => {
+    if (!clearCommand.action) {
+      throw new Error('clearCommand must have an action.');
+    }
+    const mockAddHistory = vi.fn().mockResolvedValue(undefined);
+    const agentContext = mockContext.services.agentContext!;
+    (agentContext.config.getEnableHooks as ReturnType<typeof vi.fn>).mockReturnValue(true);
+    (agentContext.config.getHookSystem as ReturnType<typeof vi.fn>).mockReturnValue({
+      fireSessionEndEvent: vi.fn().mockResolvedValue(undefined),
+      fireSessionStartEvent: vi.fn().mockResolvedValue({
+        systemMessage: 'hook ran',
+        getAdditionalContext: () => undefined,
+      }),
+    });
+    agentContext.geminiClient = {
+      resetChat: mockResetChat,
+      addHistory: mockAddHistory,
+      getChat: () => ({ getChatRecordingService: vi.fn() }),
+    } as unknown as GeminiClient;
+
+    await clearCommand.action(mockContext, '');
+
+    expect(mockAddHistory).not.toHaveBeenCalled();
+    expect(mockContext.ui.addItem).toHaveBeenCalledWith(
+      { type: MessageType.INFO, text: 'hook ran' },
+      expect.any(Number),
+    );
   });
 });

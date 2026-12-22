@@ -62,6 +62,17 @@ export const clearCommand: SlashCommand = {
       result = await hookSystem.fireSessionStartEvent(SessionStartSource.Clear);
     }
 
+    // The hook's additionalContext must land in the fresh chat history,
+    // otherwise it is silently dropped after /clear (#30998). The interactive
+    // startup path injects it the same way (AppContainer).
+    const additionalContext = result?.getAdditionalContext();
+    if (additionalContext && geminiClient) {
+      await geminiClient.addHistory({
+        role: 'user',
+        parts: [{ text: `<hook_context>${additionalContext}</hook_context>` }],
+      });
+    }
+
     // Give the event loop a chance to process any pending telemetry operations
     // This ensures logger.emit() calls have fully propagated to the BatchLogRecordProcessor
     await new Promise((resolve) => setImmediate(resolve));
