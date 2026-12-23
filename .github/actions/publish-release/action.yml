@@ -148,7 +148,38 @@ runs:
         registry-url: '${{inputs.npm-registry-publish-url}}'
         scope: '${{inputs.npm-registry-scope}}'
 
+    - name: 'Authenticate to Google Cloud (OSS Exit Gate)'
+      if: "inputs.npm-registry-url != 'https://npm.pkg.github.com/' && inputs.dry-run == 'false'"
+      uses: 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093' # ratchet:google-github-actions/auth@v3.0.0
+      with:
+        workload_identity_provider: 'projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github'
+
+    - name: 'Set up Cloud SDK (OSS Exit Gate)'
+      if: "inputs.npm-registry-url != 'https://npm.pkg.github.com/' && inputs.dry-run == 'false'"
+      uses: 'google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db' # ratchet:google-github-actions/setup-gcloud@v3.0.1
+
+    - name: 'Clean up stale releases from staging repo'
+      if: "inputs.npm-registry-url != 'https://npm.pkg.github.com/' && inputs.dry-run == 'false'"
+      shell: 'bash'
+      run: |
+        set -euo pipefail
+        packages=$(gcloud artifacts packages list \
+          --project="oss-exit-gate-prod" \
+          --location="us" \
+          --repository="gemini-cli--npm" \
+          --format="value(name)" 2>/dev/null || true)
+        while IFS= read -r pkg; do
+          [[ -n "${pkg}" ]] || continue
+          echo "Deleting stale staged package: ${pkg}..."
+          gcloud artifacts packages delete "${pkg}" \
+            --project="oss-exit-gate-prod" \
+            --location="us" \
+            --repository="gemini-cli--npm" \
+            --quiet
+        done <<< "${packages}"
+
     - name: 'Get core Token'
+      if: "inputs.npm-registry-url == 'https://npm.pkg.github.com/'"
       uses: './.github/actions/npm-auth-token'
       id: 'core-token'
       with:
@@ -159,6 +190,7 @@ runs:
         wombat-token-a2a-server: '${{ inputs.wombat-token-a2a-server }}'
 
     - name: '📦 Publish CORE to NPM'
+      if: "inputs.npm-registry-url == 'https://npm.pkg.github.com/'"
       working-directory: '${{ inputs.working-directory }}'
       env:
         NODE_AUTH_TOKEN: '${{ steps.core-token.outputs.auth-token }}'
@@ -174,6 +206,147 @@ runs:
         if [[ "${INPUTS_DRY_RUN}" == "false" ]]; then
           npm dist-tag rm ${INPUTS_CORE_PACKAGE_NAME} staging-tmp || echo "Warning: Failed to remove staging-tmp tag (this is normal on registries that forbid tag deletion, like Wombat)"
         fi
+
+    - name: '📦 Publish CORE via OSS Exit Gate'
+      if: "inputs.npm-registry-url != 'https://npm.pkg.github.com/'"
+      working-directory: '${{ inputs.working-directory }}'
+      env:
+        INPUTS_DRY_RUN: '${{ inputs.dry-run }}'
+        INPUTS_CORE_PACKAGE_NAME: '${{ inputs.core-package-name }}'
+        INPUTS_RELEASE_VERSION: '${{ inputs.release-version }}'
+        INPUTS_NPM_REGISTRY_SCOPE: '${{ inputs.npm-registry-scope }}'
+        RUN_ID: '${{ github.run_id }}'
+        RUN_ATTEMPT: '${{ github.run_attempt }}'
+      shell: 'bash'
+      run: |
+        set -euo pipefail
+        umask 077
+
+        if [[ "${INPUTS_DRY_RUN}" != "false" ]]; then
+          npm publish \
+            --ignore-scripts \
+            --dry-run=true \
+            --workspace="${INPUTS_CORE_PACKAGE_NAME}" \
+            --tag staging-tmp
+          exit 0
+        fi
+
+        EXIT_GATE_REGISTRY_HOST="us-npm.pkg.dev/oss-exit-gate-prod/gemini-cli--npm"
+        EXIT_GATE_REGISTRY="https://${EXIT_GATE_REGISTRY_HOST}/"
+        MANIFEST_BUCKET="gs://oss-exit-gate-prod-projects-bucket/gemini-cli/npm/manifests"
+
+        work_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/exit-gate-core.XXXXXX")"
+        cleanup() {
+          rm -rf "${work_dir}"
+        }
+        trap cleanup EXIT
+
+        pack_dir="${work_dir}/pack"
+        mkdir -p "${pack_dir}"
+        npm pack --workspace="${INPUTS_CORE_PACKAGE_NAME}" --pack-destination="${pack_dir}" >/dev/null
+        shopt -s nullglob
+        tarballs=("${pack_dir}"/*.tgz)
+        if [[ "${#tarballs[@]}" -ne 1 ]]; then
+          echo "::error::Expected 1 packed tarball for ${INPUTS_CORE_PACKAGE_NAME}, found ${#tarballs[@]}"
+          exit 1
+        fi
+        tarball="${tarballs[0]}"
+        if tar -tzf "${tarball}" | grep -Eq '(^|/)gha-creds-[^/]*\.json$'; then
+          echo "::error::Refusing to publish tarball containing credentials: ${tarball}"
+          exit 1
+        fi
+
+        ACCESS_TOKEN="$(gcloud auth print-access-token)"
+        if [[ -z "${ACCESS_TOKEN}" ]]; then
+          echo "::error::Failed to obtain OAuth access token from gcloud."
+          exit 1
+        fi
+        echo "::add-mask::${ACCESS_TOKEN}"
+
+        {
+          printf 'registry=%s\n' "${EXIT_GATE_REGISTRY}"
+          if [[ -n "${INPUTS_NPM_REGISTRY_SCOPE}" ]]; then
+            printf '%s:registry=%s\n' "${INPUTS_NPM_REGISTRY_SCOPE}" "${EXIT_GATE_REGISTRY}"
+          fi
+          printf '//%s/:always-auth=true\n' "${EXIT_GATE_REGISTRY_HOST}"
+          printf '//%s/:_authToken=%s\n' "${EXIT_GATE_REGISTRY_HOST}" "${ACCESS_TOKEN}"
+        } > "${work_dir}/.npmrc"
+
+        (
+          cd "${work_dir}"
+          NPM_CONFIG_USERCONFIG="${work_dir}/.npmrc" npm publish "${tarball}" \
+            --ignore-scripts \
+            --tag staging-tmp \
+            --access public \
+            --provenance=false \
+            --registry="${EXIT_GATE_REGISTRY}"
+        )
+
+        if [[ "${INPUTS_CORE_PACKAGE_NAME}" == @*/* ]]; then
+          pkg_namespace="${INPUTS_CORE_PACKAGE_NAME%%/*}"
+          pkg_short_name="${INPUTS_CORE_PACKAGE_NAME#*/}"
+          jq -n \
+            --arg ns "${pkg_namespace}" \
+            --arg name "${pkg_short_name}" \
+            --arg ver "${INPUTS_RELEASE_VERSION}" \
+            '{
+              publish_all: false,
+              publishing_groups: [
+                {
+                  namespace: $ns,
+                  packages: [
+                    { name: $name, version: $ver }
+                  ]
+                }
+              ],
+              registry_config: {
+                npm: {
+                  tags: ["staging-tmp"]
+                }
+              }
+            }' > "${work_dir}/manifest.json"
+        else
+          jq -n \
+            --arg name "${INPUTS_CORE_PACKAGE_NAME}" \
+            --arg ver "${INPUTS_RELEASE_VERSION}" \
+            '{
+              publish_all: false,
+              publishing_groups: [
+                {
+                  packages: [
+                    { name: $name, version: $ver }
+                  ]
+                }
+              ],
+              registry_config: {
+                npm: {
+                  tags: ["staging-tmp"]
+                }
+              }
+            }' > "${work_dir}/manifest.json"
+        fi
+
+        manifest_uri="${MANIFEST_BUCKET}/manifest-core-${INPUTS_RELEASE_VERSION}-${RUN_ID}-${RUN_ATTEMPT}.json"
+        gcloud storage cp --if-generation-match=0 "${work_dir}/manifest.json" "${manifest_uri}"
+        echo "Uploaded OSS Exit Gate manifest for ${INPUTS_CORE_PACKAGE_NAME}@${INPUTS_RELEASE_VERSION}: ${manifest_uri}"
+
+        encoded_pkg="${INPUTS_CORE_PACKAGE_NAME//\//%2F}"
+        max_attempts=40
+        for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+          if curl -fsSL \
+            -H 'Accept: application/vnd.npm.install-v1+json' \
+            -H 'Cache-Control: no-cache' \
+            "https://registry.npmjs.org/${encoded_pkg}" \
+            | jq -e --arg ver "${INPUTS_RELEASE_VERSION}" '.versions[$ver] != null' >/dev/null 2>&1; then
+            echo "Verified ${INPUTS_CORE_PACKAGE_NAME}@${INPUTS_RELEASE_VERSION} is live on registry.npmjs.org."
+            exit 0
+          fi
+          echo "Waiting for ${INPUTS_CORE_PACKAGE_NAME}@${INPUTS_RELEASE_VERSION} on registry.npmjs.org (attempt ${attempt}/${max_attempts})..."
+          sleep 30
+        done
+
+        echo "::error::Timed out waiting for ${INPUTS_CORE_PACKAGE_NAME}@${INPUTS_RELEASE_VERSION} to appear on registry.npmjs.org."
+        exit 1
 
     - name: '🔗 Install latest core package'
       working-directory: '${{ inputs.working-directory }}'
@@ -221,6 +394,7 @@ runs:
         npm-registry-scope: '${{ inputs.npm-registry-scope }}'
 
     - name: 'Get CLI Token'
+      if: "inputs.npm-registry-url == 'https://npm.pkg.github.com/'"
       uses: './.github/actions/npm-auth-token'
       id: 'cli-token'
       with:
@@ -231,6 +405,7 @@ runs:
         wombat-token-a2a-server: '${{ inputs.wombat-token-a2a-server }}'
 
     - name: '📦 Publish CLI'
+      if: "inputs.npm-registry-url == 'https://npm.pkg.github.com/'"
       working-directory: '${{ inputs.working-directory }}'
       env:
         NODE_AUTH_TOKEN: '${{ steps.cli-token.outputs.auth-token }}'
@@ -255,6 +430,7 @@ runs:
         fi
 
     - name: 'Get a2a-server Token'
+      if: "inputs.npm-registry-url == 'https://npm.pkg.github.com/'"
       uses: './.github/actions/npm-auth-token'
       id: 'a2a-token'
       with:
@@ -265,6 +441,7 @@ runs:
         wombat-token-a2a-server: '${{ inputs.wombat-token-a2a-server }}'
 
     - name: '📦 Publish a2a'
+      if: "inputs.npm-registry-url == 'https://npm.pkg.github.com/'"
       working-directory: '${{ inputs.working-directory }}'
       env:
         NODE_AUTH_TOKEN: '${{ steps.a2a-token.outputs.auth-token }}'
@@ -281,6 +458,197 @@ runs:
         if [[ "${INPUTS_DRY_RUN}" == "false" ]]; then
           npm dist-tag rm ${INPUTS_A2A_PACKAGE_NAME} staging-tmp || echo "Warning: Failed to remove staging-tmp tag (this is normal on registries that forbid tag deletion, like Wombat)"
         fi
+
+    - name: '📦 Publish CLI and a2a via OSS Exit Gate'
+      if: "inputs.npm-registry-url != 'https://npm.pkg.github.com/'"
+      working-directory: '${{ inputs.working-directory }}'
+      env:
+        INPUTS_DRY_RUN: '${{ inputs.dry-run }}'
+        INPUTS_CLI_PACKAGE_NAME: '${{ inputs.cli-package-name }}'
+        INPUTS_A2A_PACKAGE_NAME: '${{ inputs.a2a-package-name }}'
+        INPUTS_RELEASE_VERSION: '${{ inputs.release-version }}'
+        INPUTS_NPM_REGISTRY_SCOPE: '${{ inputs.npm-registry-scope }}'
+        RUN_ID: '${{ github.run_id }}'
+        RUN_ATTEMPT: '${{ github.run_attempt }}'
+      shell: 'bash'
+      run: |
+        set -euo pipefail
+        umask 077
+
+        if [[ "${INPUTS_DRY_RUN}" != "false" ]]; then
+          if [[ -f "google-gemini-cli-${INPUTS_RELEASE_VERSION}.tgz" ]]; then
+            cli_publish_target=("google-gemini-cli-${INPUTS_RELEASE_VERSION}.tgz")
+          else
+            cli_publish_target=("--workspace=${INPUTS_CLI_PACKAGE_NAME}")
+          fi
+          npm publish \
+            --ignore-scripts \
+            --dry-run=true \
+            "${cli_publish_target[@]}" \
+            --tag staging-tmp
+          npm publish \
+            --ignore-scripts \
+            --dry-run=true \
+            --workspace="${INPUTS_A2A_PACKAGE_NAME}" \
+            --tag staging-tmp
+          exit 0
+        fi
+
+        EXIT_GATE_REGISTRY_HOST="us-npm.pkg.dev/oss-exit-gate-prod/gemini-cli--npm"
+        EXIT_GATE_REGISTRY="https://${EXIT_GATE_REGISTRY_HOST}/"
+        MANIFEST_BUCKET="gs://oss-exit-gate-prod-projects-bucket/gemini-cli/npm/manifests"
+
+        work_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/exit-gate-cli-a2a.XXXXXX")"
+        cleanup() {
+          rm -rf "${work_dir}"
+        }
+        trap cleanup EXIT
+
+        packages=$(gcloud artifacts packages list \
+          --project="oss-exit-gate-prod" \
+          --location="us" \
+          --repository="gemini-cli--npm" \
+          --format="value(name)" 2>/dev/null || true)
+        while IFS= read -r pkg; do
+          [[ -n "${pkg}" ]] || continue
+          echo "Deleting stale staged package: ${pkg}..."
+          gcloud artifacts packages delete "${pkg}" \
+            --project="oss-exit-gate-prod" \
+            --location="us" \
+            --repository="gemini-cli--npm" \
+            --quiet
+        done <<< "${packages}"
+
+        shopt -s nullglob
+        if [[ -f "google-gemini-cli-${INPUTS_RELEASE_VERSION}.tgz" ]]; then
+          cp "google-gemini-cli-${INPUTS_RELEASE_VERSION}.tgz" "${work_dir}/cli.tgz"
+        else
+          cli_pack_dir="${work_dir}/pack-cli"
+          mkdir -p "${cli_pack_dir}"
+          npm pack --workspace="${INPUTS_CLI_PACKAGE_NAME}" --pack-destination="${cli_pack_dir}" >/dev/null
+          cli_tarballs=("${cli_pack_dir}"/*.tgz)
+          if [[ "${#cli_tarballs[@]}" -ne 1 ]]; then
+            echo "::error::Expected 1 packed tarball for ${INPUTS_CLI_PACKAGE_NAME}, found ${#cli_tarballs[@]}"
+            exit 1
+          fi
+          mv "${cli_tarballs[0]}" "${work_dir}/cli.tgz"
+        fi
+
+        a2a_pack_dir="${work_dir}/pack-a2a"
+        mkdir -p "${a2a_pack_dir}"
+        npm pack --workspace="${INPUTS_A2A_PACKAGE_NAME}" --pack-destination="${a2a_pack_dir}" >/dev/null
+        a2a_tarballs=("${a2a_pack_dir}"/*.tgz)
+        if [[ "${#a2a_tarballs[@]}" -ne 1 ]]; then
+          echo "::error::Expected 1 packed tarball for ${INPUTS_A2A_PACKAGE_NAME}, found ${#a2a_tarballs[@]}"
+          exit 1
+        fi
+        mv "${a2a_tarballs[0]}" "${work_dir}/a2a.tgz"
+
+        for tarball in "${work_dir}/cli.tgz" "${work_dir}/a2a.tgz"; do
+          if tar -tzf "${tarball}" | grep -Eq '(^|/)gha-creds-[^/]*\.json$'; then
+            echo "::error::Refusing to publish tarball containing credentials: ${tarball}"
+            exit 1
+          fi
+        done
+
+        ACCESS_TOKEN="$(gcloud auth print-access-token)"
+        if [[ -z "${ACCESS_TOKEN}" ]]; then
+          echo "::error::Failed to obtain OAuth access token from gcloud."
+          exit 1
+        fi
+        echo "::add-mask::${ACCESS_TOKEN}"
+
+        {
+          printf 'registry=%s\n' "${EXIT_GATE_REGISTRY}"
+          if [[ -n "${INPUTS_NPM_REGISTRY_SCOPE}" ]]; then
+            printf '%s:registry=%s\n' "${INPUTS_NPM_REGISTRY_SCOPE}" "${EXIT_GATE_REGISTRY}"
+          fi
+          printf '//%s/:always-auth=true\n' "${EXIT_GATE_REGISTRY_HOST}"
+          printf '//%s/:_authToken=%s\n' "${EXIT_GATE_REGISTRY_HOST}" "${ACCESS_TOKEN}"
+        } > "${work_dir}/.npmrc"
+
+        (
+          cd "${work_dir}"
+          NPM_CONFIG_USERCONFIG="${work_dir}/.npmrc" npm publish "${work_dir}/cli.tgz" \
+            --ignore-scripts \
+            --tag staging-tmp \
+            --access public \
+            --provenance=false \
+            --registry="${EXIT_GATE_REGISTRY}"
+          NPM_CONFIG_USERCONFIG="${work_dir}/.npmrc" npm publish "${work_dir}/a2a.tgz" \
+            --ignore-scripts \
+            --tag staging-tmp \
+            --access public \
+            --provenance=false \
+            --registry="${EXIT_GATE_REGISTRY}"
+        )
+
+        cli_ns=""
+        cli_short="${INPUTS_CLI_PACKAGE_NAME}"
+        if [[ "${INPUTS_CLI_PACKAGE_NAME}" == @*/* ]]; then
+          cli_ns="${INPUTS_CLI_PACKAGE_NAME%%/*}"
+          cli_short="${INPUTS_CLI_PACKAGE_NAME#*/}"
+        fi
+        a2a_ns=""
+        a2a_short="${INPUTS_A2A_PACKAGE_NAME}"
+        if [[ "${INPUTS_A2A_PACKAGE_NAME}" == @*/* ]]; then
+          a2a_ns="${INPUTS_A2A_PACKAGE_NAME%%/*}"
+          a2a_short="${INPUTS_A2A_PACKAGE_NAME#*/}"
+        fi
+
+        jq -n \
+          --arg cli_ns "${cli_ns}" \
+          --arg cli_name "${cli_short}" \
+          --arg a2a_ns "${a2a_ns}" \
+          --arg a2a_name "${a2a_short}" \
+          --arg ver "${INPUTS_RELEASE_VERSION}" \
+          '
+          def grp($ns; $pkgs):
+            if $ns != "" then { namespace: $ns, packages: $pkgs }
+            else { packages: $pkgs }
+            end;
+          {
+            publish_all: false,
+            publishing_groups: (
+              if $cli_ns == $a2a_ns then
+                [grp($cli_ns; [{ name: $cli_name, version: $ver }, { name: $a2a_name, version: $ver }])]
+              else
+                [grp($cli_ns; [{ name: $cli_name, version: $ver }]), grp($a2a_ns; [{ name: $a2a_name, version: $ver }])]
+              end
+            ),
+            registry_config: {
+              npm: {
+                tags: ["staging-tmp"]
+              }
+            }
+          }' > "${work_dir}/manifest.json"
+
+        manifest_uri="${MANIFEST_BUCKET}/manifest-cli-a2a-${INPUTS_RELEASE_VERSION}-${RUN_ID}-${RUN_ATTEMPT}.json"
+        gcloud storage cp --if-generation-match=0 "${work_dir}/manifest.json" "${manifest_uri}"
+        echo "Uploaded OSS Exit Gate manifest for ${INPUTS_CLI_PACKAGE_NAME} and ${INPUTS_A2A_PACKAGE_NAME}@${INPUTS_RELEASE_VERSION}: ${manifest_uri}"
+
+        for pkg in "${INPUTS_CLI_PACKAGE_NAME}" "${INPUTS_A2A_PACKAGE_NAME}"; do
+          encoded_pkg="${pkg//\//%2F}"
+          published="false"
+          max_attempts=40
+          for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+            if curl -fsSL \
+              -H 'Accept: application/vnd.npm.install-v1+json' \
+              -H 'Cache-Control: no-cache' \
+              "https://registry.npmjs.org/${encoded_pkg}" \
+              | jq -e --arg ver "${INPUTS_RELEASE_VERSION}" '.versions[$ver] != null' >/dev/null 2>&1; then
+              echo "Verified ${pkg}@${INPUTS_RELEASE_VERSION} is live on registry.npmjs.org."
+              published="true"
+              break
+            fi
+            echo "Waiting for ${pkg}@${INPUTS_RELEASE_VERSION} on registry.npmjs.org (attempt ${attempt}/${max_attempts})..."
+            sleep 30
+          done
+          if [[ "${published}" != "true" ]]; then
+            echo "::error::Timed out waiting for ${pkg}@${INPUTS_RELEASE_VERSION} to appear on registry.npmjs.org."
+            exit 1
+          fi
+        done
 
     - name: '🏷️ Tag release'
       uses: './.github/actions/tag-npm-release'
