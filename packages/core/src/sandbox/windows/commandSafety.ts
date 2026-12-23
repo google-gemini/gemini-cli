@@ -227,8 +227,11 @@ function resolvePathFollowingSymlinksWin32(
   return curr;
 }
 
-const WINDOWS_UNSAFE_PATH_TOKEN_REGEX = /[$`%!,*?[\](){};|&<>@]/;
-const WINDOWS_UNSAFE_SWITCH_TOKEN_REGEX = /[$`%!(){};|&<>@,]/;
+// Include PowerShell Unicode dash prefixes (en-dash, em-dash, horizontal bar)
+// so parameter smuggling such as `Get-ChildItem –FollowSymlink .` fails closed.
+const WINDOWS_UNSAFE_PATH_TOKEN_REGEX =
+  /[$`%!,*?[\](){};|&<>@\u2013\u2014\u2015]/;
+const WINDOWS_UNSAFE_SWITCH_TOKEN_REGEX = /[$`%!(){};|&<>@,\u2013\u2014\u2015]/;
 
 function isPathEscapingWorkspace(
   arg: string,
@@ -423,9 +426,8 @@ export function isKnownSafeCommand(
     ]);
 
     // Only classic CMD utilities accept `/` switches; PowerShell cmdlets and
-    // switchless `type` treat `/foo` as a drive-root path.
+    // aliases (`dir`, `type`) treat `/foo` as a drive-root path.
     const cmdSlashSwitchCommands = new Set([
-      'dir',
       'attrib',
       'more',
       'findstr',
@@ -457,16 +459,11 @@ export function isKnownSafeCommand(
             if (cmd === 'sort') {
               const lowerArg = arg.toLowerCase();
               if (
-                lowerArg === '/o' ||
-                lowerArg === '/output' ||
-                lowerArg.startsWith('/o:') ||
-                lowerArg.startsWith('/output:') ||
-                lowerArg === '-o' ||
-                lowerArg === '--output' ||
-                lowerArg.startsWith('-o=') ||
-                lowerArg.startsWith('-o:') ||
-                lowerArg.startsWith('--output=') ||
-                lowerArg.startsWith('--output:')
+                lowerArg.startsWith('/o') ||
+                lowerArg.startsWith('--o') ||
+                (lowerArg.startsWith('-') &&
+                  !lowerArg.startsWith('--') &&
+                  lowerArg.includes('o'))
               ) {
                 return false;
               }
@@ -479,6 +476,20 @@ export function isKnownSafeCommand(
                 : eqIdx !== -1
                   ? eqIdx
                   : colonIdx;
+            if (cmd === 'findstr') {
+              const switchPrefix = (
+                sepIdx !== -1 ? arg.slice(0, sepIdx) : arg
+              ).toLowerCase();
+              if (
+                switchPrefix !== '/off' &&
+                switchPrefix !== '-off' &&
+                switchPrefix !== '/offline' &&
+                switchPrefix !== '-offline' &&
+                switchPrefix.includes('f')
+              ) {
+                return false;
+              }
+            }
             if (sepIdx !== -1) {
               const val = arg.slice(sepIdx + 1);
               if (

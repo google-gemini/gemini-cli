@@ -461,7 +461,13 @@ export class PolicyEngine {
     try {
       const parsedArgs = parseShellArgsForPolicy(command);
       if (parsedArgs === null) {
-        return decision;
+        if (this.approvalMode === ApprovalMode.YOLO) {
+          return decision;
+        }
+        debugLogger.debug(
+          `[PolicyEngine.check] Failed to parse shell command arguments, forcing ASK_USER: ${command}`,
+        );
+        return PolicyDecision.ASK_USER;
       }
 
       const workspace =

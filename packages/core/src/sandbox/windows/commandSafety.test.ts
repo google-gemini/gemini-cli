@@ -99,17 +99,16 @@ describe('Windows commandSafety', () => {
 
     it('should allow file-reading commands with valid switches', () => {
       expect(
-        isKnownSafeCommand(['dir', '/B'], 'C:\\workspace', 'C:\\workspace'),
+        isKnownSafeCommand(['dir', '-Name'], 'C:\\workspace', 'C:\\workspace'),
       ).toBe(true);
       expect(
         isKnownSafeCommand(['findstr', '/s'], 'C:\\workspace', 'C:\\workspace'),
       ).toBe(true);
       expect(
-        isKnownSafeCommand(
-          ['sort', '-nonExistentFlag'],
-          'C:\\workspace',
-          'C:\\workspace',
-        ),
+        isKnownSafeCommand(['sort', '-r'], 'C:\\workspace', 'C:\\workspace'),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(['sort', '/R'], 'C:\\workspace', 'C:\\workspace'),
       ).toBe(true);
     });
 
@@ -246,6 +245,36 @@ describe('Windows commandSafety', () => {
         expect(
           isKnownSafeCommand(['sort', '/O:out.txt', 'in.txt'], ws, ws),
         ).toBe(false);
+        expect(
+          isKnownSafeCommand(['sort', '-oout.txt', 'in.txt'], ws, ws),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(['sort', '-ro', 'out.txt', 'in.txt'], ws, ws),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(['sort', '--out=out.txt', 'in.txt'], ws, ws),
+        ).toBe(false);
+
+        // dir slash arguments are drive-root paths under PowerShell (alias for Get-ChildItem)
+        expect(isKnownSafeCommand(['dir', '/B'], ws, ws)).toBe(false);
+        expect(isKnownSafeCommand(['dir', '/x'], ws, ws)).toBe(false);
+
+        // findstr /F: reads indirect file path lists (including in-workspace files or stdin `/`)
+        expect(
+          isKnownSafeCommand(['findstr', '/F:local.txt', 'foo'], ws, ws),
+        ).toBe(false);
+        expect(isKnownSafeCommand(['findstr', '/F:/', 'foo'], ws, ws)).toBe(
+          false,
+        );
+        expect(
+          isKnownSafeCommand(['findstr', '-F:local.txt', 'foo'], ws, ws),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(['findstr', '/sf:local.txt', 'foo'], ws, ws),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(['findstr', '/c:foo', 'local.txt'], ws, ws),
+        ).toBe(true);
 
         // PowerShell drive-qualified file variables and env expansions on non-file safeCommands
         expect(
@@ -269,6 +298,24 @@ describe('Windows commandSafety', () => {
           false,
         );
         expect(isKnownSafeCommand(['dir', '-fol', '.'], ws, ws)).toBe(false);
+
+        // PowerShell Unicode dash parameter prefixes (en-dash, em-dash, horizontal bar)
+        expect(
+          isKnownSafeCommand(
+            ['Get-ChildItem', '\u2013FollowSymlink', '.'],
+            ws,
+            ws,
+          ),
+        ).toBe(false);
+        expect(isKnownSafeCommand(['dir', '\u2013fol', '.'], ws, ws)).toBe(
+          false,
+        );
+        expect(isKnownSafeCommand(['dir', '\u2014fol', '.'], ws, ws)).toBe(
+          false,
+        );
+        expect(isKnownSafeCommand(['dir', '\u2015fol', '.'], ws, ws)).toBe(
+          false,
+        );
       });
 
       it('should reject unquoted backslash traversal and variable expansion in isStrictlyApproved', async () => {

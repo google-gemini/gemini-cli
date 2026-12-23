@@ -456,6 +456,20 @@ describe('commandSafety', () => {
       ).toBe(false);
       expect(
         isKnownSafeCommand(
+          ['grep', '--deref', 'foo', '.'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['grep', '--der', 'foo', '.'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
           ['/usr/bin/rg', '-L', 'foo', '.'],
           workspaceDir,
           workspaceDir,
@@ -470,13 +484,21 @@ describe('commandSafety', () => {
       ).toBe(false);
       expect(
         isKnownSafeCommand(
+          ['/usr/bin/rg', '-iz', 'foo', '.'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
           ['/usr/bin/rg', '--follow', 'foo', '.'],
           workspaceDir,
           workspaceDir,
         ),
       ).toBe(false);
 
-      // Legitimate grep/find options must remain allowed
+      // Legitimate grep/rg options must remain allowed (including attached -f<file>
+      // whose filename contains R, S, L, or z)
       expect(
         isKnownSafeCommand(
           ['grep', '--files-with-matches', 'foo', 'in_workspace.txt'],
@@ -501,6 +523,34 @@ describe('commandSafety', () => {
       expect(
         isKnownSafeCommand(
           ['grep', '-eR', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['grep', '-fREADME.md', 'foo', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['grep', '-fSecrets.txt', 'foo', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/rg', '-fLICENSE', 'foo', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/rg', '-fzip.txt', 'foo', 'in_workspace.txt'],
           workspaceDir,
           workspaceDir,
         ),
@@ -564,6 +614,67 @@ describe('commandSafety', () => {
           workspaceDir,
         ),
       ).toBe(false);
+      // Unconditional rejection of -files0-from (stdin `-` or in-workspace path list)
+      expect(
+        isKnownSafeCommand(
+          ['find', '-files0-from', '-'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['find', '-files0-from=-'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['find', '-files0-from', './in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['find', '-files0-from=in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      // Unconditional rejection of wc --files0-from (including stdin `-` and GNU abbreviations)
+      expect(
+        isKnownSafeCommand(
+          ['wc', '--files0-from=-'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['wc', '--files0-from', '-'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['wc', '--files0-from=in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['wc', '--f=-'], workspaceDir, workspaceDir),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['wc', '-l', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
       expect(
         isKnownSafeCommand(['find', '-L', '.'], workspaceDir, workspaceDir),
       ).toBe(false);

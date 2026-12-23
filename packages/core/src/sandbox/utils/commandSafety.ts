@@ -333,9 +333,19 @@ export function isKnownSafeCommand(
  * @param workspaceRoot - Optional workspace boundary.
  * @returns true if the command is strictly read-only and safe.
  */
-const GREP_VALUE_SHORT_FLAGS = new Set(['e', 'm', 'A', 'B', 'C', 'd', 'D']);
+const GREP_VALUE_SHORT_FLAGS = new Set([
+  'e',
+  'f',
+  'm',
+  'A',
+  'B',
+  'C',
+  'd',
+  'D',
+]);
 const RG_VALUE_SHORT_FLAGS = new Set([
   'e',
+  'f',
   'g',
   't',
   'T',
@@ -522,6 +532,11 @@ function isSafeToCallWithExec(
           if (arg === '-') {
             continue;
           }
+          // GNU wc --files0-from (and getopt_long abbreviations down to --f)
+          // reads file paths indirectly from stdin or an in-workspace file.
+          if (cmd === 'wc' && arg.startsWith('--f')) {
+            return false;
+          }
           if (arg.startsWith('-')) {
             if (arg.includes('=')) {
               const val = arg.slice(arg.indexOf('=') + 1);
@@ -565,7 +580,7 @@ function isSafeToCallWithExec(
             continue;
           }
           if (
-            arg === '--dereference-recursive' ||
+            arg.startsWith('--der') ||
             hasClusteredShortFlag(arg, 'R', GREP_VALUE_SHORT_FLAGS) ||
             hasClusteredShortFlag(arg, 'S', GREP_VALUE_SHORT_FLAGS)
           ) {
@@ -665,8 +680,13 @@ function isSafeToCallWithExec(
       '-fprintf',
       '-L',
       '-follow',
+      '-files0-from',
     ]);
-    if (args.some((arg) => unsafeOptions.has(arg))) {
+    if (
+      args.some(
+        (arg) => unsafeOptions.has(arg) || arg.startsWith('-files0-from='),
+      )
+    ) {
       return false;
     }
     let passedDoubleDash = false;
@@ -680,16 +700,6 @@ function isSafeToCallWithExec(
         }
         if (!seenNonOption && /^-[HLPEXdsx]*L/.test(arg)) {
           return false;
-        }
-        if (arg === '-files0-from') {
-          const fileArg = args[++i];
-          if (
-            !fileArg ||
-            isPathEscapingWorkspace(fileArg, effectiveWorkspace, effectiveCwd)
-          ) {
-            return false;
-          }
-          continue;
         }
         if (arg.startsWith('-')) {
           if (arg.includes('=')) {
@@ -737,7 +747,8 @@ function isSafeToCallWithExec(
       if (arg === '--') break;
       if (
         unsafeWithoutArgs.has(arg) ||
-        hasClusteredShortFlag(arg, 'L', RG_VALUE_SHORT_FLAGS)
+        hasClusteredShortFlag(arg, 'L', RG_VALUE_SHORT_FLAGS) ||
+        hasClusteredShortFlag(arg, 'z', RG_VALUE_SHORT_FLAGS)
       ) {
         return false;
       }

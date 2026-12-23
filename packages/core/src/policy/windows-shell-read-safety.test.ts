@@ -129,9 +129,15 @@ describe('PolicyEngine Windows shell out-of-workspace read safety', () => {
     'Get-Help D:\\outside\\script.ps1',
     'Get-EventLog Security',
     'sort /O out.txt in.txt',
+    'sort -oout.txt in.txt',
+    'sort -ro out.txt in.txt',
+    'findstr /F:local.txt foo',
+    'findstr /F:/ foo',
+    'dir /B',
+    'dir /x',
     'Get-Content "unterminated',
 
-    // PowerShell drive-qualified file variables, env expansions, and symlink traversal on safe commands
+    // PowerShell drive-qualified file variables, env expansions, Unicode dashes, and symlink traversal on safe commands
     'echo ${D:\\outside\\secret.txt}',
     'echo $env:SECRET_TOKEN',
     'echo %USERPROFILE%',
@@ -140,6 +146,10 @@ describe('PolicyEngine Windows shell out-of-workspace read safety', () => {
     'Get-ChildItem -FollowSymlink .',
     'Get-ChildItem -fol .',
     'dir -fol .',
+    'Get-ChildItem \u2013FollowSymlink .',
+    'dir \u2013fol .',
+    'dir \u2014fol .',
+    'dir \u2015fol .',
   ];
 
   for (const command of OUT_OF_WORKSPACE_READ_COMMANDS) {
@@ -152,7 +162,8 @@ describe('PolicyEngine Windows shell out-of-workspace read safety', () => {
     'Get-Content -Path "src\\file.txt" -Raw',
     'Get-Content -Path src\\file.txt -Raw',
     'type README.md',
-    'dir /B',
+    'dir',
+    'Get-ChildItem -Name',
     'Get-ChildItem src',
     'echo hello',
   ];
@@ -162,4 +173,42 @@ describe('PolicyEngine Windows shell out-of-workspace read safety', () => {
       expect(await decide(command)).toBe(PolicyDecision.ALLOW);
     });
   }
+
+  it('fails closed on unparseable Windows shell arguments even when an ALLOW rule matches (except YOLO)', async () => {
+    const allowRule: PolicyRule = {
+      toolName: 'run_shell_command',
+      decision: PolicyDecision.ALLOW,
+      priority: 2.0,
+      interactive: true,
+    };
+    const defaultEngine = new PolicyEngine({
+      rules: [allowRule],
+      approvalMode: ApprovalMode.DEFAULT,
+      nonInteractive: false,
+      sandboxManager: new NoopSandboxManager({ workspace }),
+    });
+    const defaultResult = await defaultEngine.check(
+      {
+        name: 'run_shell_command',
+        args: { command: 'Get-Content "unterminated', dir_path: '..\\outside' },
+      },
+      undefined,
+    );
+    expect(defaultResult.decision).toBe(PolicyDecision.ASK_USER);
+
+    const yoloEngine = new PolicyEngine({
+      rules: [allowRule],
+      approvalMode: ApprovalMode.YOLO,
+      nonInteractive: false,
+      sandboxManager: new NoopSandboxManager({ workspace }),
+    });
+    const yoloResult = await yoloEngine.check(
+      {
+        name: 'run_shell_command',
+        args: { command: 'Get-Content "unterminated' },
+      },
+      undefined,
+    );
+    expect(yoloResult.decision).toBe(PolicyDecision.ALLOW);
+  });
 });
