@@ -39,6 +39,7 @@ import { HttpInstrumentation } from '@opentelemetry/instrumentation-http';
 import type { JWTInput } from 'google-auth-library';
 import type { Config } from '../config/config.js';
 import { SERVICE_NAME } from './constants.js';
+import { CLI_VERSION } from '../generated/git-commit.js';
 import { initializeMetrics } from './metrics.js';
 import { ClearcutLogger } from './clearcut-logger/clearcut-logger.js';
 import {
@@ -236,7 +237,7 @@ export async function initializeTelemetry(
 
   const resource = resourceFromAttributes({
     [SemanticResourceAttributes.SERVICE_NAME]: SERVICE_NAME,
-    [SemanticResourceAttributes.SERVICE_VERSION]: process.version,
+    [SemanticResourceAttributes.SERVICE_VERSION]: CLI_VERSION,
     'session.id': config.getSessionId(),
   });
 

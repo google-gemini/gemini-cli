@@ -27,6 +27,7 @@ import {
   GcpMetricExporter,
 } from './gcp-exporters.js';
 import { TelemetryTarget } from './index.js';
+import { CLI_VERSION } from '../generated/git-commit.js';
 
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -104,6 +105,31 @@ describe('Telemetry SDK', () => {
       compression: 'gzip',
     });
     expect(NodeSDK.prototype.start).toHaveBeenCalled();
+  });
+
+  it('should set service.version to the Gemini CLI version instead of the Node.js version', async () => {
+    await initializeTelemetry(mockConfig);
+
+    expect(NodeSDK).toHaveBeenCalledTimes(1);
+    const resource = vi.mocked(NodeSDK).mock.calls[0]?.[0]?.resource;
+    expect(resource?.attributes).toEqual(
+      expect.objectContaining({
+        'service.name': 'gemini-cli',
+        'service.version': CLI_VERSION,
+        'session.id': 'test-session',
+      }),
+    );
+    expect(resource?.attributes['service.version']).not.toBe(process.version);
+  });
+
+  it('should construct the OpenTelemetry SDK only once for concurrent initialization calls', async () => {
+    await Promise.all([
+      initializeTelemetry(mockConfig),
+      initializeTelemetry(mockConfig),
+    ]);
+
+    expect(NodeSDK).toHaveBeenCalledTimes(1);
+    expect(NodeSDK.prototype.start).toHaveBeenCalledTimes(1);
   });
 
   it('should use HTTP exporters when protocol is http', async () => {
