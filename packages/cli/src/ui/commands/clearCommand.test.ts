@@ -7,6 +7,7 @@
 import { vi, describe, it, expect, beforeEach, type Mock } from 'vitest';
 import { clearCommand } from './clearCommand.js';
 import { type CommandContext } from './types.js';
+import { MessageType } from '../types.js';
 import { createMockCommandContext } from '../../test-utils/mockCommandContext.js';
 
 // Mock the telemetry service
@@ -26,11 +27,15 @@ import { uiTelemetryService, type GeminiClient } from '@google/gemini-cli-core';
 describe('clearCommand', () => {
   let mockContext: CommandContext;
   let mockResetChat: ReturnType<typeof vi.fn>;
+  let mockAddHistory: ReturnType<typeof vi.fn>;
   let mockHintClear: ReturnType<typeof vi.fn>;
+  let mockFireSessionStartEvent: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
     mockResetChat = vi.fn().mockResolvedValue(undefined);
+    mockAddHistory = vi.fn().mockResolvedValue(undefined);
     mockHintClear = vi.fn();
+    mockFireSessionStartEvent = vi.fn().mockResolvedValue(undefined);
     const mockGetChatRecordingService = vi.fn();
     vi.clearAllMocks();
 
@@ -43,7 +48,7 @@ describe('clearCommand', () => {
             getMessageBus: vi.fn().mockReturnValue(undefined),
             getHookSystem: vi.fn().mockReturnValue({
               fireSessionEndEvent: vi.fn().mockResolvedValue(undefined),
-              fireSessionStartEvent: vi.fn().mockResolvedValue(undefined),
+              fireSessionStartEvent: mockFireSessionStartEvent,
             }),
             injectionService: {
               clear: mockHintClear,
@@ -51,6 +56,7 @@ describe('clearCommand', () => {
           },
           geminiClient: {
             resetChat: mockResetChat,
+            addHistory: mockAddHistory,
             getChat: () => ({
               getChatRecordingService: mockGetChatRecordingService,
             }),
@@ -115,5 +121,89 @@ describe('clearCommand', () => {
     expect(uiTelemetryService.clear).toHaveBeenCalled();
     expect(uiTelemetryService.clear).toHaveBeenCalledTimes(1);
     expect(nullConfigContext.ui.clear).toHaveBeenCalledTimes(1);
+  });
+
+  it('should inject SessionStart additionalContext into chat history after resetting chat', async () => {
+    if (!clearCommand.action) {
+      throw new Error('clearCommand must have an action.');
+    }
+
+    mockFireSessionStartEvent.mockResolvedValue({
+      systemMessage: 'hook ran',
+      getAdditionalContext: vi.fn(() => 'The project codename is BLUE-FALCON.'),
+    });
+
+    await clearCommand.action(mockContext, '');
+
+    expect(mockAddHistory).toHaveBeenCalledTimes(1);
+    expect(mockAddHistory).toHaveBeenCalledWith({
+      role: 'user',
+      parts: [
+        {
+          text: '<hook_context>The project codename is BLUE-FALCON.</hook_context>',
+        },
+      ],
+    });
+    expect(mockResetChat.mock.invocationCallOrder[0]).toBeLessThan(
+      mockAddHistory.mock.invocationCallOrder[0],
+    );
+    expect(mockContext.ui.addItem).toHaveBeenCalledWith(
+      {
+        type: MessageType.INFO,
+        text: 'hook ran',
+      },
+      expect.any(Number),
+    );
+  });
+
+  it('should not call addHistory when SessionStart hook returns no additionalContext', async () => {
+    if (!clearCommand.action) {
+      throw new Error('clearCommand must have an action.');
+    }
+
+    mockFireSessionStartEvent.mockResolvedValue({
+      systemMessage: 'hook ran',
+      getAdditionalContext: vi.fn(() => undefined),
+    });
+
+    await clearCommand.action(mockContext, '');
+
+    expect(mockAddHistory).not.toHaveBeenCalled();
+    expect(mockContext.ui.addItem).toHaveBeenCalledTimes(1);
+  });
+
+  it('should not throw when SessionStart returns additionalContext without a geminiClient', async () => {
+    if (!clearCommand.action) {
+      throw new Error('clearCommand must have an action.');
+    }
+
+    mockFireSessionStartEvent.mockResolvedValue({
+      getAdditionalContext: vi.fn(() => 'context without client'),
+    });
+
+    const noClientContext = createMockCommandContext({
+      services: {
+        agentContext: {
+          config: {
+            getEnableHooks: vi.fn().mockReturnValue(false),
+            resetNewSessionState: vi.fn(),
+            getMessageBus: vi.fn().mockReturnValue(undefined),
+            getHookSystem: vi.fn().mockReturnValue({
+              fireSessionEndEvent: vi.fn().mockResolvedValue(undefined),
+              fireSessionStartEvent: mockFireSessionStartEvent,
+            }),
+            injectionService: {
+              clear: mockHintClear,
+            },
+          },
+          geminiClient: undefined,
+        },
+      },
+    });
+
+    await expect(
+      clearCommand.action(noClientContext, ''),
+    ).resolves.not.toThrow();
+    expect(mockAddHistory).not.toHaveBeenCalled();
   });
 });
