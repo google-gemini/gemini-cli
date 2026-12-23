@@ -138,6 +138,8 @@ describe('PolicyEngine Windows shell out-of-workspace read safety', () => {
     'hostname ${D:\\outside\\secret.txt}',
     'cd /d',
     'Get-ChildItem -FollowSymlink .',
+    'Get-ChildItem -fol .',
+    'dir -fol .',
   ];
 
   for (const command of OUT_OF_WORKSPACE_READ_COMMANDS) {

@@ -265,6 +265,10 @@ describe('Windows commandSafety', () => {
         expect(
           isKnownSafeCommand(['Get-ChildItem', '-FollowSymlink', '.'], ws, ws),
         ).toBe(false);
+        expect(isKnownSafeCommand(['Get-ChildItem', '-fol', '.'], ws, ws)).toBe(
+          false,
+        );
+        expect(isKnownSafeCommand(['dir', '-fol', '.'], ws, ws)).toBe(false);
       });
 
       it('should reject unquoted backslash traversal and variable expansion in isStrictlyApproved', async () => {

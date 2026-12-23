@@ -450,7 +450,7 @@ export function isKnownSafeCommand(
           if (isSwitch) {
             if (cmd === 'get-childitem' || cmd === 'dir') {
               const lowerArg = arg.toLowerCase();
-              if (lowerArg.startsWith('-follow')) {
+              if (lowerArg.startsWith('-fol')) {
                 return false;
               }
             }
