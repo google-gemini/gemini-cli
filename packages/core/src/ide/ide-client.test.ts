@@ -14,6 +14,8 @@ import {
   type Mocked,
 } from 'vitest';
 import { IdeClient, IDEConnectionStatus } from './ide-client.js';
+import { ideContextStore } from './ideContext.js';
+import { IdeContextNotificationSchema } from './types.js';
 import type * as fs from 'node:fs';
 import { getIdeProcessInfo } from './process-utils.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -58,8 +60,10 @@ describe('IdeClient', () => {
 
   beforeEach(async () => {
     // Reset singleton instance for test isolation
-    (IdeClient as unknown as { instance: IdeClient | undefined }).instance =
-      undefined;
+    (
+      IdeClient as unknown as { instancePromise: Promise<IdeClient> | null }
+    ).instancePromise = null;
+    ideContextStore.clear();
 
     // Mock environment variables
     process.env['GEMINI_CLI_IDE_WORKSPACE_PATH'] = '/test/workspace';
@@ -101,6 +105,7 @@ describe('IdeClient', () => {
   });
 
   afterEach(() => {
+    ideContextStore.clear();
     vi.restoreAllMocks();
   });
 
@@ -232,6 +237,155 @@ describe('IdeClient', () => {
       );
       expect(ideClient.getConnectionStatus().details).toContain(
         'Failed to connect',
+      );
+    });
+
+    it('should register notification handlers before client.connect() so early ide/contextUpdate is not dropped', async () => {
+      const config = { port: '8080' };
+      vi.mocked(getConnectionConfigFromFile).mockResolvedValue(config);
+      vi.mocked(validateWorkspacePath).mockReturnValue({ isValid: true });
+
+      let registeredContextHandler:
+        | ((notification: {
+            method: 'ide/contextUpdate';
+            params: { workspaceState?: { isTrusted?: boolean } };
+          }) => void)
+        | undefined;
+      mockClient.setNotificationHandler.mockImplementation(
+        (schema, handler) => {
+          if (schema === IdeContextNotificationSchema) {
+            registeredContextHandler =
+              handler as typeof registeredContextHandler;
+          }
+        },
+      );
+      mockClient.connect.mockImplementation(async () => {
+        // Handler must already be registered before connect() resolves,
+        // and lifecycle handlers (onerror/onclose) must not be attached yet.
+        expect(registeredContextHandler).toBeDefined();
+        expect(mockClient.onclose).toBeUndefined();
+        expect(mockClient.onerror).toBeUndefined();
+        registeredContextHandler?.({
+          method: 'ide/contextUpdate',
+          params: { workspaceState: { isTrusted: true } },
+        });
+      });
+
+      const ideClient = await IdeClient.getInstance();
+      await ideClient.connect({ waitForInitialContextTimeoutMs: 500 });
+
+      expect(ideContextStore.get()?.workspaceState?.isTrusted).toBe(true);
+      expect(ideClient.getConnectionStatus().status).toBe(
+        IDEConnectionStatus.Connected,
+      );
+      expect(mockClient.onclose).toBeDefined();
+      expect(mockClient.onerror).toBeDefined();
+    });
+
+    it('should wait for delayed initial ide/contextUpdate when waitForInitialContextTimeoutMs is set', async () => {
+      const config = { port: '8080' };
+      vi.mocked(getConnectionConfigFromFile).mockResolvedValue(config);
+      vi.mocked(validateWorkspacePath).mockReturnValue({ isValid: true });
+
+      let registeredContextHandler:
+        | ((notification: {
+            method: 'ide/contextUpdate';
+            params: { workspaceState?: { isTrusted?: boolean } };
+          }) => void)
+        | undefined;
+      mockClient.setNotificationHandler.mockImplementation(
+        (schema, handler) => {
+          if (schema === IdeContextNotificationSchema) {
+            registeredContextHandler =
+              handler as typeof registeredContextHandler;
+          }
+        },
+      );
+      mockClient.connect.mockImplementation(async () => {
+        setTimeout(() => {
+          registeredContextHandler?.({
+            method: 'ide/contextUpdate',
+            params: { workspaceState: { isTrusted: true } },
+          });
+        }, 25);
+      });
+
+      const ideClient = await IdeClient.getInstance();
+      await ideClient.connect({ waitForInitialContextTimeoutMs: 500 });
+
+      expect(ideContextStore.get()?.workspaceState?.isTrusted).toBe(true);
+      expect(ideClient.getConnectionStatus().status).toBe(
+        IDEConnectionStatus.Connected,
+      );
+    });
+
+    it('should resolve connect when waitForInitialContextTimeoutMs elapses without a notification', async () => {
+      vi.useFakeTimers();
+      try {
+        const config = { port: '8080' };
+        vi.mocked(getConnectionConfigFromFile).mockResolvedValue(config);
+        vi.mocked(validateWorkspacePath).mockReturnValue({ isValid: true });
+
+        const ideClient = await IdeClient.getInstance();
+        const connectPromise = ideClient.connect({
+          waitForInitialContextTimeoutMs: 200,
+        });
+
+        await vi.advanceTimersByTimeAsync(200);
+        await connectPromise;
+
+        expect(ideContextStore.get()).toBeUndefined();
+        expect(ideClient.getConnectionStatus().status).toBe(
+          IDEConnectionStatus.Connected,
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('should stop waiting and remain Disconnected if connection closes before initial context arrives', async () => {
+      const config = { port: '8080' };
+      vi.mocked(getConnectionConfigFromFile).mockResolvedValue(config);
+      vi.mocked(validateWorkspacePath).mockReturnValue({ isValid: true });
+      mockClient.request.mockImplementation(async () => {
+        mockClient.onclose?.();
+        return { tools: [] };
+      });
+
+      const ideClient = await IdeClient.getInstance();
+      await ideClient.connect({ waitForInitialContextTimeoutMs: 500 });
+
+      expect(ideClient.getConnectionStatus().status).toBe(
+        IDEConnectionStatus.Disconnected,
+      );
+    });
+
+    it('should deduplicate concurrent connect() calls while connecting', async () => {
+      const config = { port: '8080' };
+      vi.mocked(getConnectionConfigFromFile).mockResolvedValue(config);
+      vi.mocked(validateWorkspacePath).mockReturnValue({ isValid: true });
+
+      let resolveConnect: (() => void) | undefined;
+      mockClient.connect.mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveConnect = resolve;
+          }),
+      );
+
+      const ideClient = await IdeClient.getInstance();
+      const first = ideClient.connect();
+      const second = ideClient.connect();
+
+      await vi.waitFor(() => {
+        expect(resolveConnect).toBeDefined();
+      });
+      resolveConnect?.();
+      await Promise.all([first, second]);
+
+      expect(mockClient.connect).toHaveBeenCalledTimes(1);
+      expect(ideClient.getConnectionStatus().status).toBe(
+        IDEConnectionStatus.Connected,
       );
     });
   });

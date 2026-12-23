@@ -89,6 +89,7 @@ export class IdeClient {
    * can't handle multiple diff views being opened simultaneously.
    */
   private diffMutex = Promise.resolve();
+  private inFlightConnect: Promise<void> | null = null;
 
   private constructor() {}
 
@@ -126,8 +127,33 @@ export class IdeClient {
     this.trustChangeListeners.delete(listener);
   }
 
-  async connect(options: { logToConsole?: boolean } = {}): Promise<void> {
+  async connect(
+    options: {
+      logToConsole?: boolean;
+      waitForInitialContextTimeoutMs?: number;
+    } = {},
+  ): Promise<void> {
+    if (this.inFlightConnect) {
+      return this.inFlightConnect;
+    }
+    const connectPromise = this.doConnect(options).finally(() => {
+      if (this.inFlightConnect === connectPromise) {
+        this.inFlightConnect = null;
+      }
+    });
+    this.inFlightConnect = connectPromise;
+    return connectPromise;
+  }
+
+  private async doConnect(
+    options: {
+      logToConsole?: boolean;
+      waitForInitialContextTimeoutMs?: number;
+    } = {},
+  ): Promise<void> {
     const logError = options.logToConsole ?? true;
+    const waitForInitialContextTimeoutMs =
+      options.waitForInitialContextTimeoutMs;
     if (!this.currentIde) {
       this.setState(
         IDEConnectionStatus.Disconnected,
@@ -164,6 +190,7 @@ export class IdeClient {
         const connected = await this.establishHttpConnection(
           connectionConfig.port,
           authToken,
+          waitForInitialContextTimeoutMs,
         );
         if (connected) {
           return;
@@ -172,6 +199,7 @@ export class IdeClient {
       if (connectionConfig.stdio) {
         const connected = await this.establishStdioConnection(
           connectionConfig.stdio,
+          waitForInitialContextTimeoutMs,
         );
         if (connected) {
           return;
@@ -184,6 +212,7 @@ export class IdeClient {
       const connected = await this.establishHttpConnection(
         portFromEnv,
         authToken,
+        waitForInitialContextTimeoutMs,
       );
       if (connected) {
         return;
@@ -192,7 +221,10 @@ export class IdeClient {
 
     const stdioConfigFromEnv = getStdioConfigFromEnv();
     if (stdioConfigFromEnv) {
-      const connected = await this.establishStdioConnection(stdioConfigFromEnv);
+      const connected = await this.establishStdioConnection(
+        stdioConfigFromEnv,
+        waitForInitialContextTimeoutMs,
+      );
       if (connected) {
         return;
       }
@@ -510,7 +542,7 @@ export class IdeClient {
     }
   }
 
-  private registerClientHandlers() {
+  private registerNotificationHandlers() {
     if (!this.client) {
       return;
     }
@@ -527,21 +559,6 @@ export class IdeClient {
         }
       },
     );
-    this.client.onerror = (_error) => {
-      const errorMessage = _error instanceof Error ? _error.message : `_error`;
-      this.setState(
-        IDEConnectionStatus.Disconnected,
-        `IDE connection error. The connection was lost unexpectedly. Please try reconnecting by running /ide enable\n${errorMessage}`,
-        true,
-      );
-    };
-    this.client.onclose = () => {
-      this.setState(
-        IDEConnectionStatus.Disconnected,
-        `IDE connection closed. To reconnect, run /ide enable.`,
-        true,
-      );
-    };
     this.client.setNotificationHandler(
       IdeDiffAcceptedNotificationSchema,
       (notification) => {
@@ -587,9 +604,94 @@ export class IdeClient {
     );
   }
 
+  private registerConnectionLifecycleHandlers() {
+    if (!this.client) {
+      return;
+    }
+
+    this.client.onerror = (_error) => {
+      const errorMessage = _error instanceof Error ? _error.message : `_error`;
+      this.setState(
+        IDEConnectionStatus.Disconnected,
+        `IDE connection error. The connection was lost unexpectedly. Please try reconnecting by running /ide enable\n${errorMessage}`,
+        true,
+      );
+    };
+    this.client.onclose = () => {
+      this.setState(
+        IDEConnectionStatus.Disconnected,
+        `IDE connection closed. To reconnect, run /ide enable.`,
+        true,
+      );
+    };
+  }
+
+  private waitForInitialContext(timeoutMs: number): Promise<void> {
+    if (
+      timeoutMs <= 0 ||
+      ideContextStore.get()?.workspaceState?.isTrusted !== undefined ||
+      this.state.status === IDEConnectionStatus.Disconnected
+    ) {
+      return Promise.resolve();
+    }
+
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let unsubscribeContext: (() => void) | undefined;
+
+      const cleanup = () => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        if (unsubscribeContext) {
+          unsubscribeContext();
+          unsubscribeContext = undefined;
+        }
+        this.statusListeners.delete(handleStatusChange);
+        resolve();
+      };
+
+      const handleStatusChange = (state: IDEConnectionState) => {
+        if (state.status === IDEConnectionStatus.Disconnected) {
+          cleanup();
+        }
+      };
+
+      unsubscribeContext = ideContextStore.subscribe((context) => {
+        if (context?.workspaceState?.isTrusted !== undefined) {
+          cleanup();
+        }
+      });
+      if (settled) {
+        unsubscribeContext();
+        unsubscribeContext = undefined;
+        return;
+      }
+      this.statusListeners.add(handleStatusChange);
+
+      if (
+        ideContextStore.get()?.workspaceState?.isTrusted !== undefined ||
+        this.state.status === IDEConnectionStatus.Disconnected
+      ) {
+        cleanup();
+        return;
+      }
+
+      timer = setTimeout(cleanup, timeoutMs);
+      timer.unref?.();
+    });
+  }
+
   private async establishHttpConnection(
     port: string,
     authToken: string | undefined,
+    waitForInitialContextTimeoutMs?: number,
   ): Promise<boolean> {
     let transport: StreamableHTTPClientTransport | undefined;
     try {
@@ -612,9 +714,19 @@ export class IdeClient {
           headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
         },
       });
+      this.registerNotificationHandlers();
       await this.client.connect(transport);
-      this.registerClientHandlers();
+      this.registerConnectionLifecycleHandlers();
       await this.discoverTools();
+      if (
+        waitForInitialContextTimeoutMs !== undefined &&
+        waitForInitialContextTimeoutMs > 0
+      ) {
+        await this.waitForInitialContext(waitForInitialContextTimeoutMs);
+      }
+      if (this.state.status === IDEConnectionStatus.Disconnected) {
+        return false;
+      }
       this.setState(IDEConnectionStatus.Connected);
       return true;
     } catch {
@@ -629,10 +741,10 @@ export class IdeClient {
     }
   }
 
-  private async establishStdioConnection({
-    command,
-    args,
-  }: StdioConfig): Promise<boolean> {
+  private async establishStdioConnection(
+    { command, args }: StdioConfig,
+    waitForInitialContextTimeoutMs?: number,
+  ): Promise<boolean> {
     let transport: StdioClientTransport | undefined;
     try {
       logger.debug('Attempting to connect to IDE via stdio');
@@ -645,9 +757,19 @@ export class IdeClient {
         command,
         args,
       });
+      this.registerNotificationHandlers();
       await this.client.connect(transport);
-      this.registerClientHandlers();
+      this.registerConnectionLifecycleHandlers();
       await this.discoverTools();
+      if (
+        waitForInitialContextTimeoutMs !== undefined &&
+        waitForInitialContextTimeoutMs > 0
+      ) {
+        await this.waitForInitialContext(waitForInitialContextTimeoutMs);
+      }
+      if (this.state.status === IDEConnectionStatus.Disconnected) {
+        return false;
+      }
       this.setState(IDEConnectionStatus.Connected);
       return true;
     } catch {

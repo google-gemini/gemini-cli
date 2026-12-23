@@ -420,6 +420,7 @@ export class LoadedSettings {
       ? this._workspaceFile
       : this.createEmptyWorkspace(this._workspaceFile);
     this._merged = this.computeMergedSettings();
+    this._snapshot = this.computeSnapshot();
     coreEvents.emitSettingsChanged();
   }
 

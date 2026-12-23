@@ -16,6 +16,7 @@ import {
 } from './contentSignature.js';
 import {
   buildExtensionContentSummary,
+  computeExtensionDirectorySignature,
   findReferencedPaths,
 } from './extensionContentSummary.js';
 
@@ -984,6 +985,74 @@ describe('extensionContentSummary', () => {
           })
         ).extensionFiles,
       ).toBeUndefined();
+    });
+  });
+
+  describe('computeExtensionDirectorySignature', () => {
+    it('hashes all files including gemini-extension.json version and skips CLI-managed root files', async () => {
+      writeFile(
+        'gemini-extension.json',
+        '{"name": "demo", "version": "1.0.0"}',
+      );
+      writeFile('server.js', 'console.log("v1")');
+      writeFile('.gemini-extension-install.json', '{"type":"local"}');
+      writeFile('.env', 'FOO=bar');
+
+      const sig1 = await computeExtensionDirectorySignature(rootDir);
+      expect(sig1).toMatch(/^[0-9a-f]{64}$/);
+
+      // Changing CLI-managed root files does not change the signature.
+      writeFile('.env', 'FOO=baz');
+      writeFile('.gemini-extension-install.json', '{"type":"git"}');
+      expect(await computeExtensionDirectorySignature(rootDir)).toBe(sig1);
+
+      // Changing gemini-extension.json version DOES change the signature.
+      writeFile(
+        'gemini-extension.json',
+        '{"name": "demo", "version": "1.0.1"}',
+      );
+      expect(await computeExtensionDirectorySignature(rootDir)).not.toBe(sig1);
+    });
+
+    it('skips top-level .git only when skipTopLevelGit is true and always hashes nested .git', async () => {
+      writeFile(
+        'gemini-extension.json',
+        '{"name": "demo", "version": "1.0.0"}',
+      );
+      writeFile('.git/HEAD', 'ref: refs/heads/main');
+      writeFile('sub/.git/config', 'v1');
+
+      const withTopGitSkipped = await computeExtensionDirectorySignature(
+        rootDir,
+        { skipTopLevelGit: true },
+      );
+      const withTopGitIncluded = await computeExtensionDirectorySignature(
+        rootDir,
+        { skipTopLevelGit: false },
+      );
+      expect(withTopGitSkipped).not.toBe(withTopGitIncluded);
+
+      // Mutating top-level .git does not affect skipTopLevelGit: true,
+      // but DOES affect skipTopLevelGit: false.
+      writeFile('.git/HEAD', 'ref: refs/heads/other');
+      expect(
+        await computeExtensionDirectorySignature(rootDir, {
+          skipTopLevelGit: true,
+        }),
+      ).toBe(withTopGitSkipped);
+      expect(
+        await computeExtensionDirectorySignature(rootDir, {
+          skipTopLevelGit: false,
+        }),
+      ).not.toBe(withTopGitIncluded);
+
+      // Mutating nested sub/.git ALWAYS changes the signature.
+      writeFile('sub/.git/config', 'v2');
+      expect(
+        await computeExtensionDirectorySignature(rootDir, {
+          skipTopLevelGit: true,
+        }),
+      ).not.toBe(withTopGitSkipped);
     });
   });
 });

@@ -41,8 +41,9 @@ interface LogResponse {
   content?: unknown;
 }
 
+// Match through a closing tag or end-of-string so unclosed truncated blocks remain scoped as untrusted.
 const UNTRUSTED_CONTEXT_REGEX =
-  /<untrusted_context([^>]*)>([\s\S]*?)<\/untrusted_context>/gi;
+  /<untrusted_context([^>]*)>([\s\S]*?)(?:<\/untrusted_context>|$)/gi;
 
 /**
  * Source attribute recorded on shell output produced by commands that retrieve

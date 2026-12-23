@@ -370,15 +370,29 @@ export async function getConnectionConfigFromFile(
     pid,
     Boolean(process.getuid),
   );
-  if (primaryConfig) {
+  if (
+    primaryConfig &&
+    validateWorkspacePath(primaryConfig.workspacePath, process.cwd()).isValid
+  ) {
     return primaryConfig;
   }
 
   const legacyDir = path.join(baseTmpDir, 'gemini', 'ide');
   if (legacyDir !== primaryDir) {
-    return readConnectionConfigFromDirectory(legacyDir, pid, false);
+    const legacyConfig = await readConnectionConfigFromDirectory(
+      legacyDir,
+      pid,
+      false,
+    );
+    if (
+      legacyConfig &&
+      validateWorkspacePath(legacyConfig.workspacePath, process.cwd()).isValid
+    ) {
+      return legacyConfig;
+    }
+    return primaryConfig ?? legacyConfig;
   }
-  return undefined;
+  return primaryConfig;
 }
 
 // Sort files to prioritize the one matching the target pid,

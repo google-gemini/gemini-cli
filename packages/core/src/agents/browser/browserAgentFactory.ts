@@ -21,10 +21,11 @@ import type { LocalAgentDefinition } from '../types.js';
 import type { MessageBus } from '../../confirmation-bus/message-bus.js';
 import type { AnyDeclarativeTool } from '../../tools/tools.js';
 import { BrowserManager } from './browserManager.js';
-import { BROWSER_AGENT_NAME } from './browserAgentDefinition.js';
 import { MCP_TOOL_PREFIX } from '../../tools/mcp-tool.js';
 import {
+  BROWSER_AGENT_NAME,
   BrowserAgentDefinition,
+  buildBrowserSystemPrompt,
   type BrowserTaskResultSchema,
 } from './browserAgentDefinition.js';
 import { createMcpDeclarativeTools } from './mcpToolWrapper.js';
@@ -269,23 +270,58 @@ export async function createBrowserAgentDefinition(
         allTools.map((t) => t.name).join(', '),
     );
 
-    // Create configured definition with tools
-    // BrowserAgentDefinition is a factory function - call it with config
-    const baseDefinition = BrowserAgentDefinition(
-      config,
-      !visionDisabledReason,
+    // Vision availability is only known after MCP tool discovery. Reuse the
+    // registered definition from AgentRegistry when available so settings.json
+    // overrides (e.g. runConfig.maxTurns, runConfig.maxTimeMinutes,
+    // modelConfig, mcpServers) are preserved, while refreshing invocation-only
+    // tools and the vision-dependent system prompt.
+    const visionEnabled = !visionDisabledReason;
+    const defaultDefinition = BrowserAgentDefinition(config, visionEnabled);
+    const registryDefinition = config
+      .getAgentRegistry()
+      ?.getDefinition(BROWSER_AGENT_NAME);
+    const baseDefinition =
+      registryDefinition?.kind === 'local'
+        ? registryDefinition
+        : defaultDefinition;
+
+    const allowedDomains =
+      config.getBrowserAgentConfig().customConfig.allowedDomains;
+    const defaultPromptWithoutVision = buildBrowserSystemPrompt(
+      false,
+      allowedDomains,
     );
+    const defaultPromptWithVision = buildBrowserSystemPrompt(
+      true,
+      allowedDomains,
+    );
+    const registeredSystemPrompt = baseDefinition.promptConfig?.systemPrompt;
+    const systemPrompt =
+      registeredSystemPrompt &&
+      registeredSystemPrompt !== defaultPromptWithoutVision &&
+      registeredSystemPrompt !== defaultPromptWithVision
+        ? registeredSystemPrompt
+        : buildBrowserSystemPrompt(visionEnabled, allowedDomains);
+
     const definition: LocalAgentDefinition<typeof BrowserTaskResultSchema> = {
+      ...defaultDefinition,
       ...baseDefinition,
+      onBeforeTurn:
+        baseDefinition.onBeforeTurn ?? defaultDefinition.onBeforeTurn,
       toolConfig: {
         tools: allTools,
+      },
+      promptConfig: {
+        ...defaultDefinition.promptConfig,
+        ...baseDefinition.promptConfig,
+        systemPrompt,
       },
     };
 
     return {
       definition,
       browserManager,
-      visionEnabled: !visionDisabledReason,
+      visionEnabled,
       sessionMode,
     };
   } catch (error) {
