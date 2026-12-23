@@ -1,5 +1,8 @@
 name: 'Release: Nightly'
 
+permissions:
+  contents: 'read'
+
 on:
   schedule:
     - cron: '0 0 * * *'
@@ -32,6 +35,8 @@ on:
 jobs:
   build-mac:
     if: "github.repository == 'google-gemini/gemini-cli'"
+    permissions:
+      contents: 'read'
     uses: './.github/workflows/build-unsigned-mac-binaries.yml'
     with:
       ref: '${{ github.event.inputs.ref }}'

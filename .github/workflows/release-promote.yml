@@ -1,5 +1,8 @@
 name: 'Release: Promote'
 
+permissions:
+  contents: 'read'
+
 on:
   workflow_dispatch:
     inputs:
@@ -40,6 +43,8 @@ jobs:
     name: 'Calculate Versions and Plan'
     runs-on: 'ubuntu-latest'
     environment: "${{ github.event.inputs.environment || 'prod' }}"
+    permissions:
+      contents: 'read'
 
     outputs:
       STABLE_VERSION: '${{ steps.versions.outputs.STABLE_VERSION }}'
@@ -160,6 +165,8 @@ jobs:
     name: 'Test ${{ matrix.channel }}'
     needs: 'calculate-versions'
     runs-on: 'ubuntu-latest'
+    permissions:
+      contents: 'read'
     strategy:
       fail-fast: false
       matrix:
@@ -204,6 +211,8 @@ jobs:
 
   build-mac:
     if: "github.repository == 'google-gemini/gemini-cli'"
+    permissions:
+      contents: 'read'
     uses: './.github/workflows/build-unsigned-mac-binaries.yml'
     with:
       ref: '${{ github.event.inputs.ref }}'
