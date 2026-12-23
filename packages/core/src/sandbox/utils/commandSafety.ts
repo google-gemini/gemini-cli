@@ -703,7 +703,7 @@ function isSafeToCallWithExec(
           passedDoubleDash = true;
           continue;
         }
-        if (!seenNonOption && /^-[HLPEXdsx]*L/.test(arg)) {
+        if (/^-[HLPEXdsx]*L/.test(arg)) {
           return false;
         }
         if (arg.startsWith('-')) {

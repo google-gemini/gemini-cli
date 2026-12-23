@@ -683,6 +683,9 @@ describe('commandSafety', () => {
         isKnownSafeCommand(['find', '-L', '.'], workspaceDir, workspaceDir),
       ).toBe(false);
       expect(
+        isKnownSafeCommand(['find', '.', '-HL'], workspaceDir, workspaceDir),
+      ).toBe(false);
+      expect(
         isKnownSafeCommand(
           ['find', '.', '-follow'],
           workspaceDir,
