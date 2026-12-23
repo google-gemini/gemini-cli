@@ -150,6 +150,12 @@ describe('PolicyEngine Windows shell out-of-workspace read safety', () => {
     'dir \u2013fol .',
     'dir \u2014fol .',
     'dir \u2015fol .',
+    'Get-Content \u201c..\\secret.txt\u201d',
+    'Get-Content \u2018\\outside\\secret.txt\u2019',
+    'cd \u201c..\u201d',
+    'Get-Content -Path\u0085..\\secret.txt',
+    'Get-ChildItem -Name\u0085-FollowSymlink .',
+    'cd -Path\u0085..\\outside',
   ];
 
   for (const command of OUT_OF_WORKSPACE_READ_COMMANDS) {

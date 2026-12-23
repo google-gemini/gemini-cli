@@ -12,6 +12,7 @@ import {
   isKnownSafeCommand,
   isDangerousCommand,
   isStrictlyApproved,
+  tokenizeWindowsShellCommand,
 } from './commandSafety.js';
 
 describe('Windows commandSafety', () => {
@@ -316,6 +317,53 @@ describe('Windows commandSafety', () => {
         expect(isKnownSafeCommand(['dir', '\u2015fol', '.'], ws, ws)).toBe(
           false,
         );
+
+        // PowerShell Unicode smart quotes (\u2018-\u201e) and NextLine whitespace (\u0085)
+        expect(
+          isKnownSafeCommand(
+            ['Get-Content', '\u201c..\\secret.txt\u201d'],
+            ws,
+            ws,
+          ),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(
+            ['Get-Content', '\u2018\\outside\\secret.txt\u2019'],
+            ws,
+            ws,
+          ),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(
+            ['Get-Content', '\u201e..\\secret.txt\u201d'],
+            ws,
+            ws,
+          ),
+        ).toBe(false);
+        expect(isKnownSafeCommand(['cd', '\u201c..\u201d'], ws, ws)).toBe(
+          false,
+        );
+        expect(
+          isKnownSafeCommand(
+            ['Get-Content', '-Path\u0085..\\secret.txt'],
+            ws,
+            ws,
+          ),
+        ).toBe(false);
+
+        // tokenizeWindowsShellCommand splits on PowerShell NextLine (\u0085)
+        expect(
+          tokenizeWindowsShellCommand('Get-Content -Path\u0085..\\secret.txt'),
+        ).toEqual(['Get-Content', '-Path', '..\\secret.txt']);
+        expect(
+          tokenizeWindowsShellCommand(
+            'Get-ChildItem -Name\u0085-FollowSymlink .',
+          ),
+        ).toEqual(['Get-ChildItem', '-Name', '-FollowSymlink', '.']);
+        expect(tokenizeWindowsShellCommand('del\u0085foo')).toEqual([
+          'del',
+          'foo',
+        ]);
       });
 
       it('should reject unquoted backslash traversal and variable expansion in isStrictlyApproved', async () => {

@@ -82,7 +82,7 @@ export function tokenizeWindowsShellCommand(command: string): string[] | null {
       continue;
     }
 
-    if (/\s/.test(ch)) {
+    if (/[\s\u0085]/.test(ch)) {
       flush();
       continue;
     }
@@ -227,11 +227,12 @@ function resolvePathFollowingSymlinksWin32(
   return curr;
 }
 
-// Include PowerShell Unicode dash prefixes (en-dash, em-dash, horizontal bar)
-// so parameter smuggling such as `Get-ChildItem –FollowSymlink .` fails closed.
+// Include PowerShell SpecialChars (NextLine \u0085, Unicode dashes \u2013-\u2015,
+// and Unicode smart quotes \u2018-\u201e) so lexer-level smuggling fails closed.
 const WINDOWS_UNSAFE_PATH_TOKEN_REGEX =
-  /[$`%!,*?[\](){};|&<>@\u2013\u2014\u2015]/;
-const WINDOWS_UNSAFE_SWITCH_TOKEN_REGEX = /[$`%!(){};|&<>@,\u2013\u2014\u2015]/;
+  /[$`%!,*?[\](){};|&<>@\u0085\u2013-\u2015\u2018-\u201e]/;
+const WINDOWS_UNSAFE_SWITCH_TOKEN_REGEX =
+  /[$`%!(){};|&<>@,\u0085\u2013-\u2015\u2018-\u201e]/;
 
 function isPathEscapingWorkspace(
   arg: string,
