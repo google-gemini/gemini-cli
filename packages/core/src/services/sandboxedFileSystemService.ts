@@ -71,12 +71,12 @@ export class SandboxedFileSystemService implements FileSystemService {
         let output = '';
         let error = '';
 
-        child.stdout?.on('data', (data) => {
-          output += data.toString();
+        child.stdout?.setEncoding('utf8').on('data', (data: string) => {
+          output += data;
         });
 
-        child.stderr?.on('data', (data) => {
-          error += data.toString();
+        child.stderr?.setEncoding('utf8').on('data', (data: string) => {
+          error += data;
         });
 
         child.on('close', (code) => {
@@ -153,8 +153,8 @@ export class SandboxedFileSystemService implements FileSystemService {
         child.stdin?.end();
 
         let error = '';
-        child.stderr?.on('data', (data) => {
-          error += data.toString();
+        child.stderr?.setEncoding('utf8').on('data', (data: string) => {
+          error += data;
         });
 
         child.on('close', (code) => {
