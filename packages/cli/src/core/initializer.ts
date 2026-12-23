@@ -6,6 +6,7 @@
 
 import {
   IdeClient,
+  IDEConnectionStatus,
   IdeConnectionEvent,
   IdeConnectionType,
   logIdeConnection,
@@ -18,6 +19,11 @@ import {
 import { type LoadedSettings } from '../config/settings.js';
 import { performInitialAuth } from './auth.js';
 import { validateTheme } from './theme.js';
+import {
+  IDE_INITIAL_CONNECT_TIMEOUT_MS,
+  shouldWaitForIdeTrust,
+  waitWithTimeout,
+} from './ideTrust.js';
 import type { AccountSuspensionInfo } from '../ui/contexts/UIStateContext.js';
 
 export interface InitializationResult {
@@ -56,9 +62,38 @@ export async function initializeApp(
   );
 
   if (config.getIdeMode()) {
-    IdeClient.getInstance()
+    const waitForTrust = shouldWaitForIdeTrust(settings.merged);
+
+    const connectPromise = IdeClient.getInstance()
       .then(async (ideClient) => {
-        await ideClient.connect();
+        const status = ideClient.getConnectionStatus?.().status;
+        if (status === IDEConnectionStatus.Connecting) {
+          // A pre-connect attempt is already in flight and has already waited
+          // for its startup budget; log connection completion in the background
+          // without blocking a second time.
+          void ideClient
+            .connect()
+            .then(() => {
+              logIdeConnection(
+                config,
+                new IdeConnectionEvent(IdeConnectionType.START),
+              );
+            })
+            .catch((e) => {
+              debugLogger.error('Failed to initialize IDE client:', e);
+            });
+          return;
+        }
+        if (status !== IDEConnectionStatus.Connected) {
+          await ideClient.connect(
+            waitForTrust
+              ? {
+                  waitForInitialContextTimeoutMs:
+                    IDE_INITIAL_CONNECT_TIMEOUT_MS,
+                }
+              : undefined,
+          );
+        }
         logIdeConnection(
           config,
           new IdeConnectionEvent(IdeConnectionType.START),
@@ -68,6 +103,10 @@ export async function initializeApp(
         // We log locally if IDE connection setup fails in the background.
         debugLogger.error('Failed to initialize IDE client:', e);
       });
+
+    if (waitForTrust) {
+      await waitWithTimeout(connectPromise, IDE_INITIAL_CONNECT_TIMEOUT_MS);
+    }
   }
 
   return {

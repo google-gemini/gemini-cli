@@ -431,8 +431,9 @@ Available built-in profiles are `permissive-{open,proxied}`,
 `restrictive-{open,proxied}`, and `strict-{open,proxied}` (see below for proxied
 networking). You can also switch to a custom profile
 `SEATBELT_PROFILE=<profile>` if you also create a file
-`.gemini/sandbox-macos-<profile>.sb` under your project settings directory
-`.gemini`.
+`sandbox-macos-<profile>.sb` under your user settings directory `~/.gemini` or
+under your project settings directory `.gemini`. A project-level profile loads
+only when the folder is trusted.
 
 #### Container-based sandboxing (all platforms)
 
@@ -455,7 +456,8 @@ additional mounts, ports, or environment variables by setting
 for your projects by creating the files `.gemini/sandbox.Dockerfile` and/or
 `.gemini/sandbox.bashrc` under your project settings directory (`.gemini`) and
 running `gemini` with `BUILD_SANDBOX=1` to trigger building of your custom
-sandbox.
+sandbox. The sandbox sources `.gemini/sandbox.bashrc` only when the folder is
+trusted.
 
 #### Proxied networking
 

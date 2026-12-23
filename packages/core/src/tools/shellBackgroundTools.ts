@@ -53,10 +53,14 @@ class ListBackgroundProcessesInvocation extends BaseToolInvocation<
       };
     }
 
+    // A signal-terminated process has no meaningful exit code (child_process
+    // reports null and node-pty reports 0), so only the signal is shown.
     const lines = processes.map(
       (p) =>
         `- [PID ${p.pid}] ${p.status.toUpperCase()}: \`${p.command}\`${
-          p.exitCode !== undefined ? ` (Exit Code: ${p.exitCode})` : ''
+          typeof p.exitCode === 'number' && !p.signal
+            ? ` (Exit Code: ${p.exitCode})`
+            : ''
         }${p.signal ? ` (Signal: ${p.signal})` : ''}`,
     );
 

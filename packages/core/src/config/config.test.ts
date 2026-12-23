@@ -972,6 +972,13 @@ describe('Server Config (config.ts)', () => {
       // eslint-disable-next-line @typescript-eslint/no-misused-spread
       const spreadContextRotated = { ...config };
       expect(spreadContextRotated.promptId).toBe('rotated-session-id-456');
+      expect(config.getAllSessionIds()).toEqual([
+        'new-session-id-123',
+        'rotated-session-id-456',
+      ]);
+
+      config.setSessionId('fresh-session-id-789');
+      expect(config.getAllSessionIds()).toEqual(['fresh-session-id-789']);
     });
   });
 

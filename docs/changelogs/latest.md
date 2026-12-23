@@ -1,6 +1,6 @@
-# Latest stable release: v0.73.0
+# Latest stable release: v0.74.0
 
-Released: December 8, 2026
+Released: December 15, 2026
 
 For most users, our latest stable release is the recommended release. Install
 the latest stable version with:
@@ -11,50 +11,40 @@ npm install -g @google/gemini-cli
 
 ## Highlights
 
-- **Extension Consent Coverage**: Expanded the installation and update consent
-  flows to inspect and present all extension contents, signatures, tools, and
-  hooks before applying changes.
-- **MCP OAuth Origin Verification**: Enforced origin consistency and displayed
-  endpoint origin information during Model Context Protocol (MCP) OAuth
-  authorization flows to safeguard against origin mismatches and enhance
-  transparency.
-- **Shell Policy & Wrapper Inspection**: Enhanced policy validation to inspect
-  shell wrapper variants and nested command substitutions, ensuring robust
-  policy enforcement for wrapped shell executions.
-- **ACP Session Management**: Implemented the `session/close` protocol method
-  and advertised the capability in the Agent Client Protocol (ACP), enabling
-  clean session teardown and resource management.
-- **Platform & Environment Compatibility**: Added consistent fallback support
-  for `GOOGLE_CLOUD_PROJECT_ID` across CLI and core components, and properly
-  quoted IDE CLI execution paths on Windows for `cmd.exe`.
+- **Web Search Timeout & Abort Handling**: Added a dedicated time limit to web
+  search requests and stopped retries upon abort or cancellation, preventing
+  unbounded waits and ensuring prompt control return.
+- **Container Sandbox Modernization**: Upgraded the container sandbox to a clean
+  multi-stage Node 22 runtime, shipping a minimal base image with actionable
+  guidance and opt-in support for global package managers.
+- **Workspace Environment & MCP Security**: Required HTTPS for Google credential
+  provider connections and protected runtime proxy and TLS environment variables
+  from workspace `.env` overrides.
+- **Sandbox Image Lifecycle Management**: Added automated lifecycle tagging for
+  superseded sandbox images in Google Cloud Artifact Registry to simplify image
+  cleanup and update tracking.
 
 ## What's Changed
 
-- Changelog for v0.71.0 by @gemini-cli-robot in
-  [#30426](https://github.com/google-gemini/gemini-cli/pull/30426)
-- chore(release): bump version to 0.73.0-nightly.20261123.gaafdfdfb5 by
+- fix(core): add a time limit to web search and stop retries on abort by
+  @sanvisasanapuri in
+  [#30415](https://github.com/google-gemini/gemini-cli/pull/30415)
+- refactor(docker): ship bundled CLI on clean multi-stage Node 22 runtime by
+  @DavidAPierce in
+  [#30601](https://github.com/google-gemini/gemini-cli/pull/30601)
+- chore(deps): update workspace dependencies and sandbox runtime pins by
+  @DavidAPierce in
+  [#30594](https://github.com/google-gemini/gemini-cli/pull/30594)
+- chore(gcp): tag superseded sandbox images with update-available lifecycle tags
+  by @DavidAPierce in
+  [#30629](https://github.com/google-gemini/gemini-cli/pull/30629)
+- chore(docker): omit global npm/npx from default sandbox image and document
+  opt-in by @DavidAPierce in
+  [#30672](https://github.com/google-gemini/gemini-cli/pull/30672)
+- fix(patch): cherry-pick 35ffa2f to release/v0.74.0-preview.0-pr-30711 to patch
+  version v0.74.0-preview.0 and create version 0.74.0-preview.1 by
   @gemini-cli-robot in
-  [#30428](https://github.com/google-gemini/gemini-cli/pull/30428)
-- fix(core): quote IDE CLI command path on Windows for cmd.exe by
-  @urielefrenvirtusa in
-  [#30390](https://github.com/google-gemini/gemini-cli/pull/30390)
-- fix(core): normalize hook command names with leading environment variable
-  assignments by @jesussamuel-byte in
-  [#30448](https://github.com/google-gemini/gemini-cli/pull/30448)
-- fix(core): inspect shell wrapper variants for command substitution and policy
-  checks by @duvanka-prasad in
-  [#30451](https://github.com/google-gemini/gemini-cli/pull/30451)
-- fix(cli): cover all extension content in install and update consent by
-  @luisfelipe-alt in
-  [#30441](https://github.com/google-gemini/gemini-cli/pull/30441)
-- fix(core): enforce origin consistency and display endpoint origin in MCP OAuth
-  flow by @jvargassanchez-dot in
-  [#30454](https://github.com/google-gemini/gemini-cli/pull/30454)
-- fix(core,cli): consistently support GOOGLE_CLOUD_PROJECT_ID fallback by
-  @azarmajd in [#30493](https://github.com/google-gemini/gemini-cli/pull/30493)
-- fix(acp): implement session/close and advertise capability by
-  @urielefrenvirtusa in
-  [#30568](https://github.com/google-gemini/gemini-cli/pull/30568)
+  [#30836](https://github.com/google-gemini/gemini-cli/pull/30836)
 
 **Full Changelog**:
-https://github.com/google-gemini/gemini-cli/compare/v0.72.1...v0.73.0
+https://github.com/google-gemini/gemini-cli/compare/v0.73.0...v0.74.0

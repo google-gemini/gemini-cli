@@ -5,7 +5,10 @@
  */
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { ShellExecutionService } from '../services/shellExecutionService.js';
+import {
+  ShellExecutionService,
+  type BackgroundProcessRecord,
+} from '../services/shellExecutionService.js';
 import { ExecutionLifecycleService } from '../services/executionLifecycleService.js';
 import {
   ListBackgroundProcessesTool,
@@ -105,6 +108,79 @@ describe('Background Tools', () => {
       `- [PID ${pid}] EXITED: \`exited command\` (Exit Code: 1)`,
     );
   });
+
+  it.each([
+    {
+      name: 'a null exit code without a signal',
+      exitCode: null,
+      signal: undefined,
+      suffix: '',
+    },
+    {
+      name: 'a null exit code with a signal',
+      exitCode: null,
+      signal: 15,
+      suffix: ' (Signal: 15)',
+    },
+    {
+      name: 'an undefined exit code with a signal',
+      exitCode: undefined,
+      signal: 15,
+      suffix: ' (Signal: 15)',
+    },
+    {
+      name: 'a zero exit code reported together with a signal',
+      exitCode: 0,
+      signal: 9,
+      suffix: ' (Signal: 9)',
+    },
+    {
+      name: 'a zero exit code without a signal',
+      exitCode: 0,
+      signal: undefined,
+      suffix: ' (Exit Code: 0)',
+    },
+    {
+      name: 'a non-zero exit code with a zero signal value',
+      exitCode: 2,
+      signal: 0,
+      suffix: ' (Exit Code: 2)',
+    },
+  ])(
+    'list_background_processes should format $name',
+    async ({ exitCode, signal, suffix }) => {
+      const pid = 97979;
+      const history = new Map<number, BackgroundProcessRecord>([
+        [
+          pid,
+          {
+            command: 'bg command',
+            status: 'exited',
+            exitCode,
+            signal,
+            startTime: Date.now(),
+          },
+        ],
+      ]);
+      (
+        ShellExecutionService as unknown as {
+          backgroundProcessHistory: Map<
+            string,
+            Map<number, BackgroundProcessRecord>
+          >;
+        }
+      ).backgroundProcessHistory.set('default', history);
+
+      const result = await listTool
+        .build({})
+        .execute({ abortSignal: new AbortController().signal });
+
+      expect(result.llmContent).toBe(
+        `- [PID ${pid}] EXITED: \`bg command\`${suffix}`,
+      );
+      expect(result.returnDisplay).toBe(result.llmContent);
+    },
+  );
 
   it('read_background_output should return error if log file does not exist', async () => {
     const pid = 12345 + Math.floor(Math.random() * 1000);

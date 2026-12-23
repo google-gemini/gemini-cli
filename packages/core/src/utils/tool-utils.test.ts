@@ -4,12 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { expect, describe, it } from 'vitest';
+import { expect, describe, it, vi } from 'vitest';
 import {
   doesToolInvocationMatch,
+  exceedsJsonByteLimit,
   getToolSuggestion,
   isParallelizable,
+  jsonEscapedByteLength,
   truncateToolOutput,
+  truncateToolOutputForJson,
   truncateFunctionResponsePart,
 } from './tool-utils.js';
 import type { Part } from '@google/genai';
@@ -202,6 +205,231 @@ describe('truncateToolOutput', () => {
     expect(resultLarge.includes('\uFFFD')).toBe(false);
     expect(Buffer.from(resultLarge, 'utf8').toString('utf8')).toBe(resultLarge);
   });
+
+  it('re-closes unclosed <untrusted_context> before the truncation suffix while respecting maxBytes', () => {
+    const suffix = '\n... [Tool output truncated to conserve memory]';
+    const input = `<untrusted_context source="shell_remote">\n${'a'.repeat(500)}\n</untrusted_context>`;
+    const maxBytes = 200;
+
+    const result = truncateToolOutput(input, maxBytes);
+    expect(Buffer.byteLength(result, 'utf8')).toBeLessThanOrEqual(maxBytes);
+    expect(
+      result.startsWith('<untrusted_context source="shell_remote">\n'),
+    ).toBe(true);
+    expect(result.endsWith(`\n</untrusted_context>${suffix}`)).toBe(true);
+
+    const savedPath = '/tmp/tool-output.txt';
+    const suffixWithPath = `\n... [Tool output truncated to conserve memory. For full output see: ${savedPath}]`;
+    const resultWithPath = truncateToolOutput(input, 260, savedPath);
+    expect(Buffer.byteLength(resultWithPath, 'utf8')).toBeLessThanOrEqual(260);
+    expect(
+      resultWithPath.endsWith(`\n</untrusted_context>${suffixWithPath}`),
+    ).toBe(true);
+  });
+
+  it('re-closes when slicing mid-closing-tag and does not duplicate already-closed tags', () => {
+    const suffix = '\n... [Tool output truncated to conserve memory]';
+    const suffixBytes = Buffer.byteLength(suffix, 'utf8');
+    const wrapped = '<untrusted_context>secret</untrusted_context>';
+    const input = `${wrapped} ${'z'.repeat(200)}`;
+
+    // Exact boundary keeping the closing tag intact: no duplicate close tag.
+    const exactClosed = truncateToolOutput(input, suffixBytes + wrapped.length);
+    expect(exactClosed).toBe(`${wrapped}${suffix}`);
+
+    // One byte shorter cuts the final '>': must re-close within maxBytes.
+    const cutMidClose = truncateToolOutput(
+      input,
+      suffixBytes + wrapped.length - 1,
+    );
+    expect(Buffer.byteLength(cutMidClose, 'utf8')).toBeLessThanOrEqual(
+      suffixBytes + wrapped.length - 1,
+    );
+    expect(cutMidClose.endsWith(`\n</untrusted_context>${suffix}`)).toBe(true);
+    expect(cutMidClose.match(/<\/untrusted_context>/g)).toHaveLength(1);
+  });
+
+  it('handles tight byte budgets where the closing tag cannot fit alongside the opening tag', () => {
+    const suffix = '\n... [Tool output truncated to conserve memory]';
+    const suffixBytes = Buffer.byteLength(suffix, 'utf8');
+    const closeSuffixBytes = Buffer.byteLength(
+      '\n</untrusted_context>',
+      'utf8',
+    );
+    const input = `<untrusted_context>\n${'x'.repeat(200)}\n</untrusted_context>`;
+
+    // Enough room for `<untrusted_context>` (19) + `x` (1), not enough to also close (+21).
+    const tooTight = truncateToolOutput(input, suffixBytes + 20);
+    expect(Buffer.byteLength(tooTight, 'utf8')).toBeLessThanOrEqual(
+      suffixBytes + 20,
+    );
+    expect(tooTight).toBe(suffix);
+    expect(tooTight).not.toContain('<untrusted_context>');
+
+    // Exact room for `<untrusted_context>` (19) + `\n</untrusted_context>` (21) + suffix.
+    const exactRoom = suffixBytes + 19 + closeSuffixBytes;
+    const exactResult = truncateToolOutput(input, exactRoom);
+    expect(Buffer.byteLength(exactResult, 'utf8')).toBe(exactRoom);
+    expect(exactResult).toBe(
+      `<untrusted_context>\n</untrusted_context>${suffix}`,
+    );
+  });
+
+  it('handles multiple blocks and preserves grapheme safety when re-closing', () => {
+    const suffix = '\n... [Tool output truncated to conserve memory]';
+    const suffixBytes = Buffer.byteLength(suffix, 'utf8');
+    const first = '<untrusted_context>ok</untrusted_context>';
+    const input = `${first} mid <untrusted_context>${'y'.repeat(100)}</untrusted_context>`;
+
+    // Truncating after the second opening tag with room to back up before it closes cleanly with 1 closing tag.
+    const secondOpenOnly = `${first} mid <untrusted_context>y`;
+    const backedUp = truncateToolOutput(
+      input,
+      suffixBytes + secondOpenOnly.length,
+    );
+    expect(Buffer.byteLength(backedUp, 'utf8')).toBeLessThanOrEqual(
+      suffixBytes + secondOpenOnly.length,
+    );
+    expect(backedUp.match(/<untrusted_context>/g)).toHaveLength(1);
+    expect(backedUp.match(/<\/untrusted_context>/g)).toHaveLength(1);
+
+    // Truncating well into the second block re-closes it.
+    const intoSecond = truncateToolOutput(input, suffixBytes + 110);
+    expect(Buffer.byteLength(intoSecond, 'utf8')).toBeLessThanOrEqual(
+      suffixBytes + 110,
+    );
+    expect(intoSecond.match(/<untrusted_context>/g)).toHaveLength(2);
+    expect(intoSecond.match(/<\/untrusted_context>/g)).toHaveLength(2);
+    expect(intoSecond.endsWith(`\n</untrusted_context>${suffix}`)).toBe(true);
+
+    // Multi-byte CJK wrapped output remains valid UTF-8 with closing tag preserved.
+    const cjkInput = `<untrusted_context>\n${'中'.repeat(40_000)}\n</untrusted_context>`;
+    const cjkResult = truncateToolOutput(
+      cjkInput,
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+    expect(Buffer.byteLength(cjkResult, 'utf8')).toBeLessThanOrEqual(
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+    expect(cjkResult.endsWith(`\n</untrusted_context>${suffix}`)).toBe(true);
+    expect(cjkResult.includes('\uFFFD')).toBe(false);
+    expect(Buffer.from(cjkResult, 'utf8').toString('utf8')).toBe(cjkResult);
+  });
+
+  it('handles uppercase tags and characters whose lowercase expands in UTF-16 length', () => {
+    const suffix = '\n... [Tool output truncated to conserve memory]';
+    // U+0130 ('İ') lowercases to 'i\u0307' (2 UTF-16 code units).
+    const input = `<UNTRUSTED_CONTEXT>${'İ'.repeat(100)}</UNTRUSTED_CONTEXT>`;
+    const result = truncateToolOutput(input, 140);
+    expect(Buffer.byteLength(result, 'utf8')).toBeLessThanOrEqual(140);
+    expect(result.endsWith(`\n</untrusted_context>${suffix}`)).toBe(true);
+    expect(Buffer.from(result, 'utf8').toString('utf8')).toBe(result);
+
+    const alreadyClosed = `<UNTRUSTED_CONTEXT>ok</UNTRUSTED_CONTEXT>${'İ'.repeat(100)}`;
+    const closedResult = truncateToolOutput(alreadyClosed, 140);
+    expect(Buffer.byteLength(closedResult, 'utf8')).toBeLessThanOrEqual(140);
+    expect(closedResult.match(/<\/untrusted_context>/gi)).toHaveLength(1);
+    expect(closedResult.endsWith(suffix)).toBe(true);
+  });
+});
+
+describe('JSON-escaped byte length and truncateToolOutputForJson', () => {
+  it('computes exact JSON-escaped UTF-8 byte lengths excluding surrounding quotes', () => {
+    expect(jsonEscapedByteLength('')).toBe(0);
+    expect(jsonEscapedByteLength('a')).toBe(1);
+    expect(jsonEscapedByteLength('"')).toBe(2);
+    expect(jsonEscapedByteLength('\\')).toBe(2);
+    expect(jsonEscapedByteLength('\n')).toBe(2);
+    expect(jsonEscapedByteLength('\r\n')).toBe(4);
+    expect(jsonEscapedByteLength('\x1b')).toBe(6);
+    expect(jsonEscapedByteLength('\uD800')).toBe(6);
+    expect(jsonEscapedByteLength('😀')).toBe(4);
+    expect(jsonEscapedByteLength('中')).toBe(3);
+  });
+
+  it('checks JSON byte limits accurately and skips JSON.stringify on decisive raw UTF-8 lengths', () => {
+    expect(exceedsJsonByteLimit('', 0)).toBe(false);
+    expect(exceedsJsonByteLimit('', -1)).toBe(true);
+    expect(exceedsJsonByteLimit('\x1b', 5)).toBe(true);
+    expect(exceedsJsonByteLimit('\x1b', 6)).toBe(false);
+    expect(exceedsJsonByteLimit('"', 1)).toBe(true);
+    expect(exceedsJsonByteLimit('"', 2)).toBe(false);
+
+    const stringifySpy = vi.spyOn(JSON, 'stringify');
+    try {
+      // Raw UTF-8 already exceeds maxBytes.
+      expect(exceedsJsonByteLimit('a'.repeat(100_000), 65_536)).toBe(true);
+      // Even at 6x expansion, raw UTF-8 fits within maxBytes.
+      expect(exceedsJsonByteLimit('\x1b'.repeat(10_000), 65_536)).toBe(false);
+      expect(stringifySpy).not.toHaveBeenCalled();
+
+      // In the ambiguous band, JSON.stringify is used.
+      expect(exceedsJsonByteLimit('\x1b'.repeat(12_000), 65_536)).toBe(true);
+      expect(exceedsJsonByteLimit('a'.repeat(20_000), 65_536)).toBe(false);
+      expect(stringifySpy).toHaveBeenCalledTimes(2);
+    } finally {
+      stringifySpy.mockRestore();
+    }
+  });
+
+  it('caps control-char expansion without altering truncateToolOutput UTF-8 behavior', () => {
+    const input = '\x1b'.repeat(20_000); // 20 KB UTF-8, 120 KB JSON-escaped
+    expect(truncateToolOutput(input, MAX_STORED_TOOL_OUTPUT_BYTES)).toBe(input);
+
+    const truncated = truncateToolOutputForJson(
+      input,
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+    expect(truncated.length).toBeLessThan(input.length);
+    expect(
+      Buffer.byteLength(JSON.stringify(truncated), 'utf8') - 2,
+    ).toBeLessThanOrEqual(MAX_STORED_TOOL_OUTPUT_BYTES);
+    expect(Buffer.byteLength(truncated, 'utf8')).toBeLessThanOrEqual(
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+  });
+
+  it('preserves text at the exact JSON byte limit and accounts for escaped paths and closing tags', () => {
+    const exact = '\x1b'.repeat(20); // 120 JSON-escaped bytes
+    expect(truncateToolOutputForJson(exact, 120)).toBe(exact);
+    expect(
+      Buffer.byteLength(
+        JSON.stringify(truncateToolOutputForJson(exact, 119)),
+        'utf8',
+      ) - 2,
+    ).toBeLessThanOrEqual(119);
+
+    const winPath = 'C:\\Users\\dev\\tool-outputs\\out.txt';
+    const withPath = truncateToolOutputForJson(
+      '\x1b'.repeat(200),
+      200,
+      winPath,
+    );
+    expect(
+      Buffer.byteLength(JSON.stringify(withPath), 'utf8') - 2,
+    ).toBeLessThanOrEqual(200);
+    expect(withPath).toContain(winPath);
+
+    const suffix = '\n... [Tool output truncated to conserve memory]';
+    const wrapped = `<untrusted_context>\n${'\x1b'.repeat(500)}\n</untrusted_context>`;
+    const wrappedResult = truncateToolOutputForJson(wrapped, 200);
+    expect(
+      Buffer.byteLength(JSON.stringify(wrappedResult), 'utf8') - 2,
+    ).toBeLessThanOrEqual(200);
+    expect(wrappedResult.endsWith(`\n</untrusted_context>${suffix}`)).toBe(
+      true,
+    );
+  });
+
+  it('handles quotes, CRLF graphemes, and multi-byte emojis within the JSON byte budget', () => {
+    const mixed = '"\\\r\n👩‍👩‍👦‍👦'.repeat(200);
+    const result = truncateToolOutputForJson(mixed, 300);
+    expect(
+      Buffer.byteLength(JSON.stringify(result), 'utf8') - 2,
+    ).toBeLessThanOrEqual(300);
+    expect(result.includes('\uFFFD')).toBe(false);
+    expect(Buffer.from(result, 'utf8').toString('utf8')).toBe(result);
+  });
 });
 
 describe('truncateFunctionResponsePart', () => {
@@ -367,6 +595,90 @@ describe('truncateFunctionResponsePart', () => {
     expect(Buffer.byteLength(strRes, 'utf8')).toBeLessThanOrEqual(
       MAX_STORED_TOOL_OUTPUT_BYTES,
     );
+  });
+
+  it('re-closes <untrusted_context> when truncating oversized response string fields', () => {
+    const suffix = '\n... [Tool output truncated to conserve memory]';
+    const part: Part = {
+      functionResponse: {
+        name: 'web_fetch',
+        response: {
+          output: `<untrusted_context>\n${'x'.repeat(100_000)}\n</untrusted_context>`,
+        },
+      },
+    };
+
+    const truncated = truncateFunctionResponsePart(
+      part,
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+    const output = (truncated.functionResponse?.response as { output: string })
+      .output;
+    expect(Buffer.byteLength(output, 'utf8')).toBeLessThanOrEqual(
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+    expect(output.endsWith(`\n</untrusted_context>${suffix}`)).toBe(true);
+  });
+
+  it('truncates text and response strings whose JSON-escaped size exceeds maxBytes while leaving smaller ones untouched', () => {
+    const esc = '\x1b'.repeat(39_900); // 39.9 KB UTF-8, ~239 KB JSON-escaped
+    const quotes = '"'.repeat(40_000); // 40 KB UTF-8, 80 KB JSON-escaped
+
+    const objPart: Part = {
+      functionResponse: {
+        name: 'run_shell_command',
+        response: { output: esc, extra: quotes },
+      },
+    };
+    const truncatedObj = truncateFunctionResponsePart(
+      objPart,
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+    const resp = truncatedObj.functionResponse?.response as {
+      output: string;
+      extra: string;
+    };
+    expect(jsonEscapedByteLength(resp.output)).toBeLessThanOrEqual(
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+    expect(jsonEscapedByteLength(resp.extra)).toBeLessThanOrEqual(
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+
+    const textPart: Part = { text: esc };
+    const truncatedText = truncateFunctionResponsePart(
+      textPart,
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+    expect(jsonEscapedByteLength(truncatedText.text ?? '')).toBeLessThanOrEqual(
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+
+    const strPart: Part = {
+      functionResponse: {
+        name: 'stringTool',
+        response: esc as unknown as Record<string, unknown>,
+      },
+    };
+    const truncatedStr = truncateFunctionResponsePart(
+      strPart,
+      MAX_STORED_TOOL_OUTPUT_BYTES,
+    );
+    expect(
+      jsonEscapedByteLength(
+        truncatedStr.functionResponse?.response as unknown as string,
+      ),
+    ).toBeLessThanOrEqual(MAX_STORED_TOOL_OUTPUT_BYTES);
+
+    const withinLimit: Part = {
+      functionResponse: {
+        name: 'run_shell_command',
+        response: { output: '"'.repeat(10_000) }, // 20 KB JSON-escaped
+      },
+    };
+    expect(
+      truncateFunctionResponsePart(withinLimit, MAX_STORED_TOOL_OUTPUT_BYTES),
+    ).toBe(withinLimit);
   });
 });
 

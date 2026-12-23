@@ -19,6 +19,7 @@ import {
 import {
   FatalSandboxError,
   homedir,
+  writeToStderr,
   type Config,
   type SandboxConfig,
 } from '@google/gemini-cli-core';
@@ -122,8 +123,73 @@ vi.mock('@google/gemini-cli-core', async (importOriginal) => {
     },
     GEMINI_DIR: '.gemini',
     homedir: mockedHomedir,
+    writeToStderr: vi.fn(),
   };
 });
+
+const CLI_ARGV = ['node', 'gemini', 'arg1'];
+const SKIPPED_BASHRC_NOTICE =
+  "Skipping .gemini/sandbox.bashrc because this folder isn't trusted.\n";
+
+/** Creates a CLI config that reports the given folder trust state. */
+function createTrustConfig(isTrusted: boolean): Config {
+  return {
+    getDebugMode: vi.fn().mockReturnValue(false),
+    getTargetDir: vi.fn().mockReturnValue(''),
+    getWorkspaceContext: vi.fn().mockReturnValue({
+      getDirectories: vi.fn().mockReturnValue([]),
+    }),
+    isTrustedFolder: vi.fn().mockReturnValue(isTrusted),
+  } as unknown as Config;
+}
+
+/**
+ * Mocks `spawn` for container sandboxes: the image check finds the image, the
+ * proxy container keeps running, and every other process exits with code 0.
+ */
+function mockContainerSpawn() {
+  vi.mocked(spawn).mockImplementation((_cmd, args) => {
+    const spawnArgs = (args ?? []) as string[];
+    if (spawnArgs[0] === 'images') {
+      const imageCheck = new EventEmitter() as EventEmitter & {
+        stdout: EventEmitter;
+      };
+      imageCheck.stdout = new EventEmitter();
+      setTimeout(() => {
+        imageCheck.stdout.emit('data', Buffer.from('image-id'));
+        imageCheck.emit('close', 0);
+      }, 1);
+      return imageCheck as unknown as ReturnType<typeof spawn>;
+    }
+    const child = new EventEmitter() as unknown as ReturnType<typeof spawn>;
+    child.on = vi.fn().mockImplementation((event, cb) => {
+      if (
+        event === 'close' &&
+        !spawnArgs.includes('gemini-cli-sandbox-proxy')
+      ) {
+        setTimeout(() => cb(0), 10);
+      }
+      return child;
+    });
+    return child;
+  });
+}
+
+/** Returns the arguments of the first `spawn` call of `command firstArg`. */
+function findSpawnArgs(command: string, firstArg: string): string[] {
+  const call = vi
+    .mocked(spawn)
+    .mock.calls.find(
+      ([cmd, args]) =>
+        cmd === command && (args as string[] | undefined)?.[0] === firstArg,
+    );
+  return (call?.[1] ?? []) as string[];
+}
+
+/** Returns the values passed with `--env` in a list of arguments. */
+function getEnvFlags(args: string[]): string[] {
+  return args.filter((_arg, index) => args[index - 1] === '--env');
+}
 
 describe('sandbox', () => {
   const originalEnv = process.env;
@@ -367,7 +433,7 @@ describe('sandbox', () => {
       );
     });
 
-    it('should fall back to project .gemini directory when user profile is missing', async () => {
+    it('uses a project-level Seatbelt profile only for a trusted workspace', async () => {
       vi.mocked(os.platform).mockReturnValue('darwin');
       vi.stubEnv('SEATBELT_PROFILE', 'custom-test');
       vi.mocked(fs.existsSync).mockImplementation((p) => {
@@ -393,7 +459,9 @@ describe('sandbox', () => {
         mockSpawnProcess as unknown as ReturnType<typeof spawn>,
       );
 
-      const promise = start_sandbox(config, [], undefined, ['arg1']);
+      const promise = start_sandbox(config, [], createTrustConfig(true), [
+        'arg1',
+      ]);
 
       setTimeout(() => {
         mockSpawnProcess.emit('close', 0);
@@ -416,6 +484,70 @@ describe('sandbox', () => {
         ),
       );
       expect(profileArg).not.toContain(homedir());
+    });
+
+    it("stops with an error when only a project-level Seatbelt profile exists for a workspace that isn't trusted", async () => {
+      vi.mocked(os.platform).mockReturnValue('darwin');
+      vi.stubEnv('SEATBELT_PROFILE', 'custom-test');
+      vi.mocked(fs.existsSync).mockImplementation((p) => {
+        const s = String(p);
+        return (
+          s.includes(path.join('.gemini', 'sandbox-macos-custom-test.sb')) &&
+          !s.includes(path.join(homedir(), '.gemini'))
+        );
+      });
+      const config: SandboxConfig = createMockSandboxConfig({
+        command: 'sandbox-exec',
+        image: 'some-image',
+      });
+      const mockSpawnProcess = new EventEmitter();
+      vi.mocked(spawn).mockReturnValue(
+        mockSpawnProcess as unknown as ReturnType<typeof spawn>,
+      );
+
+      const promise = start_sandbox(config, [], createTrustConfig(false), [
+        'arg1',
+      ]);
+      setTimeout(() => mockSpawnProcess.emit('close', 0), 10);
+
+      await expect(promise).rejects.toBeInstanceOf(FatalSandboxError);
+      await expect(promise).rejects.toThrow(
+        "Seatbelt profile 'custom-test' wasn't found in ~/.gemini. Project-level profiles load only in trusted folders.",
+      );
+      expect(spawn).not.toHaveBeenCalledWith(
+        'sandbox-exec',
+        expect.anything(),
+        expect.anything(),
+      );
+    });
+
+    it('sets npm_config_cache to a sandbox-owned directory under Seatbelt', async () => {
+      vi.mocked(os.platform).mockReturnValue('darwin');
+      vi.stubEnv('npm_config_cache', path.join('/home/user', '.npm'));
+      vi.stubEnv('NPM_CONFIG_CACHE', path.join('/home/user', '.npm'));
+      const config: SandboxConfig = createMockSandboxConfig({
+        command: 'sandbox-exec',
+        image: 'some-image',
+      });
+      const mockSpawnProcess = new EventEmitter();
+      vi.mocked(spawn).mockReturnValue(
+        mockSpawnProcess as unknown as ReturnType<typeof spawn>,
+      );
+
+      const promise = start_sandbox(config, [], undefined, ['arg1']);
+      setTimeout(() => mockSpawnProcess.emit('close', 0), 10);
+      await expect(promise).resolves.toBe(0);
+
+      const npmCacheDir = path.join('/home/user', '.cache', '.gemini', 'npm');
+      expect(fs.mkdirSync).toHaveBeenCalledWith(npmCacheDir, {
+        recursive: true,
+      });
+      const seatbeltCall = vi
+        .mocked(spawn)
+        .mock.calls.find(([cmd]) => cmd === 'sandbox-exec');
+      const { env } = seatbeltCall?.[2] as { env: NodeJS.ProcessEnv };
+      expect(env['npm_config_cache']).toBe(npmCacheDir);
+      expect(env['NPM_CONFIG_CACHE']).toBe(npmCacheDir);
     });
 
     it('should throw FatalSandboxError if seatbelt profile is missing', async () => {
@@ -633,6 +765,55 @@ describe('sandbox', () => {
           containerName,
           '--env',
           `SANDBOX=${containerName}`,
+        ]),
+        expect.objectContaining({ stdio: 'inherit' }),
+      );
+    });
+
+    it('should derive the container name from the image name and tag when the registry has a port', async () => {
+      const config: SandboxConfig = createMockSandboxConfig({
+        command: 'docker',
+        image: 'localhost:5000/my-image:v1',
+      });
+
+      interface MockProcessWithStdout extends EventEmitter {
+        stdout: EventEmitter;
+      }
+      const mockImageCheckProcess = new EventEmitter() as MockProcessWithStdout;
+      mockImageCheckProcess.stdout = new EventEmitter();
+      vi.mocked(spawn).mockImplementationOnce(() => {
+        setTimeout(() => {
+          mockImageCheckProcess.stdout.emit('data', Buffer.from('image-id'));
+          mockImageCheckProcess.emit('close', 0);
+        }, 1);
+        return mockImageCheckProcess as unknown as ReturnType<typeof spawn>;
+      });
+
+      const mockSpawnProcess = new EventEmitter() as unknown as ReturnType<
+        typeof spawn
+      >;
+      mockSpawnProcess.on = vi.fn().mockImplementation((event, cb) => {
+        if (event === 'close') {
+          setTimeout(() => cb(0), 10);
+        }
+        return mockSpawnProcess;
+      });
+      vi.mocked(spawn).mockImplementationOnce(() => mockSpawnProcess);
+
+      await expect(
+        start_sandbox(config, [], undefined, ['arg1']),
+      ).resolves.toBe(0);
+
+      const containerName = 'my-image-v1-a1b2c3d4e5f6';
+      expect(spawn).toHaveBeenNthCalledWith(
+        2,
+        'docker',
+        expect.arrayContaining([
+          '--name',
+          containerName,
+          '--hostname',
+          containerName,
+          'localhost:5000/my-image:v1',
         ]),
         expect.objectContaining({ stdio: 'inherit' }),
       );
@@ -1725,6 +1906,198 @@ describe('sandbox', () => {
       offSpy.mockRestore();
     });
 
+    it('passes the workspace trust state to the container entrypoint', async () => {
+      vi.stubEnv('SANDBOX_SET_UID_GID', 'false');
+      mockContainerSpawn();
+      const config: SandboxConfig = createMockSandboxConfig({
+        command: 'docker',
+        image: 'gemini-cli-sandbox',
+      });
+
+      await expect(
+        start_sandbox(config, [], createTrustConfig(true), CLI_ARGV),
+      ).resolves.toBe(0);
+
+      const command = findSpawnArgs('docker', 'run').at(-1);
+      expect(command).toContain('source .gemini/sandbox.bashrc;');
+      expect(command).toContain('arg1');
+    });
+
+    it("omits the project sandbox.bashrc from the container command for a workspace that isn't trusted", async () => {
+      vi.stubEnv('SANDBOX_SET_UID_GID', 'false');
+      mockContainerSpawn();
+      const config: SandboxConfig = createMockSandboxConfig({
+        command: 'docker',
+        image: 'gemini-cli-sandbox',
+      });
+
+      await expect(
+        start_sandbox(config, [], createTrustConfig(false), CLI_ARGV),
+      ).resolves.toBe(0);
+
+      const command = findSpawnArgs('docker', 'run').at(-1);
+      expect(command).not.toContain('sandbox.bashrc');
+      expect(command).toContain('arg1');
+    });
+
+    it('prints a notice when the project sandbox.bashrc is skipped', async () => {
+      vi.stubEnv('SANDBOX_SET_UID_GID', 'false');
+      mockContainerSpawn();
+      const config: SandboxConfig = createMockSandboxConfig({
+        command: 'docker',
+        image: 'gemini-cli-sandbox',
+      });
+
+      await start_sandbox(config, [], createTrustConfig(false), CLI_ARGV);
+      expect(writeToStderr).toHaveBeenCalledTimes(1);
+      expect(writeToStderr).toHaveBeenCalledWith(SKIPPED_BASHRC_NOTICE);
+
+      // No notice when the script is sourced.
+      vi.mocked(writeToStderr).mockClear();
+      await start_sandbox(config, [], createTrustConfig(true), CLI_ARGV);
+      expect(writeToStderr).not.toHaveBeenCalled();
+
+      // No notice when the project has no script.
+      vi.mocked(fs.existsSync).mockImplementation(
+        (p) => !String(p).endsWith('sandbox.bashrc'),
+      );
+      await start_sandbox(config, [], createTrustConfig(false), CLI_ARGV);
+      expect(writeToStderr).not.toHaveBeenCalled();
+    });
+
+    it('passes the folder trust decision to the container', async () => {
+      vi.stubEnv('SANDBOX_SET_UID_GID', 'false');
+      mockContainerSpawn();
+      const config: SandboxConfig = createMockSandboxConfig({
+        command: 'docker',
+        image: 'gemini-cli-sandbox',
+      });
+
+      vi.stubEnv('GEMINI_CLI_TRUST_WORKSPACE', 'false');
+      await start_sandbox(config, [], undefined, CLI_ARGV);
+      expect(getEnvFlags(findSpawnArgs('docker', 'run'))).toContain(
+        'GEMINI_CLI_TRUST_WORKSPACE=false',
+      );
+
+      vi.mocked(spawn).mockClear();
+      vi.stubEnv('GEMINI_CLI_TRUST_WORKSPACE', '');
+      await start_sandbox(config, [], undefined, CLI_ARGV);
+      const envFlags = getEnvFlags(findSpawnArgs('docker', 'run'));
+      expect(envFlags).toContain('SANDBOX=gemini-cli-sandbox-a1b2c3d4e5f6');
+      expect(
+        envFlags.filter((env) => env.startsWith('GEMINI_CLI_TRUST_WORKSPACE')),
+      ).toEqual([]);
+    });
+
+    it('passes GEMINI_RESTRICTED_MODE to the container', async () => {
+      vi.stubEnv('SANDBOX_SET_UID_GID', 'false');
+      mockContainerSpawn();
+      const config: SandboxConfig = createMockSandboxConfig({
+        command: 'docker',
+        image: 'gemini-cli-sandbox',
+      });
+
+      // Set on its own.
+      vi.stubEnv('GEMINI_RESTRICTED_MODE', 'true');
+      vi.stubEnv('GEMINI_CLI_TRUST_WORKSPACE', '');
+      await start_sandbox(config, [], undefined, CLI_ARGV);
+      let envFlags = getEnvFlags(findSpawnArgs('docker', 'run'));
+      expect(envFlags).toContain('GEMINI_RESTRICTED_MODE=true');
+      expect(
+        envFlags.filter((env) => env.startsWith('GEMINI_CLI_TRUST_WORKSPACE')),
+      ).toEqual([]);
+
+      // Set together with a trust decision from the environment.
+      vi.mocked(spawn).mockClear();
+      vi.stubEnv('GEMINI_CLI_TRUST_WORKSPACE', 'true');
+      await start_sandbox(config, [], undefined, CLI_ARGV);
+      envFlags = getEnvFlags(findSpawnArgs('docker', 'run'));
+      expect(envFlags).toContain('GEMINI_RESTRICTED_MODE=true');
+      expect(envFlags).toContain('GEMINI_CLI_TRUST_WORKSPACE=true');
+
+      // Not set.
+      vi.mocked(spawn).mockClear();
+      vi.stubEnv('GEMINI_RESTRICTED_MODE', '');
+      await start_sandbox(config, [], undefined, CLI_ARGV);
+      envFlags = getEnvFlags(findSpawnArgs('docker', 'run'));
+      expect(
+        envFlags.filter((env) => env.startsWith('GEMINI_RESTRICTED_MODE')),
+      ).toEqual([]);
+    });
+
+    it('adds the host gateway entry on the default network', async () => {
+      vi.stubEnv('GEMINI_SANDBOX_PROXY_COMMAND', '');
+      mockContainerSpawn();
+      const config: SandboxConfig = createMockSandboxConfig({
+        command: 'docker',
+        image: 'gemini-cli-sandbox',
+        networkAccess: true,
+      });
+
+      await expect(
+        start_sandbox(config, [], undefined, CLI_ARGV),
+      ).resolves.toBe(0);
+
+      const runArgs = findSpawnArgs('docker', 'run');
+      expect(runArgs[runArgs.indexOf('--add-host') + 1]).toBe(
+        'host.docker.internal:host-gateway',
+      );
+      expect(runArgs).not.toContain('--network');
+    });
+
+    it('omits the host gateway entry when network access is disabled', async () => {
+      vi.stubEnv('GEMINI_SANDBOX_PROXY_COMMAND', '');
+      mockContainerSpawn();
+      const config: SandboxConfig = createMockSandboxConfig({
+        command: 'docker',
+        image: 'gemini-cli-sandbox',
+        networkAccess: false,
+      });
+
+      await expect(
+        start_sandbox(config, [], undefined, CLI_ARGV),
+      ).resolves.toBe(0);
+
+      const runArgs = findSpawnArgs('docker', 'run');
+      expect(runArgs).not.toContain('--add-host');
+      expect(runArgs).not.toContain('host.docker.internal:host-gateway');
+      expect(runArgs[runArgs.indexOf('--network') + 1]).toBe(
+        'gemini-cli-sandbox',
+      );
+      expect(execSync).toHaveBeenCalledWith(
+        expect.stringContaining('network create --internal gemini-cli-sandbox'),
+        expect.any(Object),
+      );
+    });
+
+    it('omits the host gateway entry when a proxy command is set', async () => {
+      vi.stubEnv('GEMINI_SANDBOX_PROXY_COMMAND', 'some-proxy-cmd');
+      mockContainerSpawn();
+      const config: SandboxConfig = createMockSandboxConfig({
+        command: 'docker',
+        image: 'gemini-cli-sandbox',
+        networkAccess: true,
+      });
+
+      await expect(
+        start_sandbox(config, [], undefined, CLI_ARGV),
+      ).resolves.toBe(0);
+
+      const runArgs = vi
+        .mocked(spawn)
+        .mock.calls.map(([, args]) => args as string[])
+        .find(
+          (args) =>
+            args?.[0] === 'run' && !args.includes('gemini-cli-sandbox-proxy'),
+        );
+      expect(runArgs).toBeDefined();
+      expect(runArgs).not.toContain('--add-host');
+      expect(runArgs).not.toContain('host.docker.internal:host-gateway');
+      expect(runArgs![runArgs!.indexOf('--network') + 1]).toBe(
+        'gemini-cli-sandbox',
+      );
+    });
+
     describe('LXC sandbox', () => {
       const LXC_RUNNING = JSON.stringify([
         { name: 'gemini-sandbox', status: 'Running' },
@@ -1769,6 +2142,88 @@ describe('sandbox', () => {
           expect.arrayContaining(['exec', 'gemini-sandbox', '--cwd']),
           expect.objectContaining({ stdio: 'inherit' }),
         );
+      });
+
+      it("omits the project sandbox.bashrc from the LXC command for a workspace that isn't trusted", async () => {
+        vi.stubEnv('TEST_LXC_LIST_OUTPUT', LXC_RUNNING);
+        mockContainerSpawn();
+        const config: SandboxConfig = createMockSandboxConfig({
+          command: 'lxc',
+          image: 'gemini-sandbox',
+        });
+
+        await expect(
+          start_sandbox(config, [], createTrustConfig(false), CLI_ARGV),
+        ).resolves.toBe(0);
+
+        const command = findSpawnArgs('lxc', 'exec').at(-1);
+        expect(command).not.toContain('sandbox.bashrc');
+        expect(command).toContain('arg1');
+        expect(writeToStderr).toHaveBeenCalledWith(SKIPPED_BASHRC_NOTICE);
+      });
+
+      it('passes the folder trust decision to the container', async () => {
+        vi.stubEnv('TEST_LXC_LIST_OUTPUT', LXC_RUNNING);
+        mockContainerSpawn();
+        const config: SandboxConfig = createMockSandboxConfig({
+          command: 'lxc',
+          image: 'gemini-sandbox',
+        });
+
+        vi.stubEnv('GEMINI_CLI_TRUST_WORKSPACE', 'true');
+        await start_sandbox(config, [], undefined, CLI_ARGV);
+        expect(getEnvFlags(findSpawnArgs('lxc', 'exec'))).toContain(
+          'GEMINI_CLI_TRUST_WORKSPACE=true',
+        );
+
+        vi.mocked(spawn).mockClear();
+        vi.stubEnv('GEMINI_CLI_TRUST_WORKSPACE', '');
+        await start_sandbox(config, [], undefined, CLI_ARGV);
+        const envFlags = getEnvFlags(findSpawnArgs('lxc', 'exec'));
+        expect(envFlags).toContain('SANDBOX=gemini-sandbox');
+        expect(
+          envFlags.filter((env) =>
+            env.startsWith('GEMINI_CLI_TRUST_WORKSPACE'),
+          ),
+        ).toEqual([]);
+      });
+
+      it('passes GEMINI_RESTRICTED_MODE to the container', async () => {
+        vi.stubEnv('TEST_LXC_LIST_OUTPUT', LXC_RUNNING);
+        mockContainerSpawn();
+        const config: SandboxConfig = createMockSandboxConfig({
+          command: 'lxc',
+          image: 'gemini-sandbox',
+        });
+
+        // Set on its own.
+        vi.stubEnv('GEMINI_RESTRICTED_MODE', 'true');
+        vi.stubEnv('GEMINI_CLI_TRUST_WORKSPACE', '');
+        await start_sandbox(config, [], undefined, CLI_ARGV);
+        let envFlags = getEnvFlags(findSpawnArgs('lxc', 'exec'));
+        expect(envFlags).toContain('GEMINI_RESTRICTED_MODE=true');
+        expect(
+          envFlags.filter((env) =>
+            env.startsWith('GEMINI_CLI_TRUST_WORKSPACE'),
+          ),
+        ).toEqual([]);
+
+        // Set together with a trust decision from the environment.
+        vi.mocked(spawn).mockClear();
+        vi.stubEnv('GEMINI_CLI_TRUST_WORKSPACE', 'true');
+        await start_sandbox(config, [], undefined, CLI_ARGV);
+        envFlags = getEnvFlags(findSpawnArgs('lxc', 'exec'));
+        expect(envFlags).toContain('GEMINI_RESTRICTED_MODE=true');
+        expect(envFlags).toContain('GEMINI_CLI_TRUST_WORKSPACE=true');
+
+        // Not set.
+        vi.mocked(spawn).mockClear();
+        vi.stubEnv('GEMINI_RESTRICTED_MODE', '');
+        await start_sandbox(config, [], undefined, CLI_ARGV);
+        envFlags = getEnvFlags(findSpawnArgs('lxc', 'exec'));
+        expect(
+          envFlags.filter((env) => env.startsWith('GEMINI_RESTRICTED_MODE')),
+        ).toEqual([]);
       });
 
       it('should throw FatalSandboxError if lxc list fails', async () => {
