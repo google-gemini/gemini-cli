@@ -20,6 +20,10 @@ export class SandboxedFileSystemService implements FileSystemService {
     private cwd: string,
   ) {}
 
+  setSandboxManager(sandboxManager: SandboxManager): void {
+    this.sandboxManager = sandboxManager;
+  }
+
   private sanitizeAndValidatePath(filePath: string): string {
     const resolvedPath = resolveToRealPath(filePath);
     const workspace = resolveToRealPath(this.sandboxManager.getWorkspace());

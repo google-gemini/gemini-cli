@@ -1879,6 +1879,16 @@ const SETTINGS_SCHEMA = {
           'Disable "Always allow" options in tool confirmation dialogs.',
         showInDialog: true,
       },
+      allowCommandSubstitution: {
+        type: 'boolean',
+        label: 'Allow Command Substitution',
+        category: 'Security',
+        requiresRestart: true,
+        default: false,
+        description:
+          'Allow command substitution ($(), backticks, <(), >(), and PowerShell subexpressions) in otherwise-approved shell commands without extra confirmation. Nested commands remain subject to policy checks, and this setting is ignored in untrusted folders or secure mode.',
+        showInDialog: true,
+      },
       enablePermanentToolApproval: {
         type: 'boolean',
         label: 'Allow Permanent Tool Approval',

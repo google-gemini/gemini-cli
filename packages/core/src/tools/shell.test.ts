@@ -65,7 +65,7 @@ import { isSubpath } from '../utils/paths.js';
 import * as crypto from 'node:crypto';
 import * as summarizer from '../utils/summarizer.js';
 import { ToolErrorType } from './tool-error.js';
-import { ApprovalMode } from '../policy/types.js';
+import { ApprovalMode, PolicyDecision } from '../policy/types.js';
 import {
   ToolConfirmationOutcome,
   type ToolSandboxExpansionConfirmationDetails,
@@ -2411,6 +2411,550 @@ EOF`;
           `Expected command to be blocked: ${command}`,
         ).toContain('Blocked');
       }
+    });
+
+    it('should return POLICY_VIOLATION error and actionable guidance when blocking command substitution', async () => {
+      const tool = new ShellTool(mockConfig, createMockMessageBus());
+      const command = 'echo $(whoami)';
+      const invocation = tool.build({ command });
+      const result = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(result.returnDisplay).toBe(
+        'Blocked: command substitution detected in shell command.',
+      );
+      expect(result.error?.type).toBe(ToolErrorType.POLICY_VIOLATION);
+      expect(result.error?.message).toBe(result.llmContent);
+      expect(result.llmContent).toContain(command);
+      expect(result.llmContent).toContain('separate plain commands');
+      expect(result.llmContent).toContain(
+        '"security.allowCommandSubstitution"',
+      );
+      expect(result.error?.message).toContain('separate plain commands');
+      expect(result.error?.message).toContain(
+        '"security.allowCommandSubstitution"',
+      );
+      expect(mockShellExecutionService).not.toHaveBeenCalled();
+    });
+
+    it('should block command substitution when PolicyEngine returns DENY even with user confirmation, confirmedCommand, or isClientInitiated', async () => {
+      const configWithDenyPolicy = Object.assign(Object.create(mockConfig), {
+        getPolicyEngine: () => ({
+          check: vi.fn().mockResolvedValue({ decision: PolicyDecision.DENY }),
+        }),
+      }) as Config;
+
+      const tool = new ShellTool(configWithDenyPolicy, createMockMessageBus());
+      const invocation = tool.build({ command: 'echo $(whoami)' });
+
+      // Simulate prior confirmation via onConfirm setting confirmedCommand
+      const details = await invocation.shouldConfirmExecute(
+        new AbortController().signal,
+        'ask_user',
+      );
+      expect(details).toBeTruthy();
+      if (details && details.onConfirm) {
+        await details.onConfirm(ToolConfirmationOutcome.ProceedOnce);
+      }
+
+      const confirmedResult = await invocation.execute({
+        abortSignal: new AbortController().signal,
+        isUserConfirmed: true,
+      });
+      expect(confirmedResult.returnDisplay).toBe(
+        'Blocked: command substitution detected in shell command.',
+      );
+      expect(confirmedResult.error?.type).toBe(ToolErrorType.POLICY_VIOLATION);
+
+      const clientInitiatedResult = await invocation.execute({
+        abortSignal: new AbortController().signal,
+        isClientInitiated: true,
+      });
+      expect(clientInitiatedResult.returnDisplay).toBe(
+        'Blocked: command substitution detected in shell command.',
+      );
+      expect(clientInitiatedResult.error?.type).toBe(
+        ToolErrorType.POLICY_VIOLATION,
+      );
+
+      const confirmedCommandOnlyResult = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+      expect(confirmedCommandOnlyResult.returnDisplay).toBe(
+        'Blocked: command substitution detected in shell command.',
+      );
+      expect(confirmedCommandOnlyResult.error?.type).toBe(
+        ToolErrorType.POLICY_VIOLATION,
+      );
+      expect(mockShellExecutionService).not.toHaveBeenCalled();
+    });
+
+    it('should allow command substitution when PolicyEngine returns ALLOW without risk even in non-interactive mode', async () => {
+      mockShellExecutionService.mockImplementation((_cmd, _cwd, _callback) => ({
+        pid: 12345,
+        result: Promise.resolve({
+          output: 'ok',
+          rawOutput: Buffer.from('ok'),
+          exitCode: 0,
+          signal: null,
+          error: null,
+          aborted: false,
+          pid: 12345,
+          executionMethod: 'child_process',
+          backgrounded: false,
+        }),
+      }));
+
+      const configWithAllowPolicy = Object.assign(Object.create(mockConfig), {
+        isInteractive: () => false,
+        getPolicyEngine: () => ({
+          check: vi.fn().mockResolvedValue({ decision: PolicyDecision.ALLOW }),
+        }),
+      }) as Config;
+
+      const tool = new ShellTool(configWithAllowPolicy, createMockMessageBus());
+      const invocation = tool.build({ command: 'echo $(git status)' });
+      const result = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+      expect(result.returnDisplay).not.toContain('Blocked');
+      expect(result.error).toBeUndefined();
+    });
+
+    it('should enforce user confirmation and interactivity for tainted/build-file risk even when PolicyEngine returns ALLOW', async () => {
+      mockShellExecutionService.mockImplementation((_cmd, _cwd, _callback) => ({
+        pid: 12345,
+        result: Promise.resolve({
+          output: 'ok',
+          rawOutput: Buffer.from('ok'),
+          exitCode: 0,
+          signal: null,
+          error: null,
+          aborted: false,
+          pid: 12345,
+          executionMethod: 'child_process',
+          backgrounded: false,
+        }),
+      }));
+
+      const interactiveAllowConfig = Object.assign(Object.create(mockConfig), {
+        isInteractive: () => true,
+        getPolicyEngine: () => ({
+          check: vi.fn().mockResolvedValue({ decision: PolicyDecision.ALLOW }),
+        }),
+      }) as Config;
+
+      const interactiveTool = new ShellTool(
+        interactiveAllowConfig,
+        createMockMessageBus(),
+      );
+      const interactiveInvocation = interactiveTool.build({
+        command: 'echo --evil-flag $(git status)',
+      });
+      vi.spyOn(
+        interactiveInvocation as unknown as {
+          hasTaintedOrBuildFileRisk: () => boolean;
+        },
+        'hasTaintedOrBuildFileRisk',
+      ).mockReturnValue(true);
+
+      // Blocked when unconfirmed
+      const unconfirmedResult = await interactiveInvocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+      expect(unconfirmedResult.returnDisplay).toBe(
+        'Blocked: command substitution detected in shell command.',
+      );
+      expect(unconfirmedResult.error?.type).toBe(
+        ToolErrorType.POLICY_VIOLATION,
+      );
+
+      // Blocked when only isClientInitiated (not explicitly user-confirmed)
+      const clientInitiatedResult = await interactiveInvocation.execute({
+        abortSignal: new AbortController().signal,
+        isClientInitiated: true,
+      });
+      expect(clientInitiatedResult.returnDisplay).toBe(
+        'Blocked: command substitution detected in shell command.',
+      );
+      expect(clientInitiatedResult.error?.type).toBe(
+        ToolErrorType.POLICY_VIOLATION,
+      );
+
+      // Allowed when explicitly user-confirmed in interactive mode
+      const confirmedResult = await interactiveInvocation.execute({
+        abortSignal: new AbortController().signal,
+        isUserConfirmed: true,
+      });
+      expect(confirmedResult.returnDisplay).not.toContain('Blocked');
+      expect(confirmedResult.error).toBeUndefined();
+
+      // Blocked in non-interactive mode even with isUserConfirmed
+      const nonInteractiveAllowConfig = Object.assign(
+        Object.create(mockConfig),
+        {
+          isInteractive: () => false,
+          getPolicyEngine: () => ({
+            check: vi
+              .fn()
+              .mockResolvedValue({ decision: PolicyDecision.ALLOW }),
+          }),
+        },
+      ) as Config;
+
+      const nonInteractiveTool = new ShellTool(
+        nonInteractiveAllowConfig,
+        createMockMessageBus(),
+      );
+      const nonInteractiveInvocation = nonInteractiveTool.build({
+        command: 'echo --evil-flag $(git status)',
+      });
+      vi.spyOn(
+        nonInteractiveInvocation as unknown as {
+          hasTaintedOrBuildFileRisk: () => boolean;
+        },
+        'hasTaintedOrBuildFileRisk',
+      ).mockReturnValue(true);
+
+      const nonInteractiveResult = await nonInteractiveInvocation.execute({
+        abortSignal: new AbortController().signal,
+        isUserConfirmed: true,
+      });
+      expect(nonInteractiveResult.returnDisplay).toBe(
+        'Blocked: command substitution detected in shell command.',
+      );
+      expect(nonInteractiveResult.error?.type).toBe(
+        ToolErrorType.POLICY_VIOLATION,
+      );
+    });
+
+    it('should gate PolicyEngine ASK_USER on interactivity, confirmation, and client-initiated escalation', async () => {
+      mockShellExecutionService.mockImplementation((_cmd, _cwd, _callback) => ({
+        pid: 12345,
+        result: Promise.resolve({
+          output: 'ok',
+          rawOutput: Buffer.from('ok'),
+          exitCode: 0,
+          signal: null,
+          error: null,
+          aborted: false,
+          pid: 12345,
+          executionMethod: 'child_process',
+          backgrounded: false,
+        }),
+      }));
+
+      const interactiveAskConfig = Object.assign(Object.create(mockConfig), {
+        isInteractive: () => true,
+        getSandboxEnabled: () => true,
+        getPolicyEngine: () => ({
+          check: vi
+            .fn()
+            .mockResolvedValue({ decision: PolicyDecision.ASK_USER }),
+        }),
+      }) as Config;
+
+      const tool = new ShellTool(interactiveAskConfig, createMockMessageBus());
+
+      // Unconfirmed is blocked
+      const unconfirmedResult = await tool
+        .build({ command: 'echo $(whoami)' })
+        .execute({ abortSignal: new AbortController().signal });
+      expect(unconfirmedResult.error?.type).toBe(
+        ToolErrorType.POLICY_VIOLATION,
+      );
+
+      // Explicitly user-confirmed is allowed
+      const confirmedResult = await tool
+        .build({ command: 'echo $(whoami)' })
+        .execute({
+          abortSignal: new AbortController().signal,
+          isUserConfirmed: true,
+        });
+      expect(confirmedResult.returnDisplay).not.toContain('Blocked');
+      expect(confirmedResult.error).toBeUndefined();
+
+      // Client-initiated without additional_permissions is allowed
+      const clientInitiatedResult = await tool
+        .build({ command: 'echo $(whoami)' })
+        .execute({
+          abortSignal: new AbortController().signal,
+          isClientInitiated: true,
+        });
+      expect(clientInitiatedResult.returnDisplay).not.toContain('Blocked');
+      expect(clientInitiatedResult.error).toBeUndefined();
+
+      // Client-initiated WITH additional_permissions is blocked
+      const escalatedResult = await tool
+        .build({
+          command: 'echo $(whoami)',
+          additional_permissions: { network: true },
+        })
+        .execute({
+          abortSignal: new AbortController().signal,
+          isClientInitiated: true,
+        });
+      expect(escalatedResult.returnDisplay).toBe(
+        'Blocked: command substitution detected in shell command.',
+      );
+      expect(escalatedResult.error?.type).toBe(ToolErrorType.POLICY_VIOLATION);
+
+      // Non-interactive ASK_USER is blocked even with isClientInitiated or isUserConfirmed
+      const nonInteractiveAskConfig = Object.assign(Object.create(mockConfig), {
+        isInteractive: () => false,
+        getPolicyEngine: () => ({
+          check: vi
+            .fn()
+            .mockResolvedValue({ decision: PolicyDecision.ASK_USER }),
+        }),
+      }) as Config;
+      const nonInteractiveTool = new ShellTool(
+        nonInteractiveAskConfig,
+        createMockMessageBus(),
+      );
+
+      const nonInteractiveClientResult = await nonInteractiveTool
+        .build({ command: 'echo $(whoami)' })
+        .execute({
+          abortSignal: new AbortController().signal,
+          isClientInitiated: true,
+        });
+      expect(nonInteractiveClientResult.error?.type).toBe(
+        ToolErrorType.POLICY_VIOLATION,
+      );
+
+      const nonInteractiveConfirmedResult = await nonInteractiveTool
+        .build({ command: 'echo $(whoami)' })
+        .execute({
+          abortSignal: new AbortController().signal,
+          isUserConfirmed: true,
+        });
+      expect(nonInteractiveConfirmedResult.error?.type).toBe(
+        ToolErrorType.POLICY_VIOLATION,
+      );
+    });
+
+    it('should enforce effective YOLO trust/disable checks and tolerate partial mockConfig when PolicyEngine is absent', async () => {
+      mockShellExecutionService.mockImplementation((_cmd, _cwd, _callback) => ({
+        pid: 12345,
+        result: Promise.resolve({
+          output: 'ok',
+          rawOutput: Buffer.from('ok'),
+          exitCode: 0,
+          signal: null,
+          error: null,
+          aborted: false,
+          pid: 12345,
+          executionMethod: 'child_process',
+          backgrounded: false,
+        }),
+      }));
+
+      // 1. YOLO blocked when isYoloModeDisabled returns true
+      const yoloDisabledConfig = Object.assign(Object.create(mockConfig), {
+        getApprovalMode: () => ApprovalMode.YOLO,
+        isYoloModeDisabled: () => true,
+        isTrustedFolder: () => true,
+      }) as Config;
+      const disabledResult = await new ShellTool(
+        yoloDisabledConfig,
+        createMockMessageBus(),
+      )
+        .build({ command: 'echo $(whoami)' })
+        .execute({ abortSignal: new AbortController().signal });
+      expect(disabledResult.returnDisplay).toBe(
+        'Blocked: command substitution detected in shell command.',
+      );
+      expect(disabledResult.error?.type).toBe(ToolErrorType.POLICY_VIOLATION);
+
+      // 2. YOLO blocked when isTrustedFolder returns false
+      const untrustedYoloConfig = Object.assign(Object.create(mockConfig), {
+        getApprovalMode: () => ApprovalMode.YOLO,
+        isYoloModeDisabled: () => false,
+        isTrustedFolder: () => false,
+      }) as Config;
+      const untrustedResult = await new ShellTool(
+        untrustedYoloConfig,
+        createMockMessageBus(),
+      )
+        .build({ command: 'echo $(whoami)' })
+        .execute({ abortSignal: new AbortController().signal });
+      expect(untrustedResult.returnDisplay).toBe(
+        'Blocked: command substitution detected in shell command.',
+      );
+      expect(untrustedResult.error?.type).toBe(ToolErrorType.POLICY_VIOLATION);
+
+      // 3. Minimal partial mockConfig missing optional policy/trust/interactive methods does not throw
+      const minimalConfig = {
+        get config() {
+          return this;
+        },
+        getDebugMode: () => false,
+        getTargetDir: () => tempRootDir,
+        getWorkspaceContext: () => new WorkspaceContext(tempRootDir),
+        validatePathAccess: () => null,
+        getShellToolInactivityTimeout: () => 1000,
+        isInteractiveShellEnabled: () => false,
+        getEnableShellOutputEfficiency: () => true,
+        getSandboxEnabled: () => false,
+        getSummarizeToolOutputConfig: () => undefined,
+        getShellBackgroundCompletionBehavior: () => 'silent',
+        sanitizationConfig: {},
+        sandboxManager: mockSandboxManager,
+      } as unknown as Config;
+
+      const minimalBlockedResult = await new ShellTool(
+        minimalConfig,
+        createMockMessageBus(),
+      )
+        .build({ command: 'echo $(whoami)' })
+        .execute({ abortSignal: new AbortController().signal });
+      expect(minimalBlockedResult.returnDisplay).toBe(
+        'Blocked: command substitution detected in shell command.',
+      );
+      expect(minimalBlockedResult.error?.type).toBe(
+        ToolErrorType.POLICY_VIOLATION,
+      );
+
+      const minimalConfirmedResult = await new ShellTool(
+        minimalConfig,
+        createMockMessageBus(),
+      )
+        .build({ command: 'echo $(whoami)' })
+        .execute({
+          abortSignal: new AbortController().signal,
+          isUserConfirmed: true,
+        });
+      expect(minimalConfirmedResult.returnDisplay).not.toContain('Blocked');
+      expect(minimalConfirmedResult.error).toBeUndefined();
+
+      // 4. Minimal YOLO mockConfig missing isYoloModeDisabled/isTrustedFolder allows execution
+      const minimalYoloConfig = Object.assign(Object.create(minimalConfig), {
+        getApprovalMode: () => ApprovalMode.YOLO,
+      }) as Config;
+
+      const minimalYoloResult = await new ShellTool(
+        minimalYoloConfig,
+        createMockMessageBus(),
+      )
+        .build({ command: 'echo $(whoami)' })
+        .execute({ abortSignal: new AbortController().signal });
+      expect(minimalYoloResult.returnDisplay).not.toContain('Blocked');
+      expect(minimalYoloResult.error).toBeUndefined();
+
+      // 5. Engine-less YOLO still blocks unparseable substitution and runtime secure mode
+      const unparseableYoloResult = await new ShellTool(
+        minimalYoloConfig,
+        createMockMessageBus(),
+      )
+        .build({ command: 'echo $(whoami' })
+        .execute({ abortSignal: new AbortController().signal });
+      expect(unparseableYoloResult.returnDisplay).toBe(
+        'Blocked: command substitution detected in shell command.',
+      );
+      expect(unparseableYoloResult.llmContent).not.toContain(
+        '"security.allowCommandSubstitution"',
+      );
+
+      const remoteSecureYoloConfig = Object.assign(
+        Object.create(minimalYoloConfig),
+        {
+          getRemoteAdminSettings: () => ({ strictModeDisabled: false }),
+        },
+      ) as Config;
+      const remoteSecureYoloResult = await new ShellTool(
+        remoteSecureYoloConfig,
+        createMockMessageBus(),
+      )
+        .build({ command: 'echo $(whoami)' })
+        .execute({ abortSignal: new AbortController().signal });
+      expect(remoteSecureYoloResult.returnDisplay).toBe(
+        'Blocked: command substitution detected in shell command.',
+      );
+      expect(remoteSecureYoloResult.llmContent).not.toContain(
+        '"security.allowCommandSubstitution"',
+      );
+    });
+
+    it('should omit misleading settings/confirmation advice for DENY, taint risk, and explicit allowCommandSubstitution=false', async () => {
+      // 1. PolicyDecision.DENY surfaces denyMessage without suggesting confirmation or settings.json
+      const denyConfig = Object.assign(Object.create(mockConfig), {
+        getPolicyEngine: () => ({
+          check: vi.fn().mockResolvedValue({
+            decision: PolicyDecision.DENY,
+            rule: {
+              toolName: 'run_shell_command',
+              decision: PolicyDecision.DENY,
+              denyMessage: 'rm is prohibited by security policy.',
+            },
+          }),
+        }),
+      }) as Config;
+      const denyResult = await new ShellTool(denyConfig, createMockMessageBus())
+        .build({ command: 'echo $(rm -rf /)' })
+        .execute({ abortSignal: new AbortController().signal });
+      expect(denyResult.llmContent).toContain(
+        'rm is prohibited by security policy.',
+      );
+      expect(denyResult.llmContent).not.toContain(
+        '"security.allowCommandSubstitution"',
+      );
+      expect(denyResult.llmContent).not.toContain('confirm execution');
+
+      // 2. Taint/build-file risk does not suggest security.allowCommandSubstitution
+      const riskConfig = Object.assign(Object.create(mockConfig), {
+        isInteractive: () => true,
+        getPolicyEngine: () => ({
+          check: vi.fn().mockResolvedValue({ decision: PolicyDecision.ALLOW }),
+        }),
+      }) as Config;
+      const riskInvocation = new ShellTool(
+        riskConfig,
+        createMockMessageBus(),
+      ).build({ command: 'echo $(git status)' });
+      vi.spyOn(
+        riskInvocation as unknown as {
+          hasTaintedOrBuildFileRisk: () => boolean;
+        },
+        'hasTaintedOrBuildFileRisk',
+      ).mockReturnValue(true);
+      const riskResult = await riskInvocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+      expect(riskResult.llmContent).toContain(
+        'tainted arguments or modified build files',
+      );
+      expect(riskResult.llmContent).not.toContain(
+        '"security.allowCommandSubstitution"',
+      );
+
+      // 3. Explicit rule allowCommandSubstitution: false omits settings.json recommendation
+      const explicitFalseConfig = Object.assign(Object.create(mockConfig), {
+        isInteractive: () => true,
+        getPolicyEngine: () => ({
+          check: vi.fn().mockResolvedValue({
+            decision: PolicyDecision.ASK_USER,
+            rule: {
+              toolName: 'run_shell_command',
+              decision: PolicyDecision.ALLOW,
+              allowCommandSubstitution: false,
+            },
+          }),
+          isTrustedFolder: () => true,
+          isInSecureMode: () => false,
+        }),
+      }) as Config;
+      const explicitFalseResult = await new ShellTool(
+        explicitFalseConfig,
+        createMockMessageBus(),
+      )
+        .build({ command: 'echo $(whoami)' })
+        .execute({ abortSignal: new AbortController().signal });
+      expect(explicitFalseResult.llmContent).toContain('confirm execution');
+      expect(explicitFalseResult.llmContent).not.toContain(
+        '"security.allowCommandSubstitution"',
+      );
     });
   });
 

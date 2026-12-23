@@ -37,8 +37,10 @@ import type { AgentLoopContext } from '../config/agent-loop-context.js';
 export function getPolicyDenialError(
   config: Config,
   rule?: PolicyRule,
+  denyReason?: string,
 ): { errorMessage: string; errorType: ToolErrorType } {
-  const denyMessage = rule?.denyMessage ? ` ${rule.denyMessage}` : '';
+  const detail = rule?.denyMessage ?? denyReason;
+  const denyMessage = detail ? ` ${detail}` : '';
   return {
     errorMessage: `Tool execution denied by policy.${denyMessage}`,
     errorType: ToolErrorType.POLICY_VIOLATION,
@@ -101,10 +103,7 @@ export async function checkPolicy(
     }
   }
 
-  return {
-    decision,
-    rule: result.rule,
-  };
+  return result;
 }
 
 /**

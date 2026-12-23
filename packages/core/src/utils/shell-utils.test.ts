@@ -892,6 +892,17 @@ describe('resolveExecutable', () => {
   });
 });
 
+describe('host shell expansion before wrapper execution', () => {
+  it.each([
+    ['bash', 'pwsh -Command echo `whoami`'],
+    ['bash', 'pwsh -Command echo <(whoami)'],
+    ['bash', `cmd /c "echo '$(whoami)'"`],
+    ['powershell', 'cmd /c echo @(whoami)'],
+  ] as const)('detects expansion in %s for %s', (shell, command) => {
+    expect(detectCommandSubstitution(command, shell)).toBe(true);
+  });
+});
+
 describe('detectCommandSubstitution (PowerShell)', () => {
   beforeEach(() => {
     mockPlatform.mockReturnValue('win32');
@@ -1444,6 +1455,73 @@ describe('detectCommandSubstitution & extractWrappedShellCommands (wrapper bypas
       expect(
         commandInvokesExecutable("pwsh -c 'echo ‘$(git diff)’'", gitTargets),
       ).toBe(false);
+    });
+  });
+
+  describe('cross-shell shellOverride and unresolved PowerShell commands', () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it('parses Bash syntax directly on a Windows host when shellOverride is bash', () => {
+      mockPlatform.mockReturnValue('win32');
+      vi.stubEnv('ComSpec', 'powershell.exe');
+      mockSpawnSync.mockClear();
+
+      const parsed = parseCommandDetails(
+        'echo <(cat /etc/hosts)',
+        undefined,
+        'bash',
+      );
+      expect(mockSpawnSync).not.toHaveBeenCalled();
+      expect(parsed?.hasError).toBe(false);
+      expect(parsed?.details.map((d) => d.name)).toEqual([
+        'echo',
+        'process substitution',
+        'cat',
+      ]);
+      expect(detectCommandSubstitution('echo <(cat /etc/hosts)', 'bash')).toBe(
+        true,
+      );
+    });
+
+    it('fails closed without Bash fallback when PowerShell AST reports hasUnresolvedCommand', () => {
+      mockPlatform.mockReturnValue('win32');
+      vi.stubEnv('ComSpec', 'powershell.exe');
+      mockSpawnSync.mockReturnValue({
+        stdout: Buffer.from(
+          JSON.stringify({
+            success: true,
+            hasUnresolvedCommand: true,
+            commands: [
+              { name: 'Write-Host', text: 'Write-Host ok', startIndex: 0 },
+            ],
+            hasRedirection: false,
+            hasCommandSubstitution: false,
+          }),
+        ),
+        stderr: Buffer.from(''),
+        status: 0,
+        error: undefined,
+      });
+
+      // `& $cmd` would parse without error in Bash (empty background statement + variable command),
+      // so PowerShell must preserve hasError/hasUnresolvedCommand rather than falling back to Bash.
+      const parsed = parseCommandDetails('Write-Host ok; & $cmd');
+      expect(parsed).toEqual({
+        details: [
+          {
+            name: 'Write-Host',
+            text: 'Write-Host ok',
+            startIndex: 0,
+            args: undefined,
+          },
+        ],
+        hasError: true,
+        hasRedirection: false,
+        hasCommandSubstitution: false,
+        hasUnresolvedCommand: true,
+      });
     });
   });
 });

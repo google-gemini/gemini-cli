@@ -884,36 +884,40 @@ describe('Scheduler (Orchestrator)', () => {
       expect(mockExecutor.execute).toHaveBeenCalled();
     });
 
-    it('should escalate ALLOW to DENY when invocation detects taint risk in non-interactive mode', async () => {
-      vi.mocked(checkPolicy).mockResolvedValue({
-        decision: PolicyDecision.ALLOW,
-        rule: undefined,
-      });
+    it.each([false, true])(
+      'denies non-interactive taint risk (ask hook %s)',
+      async (askHook) => {
+        if (askHook) installAskHook();
+        vi.mocked(checkPolicy).mockResolvedValue({
+          decision: PolicyDecision.ALLOW,
+          rule: undefined,
+        });
 
-      mockConfig.isInteractive = vi.fn().mockReturnValue(false);
+        mockConfig.isInteractive = vi.fn().mockReturnValue(false);
 
-      const taintInvocation = {
-        ...mockInvocation,
-        hasTaintedOrBuildFileRisk: vi.fn().mockReturnValue(true),
-      };
-      mockTool.build = vi.fn().mockReturnValue(taintInvocation);
+        const taintInvocation = {
+          ...mockInvocation,
+          hasTaintedOrBuildFileRisk: vi.fn().mockReturnValue(true),
+        };
+        mockTool.build = vi.fn().mockReturnValue(taintInvocation);
 
-      mockExecutor.execute.mockResolvedValue({
-        status: CoreToolCallStatus.Success,
-      } as unknown as SuccessfulToolCall);
+        mockExecutor.execute.mockResolvedValue({
+          status: CoreToolCallStatus.Success,
+        } as unknown as SuccessfulToolCall);
 
-      await scheduler.schedule(req1, signal);
+        await scheduler.schedule(req1, signal);
 
-      expect(resolveConfirmation).not.toHaveBeenCalled();
-      expect(mockExecutor.execute).not.toHaveBeenCalled();
-      expect(mockStateManager.updateStatus).toHaveBeenCalledWith(
-        'call-1',
-        CoreToolCallStatus.Error,
-        expect.objectContaining({
-          errorType: ToolErrorType.POLICY_VIOLATION,
-        }),
-      );
-    });
+        expect(resolveConfirmation).not.toHaveBeenCalled();
+        expect(mockExecutor.execute).not.toHaveBeenCalled();
+        expect(mockStateManager.updateStatus).toHaveBeenCalledWith(
+          'call-1',
+          CoreToolCallStatus.Error,
+          expect.objectContaining({
+            errorType: ToolErrorType.POLICY_VIOLATION,
+          }),
+        );
+      },
+    );
 
     it('should auto-approve remaining identical tools in batch after ProceedAlways', async () => {
       // First call requires confirmation, second is auto-approved (simulating policy update)
@@ -992,12 +996,7 @@ describe('Scheduler (Orchestrator)', () => {
       expect(mockExecutor.execute).toHaveBeenCalled();
     });
 
-    it('should pass forcedDecision: "ask_user" when hookDecision is ask', async () => {
-      vi.mocked(checkPolicy).mockResolvedValue({
-        decision: PolicyDecision.ALLOW,
-        rule: undefined,
-      });
-
+    function installAskHook() {
       const mockHookSystem = {
         fireBeforeToolEvent: vi.fn().mockResolvedValue({
           shouldStopExecution: () => false,
@@ -1007,6 +1006,48 @@ describe('Scheduler (Orchestrator)', () => {
         }),
       };
       mockConfig.getHookSystem = vi.fn().mockReturnValue(mockHookSystem);
+    }
+
+    it('preserves headless substitution denial details when a hook asks for confirmation', async () => {
+      installAskHook();
+      mockConfig.isInteractive = vi.fn().mockReturnValue(false);
+      const denyReason =
+        'Command substitution is restricted by policy in this environment.';
+      vi.mocked(checkPolicy).mockResolvedValue({
+        decision: PolicyDecision.DENY,
+        rule: { toolName: 'run_shell_command', decision: PolicyDecision.ALLOW },
+        denyReason,
+      });
+
+      await scheduler.schedule(req1, signal);
+
+      expect(resolveConfirmation).not.toHaveBeenCalled();
+      expect(mockExecutor.execute).not.toHaveBeenCalled();
+      expect(mockStateManager.updateStatus).toHaveBeenCalledWith(
+        'call-1',
+        CoreToolCallStatus.Error,
+        expect.objectContaining({
+          errorType: ToolErrorType.POLICY_VIOLATION,
+          responseParts: expect.arrayContaining([
+            expect.objectContaining({
+              functionResponse: expect.objectContaining({
+                response: {
+                  error: 'Tool execution denied by policy. ' + denyReason,
+                },
+              }),
+            }),
+          ]),
+        }),
+      );
+    });
+
+    it('should pass forcedDecision: "ask_user" when hookDecision is ask', async () => {
+      vi.mocked(checkPolicy).mockResolvedValue({
+        decision: PolicyDecision.ALLOW,
+        rule: undefined,
+      });
+
+      installAskHook();
 
       vi.mocked(resolveConfirmation).mockResolvedValue({
         outcome: ToolConfirmationOutcome.ProceedOnce,

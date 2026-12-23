@@ -782,6 +782,7 @@ export class Config implements McpContext, AgentLoopContext {
   private _clientVersion: string;
 
   private fileSystemService: FileSystemService;
+  private sandboxedFileSystemService?: SandboxedFileSystemService;
   private trackerService?: TrackerService;
   readonly topicState = new TopicState();
   private contentGeneratorConfig!: ContentGeneratorConfig;
@@ -1040,10 +1041,16 @@ export class Config implements McpContext, AgentLoopContext {
     this.worktreeSettings = params.worktreeSettings;
 
     this._sandboxPolicyManager = new SandboxPolicyManager();
-    const initialApprovalMode =
+    this.trustedFolder = params.trustedFolder;
+    this.disableYoloMode = params.disableYoloMode ?? false;
+    const requestedApprovalMode =
       params.approvalMode ??
       params.policyEngineConfig?.approvalMode ??
-      'default';
+      ApprovalMode.DEFAULT;
+    const initialApprovalMode =
+      requestedApprovalMode === ApprovalMode.YOLO && this.isYoloModeDisabled()
+        ? ApprovalMode.DEFAULT
+        : requestedApprovalMode;
 
     this.sandboxManager = createSandboxManager(
       this.sandbox,
@@ -1063,10 +1070,11 @@ export class Config implements McpContext, AgentLoopContext {
       !(this.sandboxManager instanceof NoopSandboxManager) &&
       this.sandbox?.enabled
     ) {
-      this.fileSystemService = new SandboxedFileSystemService(
+      this.sandboxedFileSystemService = new SandboxedFileSystemService(
         this.sandboxManager,
         params.targetDir,
       );
+      this.fileSystemService = this.sandboxedFileSystemService;
     } else {
       this.fileSystemService = new StandardFileSystemService();
     }
@@ -1277,7 +1285,6 @@ export class Config implements McpContext, AgentLoopContext {
     this.compressionThreshold = params.compressionThreshold;
     this.interactive = params.interactive ?? false;
     this.ptyInfo = params.ptyInfo ?? 'child_process';
-    this.trustedFolder = params.trustedFolder;
     this.directWebFetch = params.directWebFetch ?? false;
     this.useRipgrep = params.useRipgrep ?? true;
     this.useBackgroundColor = params.useBackgroundColor ?? true;
@@ -1347,17 +1354,16 @@ export class Config implements McpContext, AgentLoopContext {
       params.policyUpdateConfirmationRequest;
 
     this.disableAlwaysAllow = params.disableAlwaysAllow ?? false;
-    const engineApprovalMode =
-      params.approvalMode ??
-      params.policyEngineConfig?.approvalMode ??
-      ApprovalMode.DEFAULT;
     this.policyEngine = new PolicyEngine(
       {
         ...params.policyEngineConfig,
-        approvalMode: engineApprovalMode,
+        approvalMode: initialApprovalMode,
         disableAlwaysAllow: this.disableAlwaysAllow,
         sandboxManager: this.sandboxManager,
         isTrustedFolder: () => this.isTrustedFolder(),
+        isYoloModeDisabled: () => this.isYoloModeDisabled(),
+        isSecureModeEnabled: () =>
+          this.remoteAdminSettings?.strictModeDisabled === false,
       },
       checkerRunner,
     );
@@ -1397,7 +1403,6 @@ export class Config implements McpContext, AgentLoopContext {
       params.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
       DEFAULT_MAX_ATTEMPTS,
     );
-    this.disableYoloMode = params.disableYoloMode ?? false;
     this.rawOutput = params.rawOutput ?? false;
     this.acceptRawOutputRisk = params.acceptRawOutputRisk ?? false;
 
@@ -1820,6 +1825,9 @@ export class Config implements McpContext, AgentLoopContext {
       this.getApprovalMode(),
     );
     this.shellExecutionConfig.sandboxManager = this.sandboxManager;
+    this.policyEngine?.setSandboxManager(this.sandboxManager);
+    // ACP may wrap the original service. Keep its delegate up to date.
+    this.sandboxedFileSystemService?.setSandboxManager(this.sandboxManager);
   }
 
   get sandboxPolicyManager() {
@@ -1928,7 +1936,11 @@ export class Config implements McpContext, AgentLoopContext {
   }
 
   setRemoteAdminSettings(settings: AdminControlsSettings | undefined): void {
+    const previousApprovalMode = this.getApprovalMode();
     this.remoteAdminSettings = settings;
+    if (this.getApprovalMode() !== previousApprovalMode) {
+      this.refreshSandboxManager();
+    }
   }
 
   shouldLoadMemoryFromIncludeDirectories(): boolean {
@@ -2845,6 +2857,10 @@ export class Config implements McpContext, AgentLoopContext {
       );
     }
 
+    if (mode === ApprovalMode.YOLO && this.isYoloModeDisabled()) {
+      throw new Error('Cannot enable YOLO mode when YOLO mode is disabled.');
+    }
+
     const currentMode = this.getApprovalMode();
     if (currentMode !== mode) {
       this.logCurrentModeDuration(currentMode);
@@ -2893,7 +2909,11 @@ export class Config implements McpContext, AgentLoopContext {
   }
 
   isYoloModeDisabled(): boolean {
-    return this.disableYoloMode || !this.isTrustedFolder();
+    return (
+      this.disableYoloMode ||
+      this.remoteAdminSettings?.strictModeDisabled === false ||
+      !this.isTrustedFolder()
+    );
   }
 
   getDisableAlwaysAllow(): boolean {

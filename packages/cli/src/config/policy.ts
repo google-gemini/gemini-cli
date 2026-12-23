@@ -67,6 +67,10 @@ export async function createPolicyEngineConfig(
     disableAlwaysAllow:
       settings.security?.disableAlwaysAllow ||
       settings.admin?.secureModeEnabled,
+    allowCommandSubstitution:
+      settings.security?.allowCommandSubstitution === true &&
+      !settings.admin?.secureModeEnabled,
+    secureModeEnabled: Boolean(settings.admin?.secureModeEnabled),
   };
 
   return createCorePolicyEngineConfig(

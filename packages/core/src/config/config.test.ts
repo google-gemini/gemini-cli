@@ -24,7 +24,7 @@ import { DEFAULT_MAX_ATTEMPTS } from '../utils/retry.js';
 import { ExperimentFlags } from '../code_assist/experiments/flagNames.js';
 import { debugLogger } from '../utils/debugLogger.js';
 import { coreEvents } from '../utils/events.js';
-import { ApprovalMode } from '../policy/types.js';
+import { ApprovalMode, PolicyDecision } from '../policy/types.js';
 import {
   HookType,
   HookEventName,
@@ -116,7 +116,8 @@ vi.mock('../utils/fileUtils.js', () => ({
   fileExists: vi.fn(),
 }));
 
-vi.mock('../utils/shell-utils.js', () => ({
+vi.mock('../utils/shell-utils.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../utils/shell-utils.js')>()),
   resolveExecutable: vi.fn(),
 }));
 
@@ -2327,6 +2328,81 @@ describe('setApprovalMode with folder trust', () => {
     model: 'test-model',
     cwd: '.',
   };
+
+  it.each([true, false])(
+    'clamps disabled initial YOLO mode (top-level request %s)',
+    (topLevel) => {
+      const config = new Config({
+        ...baseParams,
+        trustedFolder: true,
+        disableYoloMode: true,
+        ...(topLevel
+          ? { approvalMode: ApprovalMode.YOLO }
+          : { policyEngineConfig: { approvalMode: ApprovalMode.YOLO } }),
+      });
+      expect(config.getApprovalMode()).toBe(ApprovalMode.DEFAULT);
+      expect(config.getPolicyEngine().getApprovalMode()).toBe(
+        ApprovalMode.DEFAULT,
+      );
+      expect(() => config.setApprovalMode(ApprovalMode.YOLO)).toThrow(
+        'Cannot enable YOLO mode when YOLO mode is disabled.',
+      );
+    },
+  );
+
+  it('preserves the sandbox filesystem and its adapter across mode changes', () => {
+    const config = new Config({
+      ...baseParams,
+      trustedFolder: true,
+      sandbox: { enabled: true, command: 'docker' },
+    });
+    const original = config.getFileSystemService();
+    const adapter = new Proxy(original, {});
+    config.setFileSystemService(adapter);
+    config.setApprovalMode(ApprovalMode.YOLO);
+    expect(config.getFileSystemService()).toBe(adapter);
+    expect(original).toMatchObject({ sandboxManager: config.sandboxManager });
+  });
+
+  it('applies remote secure mode immediately to YOLO and substitution permissions', async () => {
+    const config = new Config({
+      ...baseParams,
+      trustedFolder: true,
+      approvalMode: ApprovalMode.YOLO,
+      policyEngineConfig: {
+        allowCommandSubstitution: true,
+        rules: [
+          { toolName: 'run_shell_command', decision: PolicyDecision.ALLOW },
+        ],
+      },
+    });
+    const engine = config.getPolicyEngine();
+    const call = {
+      name: 'run_shell_command',
+      args: { command: 'echo $(pwd)' },
+    };
+    expect(config.getApprovalMode()).toBe(ApprovalMode.YOLO);
+    expect((await engine.check(call, undefined)).decision).toBe(
+      PolicyDecision.ALLOW,
+    );
+    const initialSandboxManager = config.sandboxManager;
+    expect(config.getShellExecutionConfig().sandboxManager).toBe(
+      initialSandboxManager,
+    );
+    config.setRemoteAdminSettings({ strictModeDisabled: false });
+    expect(config.isYoloModeDisabled()).toBe(true);
+    expect(engine.getApprovalMode()).toBe(ApprovalMode.DEFAULT);
+    expect(config.sandboxManager).not.toBe(initialSandboxManager);
+    expect(config.getShellExecutionConfig().sandboxManager).toBe(
+      config.sandboxManager,
+    );
+    expect((await engine.check(call, undefined)).decision).toBe(
+      PolicyDecision.ASK_USER,
+    );
+    expect(() => config.setApprovalMode(ApprovalMode.YOLO)).toThrow(
+      'Cannot enable YOLO mode when YOLO mode is disabled.',
+    );
+  });
 
   it('should throw an error when setting YOLO mode in an untrusted folder', () => {
     const config = new Config(baseParams);

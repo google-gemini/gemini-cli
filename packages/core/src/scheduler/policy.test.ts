@@ -71,6 +71,22 @@ describe('policy.ts', () => {
       );
     });
 
+    it('forwards headless denial details without changing the matched rule', async () => {
+      const result = {
+        decision: PolicyDecision.DENY,
+        rule: { toolName: 'run_shell_command', decision: PolicyDecision.ALLOW },
+        denyReason: 'Rewrite as separate plain commands.',
+      };
+      const config = {
+        getPolicyEngine: () => ({ check: vi.fn().mockResolvedValue(result) }),
+      } as unknown as Config;
+      const toolCall = {
+        request: { name: 'run_shell_command', args: {} },
+        tool: { name: 'run_shell_command' },
+      } as ValidatingToolCall;
+      expect(await checkPolicy(toolCall, config)).toEqual(result);
+    });
+
     it('should pass serverName and toolAnnotations for MCP tools', async () => {
       const mockPolicyEngine = {
         check: vi.fn().mockResolvedValue({ decision: PolicyDecision.ALLOW }),
@@ -846,6 +862,7 @@ describe('policy.ts', () => {
       const { errorMessage, errorType } = getPolicyDenialError(
         mockConfig,
         rule,
+        'Fallback detail',
       );
 
       expect(errorMessage).toBe('Tool execution denied by policy. Custom Deny');

@@ -13,7 +13,7 @@ import {
   parseCommandDetails,
   parseCommandDetailsAsync,
   isDefaultParseCommandDetails,
-  stripShellWrapper,
+  unwrapShellWrapperWithTarget,
   extractWrappedShellCommands,
   commandInvokesExecutable,
   hasRedirection,
@@ -22,6 +22,7 @@ import {
   hasUnresolvedShellExpansion,
   detectCommandSubstitution,
   extractStringFromParseEntry,
+  type ShellType,
 } from '../utils/shell-utils.js';
 import { runWithCommandParseCache } from '../utils/shell-parse-cache.js';
 import { parse as shellParse } from 'shell-quote';
@@ -36,6 +37,10 @@ import {
   type CheckResult,
   ALWAYS_ALLOW_PRIORITY_FRACTION,
 } from './types.js';
+import {
+  COMMAND_SUBSTITUTION_LABEL,
+  COMMAND_SUBSTITUTION_GUIDANCE,
+} from './command-substitution-messages.js';
 import { stableStringify } from './stable-stringify.js';
 import { SafeRegExp } from './safe-regex.js';
 import { debugLogger } from '../utils/debugLogger.js';
@@ -289,11 +294,16 @@ export class PolicyEngine {
   private checkers: SafetyCheckerRule[];
   private hookCheckers: HookCheckerRule[];
   private readonly defaultDecision: PolicyDecision;
+  private readonly configuredDefaultDecision?: PolicyDecision;
   private readonly nonInteractive: boolean;
   private readonly disableAlwaysAllow: boolean;
   private readonly checkerRunner?: CheckerRunner;
   private approvalMode: ApprovalMode;
-  private readonly sandboxManager: SandboxManager;
+  private sandboxManager: SandboxManager;
+  private readonly allowCommandSubstitution: boolean;
+  private readonly secureModeEnabled: boolean;
+  private readonly isYoloModeDisabled: () => boolean;
+  private readonly isSecureModeEnabled: () => boolean;
   private readonly isTrustedFolderFn?: () => boolean;
 
   constructor(config: PolicyEngineConfig = {}, checkerRunner?: CheckerRunner) {
@@ -343,6 +353,7 @@ export class PolicyEngine {
     }
 
     this.nonInteractive = config.nonInteractive ?? false;
+    this.configuredDefaultDecision = config.defaultDecision;
     this.defaultDecision =
       config.defaultDecision ??
       (this.nonInteractive ? PolicyDecision.DENY : PolicyDecision.ASK_USER);
@@ -351,6 +362,10 @@ export class PolicyEngine {
     this.approvalMode = config.approvalMode ?? ApprovalMode.DEFAULT;
     this.sandboxManager = config.sandboxManager ?? new NoopSandboxManager();
     this.isTrustedFolderFn = config.isTrustedFolder;
+    this.allowCommandSubstitution = config.allowCommandSubstitution === true;
+    this.secureModeEnabled = config.secureModeEnabled ?? false;
+    this.isYoloModeDisabled = config.isYoloModeDisabled ?? (() => false);
+    this.isSecureModeEnabled = config.isSecureModeEnabled ?? (() => false);
   }
 
   isTrustedFolder(): boolean {
@@ -358,6 +373,14 @@ export class PolicyEngine {
       return this.isTrustedFolderFn();
     }
     return true;
+  }
+
+  isInSecureMode(): boolean {
+    return this.secureModeEnabled || this.isSecureModeEnabled();
+  }
+
+  setSandboxManager(sandboxManager: SandboxManager): void {
+    this.sandboxManager = sandboxManager;
   }
 
   /**
@@ -368,10 +391,28 @@ export class PolicyEngine {
   }
 
   /**
-   * Get the current approval mode.
+   * Report the effective mode, including runtime trust and admin restrictions.
    */
   getApprovalMode(): ApprovalMode {
+    return this.getEffectiveApprovalMode();
+  }
+
+  private getEffectiveApprovalMode(): ApprovalMode {
+    if (
+      this.approvalMode === ApprovalMode.YOLO &&
+      (this.isYoloModeDisabled() || !this.isTrustedFolder())
+    ) {
+      return ApprovalMode.DEFAULT;
+    }
     return this.approvalMode;
+  }
+
+  private isCommandSubstitutionGloballyAllowed(): boolean {
+    return (
+      this.allowCommandSubstitution &&
+      this.isTrustedFolder() &&
+      !this.isInSecureMode()
+    );
   }
 
   private isAlwaysAllowRule(rule: PolicyRule): boolean {
@@ -397,41 +438,29 @@ export class PolicyEngine {
       return true;
     }
 
-    // Do not downgrade (do not ask user) if in AUTO_EDIT or YOLO mode.
-    // These modes trust the agent's actions (YOLO) or specific task (AUTO_EDIT).
-    if (
-      this.approvalMode === ApprovalMode.AUTO_EDIT ||
-      this.approvalMode === ApprovalMode.YOLO
-    ) {
-      return false;
-    }
-
-    return true;
+    const mode = this.getEffectiveApprovalMode();
+    return mode !== ApprovalMode.AUTO_EDIT && mode !== ApprovalMode.YOLO;
   }
 
   private shouldDowngradeForCommandSubstitution(
     command: string,
     allowCommandSubstitution?: boolean,
     rule?: PolicyRule,
+    shellHint?: ShellType,
   ): boolean {
-    if (allowCommandSubstitution ?? false) {
+    if (!detectCommandSubstitution(command, shellHint)) {
       return false;
     }
-    if (!detectCommandSubstitution(stripShellWrapper(command))) {
+    if (allowCommandSubstitution !== undefined) {
+      return !allowCommandSubstitution;
+    }
+    if (this.isCommandSubstitutionGloballyAllowed()) {
       return false;
     }
-
-    // Require explicit allowCommandSubstitution when matching a command-prefix rule.
-    if (rule?.argsPattern !== undefined) {
-      return true;
-    }
-
-    // Do not downgrade (do not ask user) if in YOLO mode for catch-all rules.
-    if (this.approvalMode === ApprovalMode.YOLO) {
-      return false;
-    }
-
-    return true;
+    return (
+      rule?.argsPattern !== undefined ||
+      this.getEffectiveApprovalMode() !== ApprovalMode.YOLO
+    );
   }
 
   /**
@@ -442,6 +471,7 @@ export class PolicyEngine {
     decision: PolicyDecision,
     dir_path?: string,
     allowSafeUpgrade = true,
+    shellHint?: ShellType,
   ): Promise<PolicyDecision> {
     if (decision === PolicyDecision.DENY) {
       return PolicyDecision.DENY;
@@ -462,7 +492,7 @@ export class PolicyEngine {
       if (
         effectiveCwd !== workspace &&
         !isSubpath(workspace, effectiveCwd) &&
-        this.approvalMode !== ApprovalMode.YOLO
+        this.getEffectiveApprovalMode() !== ApprovalMode.YOLO
       ) {
         debugLogger.debug(
           `[PolicyEngine.check] Command working directory is outside workspace, forcing ASK_USER: ${command}`,
@@ -478,7 +508,7 @@ export class PolicyEngine {
       }
 
       if (this.sandboxManager.isDangerousCommand(parsedArgs, effectiveCwd)) {
-        if (this.approvalMode === ApprovalMode.YOLO) {
+        if (this.getEffectiveApprovalMode() === ApprovalMode.YOLO) {
           debugLogger.debug(
             `[PolicyEngine.check] Command evaluated as dangerous, but YOLO mode is active. Preserving decision: ${command}`,
           );
@@ -504,10 +534,13 @@ export class PolicyEngine {
         }
 
         // The classifier sees the unexpanded text, so it can't vouch for
-        // arguments that bash rewrites before the command runs.
-        if (hasUnresolvedShellExpansion(command)) {
+        // arguments that the shell rewrites or executes before the command runs.
+        if (
+          hasUnresolvedShellExpansion(command) ||
+          detectCommandSubstitution(command, shellHint)
+        ) {
           debugLogger.debug(
-            `[PolicyEngine.check] Command contains unresolved shell expansion, preserving ASK_USER: ${command}`,
+            `[PolicyEngine.check] Command contains unresolved shell expansion or substitution, preserving ASK_USER: ${command}`,
           );
           return PolicyDecision.ASK_USER;
         }
@@ -535,6 +568,7 @@ export class PolicyEngine {
     subagent?: string,
     hasTopLevelHeuristicDowngrade = false,
     wrapperDepth = 0,
+    shellHint?: ShellType,
   ): Promise<CheckResult> {
     if (!command) {
       return {
@@ -552,22 +586,182 @@ export class PolicyEngine {
         `[PolicyEngine.check] Shell wrapper nesting exceeded depth limit (${MAX_POLICY_WRAPPER_DEPTH}), failing closed: ${command}`,
       );
       return {
-        decision: this.nonInteractive
-          ? PolicyDecision.DENY
-          : PolicyDecision.ASK_USER,
+        decision: PolicyDecision.ASK_USER,
         rule: undefined,
       };
     }
 
     await initializeShellParsers();
     const parsed = isDefaultParseCommandDetails(parseCommandDetails)
-      ? await parseCommandDetailsAsync(command)
-      : parseCommandDetails(command);
+      ? shellHint
+        ? await parseCommandDetailsAsync(
+            command,
+            undefined,
+            undefined,
+            shellHint,
+          )
+        : await parseCommandDetailsAsync(command)
+      : shellHint
+        ? parseCommandDetails(command, undefined, shellHint)
+        : parseCommandDetails(command);
     const subCommands = parsed?.details ?? [];
 
-    // Handle parser failures or syntax errors
+    const commandHasSubstitution = detectCommandSubstitution(
+      command,
+      shellHint,
+    );
+
+    // Start with the decision from the rule or heuristics.
+    // If the tool call was already downgraded (e.g. by heuristics), we start there.
+    let aggregateDecision = ruleDecision;
+
+    // If heuristics downgraded the decision, we don't blame the rule.
+    let responsibleRule: PolicyRule | undefined =
+      rule && ruleDecision === rule.decision ? rule : undefined;
+    let substitutionBlock: CheckResult['substitutionBlock'];
+
+    let evaluatedSubCommands = 0;
+    let allSubCommandsExplicitlyAllowed = true;
+    let lastAllowedSubRule: PolicyRule | undefined;
+    let sawPrompt = false;
+    const checkedWrappedPayloads = new Set<string>();
+
+    // Keep inspecting siblings after ASK_USER so a later DENY wins. Only
+    // suggest changing settings if every prompt was caused by substitution.
+    const recordPrompt = (result: CheckResult) => {
+      sawPrompt = true;
+      allSubCommandsExplicitlyAllowed = false;
+      if (aggregateDecision === PolicyDecision.ALLOW) {
+        responsibleRule = result.rule;
+        substitutionBlock = result.substitutionBlock;
+      } else if (!result.substitutionBlock) {
+        if (substitutionBlock) {
+          responsibleRule = result.rule;
+        } else {
+          responsibleRule ??= result.rule;
+        }
+        substitutionBlock = undefined;
+      } else if (
+        substitutionBlock === 'implicit' &&
+        (result.substitutionBlock === 'explicit' ||
+          result.substitutionBlock === 'unparseable')
+      ) {
+        substitutionBlock = result.substitutionBlock;
+        responsibleRule = result.rule ?? responsibleRule;
+      } else {
+        responsibleRule ??= result.rule;
+      }
+      aggregateDecision = PolicyDecision.ASK_USER;
+    };
+
+    const checkExtractedPayloads = async (
+      sourceCommand: string,
+      alreadyStripped?: string,
+      alreadyStrippedShell?: ShellType,
+    ): Promise<CheckResult | null> => {
+      if (typeof extractWrappedShellCommands !== 'function') {
+        return null;
+      }
+      const extracted = shellHint
+        ? extractWrappedShellCommands(sourceCommand, shellHint)
+        : extractWrappedShellCommands(sourceCommand);
+      if (extracted.some((payload) => payload.uninspectable)) {
+        recordPrompt({ decision: PolicyDecision.ASK_USER });
+      }
+      const extraPayloads: Array<{ command: string; shell?: ShellType }> = [];
+      for (const payload of extracted) {
+        if (payload.uninspectable) {
+          continue;
+        }
+        const trimmedPayload = payload.command.trim();
+        const payloadKey = `${payload.shell ?? ''}:${trimmedPayload}`;
+        if (
+          !trimmedPayload ||
+          trimmedPayload === sourceCommand ||
+          (trimmedPayload === alreadyStripped &&
+            (payload.shell === alreadyStrippedShell ||
+              alreadyStrippedShell === undefined)) ||
+          checkedWrappedPayloads.has(payloadKey)
+        ) {
+          continue;
+        }
+        checkedWrappedPayloads.add(payloadKey);
+        extraPayloads.push({ command: trimmedPayload, shell: payload.shell });
+      }
+      if (extraPayloads.length === 0) {
+        return null;
+      }
+      for (const wrappedPayload of extraPayloads) {
+        const wrappedResult = await this.checkInternal(
+          {
+            name: toolName,
+            args: { command: wrappedPayload.command, dir_path },
+          },
+          serverName,
+          toolAnnotations,
+          subagent,
+          Boolean(rule?.argsPattern),
+          wrapperDepth + 1,
+          wrappedPayload.shell,
+        );
+        if (wrappedResult.decision === PolicyDecision.DENY) {
+          return wrappedResult;
+        }
+        if (wrappedResult.decision === PolicyDecision.ASK_USER) {
+          recordPrompt(wrappedResult);
+        } else if (
+          wrappedResult.decision === PolicyDecision.ALLOW &&
+          wrappedResult.rule?.decision === PolicyDecision.ALLOW &&
+          Boolean(wrappedResult.rule?.argsPattern)
+        ) {
+          lastAllowedSubRule = wrappedResult.rule;
+        } else {
+          allSubCommandsExplicitlyAllowed = false;
+        }
+      }
+      return null;
+    };
+
+    // Handle parser failures or syntax errors after checking recoverable wrappers
+    // and any resolved sibling commands (so a sibling DENY always takes precedence).
     if (subCommands.length === 0 || parsed?.hasError) {
-      if (this.approvalMode === ApprovalMode.YOLO) {
+      const parseErrorPayloadDeny = await checkExtractedPayloads(
+        command.trim(),
+      );
+      if (parseErrorPayloadDeny) {
+        return parseErrorPayloadDeny;
+      }
+
+      for (const detail of subCommands) {
+        if (REDIRECTION_NAMES.has(detail.name)) {
+          continue;
+        }
+        const subCmd = detail.text.trim();
+        if (!subCmd || subCmd === command) {
+          continue;
+        }
+        const subPayloadDeny = await checkExtractedPayloads(subCmd);
+        if (subPayloadDeny) {
+          return subPayloadDeny;
+        }
+        const subResult = await this.checkInternal(
+          { name: toolName, args: { command: subCmd, dir_path } },
+          serverName,
+          toolAnnotations,
+          subagent,
+          Boolean(rule?.argsPattern),
+          wrapperDepth,
+          shellHint,
+        );
+        if (subResult.decision === PolicyDecision.DENY) {
+          return subResult;
+        }
+        if (subResult.decision === PolicyDecision.ASK_USER) {
+          recordPrompt(subResult);
+        }
+      }
+
+      if (this.getEffectiveApprovalMode() === ApprovalMode.YOLO) {
         // Block execution if arguments cannot be validated
         if (rule?.argsPattern) {
           debugLogger.debug(
@@ -575,7 +769,23 @@ export class PolicyEngine {
           );
           return { decision: PolicyDecision.DENY, rule };
         }
-        // Allow if no argument restrictions apply
+        if (commandHasSubstitution || parsed?.hasUnresolvedCommand) {
+          // YOLO cannot authorize inner or dynamic commands that we could not inspect.
+          return {
+            decision: PolicyDecision.ASK_USER,
+            rule,
+            ...(commandHasSubstitution
+              ? { substitutionBlock: 'unparseable' as const }
+              : {}),
+          };
+        }
+        if (sawPrompt) {
+          return {
+            decision: PolicyDecision.ASK_USER,
+            rule: responsibleRule,
+            substitutionBlock,
+          };
+        }
         return {
           decision: PolicyDecision.ALLOW,
           rule,
@@ -585,6 +795,30 @@ export class PolicyEngine {
       debugLogger.debug(
         `[PolicyEngine.check] Command parsing failed for: ${command}. Falling back to ${this.defaultDecision}.`,
       );
+
+      if (commandHasSubstitution || parsed?.hasUnresolvedCommand) {
+        if (
+          !this.nonInteractive &&
+          this.configuredDefaultDecision === PolicyDecision.DENY
+        ) {
+          return { decision: PolicyDecision.DENY, rule };
+        }
+        return {
+          decision: PolicyDecision.ASK_USER,
+          rule,
+          ...(commandHasSubstitution
+            ? { substitutionBlock: 'unparseable' as const }
+            : {}),
+        };
+      }
+
+      if (sawPrompt && this.defaultDecision === PolicyDecision.ALLOW) {
+        return {
+          decision: PolicyDecision.ASK_USER,
+          rule: responsibleRule,
+          substitutionBlock,
+        };
+      }
 
       // Parsing logic failed, we can't trust it. Use default decision ASK_USER (or DENY in non-interactive).
       return {
@@ -596,14 +830,6 @@ export class PolicyEngine {
     debugLogger.debug(
       `[PolicyEngine.check] Validating shell command: ${subCommands.length} parts`,
     );
-
-    // Start with the decision from the rule or heuristics.
-    // If the tool call was already downgraded (e.g. by heuristics), we start there.
-    let aggregateDecision = ruleDecision;
-
-    // If heuristics downgraded the decision, we don't blame the rule.
-    let responsibleRule: PolicyRule | undefined =
-      rule && ruleDecision === rule.decision ? rule : undefined;
 
     // Check for redirection on the full command string.
     // Redirection always downgrades ALLOW to ASK_USER (it never upgrades).
@@ -620,87 +846,18 @@ export class PolicyEngine {
     }
 
     const hasTopLevelCommandSubstitutionDowngrade =
+      aggregateDecision === PolicyDecision.ALLOW &&
       this.shouldDowngradeForCommandSubstitution(
         command,
         rule?.allowCommandSubstitution,
         rule,
+        shellHint,
       );
     if (hasTopLevelCommandSubstitutionDowngrade) {
-      if (aggregateDecision === PolicyDecision.ALLOW) {
-        debugLogger.debug(
-          `[PolicyEngine.check] Downgrading ALLOW to ASK_USER for command substitution: ${command}`,
-        );
-        aggregateDecision = PolicyDecision.ASK_USER;
-        responsibleRule = undefined;
-      }
+      aggregateDecision = PolicyDecision.ASK_USER;
+      substitutionBlock =
+        rule?.allowCommandSubstitution === false ? 'explicit' : 'implicit';
     }
-
-    let evaluatedSubCommands = 0;
-    let allSubCommandsExplicitlyAllowed = true;
-    let lastAllowedSubRule: PolicyRule | undefined;
-    const checkedWrappedPayloads = new Set<string>();
-
-    const checkExtractedPayloads = async (
-      sourceCommand: string,
-      alreadyStripped?: string,
-    ): Promise<CheckResult | null> => {
-      if (typeof extractWrappedShellCommands !== 'function') {
-        return null;
-      }
-      const extracted = extractWrappedShellCommands(sourceCommand);
-      if (extracted.some((payload) => payload.uninspectable)) {
-        allSubCommandsExplicitlyAllowed = false;
-        if (aggregateDecision === PolicyDecision.ALLOW) {
-          aggregateDecision = PolicyDecision.ASK_USER;
-          responsibleRule = undefined;
-        }
-      }
-      const extraPayloads = extracted
-        .filter((payload) => !payload.uninspectable)
-        .map((payload) => payload.command.trim())
-        .filter(
-          (payload) =>
-            Boolean(payload) &&
-            payload !== sourceCommand &&
-            payload !== alreadyStripped &&
-            !checkedWrappedPayloads.has(payload),
-        );
-      if (extraPayloads.length === 0) {
-        return null;
-      }
-      for (const wrappedPayload of new Set(extraPayloads)) {
-        checkedWrappedPayloads.add(wrappedPayload);
-        const wrappedResult = await this.checkInternal(
-          { name: toolName, args: { command: wrappedPayload, dir_path } },
-          serverName,
-          toolAnnotations,
-          subagent,
-          Boolean(rule?.argsPattern),
-          wrapperDepth + 1,
-        );
-        if (wrappedResult.decision === PolicyDecision.DENY) {
-          return wrappedResult;
-        }
-        if (wrappedResult.decision === PolicyDecision.ASK_USER) {
-          allSubCommandsExplicitlyAllowed = false;
-          if (aggregateDecision === PolicyDecision.ALLOW) {
-            responsibleRule = wrappedResult.rule;
-          } else {
-            responsibleRule ??= wrappedResult.rule;
-          }
-          aggregateDecision = PolicyDecision.ASK_USER;
-        } else if (
-          wrappedResult.decision === PolicyDecision.ALLOW &&
-          wrappedResult.rule?.decision === PolicyDecision.ALLOW &&
-          Boolean(wrappedResult.rule?.argsPattern)
-        ) {
-          lastAllowedSubRule = wrappedResult.rule;
-        } else {
-          allSubCommandsExplicitlyAllowed = false;
-        }
-      }
-      return null;
-    };
 
     for (const detail of subCommands) {
       if (REDIRECTION_NAMES.has(detail.name)) {
@@ -713,9 +870,10 @@ export class PolicyEngine {
         (detail.startIndex === 0 && detail.text.length === command.length);
 
       // Recursive check for shell wrappers (bash -c, etc.)
-      const stripped = stripShellWrapper(subCmd);
+      const { command: stripped, shell: strippedShell } =
+        unwrapShellWrapperWithTarget(subCmd, shellHint);
       if (stripped !== subCmd) {
-        checkedWrappedPayloads.add(stripped);
+        checkedWrappedPayloads.add(`${strippedShell}:${stripped}`);
         evaluatedSubCommands++;
         const wrapperResult = await this.checkInternal(
           { name: toolName, args: { command: stripped, dir_path } },
@@ -724,18 +882,13 @@ export class PolicyEngine {
           subagent,
           Boolean(rule?.argsPattern),
           wrapperDepth + 1,
+          strippedShell,
         );
 
         if (wrapperResult.decision === PolicyDecision.DENY)
           return wrapperResult;
         if (wrapperResult.decision === PolicyDecision.ASK_USER) {
-          allSubCommandsExplicitlyAllowed = false;
-          if (aggregateDecision === PolicyDecision.ALLOW) {
-            responsibleRule = wrapperResult.rule;
-          } else {
-            responsibleRule ??= wrapperResult.rule;
-          }
-          aggregateDecision = PolicyDecision.ASK_USER;
+          recordPrompt(wrapperResult);
         } else if (
           wrapperResult.decision === PolicyDecision.ALLOW &&
           wrapperResult.rule?.decision === PolicyDecision.ALLOW &&
@@ -751,7 +904,11 @@ export class PolicyEngine {
       // intermediate flags, trailing positional args, or Windows shell switches.
       // These checks only restrict (DENY/ASK_USER) and never upgrade an
       // unapproved outer wrapper to ALLOW.
-      const subPayloadDeny = await checkExtractedPayloads(subCmd, stripped);
+      const subPayloadDeny = await checkExtractedPayloads(
+        subCmd,
+        stripped,
+        strippedShell,
+      );
       if (subPayloadDeny) {
         return subPayloadDeny;
       }
@@ -765,40 +922,37 @@ export class PolicyEngine {
           subagent,
           true,
           wrapperDepth,
+          shellHint,
         );
 
         if (subResult.decision === PolicyDecision.DENY) return subResult;
 
         if (subResult.decision === PolicyDecision.ASK_USER) {
-          allSubCommandsExplicitlyAllowed = false;
-          if (aggregateDecision === PolicyDecision.ALLOW) {
-            responsibleRule = subResult.rule;
-          } else {
-            responsibleRule ??= subResult.rule;
-          }
-          aggregateDecision = PolicyDecision.ASK_USER;
-        }
-
-        // Downgrade if sub-command has redirection or disallowed substitution
-        if (
-          subResult.decision === PolicyDecision.ALLOW &&
-          ((await this.shouldDowngradeForRedirection(
+          recordPrompt(subResult);
+        } else if (
+          await this.shouldDowngradeForRedirection(
             subCmd,
             subResult.rule?.allowRedirection ?? allowRedirection,
             subResult.rule,
-          )) ||
-            this.shouldDowngradeForCommandSubstitution(
-              subCmd,
-              subResult.rule?.allowCommandSubstitution ??
-                rule?.allowCommandSubstitution,
-              subResult.rule,
-            ))
+          )
         ) {
-          allSubCommandsExplicitlyAllowed = false;
-          if (aggregateDecision === PolicyDecision.ALLOW) {
-            aggregateDecision = PolicyDecision.ASK_USER;
-            responsibleRule = undefined;
-          }
+          recordPrompt({ decision: PolicyDecision.ASK_USER });
+        } else if (
+          this.shouldDowngradeForCommandSubstitution(
+            subCmd,
+            subResult.rule?.allowCommandSubstitution,
+            subResult.rule,
+            shellHint,
+          )
+        ) {
+          recordPrompt({
+            decision: PolicyDecision.ASK_USER,
+            rule: subResult.rule,
+            substitutionBlock:
+              subResult.rule?.allowCommandSubstitution === false
+                ? 'explicit'
+                : 'implicit',
+          });
         } else if (
           subResult.decision === PolicyDecision.ALLOW &&
           subResult.rule?.decision === PolicyDecision.ALLOW &&
@@ -830,13 +984,13 @@ export class PolicyEngine {
     const isOutsideWorkspace =
       effectiveCwd !== workspace &&
       !isSubpath(workspace, effectiveCwd) &&
-      this.approvalMode !== ApprovalMode.YOLO;
+      this.getEffectiveApprovalMode() !== ApprovalMode.YOLO;
     const parsedObjArgs = shellParse(command);
     const parsedArgs = parsedObjArgs.map(extractStringFromParseEntry);
     const isUntrustedGit =
       !this.isTrustedFolder() && containsGitCommand(command, parsedArgs);
     const isDangerous =
-      this.approvalMode !== ApprovalMode.YOLO &&
+      this.getEffectiveApprovalMode() !== ApprovalMode.YOLO &&
       this.sandboxManager.isDangerousCommand(parsedArgs, effectiveCwd);
 
     // If the top-level compound command (e.g. a `for` loop or subshell) fell through
@@ -847,7 +1001,7 @@ export class PolicyEngine {
       aggregateDecision === PolicyDecision.ASK_USER &&
       !rule?.argsPattern &&
       !hasTopLevelRedirectionDowngrade &&
-      !hasTopLevelCommandSubstitutionDowngrade &&
+      !commandHasSubstitution &&
       !hasTopLevelHeuristicDowngrade &&
       !isOutsideWorkspace &&
       !isUntrustedGit &&
@@ -861,6 +1015,7 @@ export class PolicyEngine {
 
     return {
       decision: aggregateDecision,
+      substitutionBlock,
       rule: aggregateDecision === ruleDecision ? rule : responsibleRule,
     };
   }
@@ -876,15 +1031,36 @@ export class PolicyEngine {
     subagent?: string,
     skipHeuristics = false,
   ): Promise<CheckResult> {
-    return runWithCommandParseCache(() =>
-      this.checkInternal(
-        toolCall,
-        serverName,
-        toolAnnotations,
-        subagent,
-        skipHeuristics,
-      ),
-    );
+    const { decision, rule, substitutionBlock } =
+      await runWithCommandParseCache(() =>
+        this.checkInternal(
+          toolCall,
+          serverName,
+          toolAnnotations,
+          subagent,
+          skipHeuristics,
+        ),
+      );
+    // Convert only after recursive shell checks and safety checkers finish.
+    if (!this.nonInteractive || decision !== PolicyDecision.ASK_USER) {
+      return {
+        decision,
+        rule,
+        ...(substitutionBlock ? { substitutionBlock } : {}),
+      };
+    }
+    if (substitutionBlock && !rule?.denyMessage) {
+      const denyReason =
+        substitutionBlock === 'unparseable'
+          ? `${COMMAND_SUBSTITUTION_LABEL} could not be safely parsed in non-interactive mode. ${COMMAND_SUBSTITUTION_GUIDANCE}.`
+          : substitutionBlock === 'implicit' &&
+              this.isTrustedFolder() &&
+              !this.isInSecureMode()
+            ? `${COMMAND_SUBSTITUTION_LABEL} is not allowed in non-interactive mode without explicit authorization. ${COMMAND_SUBSTITUTION_GUIDANCE}, or ask the user to enable "security.allowCommandSubstitution" in settings.json (or allowCommandSubstitution = true in a policy rule).`
+            : `${COMMAND_SUBSTITUTION_LABEL} is restricted by policy in this environment. ${COMMAND_SUBSTITUTION_GUIDANCE}.`;
+      return { decision: PolicyDecision.DENY, rule, denyReason };
+    }
+    return { decision: PolicyDecision.DENY, rule };
   }
 
   private async checkInternal(
@@ -894,6 +1070,7 @@ export class PolicyEngine {
     subagent?: string,
     skipHeuristics = false,
     wrapperDepth = 0,
+    shellHint?: ShellType,
   ): Promise<CheckResult> {
     // Case 1: Metadata injection is the primary and safest way to identify an MCP server.
     // If we have explicit `_serverName` metadata (usually injected by tool-registry for active tools), use it.
@@ -942,6 +1119,7 @@ export class PolicyEngine {
 
     // Find the first matching rule (already sorted by priority)
     let matchedRule: PolicyRule | undefined;
+    let substitutionBlock: CheckResult['substitutionBlock'];
     let decision: PolicyDecision | undefined;
 
     // We also want to check legacy aliases for the tool name.
@@ -962,6 +1140,7 @@ export class PolicyEngine {
       toolCallsToTry.push({ ...toolCall, name });
     }
 
+    const approvalMode = this.getEffectiveApprovalMode();
     for (const rule of this.rules) {
       if (this.disableAlwaysAllow && this.isAlwaysAllowRule(rule)) {
         continue;
@@ -973,7 +1152,7 @@ export class PolicyEngine {
           tc,
           stringifiedArgs,
           serverName,
-          this.approvalMode,
+          approvalMode,
           this.nonInteractive,
           toolAnnotations,
           subagent,
@@ -999,6 +1178,7 @@ export class PolicyEngine {
             ruleDecision,
             shellDirPath,
             !skipHeuristics,
+            shellHint,
           );
           if (
             prevDecision === PolicyDecision.ALLOW &&
@@ -1021,9 +1201,11 @@ export class PolicyEngine {
             subagent,
             hasTopLevelHeuristicDowngrade,
             wrapperDepth,
+            shellHint,
           );
           decision = shellResult.decision;
           matchedRule = shellResult.rule;
+          substitutionBlock = shellResult.substitutionBlock;
           break;
         } else {
           decision = ruleDecision;
@@ -1033,58 +1215,57 @@ export class PolicyEngine {
       }
     }
 
-    // Default if no rule matched
+    // Even without a matching YOLO rule, check substitutions for inner denials.
     if (decision === undefined) {
-      if (this.approvalMode === ApprovalMode.YOLO) {
-        debugLogger.debug(
-          `[PolicyEngine.check] NO MATCH in YOLO mode - using ALLOW`,
-        );
-        decision = PolicyDecision.ALLOW;
-      } else {
-        debugLogger.debug(
-          `[PolicyEngine.check] NO MATCH - using default decision: ${this.defaultDecision}`,
-        );
-        if (toolName && SHELL_TOOL_NAMES.includes(toolName)) {
-          let heuristicDecision = this.defaultDecision;
-          let hasTopLevelHeuristicDowngrade = false;
-          if (command) {
-            const prevDecision = heuristicDecision;
-            heuristicDecision = await this.applyShellHeuristics(
-              command,
-              heuristicDecision,
-              shellDirPath,
-              !skipHeuristics,
-            );
-            if (
-              prevDecision === PolicyDecision.ALLOW &&
-              heuristicDecision === PolicyDecision.ASK_USER
-            ) {
-              hasTopLevelHeuristicDowngrade = true;
-            }
-          }
-
-          const shellResult = await this.checkShellCommand(
-            toolName,
+      const yolo = approvalMode === ApprovalMode.YOLO;
+      decision = yolo ? PolicyDecision.ALLOW : this.defaultDecision;
+      if (
+        isShellCommand &&
+        toolName &&
+        (!yolo ||
+          wrapperDepth > 0 ||
+          (command && detectCommandSubstitution(command, shellHint)))
+      ) {
+        let heuristicDecision = decision;
+        let hasTopLevelHeuristicDowngrade = false;
+        if (command && !yolo) {
+          const prevDecision = heuristicDecision;
+          heuristicDecision = await this.applyShellHeuristics(
             command,
             heuristicDecision,
-            serverName,
             shellDirPath,
-            false,
-            undefined,
-            toolAnnotations,
-            subagent,
-            hasTopLevelHeuristicDowngrade,
-            wrapperDepth,
+            !skipHeuristics,
+            shellHint,
           );
-          decision = shellResult.decision;
-          matchedRule = shellResult.rule;
-        } else {
-          decision = this.defaultDecision;
+          if (
+            prevDecision === PolicyDecision.ALLOW &&
+            heuristicDecision === PolicyDecision.ASK_USER
+          ) {
+            hasTopLevelHeuristicDowngrade = true;
+          }
         }
+
+        const shellResult = await this.checkShellCommand(
+          toolName,
+          command,
+          heuristicDecision,
+          serverName,
+          shellDirPath,
+          false,
+          undefined,
+          toolAnnotations,
+          subagent,
+          hasTopLevelHeuristicDowngrade,
+          wrapperDepth,
+          shellHint,
+        );
+        decision = shellResult.decision;
+        matchedRule = shellResult.rule;
+        substitutionBlock = shellResult.substitutionBlock;
       }
     }
 
-    if (decision === PolicyDecision.ALLOW) {
+    if (decision === PolicyDecision.ALLOW || substitutionBlock) {
       const args = toolCall.args;
       // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
       const additionalPermissions = args?.[PARAM_ADDITIONAL_PERMISSIONS] as
@@ -1108,6 +1289,7 @@ export class PolicyEngine {
               `[PolicyEngine.check] Additional permission path '${p}' is outside workspace '${workspace}'. Downgrading to ASK_USER.`,
             );
             decision = PolicyDecision.ASK_USER;
+            substitutionBlock = undefined;
             break;
           }
         }
@@ -1178,7 +1360,7 @@ export class PolicyEngine {
             toolCall,
             stringifiedArgs,
             serverName,
-            this.approvalMode,
+            this.getEffectiveApprovalMode(),
             this.nonInteractive,
             toolAnnotations,
             subagent,
@@ -1205,6 +1387,7 @@ export class PolicyEngine {
                 `[PolicyEngine.check] Safety checker requested ASK_USER: ${result.reason}`,
               );
               decision = PolicyDecision.ASK_USER;
+              substitutionBlock = undefined;
             }
           } catch (error) {
             debugLogger.debug(
@@ -1220,12 +1403,9 @@ export class PolicyEngine {
       }
     }
 
-    if (this.nonInteractive && decision === PolicyDecision.ASK_USER) {
-      decision = PolicyDecision.DENY;
-    }
-
     return {
       decision,
+      substitutionBlock,
       rule: matchedRule,
     };
   }
@@ -1352,6 +1532,7 @@ export class PolicyEngine {
       return excludedTools;
     }
 
+    const approvalMode = this.getEffectiveApprovalMode();
     for (const toolName of allToolNames) {
       const annotations = toolMetadata?.get(toolName);
       const serverName = isMcpToolAnnotation(annotations)
@@ -1377,7 +1558,7 @@ export class PolicyEngine {
           toolCall,
           undefined, // stringifiedArgs
           serverName,
-          this.approvalMode,
+          approvalMode,
           this.nonInteractive,
           annotations,
         );

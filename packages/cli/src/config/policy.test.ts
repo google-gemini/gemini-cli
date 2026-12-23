@@ -9,13 +9,18 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import {
+  createPolicyEngineConfig,
   resolveWorkspacePolicyState,
   autoAcceptWorkspacePolicies,
   setAutoAcceptWorkspacePolicies,
   disableWorkspacePolicies,
   setDisableWorkspacePolicies,
 } from './policy.js';
-import { writeToStderr } from '@google/gemini-cli-core';
+import {
+  ApprovalMode,
+  createPolicyEngineConfig as createCorePolicyEngineConfig,
+  writeToStderr,
+} from '@google/gemini-cli-core';
 
 // Mock debugLogger to avoid noise in test output
 vi.mock('@google/gemini-cli-core', async (importOriginal) => {
@@ -23,6 +28,7 @@ vi.mock('@google/gemini-cli-core', async (importOriginal) => {
     await importOriginal<typeof import('@google/gemini-cli-core')>();
   return {
     ...actual,
+    createPolicyEngineConfig: vi.fn(actual.createPolicyEngineConfig),
     debugLogger: {
       warn: vi.fn(),
       error: vi.fn(),
@@ -30,6 +36,60 @@ vi.mock('@google/gemini-cli-core', async (importOriginal) => {
     },
     writeToStderr: vi.fn(),
   };
+});
+
+describe('createPolicyEngineConfig', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('should forward allowCommandSubstitution: false by default', async () => {
+    await createPolicyEngineConfig({}, ApprovalMode.DEFAULT);
+
+    expect(createCorePolicyEngineConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        allowCommandSubstitution: false,
+      }),
+      ApprovalMode.DEFAULT,
+      undefined,
+      true,
+    );
+  });
+
+  it('should forward allowCommandSubstitution: true when enabled in security settings', async () => {
+    await createPolicyEngineConfig(
+      { security: { allowCommandSubstitution: true } },
+      ApprovalMode.DEFAULT,
+    );
+
+    expect(createCorePolicyEngineConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        allowCommandSubstitution: true,
+      }),
+      ApprovalMode.DEFAULT,
+      undefined,
+      true,
+    );
+  });
+
+  it('should force allowCommandSubstitution: false when admin.secureModeEnabled is true', async () => {
+    await createPolicyEngineConfig(
+      {
+        security: { allowCommandSubstitution: true },
+        admin: { secureModeEnabled: true },
+      },
+      ApprovalMode.DEFAULT,
+    );
+
+    expect(createCorePolicyEngineConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        allowCommandSubstitution: false,
+      }),
+      ApprovalMode.DEFAULT,
+      undefined,
+      true,
+    );
+  });
 });
 
 describe('resolveWorkspacePolicyState', () => {
@@ -228,7 +288,11 @@ describe('resolveWorkspacePolicyState', () => {
       os.tmpdir(),
       `gemini-cli-symlink-${Date.now()}`,
     );
-    fs.symlinkSync(tempDir, symlinkDir, 'dir');
+    fs.symlinkSync(
+      tempDir,
+      symlinkDir,
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
 
     try {
       // Run from symlink to HOME directory

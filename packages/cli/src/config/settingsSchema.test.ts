@@ -355,6 +355,17 @@ describe('SettingsSchema', () => {
       ).toBe(true);
     });
 
+    it('should have allowCommandSubstitution setting in schema', () => {
+      const setting =
+        getSettingsSchema().security.properties.allowCommandSubstitution;
+      expect(setting).toBeDefined();
+      expect(setting.type).toBe('boolean');
+      expect(setting.category).toBe('Security');
+      expect(setting.default).toBe(false);
+      expect(setting.requiresRestart).toBe(true);
+      expect(setting.showInDialog).toBe(true);
+    });
+
     it('should have debugKeystrokeLogging setting in schema', () => {
       expect(
         getSettingsSchema().general.properties.debugKeystrokeLogging,

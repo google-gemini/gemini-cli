@@ -108,6 +108,40 @@ applies when `tools.shell.enableInteractiveShell` is enabled.
 }
 ```
 
+### Allowing command substitution
+
+By default, `run_shell_command` requires your confirmation whenever a command
+contains command substitution syntax—such as `$()`, backticks (`` `...` ``),
+process substitution (`<()` and `>()`), or PowerShell subexpressions (`$()` and
+`@()`)—even if the outer command matches an `allow` rule. In YOLO mode,
+unrestricted rules permit command substitution automatically unless a rule sets
+`allowCommandSubstitution = false`. In non-interactive (headless) mode, commands
+that require confirmation are blocked automatically.
+
+To permit command substitution in otherwise-approved shell commands without an
+extra prompt, set `security.allowCommandSubstitution` to `true` in your
+[`settings.json`](../reference/configuration.md) file, or set
+`allowCommandSubstitution = true` on individual rules in the
+[policy engine](../reference/policy-engine.md#command-substitution-in-shell-rules).
+
+**Example `settings.json`:**
+
+```json
+{
+  "security": {
+    "allowCommandSubstitution": true
+  }
+}
+```
+
+<!-- prettier-ignore -->
+> [!IMPORTANT]
+> Nested commands inside `$()`, backticks, or wrapped shell invocations remain
+> subject to policy checks, so `deny` and `ask_user` rules still apply to every
+> inner command. For your protection, `security.allowCommandSubstitution` is
+> automatically disabled in untrusted folders and when administrative secure
+> mode is enabled.
+
 ## Interactive commands
 
 The `run_shell_command` tool now supports interactive commands by integrating a
