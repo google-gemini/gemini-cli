@@ -7,8 +7,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
-import { isKnownSafeCommand, isDangerousCommand } from './commandSafety.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  isKnownSafeCommand,
+  isDangerousCommand,
+  isStrictlyApproved,
+} from './commandSafety.js';
 
 describe('Windows commandSafety', () => {
   describe('isKnownSafeCommand', () => {
@@ -107,6 +111,166 @@ describe('Windows commandSafety', () => {
           'C:\\workspace',
         ),
       ).toBe(true);
+    });
+
+    describe('out-of-workspace read bypass regressions (win32 semantics)', () => {
+      afterEach(() => {
+        vi.restoreAllMocks();
+      });
+
+      const mockWin32Platform = () => {
+        vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+      };
+
+      it('should allow legitimate workspace-local Get-Content and reject out-of-workspace bypasses', () => {
+        mockWin32Platform();
+        const ws = 'C:\\workspace';
+
+        // Legitimate workspace-local read remains allowed
+        expect(
+          isKnownSafeCommand(
+            ['Get-Content', '-Path', 'src\\local.txt', '-Raw'],
+            ws,
+            ws,
+          ),
+        ).toBe(true);
+
+        // Comma-separated PowerShell arrays hiding an out-of-workspace path
+        expect(
+          isKnownSafeCommand(
+            [
+              'Get-Content',
+              '-Path',
+              'local.txt,D:\\outside\\secret.txt',
+              '-Raw',
+            ],
+            ws,
+            ws,
+          ),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(['Get-Content', 'a.txt,..\\secret.txt'], ws, ws),
+        ).toBe(false);
+
+        // PowerShell provider and multi-character PSDrive paths
+        expect(
+          isKnownSafeCommand(
+            ['Get-Content', 'FileSystem::D:/outside/secret.txt'],
+            ws,
+            ws,
+          ),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(
+            [
+              'Get-Content',
+              'Microsoft.PowerShell.Core\\FileSystem::D:\\secret.txt',
+            ],
+            ws,
+            ws,
+          ),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(['Get-Content', 'Env:\\USERPROFILE'], ws, ws),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(['Get-ChildItem', 'HKLM:\\SOFTWARE'], ws, ws),
+        ).toBe(false);
+
+        // Slash-prefixed drive-root paths on PowerShell cmdlets and switchless type
+        expect(isKnownSafeCommand(['Get-Content', '/flag'], ws, ws)).toBe(
+          false,
+        );
+        expect(isKnownSafeCommand(['Get-ChildItem', '/tmp'], ws, ws)).toBe(
+          false,
+        );
+        expect(
+          isKnownSafeCommand(['Select-String', 'secret', '/flag'], ws, ws),
+        ).toBe(false);
+        expect(isKnownSafeCommand(['type', '/a'], ws, ws)).toBe(false);
+        expect(isKnownSafeCommand(['cd', '/tmp'], ws, ws)).toBe(false);
+
+        // Colon-delimited switch value containing '='
+        expect(
+          isKnownSafeCommand(
+            ['Get-Content', '-Path:D:\\outside\\a=b', '-Raw'],
+            ws,
+            ws,
+          ),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(['findstr', '/F:C:\\Windows\\a=b', 'foo'], ws, ws),
+        ).toBe(false);
+
+        // PowerShell grouping / character expression constructing an outside path
+        expect(
+          isKnownSafeCommand(
+            [
+              'Get-Content',
+              '(',
+              'D',
+              '+',
+              '[char]58',
+              '+',
+              '[char]92',
+              '+',
+              'flag.txt',
+              ')',
+            ],
+            ws,
+            ws,
+          ),
+        ).toBe(false);
+
+        // Wildcards that bypass static symlink resolution
+        expect(
+          isKnownSafeCommand(['Get-Content', 'my_lin*/flag.txt'], ws, ws),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(['Get-Content', '[m]y_link/flag.txt'], ws, ws),
+        ).toBe(false);
+
+        // Commands in safeCommands that can inspect outside workspace or write output
+        expect(isKnownSafeCommand(['where', '/R', 'D:\\', '*'], ws, ws)).toBe(
+          false,
+        );
+        expect(
+          isKnownSafeCommand(['Get-Help', 'D:\\outside\\script.ps1'], ws, ws),
+        ).toBe(false);
+        expect(isKnownSafeCommand(['Get-EventLog', 'Security'], ws, ws)).toBe(
+          false,
+        );
+        expect(
+          isKnownSafeCommand(['sort', '/O', 'out.txt', 'in.txt'], ws, ws),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(['sort', '/O:out.txt', 'in.txt'], ws, ws),
+        ).toBe(false);
+      });
+
+      it('should reject unquoted backslash traversal and variable expansion in isStrictlyApproved', async () => {
+        mockWin32Platform();
+        const ws = 'C:\\workspace';
+
+        expect(
+          await isStrictlyApproved(
+            'Get-Content',
+            ['-Path', '..\\..\\flag.txt', '-Raw'],
+            [],
+            ws,
+            ws,
+          ),
+        ).toBe(false);
+        expect(
+          await isStrictlyApproved(
+            'Get-Content',
+            ['$HOME\\secret.txt'],
+            [],
+            ws,
+            ws,
+          ),
+        ).toBe(false);
+      });
     });
   });
 

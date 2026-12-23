@@ -375,6 +375,71 @@ describe('commandSafety', () => {
           workspaceDir,
         ),
       ).toBe(false);
+
+      // Clustered short flags containing -f with attached out-of-workspace path
+      expect(
+        isKnownSafeCommand(
+          ['grep', `-if${outsideFile}`, 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['grep', `-Ff${outsideFile}`, 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['grep', `-Ef${outsideFile}`, 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+
+      mockTrustedCommandRealpath((targetPath, orig) => {
+        const str = String(targetPath);
+        if (
+          str === path.resolve('/usr/bin/rg') ||
+          str === path.resolve('/usr/bin')
+        ) {
+          return str;
+        }
+        return orig(targetPath);
+      });
+      vi.mocked(paths.isTrustedSystemPath).mockReturnValue(true);
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/rg', `-if${outsideFile}`, 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/rg', `-Ff${outsideFile}`, 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+
+      // Legitimate grep/find options must remain allowed
+      expect(
+        isKnownSafeCommand(
+          ['grep', '--files-with-matches', 'foo', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['grep', '-e/etc/foo', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
     });
 
     it('should reject cd with switches escaping workspace and bare cd escaping', () => {
@@ -412,6 +477,31 @@ describe('commandSafety', () => {
           workspaceDir,
         ),
       ).toBe(false);
+      // BSD find attached -f<path> / clustered -Hf<path> and GNU -files0-from=<path>
+      expect(
+        isKnownSafeCommand(
+          ['find', `-f${outsideDir}`],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['find', `-Hf${outsideDir}`],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['find', '.', `-files0-from=${path.join(outsideDir, 'outside.txt')}`],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['find', '.', '-false'], workspaceDir, workspaceDir),
+      ).toBe(true);
     });
 
     it('should reject file-reading commands with options containing relative paths escaping workspace', () => {

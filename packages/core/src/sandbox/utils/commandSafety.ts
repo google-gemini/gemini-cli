@@ -329,6 +329,57 @@ export function isKnownSafeCommand(
  * @param workspaceRoot - Optional workspace boundary.
  * @returns true if the command is strictly read-only and safe.
  */
+const GREP_VALUE_SHORT_FLAGS = new Set(['e', 'm', 'A', 'B', 'C', 'd', 'D']);
+const RG_VALUE_SHORT_FLAGS = new Set([
+  'e',
+  'g',
+  't',
+  'T',
+  'A',
+  'B',
+  'C',
+  'm',
+  'j',
+  'M',
+  'd',
+  'E',
+  'r',
+]);
+
+/**
+ * Extracts a pattern-file path from a short-option cluster containing `-f`
+ * (e.g., `-f/etc/passwd`, `-if/etc/passwd`, `-Ff /etc/passwd`), stopping early
+ * if an earlier short option consumes the rest of the token as a non-file value.
+ */
+function extractClusteredShortFileArg(
+  arg: string,
+  nextArg: string | undefined,
+  valueShortFlags: ReadonlySet<string>,
+):
+  | { matched: true; fileArg: string | undefined; consumedNext: boolean }
+  | { matched: false } {
+  if (!arg.startsWith('-') || arg.startsWith('--') || arg.length < 2) {
+    return { matched: false };
+  }
+  for (let j = 1; j < arg.length; j++) {
+    const ch = arg[j];
+    if (ch === 'f') {
+      if (j < arg.length - 1) {
+        return {
+          matched: true,
+          fileArg: arg.slice(j + 1),
+          consumedNext: false,
+        };
+      }
+      return { matched: true, fileArg: nextArg, consumedNext: true };
+    }
+    if (valueShortFlags.has(ch)) {
+      return { matched: false };
+    }
+  }
+  return { matched: false };
+}
+
 function isSafeToCallWithExec(
   args: string[],
   cwd?: string,
@@ -485,18 +536,34 @@ function isSafeToCallWithExec(
           if (arg === '-') {
             continue;
           }
-          if (arg.startsWith('-f') || arg.startsWith('--file')) {
-            let fileArg: string | undefined;
-            if (arg.startsWith('--file=')) {
-              fileArg = arg.slice(7);
-            } else if (arg === '--file') {
-              fileArg = args[++i];
-            } else {
-              fileArg = arg.length > 2 ? arg.slice(2) : args[++i];
+          if (arg === '--file' || arg.startsWith('--file=')) {
+            const fileArg = arg.startsWith('--file=')
+              ? arg.slice(7)
+              : args[++i];
+            if (
+              !fileArg ||
+              isPathEscapingWorkspace(fileArg, effectiveWorkspace, effectiveCwd)
+            ) {
+              return false;
+            }
+            continue;
+          }
+          const shortFileMatch = extractClusteredShortFileArg(
+            arg,
+            args[i + 1],
+            GREP_VALUE_SHORT_FLAGS,
+          );
+          if (shortFileMatch.matched) {
+            if (shortFileMatch.consumedNext) {
+              i++;
             }
             if (
-              fileArg &&
-              isPathEscapingWorkspace(fileArg, effectiveWorkspace, effectiveCwd)
+              !shortFileMatch.fileArg ||
+              isPathEscapingWorkspace(
+                shortFileMatch.fileArg,
+                effectiveWorkspace,
+                effectiveCwd,
+              )
             ) {
               return false;
             }
@@ -565,9 +632,53 @@ function isSafeToCallWithExec(
     if (args.some((arg) => unsafeOptions.has(arg))) {
       return false;
     }
+    let passedDoubleDash = false;
+    let seenNonOption = false;
     for (let i = 1; i < args.length; i++) {
       const arg = args[i];
-      if (arg.startsWith('-')) continue;
+      if (!passedDoubleDash) {
+        if (arg === '--') {
+          passedDoubleDash = true;
+          continue;
+        }
+        if (arg === '-files0-from') {
+          const fileArg = args[++i];
+          if (
+            !fileArg ||
+            isPathEscapingWorkspace(fileArg, effectiveWorkspace, effectiveCwd)
+          ) {
+            return false;
+          }
+          continue;
+        }
+        if (arg.startsWith('-')) {
+          if (arg.includes('=')) {
+            const val = arg.slice(arg.indexOf('=') + 1);
+            if (
+              isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd)
+            ) {
+              return false;
+            }
+            continue;
+          }
+          // BSD/macOS find accepts leading `-f <path>`, `-f<path>`, and
+          // clustered options like `-Hf<path>` / `-Lf<path>` before paths.
+          if (!seenNonOption && /^-[HLPEXdsx]*f/.test(arg)) {
+            const fIdx = arg.indexOf('f');
+            const pathArg =
+              fIdx < arg.length - 1 ? arg.slice(fIdx + 1) : args[++i];
+            if (
+              !pathArg ||
+              isPathEscapingWorkspace(pathArg, effectiveWorkspace, effectiveCwd)
+            ) {
+              return false;
+            }
+            continue;
+          }
+          continue;
+        }
+      }
+      seenNonOption = true;
       if (isPathEscapingWorkspace(arg, effectiveWorkspace, effectiveCwd)) {
         return false;
       }
@@ -597,18 +708,32 @@ function isSafeToCallWithExec(
           passedDoubleDash = true;
           continue;
         }
-        if (arg.startsWith('-f') || arg.startsWith('--file')) {
-          let fileArg: string | undefined;
-          if (arg.startsWith('--file=')) {
-            fileArg = arg.slice(7);
-          } else if (arg === '--file') {
-            fileArg = args[++i];
-          } else {
-            fileArg = arg.length > 2 ? arg.slice(2) : args[++i];
+        if (arg === '--file' || arg.startsWith('--file=')) {
+          const fileArg = arg.startsWith('--file=') ? arg.slice(7) : args[++i];
+          if (
+            !fileArg ||
+            isPathEscapingWorkspace(fileArg, effectiveWorkspace, effectiveCwd)
+          ) {
+            return false;
+          }
+          continue;
+        }
+        const shortFileMatch = extractClusteredShortFileArg(
+          arg,
+          args[i + 1],
+          RG_VALUE_SHORT_FLAGS,
+        );
+        if (shortFileMatch.matched) {
+          if (shortFileMatch.consumedNext) {
+            i++;
           }
           if (
-            fileArg &&
-            isPathEscapingWorkspace(fileArg, effectiveWorkspace, effectiveCwd)
+            !shortFileMatch.fileArg ||
+            isPathEscapingWorkspace(
+              shortFileMatch.fileArg,
+              effectiveWorkspace,
+              effectiveCwd,
+            )
           ) {
             return false;
           }
