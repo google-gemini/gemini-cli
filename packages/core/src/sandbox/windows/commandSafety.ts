@@ -361,14 +361,20 @@ export function isKnownSafeCommand(
   ]);
 
   if (safeCommands.has(cmd)) {
+    // Reject unresolved PowerShell/CMD expansions, drive-qualified file variables
+    // (e.g. `echo ${D:\outside\secret.txt}`), subexpressions, and operators across
+    // all safe commands before any command-specific allow path.
+    for (let i = 1; i < args.length; i++) {
+      if (WINDOWS_UNSAFE_SWITCH_TOKEN_REGEX.test(args[i])) {
+        return false;
+      }
+    }
+
     if (cmd === 'cd') {
       let hasPath = false;
       for (let i = 1; i < args.length; i++) {
         const arg = args[i];
-        if (WINDOWS_UNSAFE_SWITCH_TOKEN_REGEX.test(arg)) {
-          return false;
-        }
-        const isSwitch = arg.startsWith('-') || /^\/[dD]$/.test(arg);
+        const isSwitch = arg.startsWith('-');
         if (isSwitch) {
           const eqIdx = arg.indexOf('=');
           const colonIdx = arg.indexOf(':');
@@ -442,8 +448,11 @@ export function isKnownSafeCommand(
               arg.startsWith('/') &&
               /^\/(?:[a-zA-Z0-9?]|[a-zA-Z0-9?]{1,4}:.*)$/.test(arg));
           if (isSwitch) {
-            if (WINDOWS_UNSAFE_SWITCH_TOKEN_REGEX.test(arg)) {
-              return false;
+            if (cmd === 'get-childitem' || cmd === 'dir') {
+              const lowerArg = arg.toLowerCase();
+              if (lowerArg.startsWith('-follow')) {
+                return false;
+              }
             }
             if (cmd === 'sort') {
               const lowerArg = arg.toLowerCase();

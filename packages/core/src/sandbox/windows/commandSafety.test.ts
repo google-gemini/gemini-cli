@@ -246,6 +246,25 @@ describe('Windows commandSafety', () => {
         expect(
           isKnownSafeCommand(['sort', '/O:out.txt', 'in.txt'], ws, ws),
         ).toBe(false);
+
+        // PowerShell drive-qualified file variables and env expansions on non-file safeCommands
+        expect(
+          isKnownSafeCommand(
+            ['echo', '$', '{', 'D:\\outside\\secret.txt', '}'],
+            ws,
+            ws,
+          ),
+        ).toBe(false);
+        expect(isKnownSafeCommand(['echo', '$env:SECRET_TOKEN'], ws, ws)).toBe(
+          false,
+        );
+        expect(isKnownSafeCommand(['echo', '%USERPROFILE%'], ws, ws)).toBe(
+          false,
+        );
+        expect(isKnownSafeCommand(['cd', '/d'], ws, ws)).toBe(false);
+        expect(
+          isKnownSafeCommand(['Get-ChildItem', '-FollowSymlink', '.'], ws, ws),
+        ).toBe(false);
       });
 
       it('should reject unquoted backslash traversal and variable expansion in isStrictlyApproved', async () => {

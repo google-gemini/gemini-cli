@@ -425,6 +425,57 @@ describe('commandSafety', () => {
         ),
       ).toBe(false);
 
+      // Symlink-dereferencing flags can traverse symlinks pointing outside workspace
+      expect(
+        isKnownSafeCommand(
+          ['grep', '-R', 'foo', '.'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['grep', '-iRn', 'foo', '.'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['grep', '-rS', 'foo', '.'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['grep', '--dereference-recursive', 'foo', '.'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/rg', '-L', 'foo', '.'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/rg', '-iL', 'foo', '.'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/rg', '--follow', 'foo', '.'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+
       // Legitimate grep/find options must remain allowed
       expect(
         isKnownSafeCommand(
@@ -435,7 +486,21 @@ describe('commandSafety', () => {
       ).toBe(true);
       expect(
         isKnownSafeCommand(
+          ['grep', '-rn', 'foo', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
           ['grep', '-e/etc/foo', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['grep', '-eR', 'in_workspace.txt'],
           workspaceDir,
           workspaceDir,
         ),
@@ -495,6 +560,16 @@ describe('commandSafety', () => {
       expect(
         isKnownSafeCommand(
           ['find', '.', `-files0-from=${path.join(outsideDir, 'outside.txt')}`],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['find', '-L', '.'], workspaceDir, workspaceDir),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['find', '.', '-follow'],
           workspaceDir,
           workspaceDir,
         ),

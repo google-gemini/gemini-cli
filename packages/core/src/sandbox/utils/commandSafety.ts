@@ -123,7 +123,9 @@ export async function isStrictlyApproved(
     const trimmed = cmdString.trim();
     if (!trimmed) return true;
 
-    const parsedArgs = shellParse(trimmed).map(extractStringFromParseEntry);
+    const parsedArgs = shellParse(trimmed, (key) => `$${key}`).map(
+      extractStringFromParseEntry,
+    );
     if (parsedArgs.length === 0) return true;
 
     const root = parsedArgs[0];
@@ -304,7 +306,9 @@ export function isKnownSafeCommand(
         const trimmed = cmd.trim();
         if (!trimmed) return true;
 
-        const parsed = shellParse(trimmed).map(extractStringFromParseEntry);
+        const parsed = shellParse(trimmed, (key) => `$${key}`).map(
+          extractStringFromParseEntry,
+        );
         if (parsed.length === 0) return true;
 
         return isSafeToCallWithExec(parsed, cwd, workspaceRoot);
@@ -378,6 +382,30 @@ function extractClusteredShortFileArg(
     }
   }
   return { matched: false };
+}
+
+/**
+ * Checks whether a short-option cluster contains a target flag letter before
+ * any value-taking short option consumes the remainder of the token.
+ */
+function hasClusteredShortFlag(
+  arg: string,
+  targetFlag: string,
+  valueShortFlags: ReadonlySet<string>,
+): boolean {
+  if (!arg.startsWith('-') || arg.startsWith('--') || arg.length < 2) {
+    return false;
+  }
+  for (let j = 1; j < arg.length; j++) {
+    const ch = arg[j];
+    if (ch === targetFlag) {
+      return true;
+    }
+    if (valueShortFlags.has(ch)) {
+      return false;
+    }
+  }
+  return false;
 }
 
 function isSafeToCallWithExec(
@@ -536,6 +564,13 @@ function isSafeToCallWithExec(
           if (arg === '-') {
             continue;
           }
+          if (
+            arg === '--dereference-recursive' ||
+            hasClusteredShortFlag(arg, 'R', GREP_VALUE_SHORT_FLAGS) ||
+            hasClusteredShortFlag(arg, 'S', GREP_VALUE_SHORT_FLAGS)
+          ) {
+            return false;
+          }
           if (arg === '--file' || arg.startsWith('--file=')) {
             const fileArg = arg.startsWith('--file=')
               ? arg.slice(7)
@@ -628,6 +663,8 @@ function isSafeToCallWithExec(
       '-fprint',
       '-fprint0',
       '-fprintf',
+      '-L',
+      '-follow',
     ]);
     if (args.some((arg) => unsafeOptions.has(arg))) {
       return false;
@@ -640,6 +677,9 @@ function isSafeToCallWithExec(
         if (arg === '--') {
           passedDoubleDash = true;
           continue;
+        }
+        if (!seenNonOption && /^-[HLPEXdsx]*L/.test(arg)) {
+          return false;
         }
         if (arg === '-files0-from') {
           const fileArg = args[++i];
@@ -690,11 +730,17 @@ function isSafeToCallWithExec(
     if (!isTrustedCommandPath(cmd, TRUSTED_RIPGREP_EXECUTABLES)) return false;
 
     const unsafeWithArgs = new Set(['--pre', '--hostname-bin']);
-    const unsafeWithoutArgs = new Set(['--search-zip', '-z']);
+    const unsafeWithoutArgs = new Set(['--search-zip', '-z', '--follow', '-L']);
 
     for (let i = 1; i < args.length; i++) {
       const arg = args[i];
-      if (unsafeWithoutArgs.has(arg)) return false;
+      if (arg === '--') break;
+      if (
+        unsafeWithoutArgs.has(arg) ||
+        hasClusteredShortFlag(arg, 'L', RG_VALUE_SHORT_FLAGS)
+      ) {
+        return false;
+      }
       for (const opt of unsafeWithArgs) {
         if (arg === opt || arg.startsWith(opt + '=')) return false;
       }

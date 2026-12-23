@@ -130,6 +130,14 @@ describe('PolicyEngine Windows shell out-of-workspace read safety', () => {
     'Get-EventLog Security',
     'sort /O out.txt in.txt',
     'Get-Content "unterminated',
+
+    // PowerShell drive-qualified file variables, env expansions, and symlink traversal on safe commands
+    'echo ${D:\\outside\\secret.txt}',
+    'echo $env:SECRET_TOKEN',
+    'echo %USERPROFILE%',
+    'hostname ${D:\\outside\\secret.txt}',
+    'cd /d',
+    'Get-ChildItem -FollowSymlink .',
   ];
 
   for (const command of OUT_OF_WORKSPACE_READ_COMMANDS) {
@@ -144,6 +152,7 @@ describe('PolicyEngine Windows shell out-of-workspace read safety', () => {
     'type README.md',
     'dir /B',
     'Get-ChildItem src',
+    'echo hello',
   ];
 
   for (const command of WORKSPACE_LOCAL_READ_COMMANDS) {
