@@ -34,6 +34,11 @@ import {
 import { checkExhaustive } from '../utils/checks.js';
 import { LocalSubagentSession } from './local-subagent-protocol.js';
 import type { AgentEvent } from '../agent/types.js';
+import {
+  formatSubagentEarlyTerminationGuidance,
+  formatSubagentErrorForModel,
+  formatSubagentErrorSummary,
+} from './utils.js';
 
 const MAX_RECENT_ACTIVITY = 3;
 
@@ -110,12 +115,28 @@ export class LocalSessionInvocation extends BaseToolInvocation<
    */
   async execute(options: ExecuteOptions): Promise<ToolResult> {
     const { abortSignal: signal, updateOutput } = options;
+    if (signal.aborted) {
+      const cancelError = new Error('Operation cancelled by user');
+      cancelError.name = 'AbortError';
+      throw cancelError;
+    }
     let recentActivity: SubagentActivityItem[] = [];
+    let attemptedToolCalls = 0;
+    let completedToolCalls = 0;
 
     // Raw SubagentActivityEvent handler — preserves all existing progress display logic.
     // Passed as rawActivityCallback to LocalSubagentSession so the protocol can call it
     // before translating to AgentEvents.
     const onActivity = (activity: SubagentActivityEvent): void => {
+      if (activity.type === 'TOOL_CALL_START') {
+        attemptedToolCalls += 1;
+      } else if (
+        activity.type === 'TOOL_CALL_END' &&
+        !isToolActivityError(activity.data['data'])
+      ) {
+        completedToolCalls += 1;
+      }
+
       if (!updateOutput) return;
 
       let updated = false;
@@ -277,25 +298,37 @@ export class LocalSessionInvocation extends BaseToolInvocation<
       }
     };
 
-    // Create session with the raw activity callback for rich progress display
-    const session = new LocalSubagentSession(
-      this.definition,
-      this.context,
-      this.messageBus,
-      onActivity,
-    );
-
-    // Subscribe for parent session observability
+    let session: LocalSubagentSession | undefined;
     let unsubscribeParent: (() => void) | undefined;
-    if (this._onAgentEvent) {
-      unsubscribeParent = session.subscribe(this._onAgentEvent);
-    }
-
-    // Wire external abort signal to session abort
-    const abortListener = () => void session.abort();
-    signal.addEventListener('abort', abortListener, { once: true });
+    let abortListener: (() => void) | undefined;
 
     try {
+      // Create session with the raw activity callback for rich progress display
+      session = new LocalSubagentSession(
+        this.definition,
+        this.context,
+        this.messageBus,
+        onActivity,
+      );
+
+      // Subscribe for parent session observability
+      if (this._onAgentEvent) {
+        unsubscribeParent = session.subscribe(this._onAgentEvent);
+      }
+
+      // Wire external abort signal to session abort
+      const activeSession = session;
+      if (signal.aborted) {
+        void Promise.resolve(activeSession.abort()).catch(() => {});
+        const cancelError = new Error('Operation cancelled by user');
+        cancelError.name = 'AbortError';
+        throw cancelError;
+      }
+      abortListener = () => {
+        void Promise.resolve(activeSession.abort()).catch(() => {});
+      };
+      signal.addEventListener('abort', abortListener, { once: true });
+
       if (updateOutput) {
         const initialProgress: SubagentProgress = {
           isSubagentProgress: true,
@@ -349,10 +382,13 @@ export class LocalSessionInvocation extends BaseToolInvocation<
         updateOutput(progress);
       }
 
+      const earlyTerminationNote = formatSubagentEarlyTerminationGuidance(
+        output.terminate_reason,
+      );
       const resultContent = `Subagent '${this.definition.name}' finished.
 Termination Reason: ${output.terminate_reason}
 Result:
-${output.result}`;
+${output.result}${earlyTerminationNote ? `\n\n${earlyTerminationNote}` : ''}`;
 
       return {
         llmContent: [{ text: resultContent }],
@@ -360,12 +396,14 @@ ${output.result}`;
         ...(session.agentId ? { data: { agentId: session.agentId } } : {}),
       };
     } catch (error) {
-      const errorMessage =
+      const rawErrorMessage =
         error instanceof Error ? error.message : String(error);
 
       const isAbort =
         (error instanceof Error && error.name === 'AbortError') ||
-        errorMessage.includes('Aborted');
+        rawErrorMessage.includes('Aborted');
+
+      const errorSummary = formatSubagentErrorSummary(error);
 
       // Mark any running items as error/cancelled
       for (const item of recentActivity) {
@@ -381,7 +419,7 @@ ${output.result}`;
           recentActivity.push({
             id: randomUUID(),
             type: 'thought',
-            content: `Error: ${errorMessage}`,
+            content: `Error: ${errorSummary}`,
             status: SubagentState.ERROR,
           });
           if (recentActivity.length > MAX_RECENT_ACTIVITY) {
@@ -406,12 +444,17 @@ ${output.result}`;
       }
 
       return {
-        llmContent: `Subagent '${this.definition.name}' failed. Error: ${errorMessage}`,
+        llmContent: formatSubagentErrorForModel(this.definition.name, error, {
+          completedToolCalls,
+          attemptedToolCalls,
+        }),
         returnDisplay: progress,
-        ...(session.agentId ? { data: { agentId: session.agentId } } : {}),
+        ...(session?.agentId ? { data: { agentId: session.agentId } } : {}),
       };
     } finally {
-      signal.removeEventListener('abort', abortListener);
+      if (abortListener) {
+        signal.removeEventListener('abort', abortListener);
+      }
       unsubscribeParent?.();
     }
   }

@@ -38,11 +38,11 @@ dialog will automatically appear, prompting you to make a choice:
 Your choice is saved in a central file (`~/.gemini/trustedFolders.json`), so you
 will only be asked once per folder.
 
-### Trust prompt in the macOS Seatbelt sandbox
+### Trust prompt before a sandbox starts
 
-When you run Gemini CLI in the [macOS Seatbelt sandbox](./sandbox.md), Gemini
-CLI can't read or write `~/.gemini/trustedFolders.json` from inside the sandbox.
-Instead, it resolves folder trust before it starts the sandbox:
+When you run Gemini CLI in a [sandbox](./sandbox.md), Gemini CLI can't read or
+write `~/.gemini/trustedFolders.json` from inside the sandbox. Instead, it
+resolves folder trust before it starts the sandbox, for every sandbox method:
 
 - If the folder already has a trust decision, Gemini CLI applies it to the
   sandboxed session without asking again.
@@ -50,6 +50,11 @@ Instead, it resolves folder trust before it starts the sandbox:
   terminal before the sandbox starts. The prompt offers the same choices and
   discovery results as the trust dialog, and it saves your choice to
   `~/.gemini/trustedFolders.json`.
+
+The same decision controls the project sandbox files, such as
+`.gemini/sandbox.bashrc` and project-level Seatbelt profiles, which Gemini CLI
+applies only in trusted folders. For details, see
+[Project sandbox files and folder trust](./sandbox.md#project-sandbox-files-and-folder-trust).
 
 ## Understanding folder contents: The discovery phase
 

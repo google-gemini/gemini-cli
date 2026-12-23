@@ -8,7 +8,11 @@ import { type AgentLoopContext } from '../config/agent-loop-context.js';
 import { reportError } from '../utils/errorReporting.js';
 import { randomUUID } from 'node:crypto';
 import { ApprovalMode } from '../policy/types.js';
-import { GeminiChat, StreamEventType } from '../core/geminiChat.js';
+import {
+  GeminiChat,
+  InvalidStreamError,
+  StreamEventType,
+} from '../core/geminiChat.js';
 import {
   type Content,
   type Part,
@@ -75,8 +79,8 @@ import {
   type OutputObject,
   type SubagentActivityEvent,
 } from './types.js';
-import { getErrorMessage } from '../utils/errors.js';
-import { templateString } from './utils.js';
+import { getErrorMessage, isAbortError } from '../utils/errors.js';
+import { formatSubagentErrorSummary, templateString } from './utils.js';
 import { DEFAULT_GEMINI_MODEL, isAutoModel } from '../config/models.js';
 import { tokenLimit } from '../core/tokenLimits.js';
 import { estimateTokenCountSync } from '../utils/tokenCalculation.js';
@@ -112,6 +116,15 @@ import {
 export type ActivityCallback = (activity: SubagentActivityEvent) => void;
 
 const GRACE_PERIOD_MS = 60 * 1000; // 1 min
+
+const RECOVERABLE_STREAM_ERRORS = new Set<InvalidStreamError['type']>([
+  'MALFORMED_FUNCTION_CALL',
+  'UNEXPECTED_TOOL_CALL',
+  'THINKING_ONLY_RESPONSE',
+  'NO_RESPONSE_TEXT',
+  'NO_FINISH_REASON',
+  'MAX_TOKENS_EXCEEDED',
+]);
 
 /** The possible outcomes of a single agent turn. */
 type AgentTurnResult =
@@ -355,7 +368,18 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
   ): Promise<AgentTurnResult> {
     const promptId = `${this.agentId}#${turnCounter}`;
 
-    await this.tryCompressChat(chat, promptId, combinedSignal);
+    try {
+      await this.tryCompressChat(chat, promptId, combinedSignal);
+    } catch (error) {
+      if (combinedSignal.aborted || isAbortError(error)) {
+        throw error;
+      }
+      this.hasFailedCompressionAttempt = true;
+      debugLogger.warn(
+        `[LocalAgentExecutor] Chat compression failed for agent '${this.definition.name}', continuing without compression:`,
+        error,
+      );
+    }
 
     // Allow the agent definition to modify history before the model call
     // (e.g., superseding stale tool outputs to reclaim context tokens).
@@ -433,7 +457,9 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     reason:
       | AgentTerminateMode.TIMEOUT
       | AgentTerminateMode.MAX_TURNS
-      | AgentTerminateMode.ERROR_NO_COMPLETE_TASK_CALL,
+      | AgentTerminateMode.ERROR_NO_COMPLETE_TASK_CALL
+      | AgentTerminateMode.ERROR,
+    errorDetail?: string,
   ): string {
     let explanation = '';
     switch (reason) {
@@ -445,6 +471,11 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
         break;
       case AgentTerminateMode.ERROR_NO_COMPLETE_TASK_CALL:
         explanation = 'You have stopped calling tools without finishing.';
+        break;
+      case AgentTerminateMode.ERROR:
+        explanation = errorDetail
+          ? `Your previous turn failed due to a model stream error (${errorDetail}).`
+          : 'Your previous turn encountered a recoverable error.';
         break;
       default:
         throw new Error(`Unknown terminate reason: ${reason}`);
@@ -464,12 +495,17 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     reason:
       | AgentTerminateMode.TIMEOUT
       | AgentTerminateMode.MAX_TURNS
-      | AgentTerminateMode.ERROR_NO_COMPLETE_TASK_CALL,
+      | AgentTerminateMode.ERROR_NO_COMPLETE_TASK_CALL
+      | AgentTerminateMode.ERROR,
     externalSignal: AbortSignal, // The original signal passed to run()
     onWaitingForConfirmation?: (waiting: boolean) => void,
+    errorDetail?: string,
   ): Promise<string | null> {
     this.emitActivity('THOUGHT_CHUNK', {
-      text: `Execution limit reached (${reason}). Attempting one final recovery turn with a grace period.`,
+      text:
+        reason === AgentTerminateMode.ERROR
+          ? 'Recoverable stream error encountered. Attempting one final recovery turn with a grace period.'
+          : `Execution limit reached (${reason}). Attempting one final recovery turn with a grace period.`,
     });
 
     const recoveryStartTime = Date.now();
@@ -485,7 +521,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     try {
       const recoveryMessage: Content = {
         role: 'user',
-        parts: [{ text: this.getFinalWarningMessage(reason) }],
+        parts: [{ text: this.getFinalWarningMessage(reason, errorDetail) }],
       };
 
       // We monitor both the external signal and our new grace period timeout
@@ -528,7 +564,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     } catch (error) {
       // This catch block will likely catch the 'Grace period timed out' error.
       this.emitActivity('ERROR', {
-        error: `Graceful recovery attempt failed: ${String(error)}`,
+        error: `Graceful recovery attempt failed: ${formatSubagentErrorSummary(error)}`,
         context: 'recovery_turn',
         errorType: SubagentActivityErrorType.GENERIC,
       });
@@ -914,7 +950,54 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
         };
       }
 
-      lastError = String(error);
+      if (
+        error instanceof InvalidStreamError &&
+        RECOVERABLE_STREAM_ERRORS.has(error.type) &&
+        turnCounter > 1 &&
+        !combinedSignal.aborted &&
+        chat &&
+        tools
+      ) {
+        const recoveryResult = await this.executeFinalWarningTurn(
+          chat,
+          turnCounter,
+          AgentTerminateMode.ERROR,
+          signal,
+          onWaitingForConfirmation,
+          error.message,
+        );
+
+        if (recoveryResult !== null) {
+          terminateReason = AgentTerminateMode.GOAL;
+          finalResult = recoveryResult;
+
+          try {
+            const summary = this.getTruncatedSummary(finalResult);
+            chat.getChatRecordingService()?.saveSummary(summary);
+          } catch (summaryError) {
+            debugLogger.warn(
+              'Failed to save subagent session summary during recovery.',
+              summaryError,
+            );
+          }
+
+          return {
+            result: finalResult,
+            terminate_reason: terminateReason,
+            turn_count: turnCounter,
+            duration_ms: Date.now() - startTime,
+          };
+        }
+
+        if (signal.aborted) {
+          terminateReason = AgentTerminateMode.ABORTED;
+          const abortError = new Error('Operation cancelled by user');
+          abortError.name = 'AbortError';
+          throw abortError;
+        }
+      }
+
+      lastError = formatSubagentErrorSummary(error);
       this.emitActivity('ERROR', {
         error: lastError,
         errorType: SubagentActivityErrorType.GENERIC,
@@ -1107,11 +1190,23 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       role,
     );
 
+    const shouldDeduplicateFunctionCalls =
+      this.context.config.isContextManagementEnabled?.() ?? false;
     const functionCalls: FunctionCall[] = [];
+    const functionCallIndexById = new Map<string, number>();
     let textResponse = '';
 
     for await (const resp of responseStream) {
       if (signal.aborted) break;
+
+      if (resp.type === StreamEventType.RETRY) {
+        // Discard partial output and tool calls from the failed stream attempt
+        // before the retry begins so stale calls do not corrupt chat history.
+        functionCalls.length = 0;
+        functionCallIndexById.clear();
+        textResponse = '';
+        continue;
+      }
 
       if (resp.type === StreamEventType.CHUNK) {
         const chunk = resp.value;
@@ -1125,9 +1220,22 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
           this.emitActivity('THOUGHT_CHUNK', { text: subject });
         }
 
-        // Collect any function calls requested by the model.
+        // Collect any function calls requested by the model. When context
+        // management is enabled, GeminiChat deduplicates calls by ID via
+        // finalFunctionCallsMap, so mirror that here; in legacy mode,
+        // GeminiChat retains all streamed calls without deduplication.
         if (chunk.functionCalls) {
-          functionCalls.push(...chunk.functionCalls);
+          for (const fc of chunk.functionCalls) {
+            if (shouldDeduplicateFunctionCalls && fc.id) {
+              const existingIndex = functionCallIndexById.get(fc.id);
+              if (existingIndex !== undefined) {
+                functionCalls[existingIndex] = fc;
+                continue;
+              }
+              functionCallIndexById.set(fc.id, functionCalls.length);
+            }
+            functionCalls.push(fc);
+          }
         }
 
         // Handle text response (non-thought text)

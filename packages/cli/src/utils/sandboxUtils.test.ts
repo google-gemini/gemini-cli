@@ -92,6 +92,31 @@ describe('sandboxUtils', () => {
         'my-image-v1',
       );
     });
+
+    it('should handle a registry host with a port', () => {
+      expect(parseImageName('localhost:5000/my-image:v1')).toBe('my-image-v1');
+    });
+
+    it('should handle a registry host with a port and no tag', () => {
+      expect(parseImageName('localhost:5000/my-image')).toBe('my-image');
+    });
+
+    it('should handle a registry host with a port and a nested path', () => {
+      expect(
+        parseImageName('registry.example.com:8443/team/project/my-image:1.2.3'),
+      ).toBe('my-image-1.2.3');
+    });
+
+    it.each([
+      'my-image',
+      'my-image:latest',
+      'gcr.io/my-project/my-image:v1',
+      'localhost:5000/my-image',
+      'localhost:5000/my-image:v1',
+      '127.0.0.1:5000/team/my-image:latest',
+    ])('should return a value accepted as a container name for %s', (image) => {
+      expect(parseImageName(image)).toMatch(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/);
+    });
   });
 
   describe('ports', () => {
@@ -125,10 +150,33 @@ describe('sandboxUtils', () => {
       expect(args[2]).toContain('export PYTHONPATH="$PYTHONPATH:/work/lib"');
     });
 
-    it('should source sandbox.bashrc if exists', () => {
+    it('sources the project sandbox.bashrc only for a trusted workspace', () => {
       vi.mocked(fs.existsSync).mockReturnValue(true);
-      const args = entrypoint('/work', ['node', 'gemini', 'arg1']);
-      expect(args[2]).toContain('source .gemini/sandbox.bashrc');
+      const cliArgs = ['node', 'gemini', 'arg1'];
+
+      const trusted = entrypoint('/work', cliArgs, {
+        isWorkspaceTrusted: true,
+      });
+      const notTrusted = entrypoint('/work', cliArgs, {
+        isWorkspaceTrusted: false,
+      });
+
+      expect(trusted[2]).toContain('source .gemini/sandbox.bashrc');
+      expect(notTrusted[2]).not.toContain('sandbox.bashrc');
+      expect(notTrusted[2]).toContain('gemini arg1');
+    });
+
+    it('omits the project sandbox.bashrc when no trust state is provided', () => {
+      vi.mocked(fs.existsSync).mockReturnValue(true);
+      const cliArgs = ['node', 'gemini', 'arg1'];
+
+      for (const args of [
+        entrypoint('/work', cliArgs),
+        entrypoint('/work', cliArgs, {}),
+      ]) {
+        expect(args[2]).not.toContain('sandbox.bashrc');
+        expect(args[2]).toContain('gemini arg1');
+      }
     });
 
     it('should include socat commands for ports', () => {

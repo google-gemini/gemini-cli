@@ -66,6 +66,7 @@ import {
 } from '../tools/tool-names.js';
 import {
   GeminiChat,
+  InvalidStreamError,
   StreamEventType,
   type StreamEvent,
 } from '../core/geminiChat.js';
@@ -155,23 +156,24 @@ vi.mock('../context/chatCompressionService.js', async (importOriginal) => {
   };
 });
 
-vi.mock('../core/geminiChat.js', () => ({
-  StreamEventType: {
-    CHUNK: 'chunk',
-  },
-  GeminiChat: vi.fn().mockImplementation(() => ({
-    initialize: vi.fn(),
-    sendMessageStream: mockSendMessageStream,
-    getHistory: vi.fn((_curated?: boolean) => [...mockChatHistory]),
-    setHistory: mockSetHistory,
-    setSystemInstruction: mockSetSystemInstruction,
-    recordCompletedToolCalls: mockRecordCompletedToolCalls,
-    getChatRecordingService: vi.fn().mockReturnValue({
-      saveSummary: mockSaveSummary,
-      saveSubagentMetadata: mockSaveSubagentMetadata,
-    }),
-  })),
-}));
+vi.mock('../core/geminiChat.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../core/geminiChat.js')>();
+  return {
+    ...actual,
+    GeminiChat: vi.fn().mockImplementation(() => ({
+      initialize: vi.fn(),
+      sendMessageStream: mockSendMessageStream,
+      getHistory: vi.fn((_curated?: boolean) => [...mockChatHistory]),
+      setHistory: mockSetHistory,
+      setSystemInstruction: mockSetSystemInstruction,
+      recordCompletedToolCalls: mockRecordCompletedToolCalls,
+      getChatRecordingService: vi.fn().mockReturnValue({
+        saveSummary: mockSaveSummary,
+        saveSubagentMetadata: mockSaveSubagentMetadata,
+      }),
+    })),
+  };
+});
 
 vi.mock('./agent-scheduler.js', () => ({
   scheduleAgentTools: mockScheduleAgentTools,
@@ -2242,7 +2244,7 @@ describe('LocalAgentExecutor', () => {
         expect.objectContaining({
           type: 'ERROR',
           data: expect.objectContaining({
-            error: `Error: Failed to create chat object: ${getErrorMessage(initError)}`,
+            error: `Failed to create chat object: ${getErrorMessage(initError)}`,
             errorType: SubagentActivityErrorType.GENERIC,
           }),
         }),
@@ -2578,6 +2580,215 @@ describe('LocalAgentExecutor', () => {
       ).rejects.toThrow(
         'Critical System Failure: Tool execution result was lost/dropped by the scheduler',
       );
+    });
+
+    it('should discard stale function calls when StreamEventType.RETRY is emitted mid-stream', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME]);
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      // Turn 1: stream emits a function call, then RETRY, then the retried function call
+      mockSendMessageStream.mockImplementationOnce(async () =>
+        (async function* () {
+          yield {
+            type: StreamEventType.CHUNK,
+            value: createMockResponseChunk(
+              [],
+              [{ name: LS_TOOL_NAME, args: { path: 'stale' }, id: 'stale-1' }],
+            ),
+          } as StreamEvent;
+          yield { type: StreamEventType.RETRY } as StreamEvent;
+          yield {
+            type: StreamEventType.CHUNK,
+            value: createMockResponseChunk(
+              [],
+              [{ name: LS_TOOL_NAME, args: { path: 'fresh' }, id: 'fresh-1' }],
+            ),
+          } as StreamEvent;
+        })(),
+      );
+
+      mockScheduleAgentTools.mockImplementationOnce(async (_config, requests) =>
+        requests.map((req: ToolCallRequestInfo) => ({
+          status: 'success',
+          request: req,
+          response: {
+            resultDisplay: 'ok',
+            responseParts: [
+              {
+                functionResponse: {
+                  name: req.name,
+                  id: req.callId,
+                  response: { output: 'ok' },
+                },
+              },
+            ],
+            data: {},
+          },
+        })),
+      );
+
+      // Turn 2: complete task
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { finalResult: 'Done after retry' },
+          id: 'complete-1',
+        },
+      ]);
+
+      const output = await executor.run({ goal: 'Retry safety test' }, signal);
+
+      expect(output.terminate_reason).toBe(AgentTerminateMode.GOAL);
+      // Only the retried call should have been scheduled — never the stale call from before RETRY
+      const firstScheduledBatch = mockScheduleAgentTools.mock
+        .calls[0][1] as ToolCallRequestInfo[];
+      expect(firstScheduledBatch).toHaveLength(1);
+      expect(firstScheduledBatch[0].callId).toBe('fresh-1');
+
+      // Turn 2 should only send the functionResponse matching the retried call
+      const turn2Parts = getMockMessageParams(1).message as Part[];
+      expect(turn2Parts).toHaveLength(1);
+      expect(turn2Parts[0].functionResponse?.id).toBe('fresh-1');
+    });
+
+    it('should deduplicate streamed function calls with the same id across chunks when context management is enabled', async () => {
+      vi.spyOn(mockConfig, 'isContextManagementEnabled').mockReturnValue(true);
+      const definition = createTestDefinition([LS_TOOL_NAME]);
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      // Turn 1: two chunks carrying updated versions of the same functionCall id
+      mockSendMessageStream.mockImplementationOnce(async () =>
+        (async function* () {
+          yield {
+            type: StreamEventType.CHUNK,
+            value: createMockResponseChunk(
+              [],
+              [{ name: LS_TOOL_NAME, args: { path: 'partial' }, id: 'dup-1' }],
+            ),
+          } as StreamEvent;
+          yield {
+            type: StreamEventType.CHUNK,
+            value: createMockResponseChunk(
+              [],
+              [{ name: LS_TOOL_NAME, args: { path: 'final' }, id: 'dup-1' }],
+            ),
+          } as StreamEvent;
+        })(),
+      );
+
+      mockScheduleAgentTools.mockImplementationOnce(async (_config, requests) =>
+        requests.map((req: ToolCallRequestInfo) => ({
+          status: 'success',
+          request: req,
+          response: {
+            resultDisplay: 'ok',
+            responseParts: [
+              {
+                functionResponse: {
+                  name: req.name,
+                  id: req.callId,
+                  response: { output: 'ok' },
+                },
+              },
+            ],
+            data: {},
+          },
+        })),
+      );
+
+      // Turn 2: complete task
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { finalResult: 'Done after dedup' },
+          id: 'complete-1',
+        },
+      ]);
+
+      const output = await executor.run({ goal: 'Dedup test' }, signal);
+
+      expect(output.terminate_reason).toBe(AgentTerminateMode.GOAL);
+      const firstScheduledBatch = mockScheduleAgentTools.mock
+        .calls[0][1] as ToolCallRequestInfo[];
+      expect(firstScheduledBatch).toHaveLength(1);
+      expect(firstScheduledBatch[0].callId).toBe('dup-1');
+      expect(firstScheduledBatch[0].args).toEqual({ path: 'final' });
+    });
+
+    it('should not deduplicate streamed function calls when context management is disabled', async () => {
+      vi.spyOn(mockConfig, 'isContextManagementEnabled').mockReturnValue(false);
+      const definition = createTestDefinition([LS_TOOL_NAME]);
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      // Turn 1: two chunks carrying functionCalls with the same id in legacy mode
+      mockSendMessageStream.mockImplementationOnce(async () =>
+        (async function* () {
+          yield {
+            type: StreamEventType.CHUNK,
+            value: createMockResponseChunk(
+              [],
+              [{ name: LS_TOOL_NAME, args: { path: 'first' }, id: 'dup-1' }],
+            ),
+          } as StreamEvent;
+          yield {
+            type: StreamEventType.CHUNK,
+            value: createMockResponseChunk(
+              [],
+              [{ name: LS_TOOL_NAME, args: { path: 'second' }, id: 'dup-1' }],
+            ),
+          } as StreamEvent;
+        })(),
+      );
+
+      mockScheduleAgentTools.mockImplementationOnce(async (_config, requests) =>
+        requests.map((req: ToolCallRequestInfo) => ({
+          status: 'success',
+          request: req,
+          response: {
+            resultDisplay: 'ok',
+            responseParts: [
+              {
+                functionResponse: {
+                  name: req.name,
+                  id: req.callId,
+                  response: { output: 'ok' },
+                },
+              },
+            ],
+            data: {},
+          },
+        })),
+      );
+
+      // Turn 2: complete task
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { finalResult: 'Done in legacy mode' },
+          id: 'complete-1',
+        },
+      ]);
+
+      const output = await executor.run({ goal: 'Legacy dedup test' }, signal);
+
+      expect(output.terminate_reason).toBe(AgentTerminateMode.GOAL);
+      const firstScheduledBatch = mockScheduleAgentTools.mock
+        .calls[0][1] as ToolCallRequestInfo[];
+      expect(firstScheduledBatch).toHaveLength(2);
+      const turn2Parts = getMockMessageParams(1).message as Part[];
+      expect(turn2Parts).toHaveLength(2);
     });
   });
 
@@ -3271,6 +3482,300 @@ describe('LocalAgentExecutor', () => {
           data: expect.objectContaining({
             context: 'recovery_turn',
             error: 'Graceful recovery attempt failed. Reason: stop',
+            errorType: SubagentActivityErrorType.GENERIC,
+          }),
+        }),
+      );
+    });
+
+    it('should recover gracefully when InvalidStreamError occurs mid-run', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME]);
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      // Turn 1: makes progress with a valid tool call
+      mockModelResponse([
+        { name: LS_TOOL_NAME, args: { path: '.' }, id: 't1' },
+      ]);
+      mockScheduleAgentTools.mockResolvedValueOnce([
+        {
+          status: 'success',
+          request: {
+            callId: 't1',
+            name: LS_TOOL_NAME,
+            args: { path: '.' },
+            isClientInitiated: false,
+            prompt_id: 'test-prompt',
+          },
+          tool: {} as AnyDeclarativeTool,
+          invocation: {} as unknown as AnyToolInvocation,
+          response: {
+            callId: 't1',
+            resultDisplay: 'files',
+            responseParts: [
+              {
+                functionResponse: {
+                  name: LS_TOOL_NAME,
+                  id: 't1',
+                  response: { output: 'a.ts' },
+                },
+              },
+            ],
+            error: undefined,
+            errorType: undefined,
+            contentLength: undefined,
+          },
+        },
+      ]);
+
+      // Turn 2: model exhausts stream retries with MALFORMED_FUNCTION_CALL
+      mockSendMessageStream.mockRejectedValueOnce(
+        new InvalidStreamError(
+          'Model stream ended with malformed function call.',
+          'MALFORMED_FUNCTION_CALL',
+        ),
+      );
+
+      // Recovery turn: model completes task with partial findings
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { finalResult: 'Recovered findings from turn 1.' },
+          id: 't3',
+        },
+      ]);
+
+      const output = await executor.run(
+        { goal: 'Recover from InvalidStreamError' },
+        signal,
+      );
+
+      expect(output.terminate_reason).toBe(AgentTerminateMode.GOAL);
+      expect(output.result).toBe('Recovered findings from turn 1.');
+      expect(activities).toContainEqual(
+        expect.objectContaining({
+          type: 'THOUGHT_CHUNK',
+          data: expect.objectContaining({
+            text: 'Recoverable stream error encountered. Attempting one final recovery turn with a grace period.',
+          }),
+        }),
+      );
+    });
+
+    it('should fail fast without attempting recovery when InvalidStreamError occurs on turn 0', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME]);
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      mockSendMessageStream.mockRejectedValueOnce(
+        new InvalidStreamError(
+          'Model stream ended with malformed function call.',
+          'MALFORMED_FUNCTION_CALL',
+        ),
+      );
+
+      await expect(
+        executor.run({ goal: 'Turn 0 InvalidStreamError test' }, signal),
+      ).rejects.toThrow('malformed function call');
+
+      expect(mockSendMessageStream).toHaveBeenCalledTimes(1);
+    });
+
+    it('should throw AbortError when external signal aborts during InvalidStreamError recovery', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME]);
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+      const controller = new AbortController();
+
+      // Turn 1: makes progress with a valid tool call
+      mockModelResponse([
+        { name: LS_TOOL_NAME, args: { path: '.' }, id: 't1' },
+      ]);
+      mockScheduleAgentTools.mockResolvedValueOnce([
+        {
+          status: 'success',
+          request: {
+            callId: 't1',
+            name: LS_TOOL_NAME,
+            args: { path: '.' },
+            isClientInitiated: false,
+            prompt_id: 'test-prompt',
+          },
+          tool: {} as AnyDeclarativeTool,
+          invocation: {} as unknown as AnyToolInvocation,
+          response: {
+            callId: 't1',
+            resultDisplay: 'files',
+            responseParts: [
+              {
+                functionResponse: {
+                  name: LS_TOOL_NAME,
+                  id: 't1',
+                  response: { output: 'a.ts' },
+                },
+              },
+            ],
+            error: undefined,
+            errorType: undefined,
+            contentLength: undefined,
+          },
+        },
+      ]);
+
+      // Turn 2: recoverable InvalidStreamError triggers recovery turn
+      mockSendMessageStream.mockRejectedValueOnce(
+        new InvalidStreamError(
+          'Model stream ended with malformed function call.',
+          'MALFORMED_FUNCTION_CALL',
+        ),
+      );
+
+      // Recovery turn: external signal aborts mid-recovery
+      mockSendMessageStream.mockImplementationOnce(async () => {
+        controller.abort();
+        const abortError = new Error('Aborted');
+        abortError.name = 'AbortError';
+        throw abortError;
+      });
+
+      await expect(
+        executor.run(
+          { goal: 'Abort during InvalidStreamError recovery' },
+          controller.signal,
+        ),
+      ).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+    });
+
+    it('should sanitize API JSON errors thrown during recovery turn activity emission', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME]);
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      // Turn 1: valid tool call
+      mockModelResponse([
+        { name: LS_TOOL_NAME, args: { path: '.' }, id: 't1' },
+      ]);
+      mockScheduleAgentTools.mockResolvedValueOnce([
+        {
+          status: 'success',
+          request: {
+            callId: 't1',
+            name: LS_TOOL_NAME,
+            args: { path: '.' },
+            isClientInitiated: false,
+            prompt_id: 'test-prompt',
+          },
+          tool: {} as AnyDeclarativeTool,
+          invocation: {} as unknown as AnyToolInvocation,
+          response: {
+            callId: 't1',
+            resultDisplay: 'files',
+            responseParts: [
+              {
+                functionResponse: {
+                  name: LS_TOOL_NAME,
+                  id: 't1',
+                  response: { output: 'a.ts' },
+                },
+              },
+            ],
+            error: undefined,
+            errorType: undefined,
+            contentLength: undefined,
+          },
+        },
+      ]);
+
+      // Turn 2: recoverable InvalidStreamError
+      mockSendMessageStream.mockRejectedValueOnce(
+        new InvalidStreamError(
+          'Model stream ended with malformed function call.',
+          'MALFORMED_FUNCTION_CALL',
+        ),
+      );
+
+      // Recovery turn throws raw Google API JSON error
+      mockSendMessageStream.mockRejectedValueOnce(
+        new Error(
+          '[{"error":{"code":400,"message":"Request contains an invalid argument.","errors":[{"message":"Request contains an invalid argument.","domain":"global","reason":"badRequest"}],"status":"INVALID_ARGUMENT"}}]',
+        ),
+      );
+
+      await expect(
+        executor.run({ goal: 'Sanitize recovery error' }, signal),
+      ).rejects.toThrow('malformed function call');
+
+      expect(activities).toContainEqual(
+        expect.objectContaining({
+          type: 'ERROR',
+          data: expect.objectContaining({
+            context: 'recovery_turn',
+            error:
+              'Graceful recovery attempt failed: HTTP 400: Request contains an invalid argument.',
+          }),
+        }),
+      );
+    });
+
+    it('should not attempt recovery for non-recoverable SAFETY_BLOCKED InvalidStreamError', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME]);
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      mockSendMessageStream.mockRejectedValueOnce(
+        new InvalidStreamError(
+          'Model stream ended due to safety settings (SAFETY) with empty response text.',
+          'SAFETY_BLOCKED',
+        ),
+      );
+
+      await expect(
+        executor.run({ goal: 'Safety blocked test' }, signal),
+      ).rejects.toThrow('SAFETY');
+
+      expect(mockSendMessageStream).toHaveBeenCalledTimes(1);
+    });
+
+    it('should emit a clean parsed error summary when run fails with raw Google API JSON error', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME]);
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      mockSendMessageStream.mockRejectedValueOnce(
+        new Error(
+          '[{"error":{"code":400,"message":"Request contains an invalid argument.","status":"INVALID_ARGUMENT"}}]',
+        ),
+      );
+
+      await expect(
+        executor.run({ goal: 'API 400 error test' }, signal),
+      ).rejects.toThrow();
+
+      expect(activities).toContainEqual(
+        expect.objectContaining({
+          type: 'ERROR',
+          data: expect.objectContaining({
+            error: 'HTTP 400: Request contains an invalid argument.',
             errorType: SubagentActivityErrorType.GENERIC,
           }),
         }),
@@ -4082,6 +4587,63 @@ describe('LocalAgentExecutor', () => {
           }),
         ]),
       );
+    });
+
+    it('should continue executing if chat compression throws a non-abort error', async () => {
+      const definition = createTestDefinition();
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      // Turn 1 compression throws an API error; Turn 2 compression is NOOP
+      mockCompress.mockRejectedValueOnce(
+        new Error('400 INVALID_ARGUMENT during compression'),
+      );
+      mockCompress.mockResolvedValueOnce({
+        newHistory: null,
+        info: { compressionStatus: CompressionStatus.NOOP },
+      });
+
+      mockWorkResponse('t1');
+      mockModelResponse(
+        [
+          {
+            name: COMPLETE_TASK_TOOL_NAME,
+            args: { finalResult: 'Completed despite compression failure' },
+            id: 't2',
+          },
+        ],
+        'T2',
+      );
+
+      const output = await executor.run(
+        { goal: 'Compression resilience test' },
+        signal,
+      );
+
+      expect(output.terminate_reason).toBe(AgentTerminateMode.GOAL);
+      expect(output.result).toBe('Completed despite compression failure');
+      expect(mockCompress).toHaveBeenCalledTimes(2);
+      expect(mockCompress.mock.calls[1][5]).toBe(true);
+    });
+
+    it('should propagate AbortError thrown during chat compression', async () => {
+      const definition = createTestDefinition();
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      const abortErr = new Error('Aborted');
+      abortErr.name = 'AbortError';
+      mockCompress.mockRejectedValueOnce(abortErr);
+
+      await expect(
+        executor.run({ goal: 'Compression abort test' }, signal),
+      ).rejects.toThrow('Aborted');
     });
   });
 
