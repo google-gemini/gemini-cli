@@ -229,6 +229,10 @@ describe('commandSafety', () => {
           ),
         ).toBe(false);
       });
+
+      it('fails closed when shellParse throws on malformed parameter substitution', async () => {
+        expect(await isStrictlyApproved('echo', ['${}'], ['echo'])).toBe(false);
+      });
     });
   });
 

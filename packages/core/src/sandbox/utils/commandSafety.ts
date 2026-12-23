@@ -123,9 +123,14 @@ export async function isStrictlyApproved(
     const trimmed = cmdString.trim();
     if (!trimmed) return true;
 
-    const parsedArgs = shellParse(trimmed, (key) => `$${key}`).map(
-      extractStringFromParseEntry,
-    );
+    let parsedArgs: string[];
+    try {
+      parsedArgs = shellParse(trimmed, (key) => `$${key}`).map(
+        extractStringFromParseEntry,
+      );
+    } catch {
+      return false;
+    }
     if (parsedArgs.length === 0) return true;
 
     const root = parsedArgs[0];

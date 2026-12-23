@@ -68,12 +68,16 @@ import {
 } from '../services/sandboxManager.js';
 
 function parseShellArgsForPolicy(command: string): string[] | null {
-  if (os.platform() === 'win32') {
-    return tokenizeWindowsShellCommand(command);
+  try {
+    if (os.platform() === 'win32') {
+      return tokenizeWindowsShellCommand(command);
+    }
+    return shellParse(command, (key) => `$${key}`).map(
+      extractStringFromParseEntry,
+    );
+  } catch {
+    return null;
   }
-  return shellParse(command, (key) => `$${key}`).map(
-    extractStringFromParseEntry,
-  );
 }
 
 const MAX_POLICY_WRAPPER_DEPTH = 5;
