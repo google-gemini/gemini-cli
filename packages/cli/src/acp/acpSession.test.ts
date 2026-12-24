@@ -1077,6 +1077,32 @@ describe('Session', () => {
     });
   });
 
+  it('should catch rejection when sending approval mode sessionUpdate fails', async () => {
+    const { coreEvents, CoreEvent, ApprovalMode } = await import(
+      '@google/gemini-cli-core'
+    );
+    mockConnection.sessionUpdate.mockRejectedValueOnce(
+      new Error('Connection closed'),
+    );
+
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      coreEvents.emit(CoreEvent.ApprovalModeChanged, {
+        sessionId: 'session-1',
+        mode: ApprovalMode.PLAN,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+
+    expect(unhandledRejections).toEqual([]);
+  });
+
   it('should send sessionUpdate with agent_thought_chunk when a retry attempt occurs for this session', async () => {
     const { coreEvents, CoreEvent } = await import('@google/gemini-cli-core');
 
