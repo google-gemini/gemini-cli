@@ -120,6 +120,38 @@ describe('GitIgnoreParser', () => {
       expect(parser.isIgnored('logs/sub/keep.txt', false)).toBe(true);
     });
 
+    it.each(['packages/.gitignore', 'packages/app/.gitignore'])(
+      'should honor a negation from an intermediate %s under dir/**',
+      async (gitignorePath) => {
+        await createTestFile('.gitignore', 'packages/app/assets/**');
+        await createTestFile(gitignorePath, '!manifest.json');
+        await createTestFile('packages/app/assets/manifest.json');
+        await createTestFile('packages/app/assets/bundle.js');
+
+        expect(parser.isIgnored('packages/app/assets', true)).toBe(false);
+        expect(
+          parser.isIgnored('packages/app/assets/manifest.json', false),
+        ).toBe(false);
+        expect(parser.isIgnored('packages/app/assets/bundle.js', false)).toBe(
+          true,
+        );
+      },
+    );
+
+    it('should respect intermediate negation under an anchored nested dir/** rule', async () => {
+      await createTestFile('packages/.gitignore', '/app/assets/**');
+      await createTestFile('packages/app/.gitignore', '!manifest.json');
+      await createTestFile('packages/app/assets/manifest.json');
+      await createTestFile('packages/app/assets/bundle.js');
+
+      expect(parser.isIgnored('packages/app/assets/manifest.json', false)).toBe(
+        false,
+      );
+      expect(parser.isIgnored('packages/app/assets/bundle.js', false)).toBe(
+        true,
+      );
+    });
+
     it('should continue pruning wildcard directory when nested .gitignore has no negations (#29826)', async () => {
       await createTestFile('.gitignore', 'build/**');
       await createTestFile('build/.gitignore', '# only comments\n*.tmp\n');

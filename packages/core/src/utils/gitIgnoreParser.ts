@@ -85,40 +85,39 @@ export class GitIgnoreParser implements GitIgnoreFilter {
     rawPatterns: string[],
     relativeBaseDir: string,
   ): string[] {
+    const baseDir = path.resolve(this.projectRoot, relativeBaseDir);
     const checkedDirs = new Map<string, boolean>();
     const hasNestedNegation = (dir: string): boolean => {
-      let result = checkedDirs.get(dir);
-      if (result !== undefined) {
-        return result;
-      }
-      const targetRelDir =
-        relativeBaseDir && relativeBaseDir !== '.'
-          ? path.posix.join(relativeBaseDir, dir)
-          : dir;
-      const gitignorePath = path.resolve(
-        this.projectRoot,
-        targetRelDir,
-        '.gitignore',
-      );
-      if (!isWithinRoot(gitignorePath, this.projectRoot)) {
-        checkedDirs.set(dir, false);
-        return false;
-      }
-      try {
-        const content = fs.readFileSync(gitignorePath, 'utf-8');
-        result = false;
-        for (const line of content.split(/\r\n|\n|\r/)) {
-          const trimmed = line.trim();
-          if (trimmed.startsWith('!') && trimmed.slice(1).trim() !== '') {
-            result = true;
-            break;
+      // The original patterns already cover baseDir. Only check .gitignore
+      // files between that directory and the target of the wildcard.
+      for (
+        let current = path.resolve(baseDir, dir);
+        current !== baseDir &&
+        current !== path.parse(current).root &&
+        isWithinRoot(current, baseDir);
+        current = path.dirname(current)
+      ) {
+        let hasNegation = checkedDirs.get(current);
+        if (hasNegation === undefined) {
+          try {
+            const content = fs.readFileSync(
+              path.join(current, '.gitignore'),
+              'utf-8',
+            );
+            hasNegation = content.split(/\r\n|\n|\r/).some((line) => {
+              const trimmed = line.trim();
+              return trimmed.startsWith('!') && trimmed.slice(1).trim() !== '';
+            });
+          } catch {
+            hasNegation = false;
           }
+          checkedDirs.set(current, hasNegation);
         }
-      } catch {
-        result = false;
+        if (hasNegation) {
+          return true;
+        }
       }
-      checkedDirs.set(dir, result);
-      return result;
+      return false;
     };
 
     const expandedPatterns = expandWildcardDirectoryPatterns(
