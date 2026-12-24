@@ -143,6 +143,17 @@ describe('messageInspectors', () => {
       expect(isFunctionCall(content)).toBe(false);
     });
 
+    it('should recognize a function call alongside a thought', () => {
+      const content = {
+        role: 'model',
+        parts: [
+          { thought: true, text: 'Check the file first.' },
+          { functionCall: { name: 'read_file', args: { path: 'file.txt' } } },
+        ],
+      };
+      expect(isFunctionCall(content)).toBe(true);
+    });
+
     it('should return true if all parts are functionCalls', () => {
       const content = {
         role: 'model',
