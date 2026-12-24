@@ -15,6 +15,7 @@ vi.mock('@google/gemini-cli-core', async () => {
   const actual = await vi.importActual('@google/gemini-cli-core');
   return {
     ...actual,
+    clearApiKey: vi.fn().mockResolvedValue(undefined),
     clearCachedCredentialFile: vi.fn().mockResolvedValue(undefined),
   };
 });
@@ -132,6 +133,37 @@ describe('authCommand', () => {
 
       const result = await logoutCommand!.action!(mockContext, '');
 
+      expect(result).toEqual({ type: 'logout' });
+    });
+
+    it('should clear cached API key in addition to credential file', async () => {
+      const { clearApiKey, clearCachedCredentialFile } = await import(
+        '@google/gemini-cli-core'
+      );
+      const logoutCommand = authCommand.subCommands?.[1];
+      await logoutCommand!.action!(mockContext, '');
+
+      expect(clearCachedCredentialFile).toHaveBeenCalledTimes(1);
+      expect(clearApiKey).toHaveBeenCalledTimes(1);
+    });
+
+    it('should still complete logout cleanup if clearing credentials rejects', async () => {
+      const { clearApiKey, clearCachedCredentialFile } = await import(
+        '@google/gemini-cli-core'
+      );
+      vi.mocked(clearCachedCredentialFile).mockRejectedValueOnce(
+        new Error('Permission denied'),
+      );
+
+      const logoutCommand = authCommand.subCommands?.[1];
+      const result = await logoutCommand!.action!(mockContext, '');
+
+      expect(clearApiKey).toHaveBeenCalledTimes(1);
+      expect(mockContext.services.settings.setValue).toHaveBeenCalledWith(
+        SettingScope.User,
+        'security.auth.selectedType',
+        undefined,
+      );
       expect(result).toEqual({ type: 'logout' });
     });
   });
