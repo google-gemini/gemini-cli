@@ -104,6 +104,28 @@ describe('shellReducer', () => {
     expect(state.backgroundTasks).not.toBe(registeredState.backgroundTasks);
   });
 
+  it('should handle UPDATE_TASK with an exit signal', () => {
+    const registeredState = shellReducer(initialState, {
+      type: 'REGISTER_TASK',
+      pid: 1001,
+      command: 'sleep 300',
+      initialOutput: '',
+    });
+
+    const action: ShellAction = {
+      type: 'UPDATE_TASK',
+      pid: 1001,
+      update: { status: 'exited', exitCode: 0, signal: 15 },
+    };
+    const state = shellReducer(registeredState, action);
+    const shell = state.backgroundTasks.get(1001);
+    expect(shell?.status).toBe('exited');
+    expect(shell?.exitCode).toBe(0);
+    expect(shell?.signal).toBe(15);
+    // Map should be new
+    expect(state.backgroundTasks).not.toBe(registeredState.backgroundTasks);
+  });
+
   it('should handle APPEND_TASK_OUTPUT when visible (triggers re-render)', () => {
     const visibleState: ShellState = {
       ...initialState,
