@@ -5,7 +5,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { getDiffStat } from './diffOptions.js';
+import { getDiffStat, getDiffStatFromPatch } from './diffOptions.js';
 
 describe('getDiffStat', () => {
   const fileName = 'test.txt';
@@ -178,5 +178,66 @@ describe('getDiffStat', () => {
       user_added_chars: 0,
       user_removed_chars: 0,
     });
+  });
+});
+
+describe('getDiffStatFromPatch', () => {
+  it('counts an added line whose content starts with ++', () => {
+    const patch = [
+      '--- a/test.txt',
+      '+++ b/test.txt',
+      '@@ -1 +1,2 @@',
+      ' int i;',
+      '+++i;',
+      '',
+    ].join('\n');
+    expect(getDiffStatFromPatch(patch).model_added_lines).toBe(1);
+  });
+
+  it('counts a removed line whose content starts with --', () => {
+    const patch = [
+      '--- a/test.txt',
+      '+++ b/test.txt',
+      '@@ -1,2 +1 @@',
+      ' title',
+      '---',
+      '',
+    ].join('\n');
+    expect(getDiffStatFromPatch(patch).model_removed_lines).toBe(1);
+  });
+
+  it('still ignores the --- / +++ file headers', () => {
+    const patch = [
+      '--- a/test.txt',
+      '+++ b/test.txt',
+      '@@ -1 +1 @@',
+      '-old',
+      '+new',
+      '',
+    ].join('\n');
+    const stat = getDiffStatFromPatch(patch);
+    expect(stat.model_added_lines).toBe(1);
+    expect(stat.model_removed_lines).toBe(1);
+  });
+
+  it('resets at file boundaries without a diff --git line', () => {
+    const patch = [
+      'diff -u a/one.txt b/one.txt',
+      '--- a/one.txt',
+      '+++ b/one.txt',
+      '@@ -1 +1 @@',
+      '-old',
+      '+new',
+      'diff -u a/two.txt b/two.txt',
+      '--- a/two.txt',
+      '+++ b/two.txt',
+      '@@ -1 +1 @@',
+      '-x',
+      '+y',
+      '',
+    ].join('\n');
+    const stat = getDiffStatFromPatch(patch);
+    expect(stat.model_added_lines).toBe(2);
+    expect(stat.model_removed_lines).toBe(2);
   });
 });
