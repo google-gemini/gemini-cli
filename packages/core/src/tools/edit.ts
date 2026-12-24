@@ -1405,12 +1405,18 @@ function gcd(a: number, b: number): number {
  * Infers the single-level space indentation width across lines (e.g. 2 or 4 spaces)
  * so dedents expressed in spaces can map onto tab-indented files cleanly.
  */
-function inferSpaceIndentUnit(lines: string[]): number {
+function inferSpaceIndentUnit(
+  lines: string[],
+  maxSpaceIndent?: number,
+): number {
   let unit = 0;
   for (const line of lines) {
     if (line.trim() === '') continue;
     const match = line.match(/^( +)/);
-    if (match) {
+    if (
+      match &&
+      (maxSpaceIndent === undefined || match[1].length <= maxSpaceIndent)
+    ) {
       unit = unit === 0 ? match[1].length : gcd(unit, match[1].length);
     }
   }
@@ -1441,7 +1447,8 @@ function dedentIndentation(
 
   // Handle tab-indented files edited with space-indented snippets (and vice versa).
   if (!dedent.includes('\t') && targetIndentation.endsWith('\t')) {
-    const spaceUnit = inferSpaceIndentUnit(lines);
+    const refSpaceMatch = refIndent.match(/^( +)/);
+    const spaceUnit = inferSpaceIndentUnit(lines, refSpaceMatch?.[1].length);
     let tabsToRemove = Math.max(1, Math.round(dedent.length / spaceUnit));
     let end = targetIndentation.length;
     while (end > 0 && tabsToRemove > 0 && targetIndentation[end - 1] === '\t') {

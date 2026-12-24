@@ -693,6 +693,26 @@ function doIt() {
         'function f(a) {\n\tif (a) {\n\t  x = 2;\n\t}\n}\n',
       );
     });
+
+    it('should ignore lines deeper than reference line when inferring space dedent unit', async () => {
+      const content =
+        'def f(a):\n\tif a:\n\t\tx = g(a,   \n\t\t      a)\n\treturn a\n';
+      const result = await calculateReplacement(mockConfig, {
+        params: {
+          file_path: 'test.py',
+          instruction: 'test',
+          old_string: '        x = g(a,\n              a)\n    return a',
+          new_string: '        x = g(a,\n              2)\n    return a',
+        },
+        currentContent: content,
+        abortSignal,
+      });
+
+      expect(result.occurrences).toBe(1);
+      expect(result.newContent).toBe(
+        'def f(a):\n\tif a:\n\t\tx = g(a,\n\t\t      2)\n\treturn a\n',
+      );
+    });
   });
 
   describe('validateToolParams', () => {
