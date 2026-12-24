@@ -7,8 +7,8 @@ on:
 jobs:
   slash-command:
     runs-on: 'ubuntu-latest'
-    # Only run if the comment is from a human user (not automated)
-    if: "github.event.comment.user.type == 'User' && github.event.comment.user.login != 'github-actions[bot]'"
+    # Only run for human comments from repo collaborators (author_association is set by GitHub, not spoofable).
+    if: "github.event.comment.user.type == 'User' && github.event.comment.user.login != 'github-actions[bot]' && (github.event.comment.author_association == 'OWNER' || github.event.comment.author_association == 'MEMBER' || github.event.comment.author_association == 'COLLABORATOR')"
     permissions:
       contents: 'write'
       pull-requests: 'write'
@@ -34,8 +34,9 @@ jobs:
         if: "startsWith(github.event.comment.body, '/patch')"
         env:
           GH_TOKEN: '${{ secrets.GITHUB_TOKEN }}'
+          ISSUE_NUMBER: '${{ github.event.issue.number }}'
         run: |
-          gh pr view "${{ github.event.issue.number }}" --json mergeCommit,state > pr_status.json
+          gh pr view "$ISSUE_NUMBER" --json mergeCommit,state > pr_status.json
           echo "MERGE_COMMIT_SHA=$(jq -r .mergeCommit.oid pr_status.json)" >> "$GITHUB_OUTPUT"
           echo "STATE=$(jq -r .state pr_status.json)" >> "$GITHUB_OUTPUT"
 
@@ -45,6 +46,8 @@ jobs:
         uses: 'actions/github-script@00f12e3e20659f42342b1c0226afda7f7c042325'
         env:
           COMMENT_BODY: '${{ github.event.comment.body }}'
+          MERGE_COMMIT_SHA: '${{ steps.pr_status.outputs.MERGE_COMMIT_SHA }}'
+          ISSUE_NUMBER: '${{ github.event.issue.number }}'
         with:
           github-token: '${{ secrets.GITHUB_TOKEN }}'
           script: |
@@ -88,9 +91,9 @@ jobs:
                 workflow_id: 'release-patch-1-create-pr.yml',
                 ref: 'main',
                 inputs: {
-                  commit: '${{ steps.pr_status.outputs.MERGE_COMMIT_SHA }}',
+                  commit: process.env.MERGE_COMMIT_SHA,
                   channel: channel,
-                  original_pr: '${{ github.event.issue.number }}',
+                  original_pr: process.env.ISSUE_NUMBER,
                   environment: 'prod'
                 }
               });
