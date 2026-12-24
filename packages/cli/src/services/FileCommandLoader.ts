@@ -85,9 +85,13 @@ export class FileCommandLoader implements ICommandLoader {
    * Loads all commands from user, project, and extension directories.
    * Returns commands in order: user → project → extensions (alphabetically).
    *
-   * Order is important for conflict resolution in CommandService:
-   * - User/project commands (without extensionName) use "last wins" strategy
-   * - Extension commands (with extensionName) get renamed if conflicts exist
+   * Conflict resolution is handled afterward by `SlashCommandResolver` in
+   * `CommandService`:
+   * - Built-in commands always keep their original name.
+   * - When non-built-in commands share a name (for example, user and project
+   *   commands, or extension commands), all conflicting commands are renamed
+   *   with their source prefix (such as `user.<name>`, `workspace.<name>`, or
+   *   `<extension>:<name>`).
    *
    * @param signal An AbortSignal to cancel the loading process.
    * @returns A promise that resolves to an array of all loaded SlashCommands.
