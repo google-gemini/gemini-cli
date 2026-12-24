@@ -167,7 +167,8 @@ describe('resolveFolderTrustForSandbox', () => {
   });
 
   it('leaves decisions made through environment variables unchanged', async () => {
-    // e.g. GEMINI_RESTRICTED_MODE=true, which the sandboxed process inherits.
+    // e.g. GEMINI_RESTRICTED_MODE=true, which the sandboxed process inherits
+    // (sandbox-exec) or receives through --env (container sandboxes).
     vi.spyOn(trustedFolders, 'isWorkspaceTrusted').mockReturnValue({
       isTrusted: false,
       source: 'env',
@@ -179,17 +180,25 @@ describe('resolveFolderTrustForSandbox', () => {
     expect(promptForTrustLevel).not.toHaveBeenCalled();
   });
 
-  it('does nothing for other sandbox commands', async () => {
-    const isWorkspaceTrustedSpy = vi.spyOn(
-      trustedFolders,
-      'isWorkspaceTrusted',
-    );
+  it.each(['docker', 'podman', 'runsc', 'lxc'] as const)(
+    'resolves folder trust for every sandbox command (%s)',
+    async (sandboxCommand) => {
+      vi.spyOn(trustedFolders, 'isWorkspaceTrusted').mockReturnValue({
+        isTrusted: undefined,
+        source: undefined,
+      });
+      promptForTrustLevel.mockResolvedValue(TrustLevel.TRUST_FOLDER);
 
-    await resolveTrust({ sandboxCommand: 'docker' });
+      await resolveTrust({ sandboxCommand });
 
-    expect(isWorkspaceTrustedSpy).not.toHaveBeenCalled();
-    expect(process.env[TRUST_ENV]).toBe('');
-  });
+      expect(promptForTrustLevel).toHaveBeenCalledWith(WORKSPACE_DIR);
+      expect(setValue).toHaveBeenCalledWith(
+        WORKSPACE_DIR,
+        TrustLevel.TRUST_FOLDER,
+      );
+      expect(process.env[TRUST_ENV]).toBe('true');
+    },
+  );
 
   it('does nothing when folder trust is disabled', async () => {
     const isWorkspaceTrustedSpy = vi.spyOn(
@@ -212,6 +221,9 @@ describe('formatFolderTrustPrompt', () => {
     expect(text).toContain('1. Trust folder (my-app)');
     expect(text).toContain('2. Trust parent folder (projects)');
     expect(text).toContain("3. Don't trust");
+    expect(text).toContain(
+      'trusting a folder also applies its project sandbox files, such as .gemini/sandbox.bashrc and .gemini/sandbox-macos-<profile>.sb.',
+    );
   });
 
   it('falls back to the full path when the folder has no base name', () => {

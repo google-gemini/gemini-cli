@@ -78,6 +78,23 @@ Enable sandboxing using one of the following methods (in order of precedence):
 3. **Settings file**: `"sandbox": true` in the `tools` object of your
    `settings.json` file (for example, `{"tools": {"sandbox": true}}`).
 
+### Project sandbox files and folder trust
+
+A project can customize its sandbox with files in its `.gemini/` directory.
+Gemini CLI applies these files only when the folder is
+[trusted](./trusted-folders.md):
+
+- **`.gemini/sandbox.bashrc`:** Container sandboxes (Docker, Podman, gVisor, and
+  LXC) source this script before Gemini CLI starts. In a folder that isn't
+  trusted, Gemini CLI skips the script and prints a notice.
+- **`.gemini/sandbox-macos-<profile>.sb`:** The macOS Seatbelt sandbox uses this
+  custom profile when you set `SEATBELT_PROFILE=<profile>` and
+  `~/.gemini/sandbox-macos-<profile>.sb` doesn't exist. In a folder that isn't
+  trusted, Gemini CLI stops with an error instead.
+
+Gemini CLI resolves folder trust before it starts any sandbox. For details, see
+[Trust prompt before a sandbox starts](./trusted-folders.md#trust-prompt-before-a-sandbox-starts).
+
 ## Sandboxing methods
 
 Your ideal method of sandboxing may differ depending on your platform and your
@@ -99,6 +116,10 @@ Built-in profiles (set via `SEATBELT_PROFILE` env var):
 - `restrictive-proxied`: Strict restrictions, network via proxy
 - `strict-open`: Read and write restrictions, network allowed
 - `strict-proxied`: Read and write restrictions, network via proxy
+
+Under Seatbelt, Gemini CLI sets the npm cache to `~/.cache/.gemini/npm`, and the
+profiles don't allow writes to `~/.npm`. The first `npm` or `npx` command that
+you run in the sandbox fills this new cache, so it can take longer than usual.
 
 ### 2. Container-based (Docker/Podman)
 
@@ -125,6 +146,15 @@ bridges the IDE companion connection into the container over `docker exec` (or
 `podman exec`). The companion's port and authentication token stay on the host;
 only the IDE calls that Gemini CLI needs are relayed. For details, see
 [Using with sandboxing](../ide-integration/index.md#using-with-sandboxing).
+
+**How it works (Host access):**
+
+Gemini CLI adds the `host.docker.internal` host name (with
+`--add-host host.docker.internal:host-gateway`) only when the sandbox uses the
+default network, which is when network access is on and
+`GEMINI_SANDBOX_PROXY_COMMAND` isn't set. If you set `"networkAccess": false` in
+the `tools.sandbox` object or set `GEMINI_SANDBOX_PROXY_COMMAND`, the container
+joins an internal network, and Gemini CLI doesn't add this host name.
 
 **Quick setup:**
 
