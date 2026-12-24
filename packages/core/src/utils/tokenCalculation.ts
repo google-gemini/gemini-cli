@@ -42,18 +42,16 @@ function estimateTextTokens(text: string, charsPerToken: number): number {
     return text.length / charsPerToken;
   }
 
-  let tokens = 0;
-  const asciiTokensPerChar = 1 / charsPerToken;
-
-  // Optimized loop: charCodeAt is faster than for...of on large strings
+  let nonAsciiCount = 0;
   for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) <= 127) {
-      tokens += asciiTokensPerChar;
-    } else {
-      tokens += NON_ASCII_TOKENS_PER_CHAR;
+    if (text.charCodeAt(i) > 127) {
+      nonAsciiCount++;
     }
   }
-  return tokens;
+  return (
+    (text.length - nonAsciiCount) / charsPerToken +
+    nonAsciiCount * NON_ASCII_TOKENS_PER_CHAR
+  );
 }
 
 /**
