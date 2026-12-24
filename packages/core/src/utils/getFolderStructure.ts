@@ -117,9 +117,16 @@ async function readFullStructure(
           error.code === 'ENOENT' ||
           error.code === 'EPERM')
       ) {
-        debugLogger.warn(
-          `Warning: Could not read directory ${currentPath}: ${error.message}`,
-        );
+        // A subdirectory that disappears mid-scan (e.g. a transient
+        // projects.json.lock lock dir) is a normal racing removal, not a
+        // warning-worthy failure; only a missing root is reported.
+        const transientSubdirEnoent =
+          error.code === 'ENOENT' && currentPath !== rootPath;
+        if (!transientSubdirEnoent) {
+          debugLogger.warn(
+            `Warning: Could not read directory ${currentPath}: ${error.message}`,
+          );
+        }
         if (currentPath === rootPath && error.code === 'ENOENT') {
           return null; // Root directory itself not found
         }

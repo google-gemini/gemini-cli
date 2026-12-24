@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fsPromises from 'node:fs/promises';
 import * as os from 'node:os';
 import { getFolderStructure } from './getFolderStructure.js';
@@ -12,6 +12,7 @@ import { FileDiscoveryService } from '../services/fileDiscoveryService.js';
 import * as path from 'node:path';
 import { GEMINI_DIR } from './paths.js';
 import { GEMINI_IGNORE_FILE_NAME } from 'src/config/constants.js';
+import { debugLogger } from './debugLogger.js';
 
 describe('getFolderStructure', () => {
   let testRootDir: string;
@@ -204,6 +205,40 @@ ${testRootDir}${path.sep}
     expect(structure).toContain(
       `Error: Could not read directory "${nonExistentPath}". Check path and permissions.`,
     );
+  });
+
+  it('should not warn when a subdirectory vanishes mid-scan', async () => {
+    // Regression test for #28826: a subdirectory (e.g. a lock directory
+    // removed after release) can disappear between being listed in its
+    // parent and being read itself. That normal race must not produce a
+    // spurious "Could not read directory" warning.
+    await createTestFile('vanishing', 'file.txt');
+    await createTestFile('stable', 'file.txt');
+    const vanishingPath = path.join(testRootDir, 'vanishing');
+
+    const warnSpy = vi.spyOn(debugLogger, 'warn').mockImplementation(() => {});
+    const originalReaddir = fsPromises.readdir;
+    vi.spyOn(fsPromises, 'readdir').mockImplementation(async (p, o) => {
+      if (String(p) === vanishingPath) {
+        const error = new Error(
+          `ENOENT: no such file or directory, scandir '${vanishingPath}'`,
+        ) as NodeJS.ErrnoException;
+        error.code = 'ENOENT';
+        throw error;
+      }
+      return originalReaddir(p, o);
+    });
+
+    try {
+      const structure = await getFolderStructure(testRootDir);
+      expect(structure).toContain('stable');
+      expect(warnSpy).not.toHaveBeenCalledWith(
+        expect.stringContaining(`Could not read directory ${vanishingPath}`),
+      );
+    } finally {
+      warnSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
   });
 
   it('should handle deep folder structure within limits', async () => {
