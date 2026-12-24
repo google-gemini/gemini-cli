@@ -87,6 +87,8 @@ lines containing matches, along with their file paths and line numbers.
 - **Behavior:**
   - Uses `git grep` if available in a Git repository for speed; otherwise, falls
     back to system `grep` or a JavaScript-based search.
+  - Git-backed search applies the tool's file exclusions before searching file
+    contents. The `exclude_pattern` parameter filters matching lines.
   - Returns a list of matching lines, each prefixed with its file path (relative
     to the search directory) and line number.
 - **Output (`llmContent`):** A formatted string of matches, for example:
