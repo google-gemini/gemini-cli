@@ -41,8 +41,11 @@ execution:
 
 - `0`: Success.
 - `1`: General error or API failure.
+- `41`: Authentication error.
 - `42`: Input error (invalid prompt or arguments).
+- `52`: Configuration error.
 - `53`: Turn limit exceeded.
+- `130`: Cancelled by the user (for example, Ctrl+C).
 
 ## Next steps
 
