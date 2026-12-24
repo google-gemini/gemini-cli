@@ -6,7 +6,11 @@
 
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { isSubpath, resolveToRealPath } from './paths.js';
+import {
+  hasBlockedPathSegment,
+  isSubpath,
+  resolveToRealPath,
+} from './paths.js';
 import { debugLogger } from './debugLogger.js';
 
 // Simple console logger for import processing
@@ -418,7 +422,23 @@ export function validateImportPath(
     })
     .filter((dir): dir is string => dir !== null);
 
-  return realAllowedDirs.some((realAllowedDir) =>
+  const matchingAllowedDirs = realAllowedDirs.filter((realAllowedDir) =>
     isSubpath(realAllowedDir, resolvedPath),
   );
+  if (matchingAllowedDirs.length === 0) {
+    return false;
+  }
+
+  // Reject sensitive path segments (e.g., .env, .git, node_modules, gha-creds-*.json)
+  // relative to each matching allowed root, matching WorkspaceContext.isPathWithinWorkspace.
+  return matchingAllowedDirs.every((realAllowedDir) => {
+    const relative =
+      process.platform === 'darwin'
+        ? path.relative(
+            realAllowedDir.toLowerCase(),
+            resolvedPath.toLowerCase(),
+          )
+        : path.relative(realAllowedDir, resolvedPath);
+    return !hasBlockedPathSegment(relative);
+  });
 }

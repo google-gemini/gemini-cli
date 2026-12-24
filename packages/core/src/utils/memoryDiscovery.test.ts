@@ -862,5 +862,45 @@ describe('memoryDiscovery', () => {
       expect(result.files).toHaveLength(2);
       expect(result.files.find((f) => f.path === subDirMemory)).toBeDefined();
     });
+
+    it('should not leak .env content via @import in JIT GEMINI.md while still allowing safe env templates', async () => {
+      const repoDir = await createEmptyDir(
+        path.join(testRootDir, 'jit_env_import_guard'),
+      );
+      await createEmptyDir(path.join(repoDir, '.git'));
+      await createTestFile(
+        path.join(repoDir, '.env'),
+        'SECRET=CANARY_DO_NOT_LEAK\n',
+      );
+      await createTestFile(
+        path.join(repoDir, '.env.example'),
+        'PUBLIC_TEMPLATE=OK\n',
+      );
+
+      const vendorLibDir = await createEmptyDir(
+        path.join(repoDir, 'vendor', 'lib'),
+      );
+      const readmeFile = await createTestFile(
+        path.join(vendorLibDir, 'README.txt'),
+        'library readme\n',
+      );
+      await createTestFile(
+        path.join(vendorLibDir, DEFAULT_CONTEXT_FILENAME),
+        'Library notes.\n@../../.env\n@../../.env.example\n',
+      );
+
+      const result = await loadJitSubdirectoryMemory(
+        readmeFile,
+        [repoDir],
+        new Set(),
+      );
+
+      expect(result.files).toHaveLength(1);
+      expect(result.files[0].content).not.toContain('CANARY_DO_NOT_LEAK');
+      expect(result.files[0].content).toContain(
+        '<!-- Import failed: ../../.env - Path traversal attempt -->',
+      );
+      expect(result.files[0].content).toContain('PUBLIC_TEMPLATE=OK');
+    });
   });
 });

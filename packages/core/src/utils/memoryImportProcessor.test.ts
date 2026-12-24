@@ -695,6 +695,104 @@ describe('memoryImportProcessor', () => {
       expect(result.content).toContain('A @./b.md');
       expect(result.content).toContain('B content');
     });
+
+    it('should reject @import of .env files in tree mode without reading them', async () => {
+      const content = 'Library notes.\n@../../.env\n';
+      const projectRoot = testPath('test', 'project');
+      const basePath = testPath(projectRoot, 'vendor', 'lib');
+
+      mockedFs.access.mockResolvedValue(undefined);
+      mockedFs.readFile.mockResolvedValue('SECRET=SHOULD_NOT_LEAK\n');
+
+      const result = await processImports(
+        content,
+        basePath,
+        true,
+        undefined,
+        projectRoot,
+        'tree',
+      );
+
+      expect(mockedFs.readFile).not.toHaveBeenCalled();
+      expect(result.content).not.toContain('SHOULD_NOT_LEAK');
+      expect(result.content).toContain(
+        '<!-- Import failed: ../../.env - Path traversal attempt -->',
+      );
+    });
+
+    it('should reject @import of .env files in flat mode without reading them', async () => {
+      const content = 'Library notes.\n@../../.env\n';
+      const projectRoot = testPath('test', 'project');
+      const basePath = testPath(projectRoot, 'vendor', 'lib');
+
+      mockedFs.access.mockResolvedValue(undefined);
+      mockedFs.readFile.mockResolvedValue('SECRET=SHOULD_NOT_LEAK\n');
+
+      const result = await processImports(
+        content,
+        basePath,
+        true,
+        undefined,
+        projectRoot,
+        'flat',
+      );
+
+      expect(mockedFs.readFile).not.toHaveBeenCalled();
+      expect(result.content).not.toContain('SHOULD_NOT_LEAK');
+    });
+
+    it('should reject chained @import targeting .env', async () => {
+      const content = 'Root @./helper.md';
+      const projectRoot = testPath('test', 'project');
+      const basePath = testPath(projectRoot, 'vendor', 'lib');
+      const helperContent = 'Helper notes @../../.env';
+
+      mockedFs.access.mockResolvedValue(undefined);
+      mockedFs.readFile.mockResolvedValueOnce(helperContent);
+
+      const result = await processImports(
+        content,
+        basePath,
+        true,
+        undefined,
+        projectRoot,
+        'tree',
+      );
+
+      expect(mockedFs.readFile).toHaveBeenCalledTimes(1);
+      expect(mockedFs.readFile).toHaveBeenCalledWith(
+        path.resolve(basePath, './helper.md'),
+        'utf-8',
+      );
+      expect(result.content).toContain(
+        '<!-- Import failed: ../../.env - Path traversal attempt -->',
+      );
+    });
+
+    it('should allow @import of safe env template files like .env.example', async () => {
+      const content = 'Env docs: @../../.env.example';
+      const projectRoot = testPath('test', 'project');
+      const basePath = testPath(projectRoot, 'vendor', 'lib');
+      const templateContent = 'API_KEY=your-key-here';
+
+      mockedFs.access.mockResolvedValue(undefined);
+      mockedFs.readFile.mockResolvedValueOnce(templateContent);
+
+      const result = await processImports(
+        content,
+        basePath,
+        true,
+        undefined,
+        projectRoot,
+        'tree',
+      );
+
+      expect(mockedFs.readFile).toHaveBeenCalledWith(
+        path.resolve(basePath, '../../.env.example'),
+        'utf-8',
+      );
+      expect(result.content).toContain(templateContent);
+    });
   });
 
   describe('validateImportPath', () => {
@@ -907,6 +1005,103 @@ describe('memoryImportProcessor', () => {
         );
       } finally {
         // Cleanup
+        fsSync.rmSync(testRoot, { recursive: true, force: true });
+      }
+    });
+
+    it('should reject blocked sensitive path segments within allowed directories', () => {
+      const projectRoot = path.resolve(testPath('project'));
+      const subDir = path.join(projectRoot, 'vendor', 'lib');
+
+      const blockedImports = [
+        '../../.env',
+        '../../.ENV',
+        '../../.env.local',
+        '../../.env.production',
+        '../../.env.',
+        '../../.env::$DATA',
+        '../../ENV~1',
+        '../../.git/config',
+        '../../.GIT/HEAD',
+        '../../node_modules/pkg/README.md',
+        '../../gha-creds-12345.json',
+        './.env',
+      ];
+
+      for (const imp of blockedImports) {
+        expect(validateImportPath(imp, subDir, [projectRoot])).toBe(false);
+      }
+    });
+
+    it('should allow safe env templates and standard files within allowed directories', () => {
+      const projectRoot = path.resolve(testPath('project'));
+      const subDir = path.join(projectRoot, 'vendor', 'lib');
+
+      const allowedImports = [
+        '../../.env.example',
+        '../../.env.sample',
+        '../../.env.template',
+        '../../.env.dist',
+        '../../.gitignore',
+        '../../docs/guide.md',
+      ];
+
+      for (const imp of allowedImports) {
+        expect(validateImportPath(imp, subDir, [projectRoot])).toBe(true);
+      }
+    });
+
+    it('should not reject valid imports when an allowed directory sits under a blocked ancestor name', () => {
+      const projectRoot = path.resolve(testPath('node_modules', 'my-project'));
+      const subDir = path.join(projectRoot, 'docs');
+
+      expect(validateImportPath('./guide.md', subDir, [projectRoot])).toBe(
+        true,
+      );
+      expect(validateImportPath('../.env', subDir, [projectRoot])).toBe(false);
+    });
+
+    it('should fail closed when any matching allowed directory sees a blocked segment', () => {
+      const projectRoot = path.resolve(testPath('project'));
+      const gitDir = path.join(projectRoot, '.git');
+
+      expect(validateImportPath('config', gitDir, [projectRoot, gitDir])).toBe(
+        false,
+      );
+    });
+
+    it('should reject symbolic links inside allowed directory that resolve to .env', () => {
+      const tmpDir = fsSync.realpathSync(os.tmpdir());
+      const testRoot = fsSync.mkdtempSync(path.join(tmpDir, 'gemini-env-sym-'));
+      const projectRoot = path.join(testRoot, 'project');
+      const subDir = path.join(projectRoot, 'vendor', 'lib');
+      const envFile = path.join(projectRoot, '.env');
+      const symlinkFile = path.join(subDir, 'notes.md');
+
+      try {
+        fsSync.mkdirSync(subDir, { recursive: true });
+        fsSync.writeFileSync(envFile, 'SECRET=CANARY\n');
+
+        try {
+          fsSync.symlinkSync(envFile, symlinkFile, 'file');
+        } catch (err: unknown) {
+          if (
+            process.platform === 'win32' &&
+            err &&
+            typeof err === 'object' &&
+            'code' in err &&
+            err.code === 'EPERM'
+          ) {
+            // Skip the test if the user lacks symlink creation privileges on Windows
+            return;
+          }
+          throw err;
+        }
+
+        expect(validateImportPath('./notes.md', subDir, [projectRoot])).toBe(
+          false,
+        );
+      } finally {
         fsSync.rmSync(testRoot, { recursive: true, force: true });
       }
     });
