@@ -837,4 +837,183 @@ describe('AcpSessionManager', () => {
       expect(manager.getSession(response.sessionId)).toBeUndefined();
     });
   });
+
+  describe('process auth override persistence across workspace changes and cache expiry', () => {
+    it('preserves startup authOverride in newSession when loadSettings(cwd) returns a different saved selectedType', async () => {
+      mockConfig.getContentGeneratorConfig = vi.fn().mockReturnValue({
+        apiKey: 'test-key',
+      });
+      const overrideSettings = {
+        merged: mockSettings.merged,
+        setValue: mockSettings.setValue,
+        authOverride: AuthType.USE_GEMINI,
+      } as unknown as Mocked<LoadedSettings>;
+      const overrideManager = new AcpSessionManager(
+        overrideSettings,
+        mockArgv,
+        mockConnection,
+      );
+
+      // Simulate cache expiry or a different workspace cwd where loadSettings
+      // re-reads user/workspace settings containing oauth-personal.
+      (loadSettings as unknown as Mock).mockImplementation(() => ({
+        merged: {
+          security: {
+            auth: { selectedType: AuthType.LOGIN_WITH_GOOGLE },
+          },
+          mcpServers: {},
+        },
+        system: { settings: {} },
+        setValue: vi.fn(),
+      }));
+
+      await overrideManager.newSession(
+        {
+          cwd: '/other-workspace',
+          mcpServers: [],
+        },
+        {},
+      );
+
+      expect(mockConfig.refreshAuth).toHaveBeenCalledWith(
+        AuthType.USE_GEMINI,
+        undefined,
+        undefined,
+        undefined,
+      );
+      expect(loadCliConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          security: expect.objectContaining({
+            auth: expect.objectContaining({
+              selectedType: AuthType.USE_GEMINI,
+            }),
+          }),
+        }),
+        'test-session-id',
+        mockArgv,
+        { cwd: '/other-workspace' },
+      );
+    });
+
+    it('rejects conflicting enforcedType or system selectedType when authOverride is active', async () => {
+      const overrideSettings = {
+        merged: mockSettings.merged,
+        setValue: mockSettings.setValue,
+        authOverride: AuthType.USE_GEMINI,
+      } as unknown as Mocked<LoadedSettings>;
+      const overrideManager = new AcpSessionManager(
+        overrideSettings,
+        mockArgv,
+        mockConnection,
+      );
+
+      (loadSettings as unknown as Mock).mockImplementationOnce(() => ({
+        merged: {
+          security: {
+            auth: {
+              selectedType: AuthType.LOGIN_WITH_GOOGLE,
+              enforcedType: AuthType.LOGIN_WITH_GOOGLE,
+            },
+          },
+          mcpServers: {},
+        },
+        system: { settings: {} },
+        setValue: vi.fn(),
+      }));
+
+      await expect(
+        overrideManager.newSession({ cwd: '/enforced-ws', mcpServers: [] }, {}),
+      ).rejects.toThrow(/enforced/i);
+      expect(mockConfig.refreshAuth).not.toHaveBeenCalled();
+
+      (loadSettings as unknown as Mock).mockImplementationOnce(() => ({
+        merged: {
+          security: {
+            auth: { selectedType: AuthType.LOGIN_WITH_GOOGLE },
+          },
+          mcpServers: {},
+        },
+        system: {
+          settings: {
+            security: {
+              auth: { selectedType: AuthType.LOGIN_WITH_GOOGLE },
+            },
+          },
+        },
+        setValue: vi.fn(),
+      }));
+
+      await expect(
+        overrideManager.newSession({ cwd: '/system-ws', mcpServers: [] }, {}),
+      ).rejects.toThrow(/system/i);
+      expect(mockConfig.refreshAuth).not.toHaveBeenCalled();
+    });
+
+    it('preserves startup authOverride in loadSession when loadSettings(cwd) returns a different saved selectedType', async () => {
+      const testDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'acp-load-override-'),
+      );
+      try {
+        const sessionId = 'test-session-override';
+        const storage = new Storage(testDir, sessionId);
+        await storage.initialize();
+        const chatsDir = path.join(storage.getProjectTempDir(), 'chats');
+        await fs.mkdir(chatsDir, { recursive: true });
+        await fs.writeFile(
+          path.join(
+            chatsDir,
+            `session-2026-09-30-${sessionId.slice(0, 8)}.jsonl`,
+          ),
+          JSON.stringify({
+            sessionId,
+            projectHash: 'test-hash',
+            startTime: new Date().toISOString(),
+            lastUpdated: new Date().toISOString(),
+            kind: 'main',
+            messages: [],
+          }) + '\n',
+        );
+
+        const overrideSettings = {
+          merged: mockSettings.merged,
+          setValue: mockSettings.setValue,
+          authOverride: AuthType.USE_GEMINI,
+        } as unknown as Mocked<LoadedSettings>;
+        const overrideManager = new AcpSessionManager(
+          overrideSettings,
+          mockArgv,
+          mockConnection,
+        );
+
+        (loadSettings as unknown as Mock).mockImplementation(() => ({
+          merged: {
+            security: {
+              auth: { selectedType: AuthType.LOGIN_WITH_GOOGLE },
+            },
+            mcpServers: {},
+          },
+          system: { settings: {} },
+          setValue: vi.fn(),
+        }));
+
+        await overrideManager.loadSession(
+          {
+            sessionId,
+            cwd: testDir,
+            mcpServers: [],
+          },
+          {},
+        );
+
+        expect(mockConfig.refreshAuth).toHaveBeenCalledWith(
+          AuthType.USE_GEMINI,
+          undefined,
+          undefined,
+          undefined,
+        );
+      } finally {
+        await fs.rm(testDir, { recursive: true, force: true });
+      }
+    });
+  });
 });
