@@ -19,6 +19,18 @@ interface TrustedHooksConfig {
   [projectPath: string]: string[]; // Array of trusted hook keys (name:command)
 }
 
+function isTrustedHooksConfig(value: unknown): value is TrustedHooksConfig {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    Object.values(value).every(
+      (entry) =>
+        Array.isArray(entry) && entry.every((key) => typeof key === 'string'),
+    )
+  );
+}
+
 export class TrustedHooksManager {
   private configPath: string;
   private trustedHooks: TrustedHooksConfig = {};
@@ -35,8 +47,16 @@ export class TrustedHooksManager {
     try {
       if (fs.existsSync(this.configPath)) {
         const content = fs.readFileSync(this.configPath, 'utf-8');
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        this.trustedHooks = JSON.parse(content);
+        const parsed: unknown = JSON.parse(content);
+        if (isTrustedHooksConfig(parsed)) {
+          this.trustedHooks = parsed;
+        } else {
+          debugLogger.warn(
+            'Ignoring invalid trusted hooks config',
+            this.configPath,
+          );
+          this.trustedHooks = {};
+        }
       }
     } catch (error) {
       debugLogger.warn('Failed to load trusted hooks config', error);

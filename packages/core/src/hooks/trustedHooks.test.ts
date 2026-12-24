@@ -61,6 +61,40 @@ describe('TrustedHooksManager', () => {
 
       expect(untrusted).toEqual(['hook1']);
     });
+
+    it('should ignore a config that is not an object map', () => {
+      vi.mocked(fs.existsSync).mockReturnValue(true);
+      vi.mocked(fs.readFileSync).mockReturnValue('null');
+
+      const manager = new TrustedHooksManager();
+      const untrusted = manager.getUntrustedHooks('/project/a', {
+        [HookEventName.BeforeTool]: [
+          {
+            hooks: [{ type: HookType.Command, command: 'cmd1', name: 'hook1' }],
+          },
+        ],
+      });
+
+      expect(untrusted).toEqual(['hook1']);
+    });
+
+    it('should replace an array config so newly trusted hooks persist', () => {
+      vi.mocked(fs.existsSync).mockReturnValue(true);
+      vi.mocked(fs.readFileSync).mockReturnValue('[]');
+
+      const manager = new TrustedHooksManager();
+      manager.trustHooks('/project/a', {
+        [HookEventName.BeforeTool]: [
+          {
+            hooks: [{ type: HookType.Command, command: 'cmd1', name: 'hook1' }],
+          },
+        ],
+      });
+
+      const written = vi.mocked(fs.writeFileSync).mock.calls.at(-1)?.[1];
+      const saved: unknown = JSON.parse(String(written));
+      expect(saved).toEqual({ '/project/a': ['hook1:cmd1'] });
+    });
   });
 
   describe('getUntrustedHooks', () => {
