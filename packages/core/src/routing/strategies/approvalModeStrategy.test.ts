@@ -5,6 +5,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { ModelAvailabilityService } from '../../availability/modelAvailabilityService.js';
 import { ApprovalModeStrategy } from './approvalModeStrategy.js';
 import type { RoutingContext } from '../routingStrategy.js';
 import type { Config } from '../../config/config.js';
@@ -45,6 +46,9 @@ describe('ApprovalModeStrategy', () => {
       getApprovalMode: vi.fn().mockReturnValue(ApprovalMode.DEFAULT),
       getApprovedPlanPath: vi.fn().mockReturnValue(undefined),
       getPlanModeRoutingEnabled: vi.fn().mockResolvedValue(true),
+      getModelAvailabilityService: vi
+        .fn()
+        .mockReturnValue(new ModelAvailabilityService()),
       getGemini31Launched: vi.fn().mockResolvedValue(false),
       getHasAccessToPreviewModel: vi.fn().mockReturnValue(true),
       getUseCustomToolModel: vi.fn().mockImplementation(async () => {
@@ -77,6 +81,40 @@ describe('ApprovalModeStrategy', () => {
   it('should return null if plan mode routing is disabled', async () => {
     vi.mocked(mockConfig.getPlanModeRoutingEnabled).mockResolvedValue(false);
     vi.mocked(mockConfig.getApprovalMode).mockReturnValue(ApprovalMode.PLAN);
+
+    const decision = await strategy.route(
+      mockContext,
+      mockConfig,
+      mockBaseLlmClient,
+    );
+
+    expect(decision).toBeNull();
+  });
+
+  it('should defer when Pro is unavailable in PLAN mode', async () => {
+    vi.mocked(mockConfig.getApprovalMode).mockReturnValue(ApprovalMode.PLAN);
+    mockConfig
+      .getModelAvailabilityService()
+      .markTerminal(DEFAULT_GEMINI_MODEL, 'quota');
+
+    const decision = await strategy.route(
+      mockContext,
+      mockConfig,
+      mockBaseLlmClient,
+    );
+
+    expect(decision).toBeNull();
+  });
+
+  it('should defer when the resolved Flash model is unavailable after plan approval', async () => {
+    mockContext.requestedModel = GEMINI_MODEL_ALIAS_AUTO;
+    vi.mocked(mockConfig.hasLatestFlashGAAccess).mockReturnValue(true);
+    vi.mocked(mockConfig.getApprovedPlanPath).mockReturnValue(
+      '/path/to/plan.md',
+    );
+    mockConfig
+      .getModelAvailabilityService()
+      .markTerminal(LATEST_GEMINI_FLASH_MODEL, 'capacity');
 
     const decision = await strategy.route(
       mockContext,
