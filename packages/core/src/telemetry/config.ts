@@ -6,7 +6,7 @@
 
 import type { TelemetrySettings } from '../config/config.js';
 import { FatalConfigError } from '../utils/errors.js';
-import { TelemetryTarget } from './index.js';
+import { TelemetryTarget } from './telemetryTarget.js';
 
 /**
  * Parse a boolean environment flag. Accepts 'true'/'1' as true.

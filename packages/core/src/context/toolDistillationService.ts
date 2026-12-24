@@ -4,13 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {
-  LlmRole,
-  ToolOutputTruncatedEvent,
-  logToolOutputTruncated,
-  debugLogger,
-  type Config,
-} from '../index.js';
+import { LlmRole } from '../telemetry/llmRole.js';
+import { ToolOutputTruncatedEvent } from '../telemetry/types.js';
+import { logToolOutputTruncated } from '../telemetry/loggers.js';
+import { debugLogger } from '../utils/debugLogger.js';
+import type { Config } from '../config/config.js';
 import type { PartListUnion } from '@google/genai';
 import { type GeminiClient } from '../core/client.js';
 import { saveTruncatedToolOutput } from '../utils/fileUtils.js';

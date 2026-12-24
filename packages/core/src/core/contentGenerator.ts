@@ -28,10 +28,10 @@ import { FakeContentGenerator } from './fakeContentGenerator.js';
 import { parseCustomHeaders } from '../utils/customHeaderUtils.js';
 import { determineSurface } from '../utils/surface.js';
 import { RecordingContentGenerator } from './recordingContentGenerator.js';
-import { getVersion, resolveModel } from '../../index.js';
+import { getVersion } from '../utils/version.js';
 import type { LlmRole } from '../telemetry/llmRole.js';
 import { ModelMappingContentGenerator } from './modelMappingContentGenerator.js';
-import { getBackendModelMappings } from '../config/models.js';
+import { getBackendModelMappings, resolveModel } from '../config/models.js';
 
 /**
  * Interface abstracting the core functionalities for generating content and counting tokens.

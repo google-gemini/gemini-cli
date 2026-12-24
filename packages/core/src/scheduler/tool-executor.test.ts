@@ -56,11 +56,18 @@ const { runInDevTraceSpan, logToolOutputTruncated } = vi.hoisted(() => ({
   logToolOutputTruncated: vi.fn(),
 }));
 
-vi.mock('../index.js', async (importOriginal) => {
+vi.mock('../telemetry/trace.js', async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
   return {
     ...actual,
     runInDevTraceSpan,
+  };
+});
+
+vi.mock('../telemetry/loggers.js', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
     logToolOutputTruncated,
   };
 });
