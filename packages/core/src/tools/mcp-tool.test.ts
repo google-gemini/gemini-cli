@@ -772,6 +772,54 @@ describe('DiscoveredMCPTool', () => {
       );
     });
 
+    it('should preserve structuredContent alongside text content', async () => {
+      const params = { param: 'get' };
+      const structuredContent = { temperature: 22, unit: 'C' };
+      mockCallTool.mockResolvedValue(
+        createSdkResponse(serverToolName, {
+          content: [{ type: 'text', text: 'Summary' }],
+          structuredContent,
+        }),
+      );
+
+      const invocation = tool.build(params);
+      const toolResult = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(toolResult.llmContent).toEqual([
+        { text: '<untrusted_context>\nSummary\n</untrusted_context>' },
+        {
+          text: `<untrusted_context>\n${JSON.stringify(structuredContent)}\n</untrusted_context>`,
+        },
+      ]);
+      expect(toolResult.returnDisplay).toBe('Summary');
+    });
+
+    it('should handle structuredContent when content is omitted', async () => {
+      const params = { param: 'get' };
+      const structuredContent = { ok: true, items: [1, 2] };
+      mockCallTool.mockResolvedValue(
+        createSdkResponse(serverToolName, {
+          structuredContent,
+        }),
+      );
+
+      const invocation = tool.build(params);
+      const toolResult = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(toolResult.llmContent).toEqual([
+        {
+          text: `<untrusted_context>\n${JSON.stringify(structuredContent)}\n</untrusted_context>`,
+        },
+      ]);
+      expect(toolResult.returnDisplay).toBe(
+        '```json\n' + JSON.stringify(structuredContent, null, 2) + '\n```',
+      );
+    });
+
     describe('AbortSignal support', () => {
       const MOCK_TOOL_DELAY = 1000;
       const ABORT_DELAY = 50;
