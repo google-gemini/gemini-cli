@@ -96,6 +96,12 @@ import {
   type EnvironmentSanitizationConfig,
   isDangerousExecutionEnvironmentVariable,
 } from '../services/environmentSanitization.js';
+import {
+  NoopSandboxManager,
+  type ExecutionPolicy,
+  type SandboxedCommand,
+  type SandboxManager,
+} from '../services/sandboxManager.js';
 import { expandEnvVars } from '../utils/envExpansion.js';
 
 import {
@@ -2095,6 +2101,7 @@ async function retryWithOAuth(
  */
 export interface McpContext {
   readonly sanitizationConfig: EnvironmentSanitizationConfig;
+  readonly sandboxManager?: SandboxManager;
   emitMcpDiagnostic(
     severity: 'info' | 'warning' | 'error',
     message: string,
@@ -2714,26 +2721,53 @@ export async function createTransport(
     const extensionEnv = getExtensionEnvironment(mcpServerConfig.extension);
     const expansionEnv = { ...process.env, ...extensionEnv };
 
-    // 1. Sanitize the base process environment to prevent unintended leaks of system-wide secrets.
+    // Only expand server settings against the redacted environment.
     const sanitizedEnv = sanitizeEnvironment(expansionEnv, {
       ...cliConfig.sanitizationConfig,
       enableEnvironmentVariableRedaction: true,
     });
 
-    const finalEnv: Record<string, string> = {
-      [GEMINI_CLI_IDENTIFICATION_ENV_VAR]:
-        GEMINI_CLI_IDENTIFICATION_ENV_VAR_VALUE,
-      ...extensionEnv,
-    };
-    for (const [key, value] of Object.entries(sanitizedEnv)) {
-      if (value !== undefined) {
-        finalEnv[key] = value;
-      }
+    const { sandboxManager } = cliConfig;
+    let prepared: SandboxedCommand | undefined;
+    if (sandboxManager && !(sandboxManager instanceof NoopSandboxManager)) {
+      const allowOverrides =
+        sandboxManager.getOptions()?.modeConfig?.allowOverrides ?? true;
+      const extensionPath = mcpServerConfig.extension?.path;
+      const policy: ExecutionPolicy | undefined =
+        allowOverrides && extensionPath
+          ? { additionalPermissions: { fileSystem: { read: [extensionPath] } } }
+          : undefined;
+      prepared = await sandboxManager.prepareCommand({
+        command: mcpServerConfig.command,
+        args: mcpServerConfig.args || [],
+        cwd: mcpServerConfig.cwd ?? sandboxManager.getWorkspace(),
+        env: sanitizedEnv,
+        policy,
+      });
     }
 
-    // Expand and merge explicit environment variables from the MCP configuration.
-    if (mcpServerConfig.env) {
-      for (const [key, value] of Object.entries(mcpServerConfig.env)) {
+    let cleanedUp = false;
+    const runCleanup = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      prepared?.cleanup?.();
+    };
+
+    try {
+      // Explicit extension and server settings must survive strict CI redaction.
+      const finalEnv: Record<string, string> = {
+        [GEMINI_CLI_IDENTIFICATION_ENV_VAR]:
+          GEMINI_CLI_IDENTIFICATION_ENV_VAR_VALUE,
+        ...extensionEnv,
+      };
+      const baseEnv = prepared ? prepared.env : sanitizedEnv;
+      for (const [key, value] of Object.entries(baseEnv)) {
+        if (value !== undefined) {
+          finalEnv[key] = value;
+        }
+      }
+
+      for (const [key, value] of Object.entries(mcpServerConfig.env ?? {})) {
         if (value === undefined) {
           continue;
         }
@@ -2745,42 +2779,50 @@ export async function createTransport(
         }
         finalEnv[key] = expandEnvVars(value, sanitizedEnv);
       }
-    }
 
-    const transport: Transport = new McpComplianceTransport(
-      new StdioClientTransport({
-        command: mcpServerConfig.command,
-        args: mcpServerConfig.args || [],
+      const stdioTransport = new StdioClientTransport({
+        command: prepared ? prepared.program : mcpServerConfig.command,
+        args: prepared ? prepared.args : mcpServerConfig.args || [],
         env: finalEnv,
-        cwd: mcpServerConfig.cwd,
+        cwd: prepared?.cwd ?? mcpServerConfig.cwd,
         stderr: 'pipe',
-      }),
-    );
+      });
+      const transport = new McpComplianceTransport(stdioTransport);
 
-    if (debugMode) {
-      // The `McpComplianceTransport` wrapper hides the underlying `StdioClientTransport`,
-      // which exposes `stderr` for debug logging. We need to unwrap it to attach the listener.
+      if (prepared?.cleanup) {
+        // The SDK replaces transport.onclose during connect. Chain the inner
+        // handler for child exits, and also cover failed starts with no child.
+        const onclose = stdioTransport.onclose;
+        stdioTransport.onclose = () => {
+          try {
+            onclose?.();
+          } finally {
+            runCleanup();
+          }
+        };
+        const close = transport.close.bind(transport);
+        transport.close = async () => {
+          try {
+            await close();
+          } finally {
+            runCleanup();
+          }
+        };
+      }
 
-      const underlyingTransport =
-        transport instanceof McpComplianceTransport
-          ? transport.transport
-          : transport;
-
-      if (
-        underlyingTransport instanceof StdioClientTransport &&
-        underlyingTransport.stderr
-      ) {
-        underlyingTransport.stderr.on('data', (data) => {
-          // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-          const stderrStr = data.toString().trim();
+      if (debugMode) {
+        stdioTransport.stderr?.on('data', (data: Buffer) => {
           debugLogger.debug(
             `[DEBUG] [MCP STDERR (${mcpServerName})]: `,
-            stderrStr,
+            data.toString().trim(),
           );
         });
       }
+      return transport;
+    } catch (error) {
+      runCleanup();
+      throw error;
     }
-    return transport;
   }
 
   throw new Error(
