@@ -268,8 +268,10 @@ export function resolveModel(
       }
       // fallthrough
     }
-    case PREVIEW_GEMINI_MODEL:
     case PREVIEW_GEMINI_MODEL_AUTO: {
+      // An explicit PREVIEW_GEMINI_MODEL ('gemini-3-pro-preview') request
+      // intentionally falls through to `default` below so it resolves to
+      // itself; the Gemini 3.1 upgrade only applies to aliases.
       if (useGemini3_1) {
         resolved = useCustomToolModel
           ? PREVIEW_GEMINI_3_1_CUSTOM_TOOLS_MODEL
