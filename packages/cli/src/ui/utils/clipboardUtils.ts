@@ -4,16 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import { createWriteStream, existsSync, statSync } from 'node:fs';
-import { execSync, spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import * as path from 'node:path';
 import {
   debugLogger,
+  getErrorMessage,
+  MAX_FILE_SIZE_MB,
   spawnAsync,
   escapePath,
   Storage,
 } from '@google/gemini-cli-core';
+import { convertBmpToPng, MAX_BMP_INPUT_BYTES } from './bmpToPng.js';
 
 /**
  * Supported image file extensions based on Gemini API.
@@ -28,150 +32,472 @@ export const IMAGE_EXTENSIONS = [
   '.heif',
 ];
 
+export const MAX_SAVED_IMAGE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
+export const CLIPBOARD_LIST_MAX_BYTES = 64 * 1024;
+export const CLIPBOARD_LIST_TIMEOUT_MS = 3_000;
+export const CLIPBOARD_SAVE_TIMEOUT_MS = 10_000;
+
+const OUTPUT_TOO_LARGE = Symbol('output too large');
+
+export type LinuxClipboardTool = 'wl-paste' | 'xclip';
+
+export interface LinuxImageTarget {
+  readonly rawTarget: string;
+  readonly extension: string;
+  readonly transcodeBmp: boolean;
+}
+
+const LINUX_IMAGE_TARGET_SPECS: ReadonlyArray<{
+  readonly mime: string;
+  readonly extension: string;
+  readonly transcodeBmp: boolean;
+}> = [
+  { mime: 'image/png', extension: '.png', transcodeBmp: false },
+  { mime: 'image/webp', extension: '.webp', transcodeBmp: false },
+  { mime: 'image/jpeg', extension: '.jpg', transcodeBmp: false },
+  { mime: 'image/jpg', extension: '.jpg', transcodeBmp: false },
+  { mime: 'image/heic', extension: '.heic', transcodeBmp: false },
+  { mime: 'image/heif', extension: '.heif', transcodeBmp: false },
+  { mime: 'image/bmp', extension: '.png', transcodeBmp: true },
+  { mime: 'image/x-bmp', extension: '.png', transcodeBmp: true },
+  { mime: 'image/x-ms-bmp', extension: '.png', transcodeBmp: true },
+  { mime: 'image/x-win-bitmap', extension: '.png', transcodeBmp: true },
+];
+
 /** Matches strings that start with a path prefix (/, ~, ., Windows drive letter, or UNC path) */
 const PATH_PREFIX_PATTERN = /^([/~.]|[a-zA-Z]:|\\\\)/;
 
-// Track which tool works on Linux to avoid redundant checks/failures
-let linuxClipboardTool: 'wl-paste' | 'xclip' | null = null;
+function isErrnoException(err: unknown): err is NodeJS.ErrnoException {
+  return err instanceof Error && 'code' in err;
+}
 
-// Helper to check the user's display server and whether they have a compatible clipboard tool installed
-function getUserLinuxClipboardTool(): typeof linuxClipboardTool {
-  if (linuxClipboardTool !== null) {
-    return linuxClipboardTool;
+/**
+ * Derives ordered Linux clipboard tool candidates from display environment variables.
+ * Stateless per call so environment changes or newly started display bridges work immediately.
+ */
+export function getLinuxClipboardToolCandidates(): LinuxClipboardTool[] {
+  const sessionType = process.env['XDG_SESSION_TYPE']?.trim().toLowerCase();
+  const hasWayland =
+    sessionType === 'wayland' ||
+    Boolean(process.env['WAYLAND_DISPLAY']?.trim());
+  const hasX11 =
+    sessionType === 'x11' || Boolean(process.env['DISPLAY']?.trim());
+
+  if (!hasWayland && !hasX11) {
+    return [];
   }
 
-  let toolName: 'wl-paste' | 'xclip' | null = null;
-  const displayServer = process.env['XDG_SESSION_TYPE'];
+  if (sessionType === 'x11') {
+    const candidates: LinuxClipboardTool[] = ['xclip'];
+    if (hasWayland) {
+      candidates.push('wl-paste');
+    }
+    return candidates;
+  }
 
-  if (displayServer === 'wayland') toolName = 'wl-paste';
-  else if (displayServer === 'x11') toolName = 'xclip';
-  else return null;
+  const candidates: LinuxClipboardTool[] = [];
+  if (hasWayland) {
+    candidates.push('wl-paste');
+  }
+  if (hasX11) {
+    candidates.push('xclip');
+  }
+  return candidates;
+}
 
+/**
+ * Parses clipboard target listing output and returns all supported image targets
+ * in strict priority order while preserving the exact raw target string advertised.
+ */
+export function rankLinuxImageTargets(
+  targetsOutput: string,
+): LinuxImageTarget[] {
+  const firstSeenByMime = new Map<string, string>();
+  for (const line of targetsOutput.split(/\r?\n/)) {
+    const rawTarget = line.trim();
+    if (!rawTarget) {
+      continue;
+    }
+    const baseMime = rawTarget.split(';')[0].trim().toLowerCase();
+    if (!firstSeenByMime.has(baseMime)) {
+      firstSeenByMime.set(baseMime, rawTarget);
+    }
+  }
+
+  const ranked: LinuxImageTarget[] = [];
+  for (const spec of LINUX_IMAGE_TARGET_SPECS) {
+    const rawTarget = firstSeenByMime.get(spec.mime);
+    if (rawTarget !== undefined) {
+      ranked.push({
+        rawTarget,
+        extension: spec.extension,
+        transcodeBmp: spec.transcodeBmp,
+      });
+    }
+  }
+  return ranked;
+}
+
+function spawnClipboardCommand(
+  command: string,
+  args: string[],
+): { child: ChildProcess; useProcessGroup: boolean } {
+  const useProcessGroup = process.platform !== 'win32';
+  const child = spawn(command, args, {
+    stdio: ['ignore', 'pipe', 'ignore'],
+    ...(useProcessGroup ? { detached: true } : {}),
+  });
+  return { child, useProcessGroup };
+}
+
+function terminateChildProcess(
+  child: ChildProcess,
+  useProcessGroup: boolean,
+): void {
+  if (useProcessGroup && typeof child.pid === 'number' && child.pid > 0) {
+    try {
+      process.kill(-child.pid, 'SIGKILL');
+      return;
+    } catch {
+      // Fall back to direct child kill if the process group already exited
+    }
+  }
   try {
-    // output is piped to stdio: 'ignore' to suppress the path printing to console
-    execSync(`command -v ${toolName}`, { stdio: 'ignore' });
-    linuxClipboardTool = toolName;
-    return toolName;
-  } catch (e) {
-    debugLogger.warn(`${toolName} not found. Please install it: ${e}`);
-    return null;
+    child.kill('SIGKILL');
+  } catch {
+    // Ignore kill errors if process already exited
   }
 }
 
 /**
- * Helper to save command stdout to a file while preventing shell injections and race conditions
+ * Captures command stdout into memory with strict byte and timeout caps.
+ */
+async function captureCommandOutput(
+  command: string,
+  args: string[],
+  maxBytes: number,
+  timeoutMs: number,
+): Promise<Buffer | typeof OUTPUT_TOO_LARGE | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+
+    let spawned: ReturnType<typeof spawnClipboardCommand>;
+    try {
+      spawned = spawnClipboardCommand(command, args);
+    } catch (err) {
+      debugLogger.debug(`Failed to spawn ${command}:`, err);
+      resolve(null);
+      return;
+    }
+
+    const { child, useProcessGroup } = spawned;
+
+    const fail = (message: string, err?: unknown) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      if (err !== undefined) {
+        debugLogger.debug(message, err);
+      } else {
+        debugLogger.debug(message);
+      }
+      child.stdout?.destroy();
+      terminateChildProcess(child, useProcessGroup);
+      resolve(totalBytes > maxBytes ? OUTPUT_TOO_LARGE : null);
+    };
+
+    const timer = setTimeout(() => {
+      fail(
+        `${command} timed out after ${timeoutMs}ms. Args: ${args.join(' ')}`,
+      );
+    }, timeoutMs);
+
+    if (!child.stdout) {
+      fail(`${command} did not provide a readable stdout stream`);
+      return;
+    }
+
+    child.stdout.on('data', (chunk: Buffer | string) => {
+      if (settled) {
+        return;
+      }
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buffer.length;
+      if (totalBytes > maxBytes) {
+        fail(
+          `${command} output exceeded maximum size (${maxBytes} bytes). Args: ${args.join(' ')}`,
+        );
+        return;
+      }
+      chunks.push(buffer);
+    });
+
+    child.stdout.on('error', (err) => {
+      fail(`${command} stdout error:`, err);
+    });
+
+    child.on('error', (err) => {
+      fail(`Failed to spawn ${command}:`, err);
+    });
+
+    child.on('close', (code) => {
+      if (settled) {
+        return;
+      }
+      if (code !== 0) {
+        fail(`${command} exited with code ${code}. Args: ${args.join(' ')}`);
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      resolve(Buffer.concat(chunks, totalBytes));
+    });
+  });
+}
+
+async function listLinuxClipboardTargets(
+  tool: LinuxClipboardTool,
+  timeoutMs: number,
+): Promise<string | null> {
+  const args =
+    tool === 'wl-paste'
+      ? ['--list-types']
+      : ['-selection', 'clipboard', '-t', 'TARGETS', '-o'];
+  const output = await captureCommandOutput(
+    tool,
+    args,
+    CLIPBOARD_LIST_MAX_BYTES,
+    timeoutMs,
+  );
+  return Buffer.isBuffer(output) ? output.toString('utf8') : null;
+}
+
+/**
+ * Helper to save command stdout to a file with strict size, timeout, and cleanup guarantees.
  */
 async function saveFromCommand(
   command: string,
   args: string[],
   destination: string,
-): Promise<boolean> {
+  maxBytes: number,
+  timeoutMs: number,
+): Promise<boolean | typeof OUTPUT_TOO_LARGE> {
   return new Promise((resolve) => {
-    const child = spawn(command, args);
-    const fileStream = createWriteStream(destination);
-    let resolved = false;
+    let settled = false;
+    let bytesWritten = 0;
+    let streamErrored = false;
+    let childClosed = false;
+    let childExitCode: number | null = null;
+    let stdoutEnded = false;
+    let streamFinished = false;
+    let streamClosed = false;
+    let spawned: ReturnType<typeof spawnClipboardCommand> | null = null;
 
-    const safeResolve = (value: boolean) => {
-      if (!resolved) {
-        resolved = true;
-        resolve(value);
+    let fileStream: ReturnType<typeof createWriteStream>;
+    try {
+      fileStream = createWriteStream(destination, { flags: 'wx' });
+    } catch (err) {
+      debugLogger.debug(
+        `Failed to create write stream for ${destination}:`,
+        err,
+      );
+      resolve(false);
+      return;
+    }
+
+    let fileOpened = 'fd' in fileStream && typeof fileStream.fd === 'number';
+    let openSettled = fileOpened;
+
+    const closeStreamAndCleanup = async (timedOut: boolean) => {
+      if (!openSettled && !streamClosed && !fileStream.closed && !timedOut) {
+        await new Promise<void>((resolveOpen) => {
+          const onOpenSettled = () => {
+            clearTimeout(openWaitTimer);
+            fileStream.off('open', onOpenSettled);
+            fileStream.off('error', onOpenSettled);
+            fileStream.off('close', onOpenSettled);
+            resolveOpen();
+          };
+          const openWaitTimer = setTimeout(onOpenSettled, 250);
+          fileStream.once('open', onOpenSettled);
+          fileStream.once('error', onOpenSettled);
+          fileStream.once('close', onOpenSettled);
+        });
+      }
+
+      if (!streamClosed && !fileStream.closed) {
+        await new Promise<void>((resolveClose) => {
+          fileStream.once('close', () => resolveClose());
+          if (!fileStream.destroyed) {
+            fileStream.destroy();
+          }
+        });
+      }
+
+      const hasNumericFd =
+        'fd' in fileStream && typeof fileStream.fd === 'number';
+      if (fileOpened || hasNumericFd) {
+        await fs.unlink(destination).catch(() => {});
       }
     };
 
-    child.stdout.pipe(fileStream);
+    const fail = (message: string, err?: unknown, timedOut = false) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      if (err !== undefined) {
+        debugLogger.debug(message, err);
+      } else {
+        debugLogger.debug(message);
+      }
+      if (spawned !== null) {
+        spawned.child.stdout?.destroy();
+        terminateChildProcess(spawned.child, spawned.useProcessGroup);
+      }
+      void closeStreamAndCleanup(timedOut).then(() =>
+        resolve(bytesWritten > maxBytes ? OUTPUT_TOO_LARGE : false),
+      );
+    };
 
-    child.on('error', (err) => {
-      debugLogger.debug(`Failed to spawn ${command}:`, err);
-      safeResolve(false);
+    const tryComplete = () => {
+      if (
+        settled ||
+        streamErrored ||
+        !childClosed ||
+        !streamFinished ||
+        !streamClosed
+      ) {
+        return;
+      }
+      if (childExitCode !== 0) {
+        fail(
+          `${command} exited with code ${childExitCode}. Args: ${args.join(' ')}`,
+        );
+        return;
+      }
+      if (bytesWritten <= 0 || bytesWritten > maxBytes) {
+        fail(
+          `${command} produced invalid output size (${bytesWritten} bytes). Args: ${args.join(' ')}`,
+        );
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      resolve(true);
+    };
+
+    const timer = setTimeout(() => {
+      fail(
+        `${command} timed out after ${timeoutMs}ms. Args: ${args.join(' ')}`,
+        undefined,
+        true,
+      );
+    }, timeoutMs);
+
+    // Install stream handlers before spawning so synchronous spawn errors
+    // and asynchronous open races (such as delayed EEXIST) are always handled.
+    fileStream.once('open', () => {
+      fileOpened = true;
+      openSettled = true;
+    });
+
+    fileStream.once('finish', () => {
+      streamFinished = true;
+      tryComplete();
+    });
+
+    fileStream.once('close', () => {
+      openSettled = true;
+      streamClosed = true;
+      tryComplete();
     });
 
     fileStream.on('error', (err) => {
-      debugLogger.debug(`File stream error for ${destination}:`, err);
-      safeResolve(false);
+      openSettled = true;
+      streamErrored = true;
+      fail(`File stream error for ${destination}:`, err);
     });
 
-    child.on('close', async (code) => {
-      if (resolved) return;
+    try {
+      spawned = spawnClipboardCommand(command, args);
+    } catch (err) {
+      fail(`Failed to spawn ${command}:`, err);
+      return;
+    }
 
-      if (code !== 0) {
-        debugLogger.debug(
-          `${command} exited with code ${code}. Args: ${args.join(' ')}`,
-        );
-        safeResolve(false);
+    const { child } = spawned;
+
+    if (!child.stdout) {
+      fail(`${command} did not provide a readable stdout stream`);
+      return;
+    }
+
+    const endFileStream = () => {
+      if (!stdoutEnded) {
+        stdoutEnded = true;
+        fileStream.end();
+      }
+    };
+
+    child.stdout.on('data', (chunk: Buffer | string) => {
+      if (settled) {
         return;
       }
-
-      // Helper to check file size
-      const checkFile = async () => {
-        try {
-          const stats = await fs.stat(destination);
-          safeResolve(stats.size > 0);
-        } catch (e) {
-          debugLogger.debug(`Failed to stat output file ${destination}:`, e);
-          safeResolve(false);
-        }
-      };
-
-      if (fileStream.writableFinished) {
-        await checkFile();
-      } else {
-        fileStream.on('finish', checkFile);
-        // In case finish never fires due to error (though error handler should catch it)
-        fileStream.on('close', async () => {
-          if (!resolved) await checkFile();
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytesWritten += buffer.length;
+      if (bytesWritten > maxBytes) {
+        fail(
+          `${command} output exceeded maximum size (${maxBytes} bytes). Args: ${args.join(' ')}`,
+        );
+        return;
+      }
+      if (!fileStream.write(buffer)) {
+        child.stdout?.pause();
+        fileStream.once('drain', () => {
+          if (!settled) {
+            child.stdout?.resume();
+          }
         });
       }
+    });
+
+    child.stdout.on('end', () => {
+      if (!settled) {
+        endFileStream();
+      }
+    });
+
+    child.stdout.on('error', (err) => {
+      fail(`${command} stdout error:`, err);
+    });
+
+    child.on('error', (err) => {
+      fail(`Failed to spawn ${command}:`, err);
+    });
+
+    child.on('close', (code) => {
+      if (settled) {
+        return;
+      }
+      if (code !== 0) {
+        fail(`${command} exited with code ${code}. Args: ${args.join(' ')}`);
+        return;
+      }
+      childClosed = true;
+      childExitCode = code;
+      endFileStream();
+      tryComplete();
     });
   });
 }
 
-/**
- * Checks if the Wayland clipboard contains an image using wl-paste.
- */
-async function checkWlPasteForImage() {
-  try {
-    const { stdout } = await spawnAsync('wl-paste', ['--list-types']);
-    return stdout.includes('image/');
-  } catch (e) {
-    debugLogger.warn('Error checking wl-clipboard for image:', e);
-  }
-  return false;
-}
-
-/**
- * Checks if the X11 clipboard contains an image using xclip.
- */
-async function checkXclipForImage() {
-  try {
-    const { stdout } = await spawnAsync('xclip', [
-      '-selection',
-      'clipboard',
-      '-t',
-      'TARGETS',
-      '-o',
-    ]);
-    return stdout.includes('image/');
-  } catch (e) {
-    debugLogger.warn('Error checking xclip for image:', e);
-  }
-  return false;
-}
-
-/**
- * Checks if the system clipboard contains an image (macOS, Windows, and Linux)
- * @returns true if clipboard contains an image
- */
-export async function clipboardHasImage(): Promise<boolean> {
-  if (process.platform === 'linux') {
-    const tool = getUserLinuxClipboardTool();
-    if (tool === 'wl-paste') {
-      if (await checkWlPasteForImage()) return true;
-    } else if (tool === 'xclip') {
-      if (await checkXclipForImage()) return true;
-    }
-    return false;
-  }
-
+async function nativeClipboardHasImage(): Promise<boolean> {
   if (process.platform === 'win32') {
     try {
       const { stdout } = await spawnAsync('powershell', [
@@ -202,47 +528,139 @@ export async function clipboardHasImage(): Promise<boolean> {
   }
 }
 
-/**
- * Saves clipboard content to a file using wl-paste (Wayland).
- */
-async function saveFileWithWlPaste(tempFilePath: string) {
-  const success = await saveFromCommand(
-    'wl-paste',
-    ['--no-newline', '--type', 'image/png'],
-    tempFilePath,
-  );
-  if (success) {
-    return true;
+async function saveLinuxClipboardImage(
+  targetDir: string,
+): Promise<string | null> {
+  const deadline = performance.now() + CLIPBOARD_SAVE_TIMEOUT_MS;
+  const remaining = () => Math.ceil(deadline - performance.now());
+  for (const tool of getLinuxClipboardToolCandidates()) {
+    const listBudget = Math.min(remaining(), CLIPBOARD_LIST_TIMEOUT_MS);
+    if (listBudget <= 0) break;
+    const targetsOutput = await listLinuxClipboardTargets(tool, listBudget);
+    if (targetsOutput === null) continue;
+
+    // A successful listing identifies the current clipboard, even for text.
+    const targets = rankLinuxImageTargets(targetsOutput);
+    if (!targets.length) {
+      if (
+        /^image\//im.test(targetsOutput) &&
+        !/^(?:text\/|UTF8_STRING$|STRING$)/im.test(targetsOutput)
+      ) {
+        throw new Error(
+          'Unsupported clipboard image format. Copy the image as PNG or JPEG.',
+        );
+      }
+      return null;
+    }
+
+    return saveLinuxImageTargets(targetDir, tool, targets, remaining);
   }
-  // Cleanup on failure
-  try {
-    await fs.unlink(tempFilePath);
-  } catch {
-    /* ignore */
-  }
-  return false;
+  return null;
 }
 
-/**
- * Saves clipboard content to a file using xclip (X11).
- */
-const saveFileWithXclip = async (tempFilePath: string) => {
-  const success = await saveFromCommand(
-    'xclip',
-    ['-selection', 'clipboard', '-t', 'image/png', '-o'],
-    tempFilePath,
+async function saveLinuxImageTargets(
+  targetDir: string,
+  tool: LinuxClipboardTool,
+  targets: LinuxImageTarget[],
+  remaining: () => number,
+): Promise<string> {
+  const tempDir = await getProjectClipboardImagesDir(targetDir);
+  await fs.mkdir(tempDir, { recursive: true });
+  let failure =
+    'Could not read or save the clipboard image. Copy it again and retry.';
+  for (const target of targets) {
+    const timeoutMs = remaining();
+    if (timeoutMs <= 0) break;
+    const destPath = path.join(
+      tempDir,
+      `clipboard-${Date.now()}-${randomUUID().slice(0, 8)}${target.extension}`,
+    );
+    const args =
+      tool === 'wl-paste'
+        ? ['--no-newline', '--type', target.rawTarget]
+        : ['-selection', 'clipboard', '-t', target.rawTarget, '-o'];
+
+    if (!target.transcodeBmp) {
+      const saved = await saveFromCommand(
+        tool,
+        args,
+        destPath,
+        MAX_SAVED_IMAGE_BYTES,
+        timeoutMs,
+      );
+      if (saved === OUTPUT_TOO_LARGE) {
+        failure = `Clipboard image exceeds the ${MAX_FILE_SIZE_MB} MiB attachment limit.`;
+      } else if (saved) {
+        return destPath;
+      }
+      debugLogger.debug(
+        `Failed to save clipboard target ${target.rawTarget} using ${tool}`,
+      );
+      continue;
+    }
+
+    const bmpBuffer = await captureCommandOutput(
+      tool,
+      args,
+      MAX_BMP_INPUT_BYTES,
+      timeoutMs,
+    );
+    if (bmpBuffer === OUTPUT_TOO_LARGE) {
+      failure = 'Clipboard BMP exceeds the 64 MiB input limit.';
+      continue;
+    }
+    if (bmpBuffer === null || bmpBuffer.length === 0) {
+      debugLogger.debug(
+        `Failed to capture BMP target ${target.rawTarget} using ${tool}`,
+      );
+      continue;
+    }
+
+    let pngBuffer: Buffer;
+    try {
+      const conversionBudget = remaining();
+      if (conversionBudget <= 0) break;
+      pngBuffer = await convertBmpToPng(
+        bmpBuffer,
+        AbortSignal.timeout(conversionBudget),
+      );
+    } catch (err) {
+      failure = getErrorMessage(err);
+      debugLogger.debug(
+        `Failed to convert BMP clipboard image from ${target.rawTarget} using ${tool}:`,
+        err,
+      );
+      continue;
+    }
+
+    if (remaining() <= 0) break;
+    if (pngBuffer.length > MAX_SAVED_IMAGE_BYTES) {
+      failure = `Converted clipboard image exceeds the ${MAX_FILE_SIZE_MB} MiB attachment limit.`;
+      debugLogger.debug(
+        `Converted PNG size (${pngBuffer.length} bytes) out of allowed bounds (${MAX_SAVED_IMAGE_BYTES} bytes)`,
+      );
+      continue;
+    }
+
+    try {
+      await fs.writeFile(destPath, pngBuffer, { flag: 'wx' });
+      return destPath;
+    } catch (err) {
+      debugLogger.debug(
+        `Failed to write converted PNG clipboard image to ${destPath}:`,
+        err,
+      );
+      if (!(isErrnoException(err) && err.code === 'EEXIST')) {
+        await fs.unlink(destPath).catch(() => {});
+      }
+    }
+  }
+  throw new Error(
+    remaining() <= 0
+      ? 'Clipboard image paste timed out. Copy the image again and retry.'
+      : failure,
   );
-  if (success) {
-    return true;
-  }
-  // Cleanup on failure
-  try {
-    await fs.unlink(tempFilePath);
-  } catch {
-    /* ignore */
-  }
-  return false;
-};
+}
 
 /**
  * Gets the directory where clipboard images should be stored for a specific project.
@@ -267,32 +685,22 @@ async function getProjectClipboardImagesDir(
 /**
  * Saves the image from clipboard to a temporary file (macOS, Windows, and Linux)
  * @param targetDir The target directory to create temp files within
- * @returns The path to the saved image file, or null if no image or error
+ * @returns The path to the saved image file, or null to use the text paste fallback. Linux image failures reject with a diagnostic
  */
 export async function saveClipboardImage(
   targetDir: string,
 ): Promise<string | null> {
+  if (process.platform === 'linux') {
+    return saveLinuxClipboardImage(targetDir);
+  }
+  if (!(await nativeClipboardHasImage())) return null;
+
   try {
     const tempDir = await getProjectClipboardImagesDir(targetDir);
     await fs.mkdir(tempDir, { recursive: true });
 
     // Generate a unique filename with timestamp
     const timestamp = new Date().getTime();
-
-    if (process.platform === 'linux') {
-      const tempFilePath = path.join(tempDir, `clipboard-${timestamp}.png`);
-      const tool = getUserLinuxClipboardTool();
-
-      if (tool === 'wl-paste') {
-        if (await saveFileWithWlPaste(tempFilePath)) return tempFilePath;
-        return null;
-      }
-      if (tool === 'xclip') {
-        if (await saveFileWithXclip(tempFilePath)) return tempFilePath;
-        return null;
-      }
-      return null;
-    }
 
     if (process.platform === 'win32') {
       const tempFilePath = path.join(tempDir, `clipboard-${timestamp}.png`);
