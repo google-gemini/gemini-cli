@@ -19,11 +19,11 @@ import {
   type SubagentProgress,
   type SubagentActivityItem,
   SubagentState,
-  getRemoteAgentTargetUrl,
 } from './types.js';
 import { type AgentLoopContext } from '../config/agent-loop-context.js';
 import type { MessageBus } from '../confirmation-bus/message-bus.js';
 import { A2AAgentError } from './a2a-errors.js';
+import { RemoteConversationStateStore } from './remote-conversation-state.js';
 import { RemoteSubagentSession } from './remote-subagent-protocol.js';
 import type { AgentEvent } from '../agent/types.js';
 
@@ -40,30 +40,17 @@ export interface SubagentInvocationOptions {
  * This implementation delegates execution to {@link RemoteSubagentSession},
  * which wraps the A2A client streaming behind the AgentProtocol interface.
  *
- * Cross-invocation A2A session state (contextId/taskId) is persisted via a
- * static map keyed by a composite of agent name and target URL. This ensures
- * agents with the same name but different endpoints maintain independent state.
+ * Cross-invocation A2A session state (contextId/taskId) is persisted per
+ * parent session, agent name, and target endpoint so independent parent
+ * sessions and same-named agents at different endpoints maintain isolated state.
  */
 export class RemoteSessionInvocation extends BaseToolInvocation<
   RemoteAgentInputs,
   ToolResult
 > {
-  // Persist A2A conversation state across ephemeral invocation instances.
-  // Keyed by composite of name + target URL so agents with the same name
-  // but different endpoints don't share state.
-  private static readonly sessionState = new Map<
-    string,
-    { contextId?: string; taskId?: string }
-  >();
-
-  /**
-   * Builds a composite key for the sessionState map.
-   * Format: `name::targetUrl` (or just `name` if no URL can be derived).
-   */
-  private static sessionKey(definition: RemoteAgentDefinition): string {
-    const url = getRemoteAgentTargetUrl(definition);
-    return url ? `${definition.name}::${url}` : definition.name;
-  }
+  // Persist A2A conversation state across ephemeral invocation instances,
+  // scoped by parent Config, parent session ID, agent name, and target endpoint.
+  private static readonly sessionState = new RemoteConversationStateStore();
 
   private readonly _onAgentEvent?: (event: AgentEvent) => void;
 
@@ -120,8 +107,10 @@ export class RemoteSessionInvocation extends BaseToolInvocation<
     const emptyActivity: SubagentActivityItem[] = [];
 
     // Seed session with prior A2A conversation state
-    const stateKey = RemoteSessionInvocation.sessionKey(this.definition);
-    const priorState = RemoteSessionInvocation.sessionState.get(stateKey);
+    const priorState = RemoteSessionInvocation.sessionState.get(
+      this.context,
+      this.definition,
+    );
     const session = new RemoteSubagentSession(
       this.definition,
       this.context,
@@ -242,7 +231,8 @@ export class RemoteSessionInvocation extends BaseToolInvocation<
     } finally {
       // Persist A2A state for next invocation — even on abort/error
       RemoteSessionInvocation.sessionState.set(
-        stateKey,
+        this.context,
+        this.definition,
         session.getSessionState(),
       );
       _signal?.removeEventListener('abort', abortListener);

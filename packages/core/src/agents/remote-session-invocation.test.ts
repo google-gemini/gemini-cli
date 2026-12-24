@@ -89,6 +89,19 @@ function setupMockSession(options: MockSessionSetupOptions = {}) {
 
 describe('RemoteSessionInvocation', () => {
   let mockContext: AgentLoopContext;
+  const runInv = async (
+    def = mockDefinition,
+    ctx = mockContext,
+    query = 'hi',
+  ) => {
+    await new RemoteSessionInvocation(
+      def,
+      ctx,
+      { query },
+      mockMessageBus,
+    ).execute({ abortSignal: new AbortController().signal });
+    return vi.mocked(RemoteSubagentSession).mock.calls.at(-1)?.[3];
+  };
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -101,13 +114,6 @@ describe('RemoteSessionInvocation', () => {
     } as unknown as Config;
 
     mockContext = { config: mockConfig } as unknown as AgentLoopContext;
-
-    // Clear the static sessionState map between tests
-    (
-      RemoteSessionInvocation as unknown as {
-        sessionState?: Map<string, unknown>;
-      }
-    ).sessionState?.clear();
   });
 
   afterEach(() => {
@@ -212,15 +218,11 @@ describe('RemoteSessionInvocation', () => {
       expect(result).toBe(expectedResult);
     });
 
-    it('should pass initial state from static map to session', async () => {
+    it('should pass initial state from persisted session store', async () => {
       const priorState = { contextId: 'ctx-42', taskId: 'task-42' };
 
-      // Seed the static map before constructing the invocation
-      (
-        RemoteSessionInvocation as unknown as {
-          sessionState: Map<string, unknown>;
-        }
-      ).sessionState.set('test-agent::http://test-agent/card', priorState);
+      setupMockSession({ sessionState: priorState });
+      await runInv(mockDefinition, mockContext, 'seed');
 
       setupMockSession();
 
@@ -235,7 +237,7 @@ describe('RemoteSessionInvocation', () => {
       });
 
       // Verify the session constructor received the prior state
-      expect(RemoteSubagentSession).toHaveBeenCalledWith(
+      expect(RemoteSubagentSession).toHaveBeenLastCalledWith(
         mockDefinition,
         mockContext,
         mockMessageBus,
@@ -257,13 +259,10 @@ describe('RemoteSessionInvocation', () => {
         abortSignal: new AbortController().signal,
       });
 
-      // Verify the state was persisted in the static map
-      const storedState = (
-        RemoteSessionInvocation as unknown as {
-          sessionState: Map<string, { contextId?: string; taskId?: string }>;
-        }
-      ).sessionState.get('test-agent::http://test-agent/card');
-      expect(storedState).toEqual(newState);
+      setupMockSession();
+      expect(await runInv(mockDefinition, mockContext, 'next')).toEqual(
+        newState,
+      );
     });
 
     it('should persist session state across invocations', async () => {
@@ -551,19 +550,13 @@ describe('RemoteSessionInvocation', () => {
       );
       await inv2.execute({ abortSignal: new AbortController().signal });
 
-      const stateMap = (
-        RemoteSessionInvocation as unknown as {
-          sessionState: Map<string, { contextId?: string; taskId?: string }>;
-        }
-      ).sessionState;
-
-      // Each agent should have its own entry keyed by name::url
-      expect(stateMap.get('test-agent::http://test-agent/card')).toEqual({
-        contextId: 'ctx-a',
-      });
-      expect(stateMap.get('other-agent::http://other-agent/card')).toEqual({
-        contextId: 'ctx-b',
-      });
+      // Each agent should retain its own isolated state
+      expect(
+        vi.mocked(RemoteSubagentSession).mock.calls[1]?.[3],
+      ).toBeUndefined();
+      setupMockSession();
+      expect(await runInv(mockDefinition)).toEqual({ contextId: 'ctx-a' });
+      expect(await runInv(secondDefinition)).toEqual({ contextId: 'ctx-b' });
     });
 
     it('should isolate same-name agents with different URLs', async () => {
@@ -596,18 +589,12 @@ describe('RemoteSessionInvocation', () => {
       );
       await invB.execute({ abortSignal: new AbortController().signal });
 
-      const stateMap = (
-        RemoteSessionInvocation as unknown as {
-          sessionState: Map<string, { contextId?: string; taskId?: string }>;
-        }
-      ).sessionState;
-
-      expect(stateMap.get('test-agent::http://host-a/card')).toEqual({
-        contextId: 'ctx-a',
-      });
-      expect(stateMap.get('test-agent::http://host-b/card')).toEqual({
-        contextId: 'ctx-b',
-      });
+      expect(
+        vi.mocked(RemoteSubagentSession).mock.calls[1]?.[3],
+      ).toBeUndefined();
+      setupMockSession();
+      expect(await runInv(defA)).toEqual({ contextId: 'ctx-a' });
+      expect(await runInv(defB)).toEqual({ contextId: 'ctx-b' });
     });
 
     it('should fall back to name-only key when URL is unavailable', async () => {
@@ -625,13 +612,8 @@ describe('RemoteSessionInvocation', () => {
       );
       await inv.execute({ abortSignal: new AbortController().signal });
 
-      const stateMap = (
-        RemoteSessionInvocation as unknown as {
-          sessionState: Map<string, { contextId?: string; taskId?: string }>;
-        }
-      ).sessionState;
-
-      expect(stateMap.get('test-agent')).toEqual({ contextId: 'ctx-no-url' });
+      setupMockSession();
+      expect(await runInv(noUrlDef)).toEqual({ contextId: 'ctx-no-url' });
     });
 
     it('should persist state even on error', async () => {
@@ -652,15 +634,73 @@ describe('RemoteSessionInvocation', () => {
         abortSignal: new AbortController().signal,
       });
 
-      const stateMap = (
-        RemoteSessionInvocation as unknown as {
-          sessionState: Map<string, { contextId?: string; taskId?: string }>;
-        }
-      ).sessionState;
-
-      expect(stateMap.get('test-agent::http://test-agent/card')).toEqual(
+      setupMockSession();
+      expect(await runInv(mockDefinition, mockContext, 'retry')).toEqual(
         stateOnError,
       );
+    });
+
+    it('should isolate conversation state across parent sessions and session resets', async () => {
+      const makeSession = (initialId: string) => {
+        let id = initialId;
+        const config = {
+          getSessionId: vi.fn(() => id),
+          getA2AClientManager: vi.fn().mockReturnValue({}),
+          injectionService: { getLatestInjectionIndex: vi.fn(() => 0) },
+        } as unknown as Config;
+        return {
+          config,
+          ctx: { config } as unknown as AgentLoopContext,
+          setId: (next: string) => {
+            id = next;
+          },
+        };
+      };
+      const a = makeSession('session-a');
+      const b = makeSession('session-b');
+
+      setupMockSession({
+        sessionState: { contextId: 'ctx-a', taskId: 'task-a' },
+      });
+      await runInv(mockDefinition, a.ctx, 'a1');
+
+      setupMockSession({
+        sessionState: { contextId: 'ctx-b', taskId: 'task-b' },
+      });
+      expect(await runInv(mockDefinition, b.ctx, 'b1')).toBeUndefined();
+
+      setupMockSession({
+        sessionState: { contextId: 'ctx-a', taskId: 'task-a' },
+      });
+      expect(
+        await runInv(
+          mockDefinition,
+          {
+            config: a.config,
+            promptId: 'sub-1',
+            parentSessionId: 'session-a',
+          } as unknown as AgentLoopContext,
+          'a-sub',
+        ),
+      ).toEqual({
+        contextId: 'ctx-a',
+        taskId: 'task-a',
+      });
+      setupMockSession();
+      expect(
+        await runInv(
+          mockDefinition,
+          {
+            config: a.config,
+            promptId: 'sub-2',
+            parentSessionId: 'session-other',
+          } as unknown as AgentLoopContext,
+          'other-sub',
+        ),
+      ).toBeUndefined();
+
+      a.setId('session-a-reset');
+      expect(await runInv(mockDefinition, a.ctx, 'a-reset')).toBeUndefined();
     });
   });
 });
