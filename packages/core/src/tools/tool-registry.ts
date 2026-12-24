@@ -30,6 +30,10 @@ import type { MessageBus } from '../confirmation-bus/message-bus.js';
 import { debugLogger } from '../utils/debugLogger.js';
 import { coreEvents } from '../utils/events.js';
 import {
+  getMaxFunctionDeclarations,
+  emitToolLimitWarningOnce,
+} from './constants.js';
+import {
   DISCOVERED_TOOL_PREFIX,
   TOOL_LEGACY_ALIASES,
   getToolAliases,
@@ -663,21 +667,19 @@ export class ToolRegistry {
   getFunctionDeclarations(modelId?: string): FunctionDeclaration[] {
     const isPlanMode = this.config.getApprovalMode() === ApprovalMode.PLAN;
 
-    const declarations: FunctionDeclaration[] = [];
-    const seenNames = new Set<string>();
-
     const mainAgentTools = this.isMainRegistry
       ? this.config.getMainAgentTools()
       : undefined;
 
-    this.getActiveTools().forEach((tool) => {
+    const seenInitialNames = new Set<string>();
+    const activeTools = this.getActiveTools().filter((tool) => {
       const toolName =
         tool instanceof DiscoveredMCPTool
           ? tool.getFullyQualifiedName()
           : tool.name;
 
-      if (seenNames.has(toolName)) {
-        return;
+      if (seenInitialNames.has(toolName)) {
+        return false;
       }
 
       if (
@@ -686,10 +688,33 @@ export class ToolRegistry {
         !mainAgentTools.includes(tool.constructor.name) &&
         !mainAgentTools.some((t) => t.startsWith(`${tool.constructor.name}(`))
       ) {
-        return;
+        return false;
       }
 
-      seenNames.add(toolName);
+      seenInitialNames.add(toolName);
+      return true;
+    });
+
+    const effectiveModelId = modelId ?? this.config.getModel();
+    const maxTools = getMaxFunctionDeclarations(effectiveModelId);
+    let toolsToInclude = activeTools;
+    if (activeTools.length > maxTools) {
+      toolsToInclude = this.smartLimitTools(activeTools, maxTools);
+      debugLogger.warn(
+        `More than ${maxTools} tools available (${activeTools.length}). Smart-limited to ${maxTools}.`,
+      );
+      emitToolLimitWarningOnce(
+        `More than ${maxTools} tools available (${activeTools.length}). Active tools have been capped to ${maxTools} to comply with model limits.`,
+      );
+    }
+
+    const declarations: FunctionDeclaration[] = [];
+
+    toolsToInclude.forEach((tool) => {
+      const toolName =
+        tool instanceof DiscoveredMCPTool
+          ? tool.getFullyQualifiedName()
+          : tool.name;
 
       let schema = tool.getSchema(modelId);
 
@@ -717,6 +742,63 @@ export class ToolRegistry {
   }
 
   /**
+   * Smartly limits the number of tools to fit within the Gemini API limit.
+   * Priority:
+   * 1. Built-in tools.
+   * 2. Discovered tools (non-MCP).
+   * 3. MCP tools (fairly distributed among servers).
+   */
+  private smartLimitTools(
+    tools: AnyDeclarativeTool[],
+    limit: number,
+  ): AnyDeclarativeTool[] {
+    const builtIn = tools.filter(
+      (t) =>
+        !(t instanceof DiscoveredTool) && !(t instanceof DiscoveredMCPTool),
+    );
+    const discovered = tools.filter((t) => t instanceof DiscoveredTool);
+    const mcp = tools.filter(
+      (t): t is DiscoveredMCPTool => t instanceof DiscoveredMCPTool,
+    );
+
+    const result: AnyDeclarativeTool[] = [...builtIn, ...discovered];
+    if (result.length >= limit) {
+      return result.slice(0, limit);
+    }
+
+    const remaining = limit - result.length;
+    // Distribute remaining slots among MCP servers
+    const mcpByServer = new Map<string, DiscoveredMCPTool[]>();
+    for (const t of mcp) {
+      const list = mcpByServer.get(t.serverName) ?? [];
+      list.push(t);
+      mcpByServer.set(t.serverName, list);
+    }
+
+    const serverNames = Array.from(mcpByServer.keys()).sort();
+    if (serverNames.length === 0) return result;
+
+    let added = 0;
+    let index = 0;
+    while (added < remaining) {
+      let anyAddedInThisRound = false;
+      for (const serverName of serverNames) {
+        const serverTools = mcpByServer.get(serverName);
+        if (serverTools && index < serverTools.length) {
+          result.push(serverTools[index]);
+          added++;
+          anyAddedInThisRound = true;
+          if (added >= remaining) break;
+        }
+      }
+      if (!anyAddedInThisRound) break;
+      index++;
+    }
+
+    return result;
+  }
+
+  /**
    * Retrieves a filtered list of tool schemas based on a list of tool names.
    * @param toolNames - An array of tool names to include.
    * @param modelId Optional model identifier to get model-specific schemas.
@@ -726,22 +808,48 @@ export class ToolRegistry {
     toolNames: string[],
     modelId?: string,
   ): FunctionDeclaration[] {
-    const declarations: FunctionDeclaration[] = [];
+    const tools: AnyDeclarativeTool[] = [];
+    const seen = new Set<string>();
     for (const name of toolNames) {
       const tool = this.getTool(name);
       if (tool) {
-        let schema = tool.getSchema(modelId);
-
-        // Ensure the schema name matches the qualified name for MCP tools
-        if (tool instanceof DiscoveredMCPTool) {
-          schema = {
-            ...schema,
-            name: tool.getFullyQualifiedName(),
-          };
+        const toolName =
+          tool instanceof DiscoveredMCPTool
+            ? tool.getFullyQualifiedName()
+            : tool.name;
+        if (!seen.has(toolName)) {
+          seen.add(toolName);
+          tools.push(tool);
         }
-
-        declarations.push(schema);
       }
+    }
+
+    const effectiveModelId = modelId ?? this.config.getModel();
+    const maxTools = getMaxFunctionDeclarations(effectiveModelId);
+    let toolsToInclude = tools;
+    if (tools.length > maxTools) {
+      toolsToInclude = this.smartLimitTools(tools, maxTools);
+      debugLogger.warn(
+        `More than ${maxTools} tools requested in filtered declarations (${tools.length}). Smart-limited to ${maxTools}.`,
+      );
+      emitToolLimitWarningOnce(
+        `More than ${maxTools} tools available (${tools.length}). Active tools have been capped to ${maxTools} to comply with model limits.`,
+      );
+    }
+
+    const declarations: FunctionDeclaration[] = [];
+    for (const tool of toolsToInclude) {
+      let schema = tool.getSchema(modelId);
+
+      // Ensure the schema name matches the qualified name for MCP tools
+      if (tool instanceof DiscoveredMCPTool) {
+        schema = {
+          ...schema,
+          name: tool.getFullyQualifiedName(),
+        };
+      }
+
+      declarations.push(schema);
     }
     return declarations;
   }
