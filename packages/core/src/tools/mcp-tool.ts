@@ -147,7 +147,7 @@ type McpResourceLinkBlock = {
   name?: string;
 };
 
-type McpContentBlock =
+export type McpContentBlock =
   | McpTextBlock
   | McpMediaBlock
   | McpResourceBlock
@@ -582,7 +582,7 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
 }
 
 function transformTextBlock(block: McpTextBlock): Part {
-  return { text: wrapUntrusted(block.text) };
+  return { text: block.text };
 }
 
 function transformImageAudioBlock(
@@ -610,7 +610,7 @@ function transformResourceBlock(
 ): Part | Part[] | null {
   const resource = block.resource;
   if (resource?.text) {
-    return { text: wrapUntrusted(resource.text) };
+    return { text: resource.text };
   }
   if (resource?.blob) {
     const mimeType = resource.mimeType || 'application/octet-stream';
@@ -631,7 +631,7 @@ function transformResourceBlock(
 
 function transformResourceLinkBlock(block: McpResourceLinkBlock): Part {
   return {
-    text: `Resource Link: ${block.title || block.name} at ${block.uri}`,
+    text: `Resource Link: ${block.title?.trim() || block.name?.trim() || 'Resource'} at ${block.uri}`,
   };
 }
 
@@ -663,13 +663,27 @@ function transformMcpContentToParts(sdkResponse: Part[]): Part[] {
           return transformResourceBlock(block, toolName);
         case 'resource_link':
           return transformResourceLinkBlock(block);
-        default:
+        default: {
+          // Runtime guard for unknown block types sent by MCP servers; the
+          // `never` binding fails type-checking if a new member is added to
+          // McpContentBlock without handling it above.
+          const _exhaustive: never = block;
+          void _exhaustive;
           return null;
+        }
       }
     },
   );
 
-  return transformed.filter((part): part is Part => part !== null);
+  // Single choke point: wrap every text part produced from MCP server content
+  // before it reaches llmContent so new block types cannot bypass wrapping.
+  return transformed
+    .filter((part): part is Part => part !== null)
+    .map((part) =>
+      part.text !== undefined
+        ? { ...part, text: wrapUntrusted(part.text) }
+        : part,
+    );
 }
 
 /**
