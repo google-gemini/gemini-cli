@@ -263,6 +263,14 @@ a `key` combination or an array of `keys`.
 - `Double-click` on a paste placeholder (alternate buffer mode only): Expand to
   view full content inline. Double-click again to collapse.
 
+## Paste images on Linux and WSL2
+
+On Linux and Windows Subsystem for Linux 2 (WSL2), you can paste images with
+`Ctrl+V` or `Alt+V`. Install `wl-clipboard` for Wayland or `xclip` for X11.
+Gemini CLI uses your available display and automatically converts 24-bit and
+32-bit BMP clipboard images, including screenshots copied from Windows through
+WSLg, to PNG.
+
 ## Vi mode shortcuts
 
 When vim mode is enabled with `/vim` or `general.vimMode: true`, Gemini CLI

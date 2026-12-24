@@ -52,6 +52,7 @@ import {
 import {
   ApprovalMode,
   debugLogger,
+  escapePath,
   coreEvents,
   type Config,
 } from '@google/gemini-cli-core';
@@ -898,34 +899,41 @@ describe('InputPrompt', () => {
       vi.mocked(clipboardUtils.cleanupOldClipboardImages).mockResolvedValue(
         undefined,
       );
+      vi.mocked(clipboardy.read).mockClear();
     });
 
-    it('should handle Ctrl+V when clipboard has an image', async () => {
-      vi.mocked(clipboardUtils.clipboardHasImage).mockResolvedValue(true);
-      vi.mocked(clipboardUtils.saveClipboardImage).mockResolvedValue(
-        '/test/.gemini-clipboard/clipboard-123.png',
-      );
-
-      const { stdin, unmount } = await renderWithProviders(
-        <TestInputPrompt {...props} />,
-      );
-
-      // Send Ctrl+V
-      await act(async () => {
-        stdin.write('\x16'); // Ctrl+V
-      });
-      await waitFor(() => {
-        expect(clipboardUtils.clipboardHasImage).toHaveBeenCalled();
-        expect(clipboardUtils.saveClipboardImage).toHaveBeenCalledWith(
-          props.config.getTargetDir(),
+    it.each([
+      ['Ctrl+V', '\x16'],
+      ['Alt+V', '\x1bv'],
+    ])(
+      'should handle %s when clipboard has an image',
+      async (_shortcut, input) => {
+        vi.mocked(clipboardUtils.clipboardHasImage).mockResolvedValue(true);
+        vi.mocked(clipboardUtils.saveClipboardImage).mockResolvedValue(
+          '/test/.gemini-clipboard/clipboard-123.png',
         );
-        expect(clipboardUtils.cleanupOldClipboardImages).toHaveBeenCalledWith(
-          props.config.getTargetDir(),
+
+        const { stdin, unmount } = await renderWithProviders(
+          <TestInputPrompt {...props} />,
         );
-        expect(mockBuffer.replaceRangeByOffset).toHaveBeenCalled();
-      });
-      unmount();
-    });
+
+        await act(async () => {
+          stdin.write(input);
+        });
+        await waitFor(() => {
+          expect(clipboardUtils.clipboardHasImage).toHaveBeenCalled();
+          expect(clipboardUtils.saveClipboardImage).toHaveBeenCalledWith(
+            props.config.getTargetDir(),
+          );
+          expect(clipboardUtils.cleanupOldClipboardImages).toHaveBeenCalledWith(
+            props.config.getTargetDir(),
+          );
+          expect(mockBuffer.replaceRangeByOffset).toHaveBeenCalled();
+        });
+        expect(clipboardy.read).not.toHaveBeenCalled();
+        unmount();
+      },
+    );
 
     it('should not insert anything when clipboard has no image', async () => {
       vi.mocked(clipboardUtils.clipboardHasImage).mockResolvedValue(false);
@@ -966,7 +974,7 @@ describe('InputPrompt', () => {
     it('should insert image path at cursor position with proper spacing', async () => {
       const imagePath = path.join(
         'test',
-        '.gemini-clipboard',
+        '.gemini clipboard',
         'clipboard-456.png',
       );
       vi.mocked(clipboardUtils.clipboardHasImage).mockResolvedValue(true);
@@ -997,7 +1005,10 @@ describe('InputPrompt', () => {
       expect(actualCall[0]).toBe(5); // start offset
       expect(actualCall[1]).toBe(5); // end offset
       expect(actualCall[2]).toBe(
-        ' @' + path.relative(path.join('test', 'project', 'src'), imagePath),
+        ' @' +
+          escapePath(
+            path.relative(path.join('test', 'project', 'src'), imagePath),
+          ),
       );
       unmount();
     });
