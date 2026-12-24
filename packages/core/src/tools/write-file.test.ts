@@ -1449,4 +1449,32 @@ describe('WriteFileTool', () => {
       ).toBe(false);
     });
   });
+  it('preserves CRLF line endings in returnDisplay.newContent and display.result.afterText for rewind compatibility', async () => {
+    const filePath = path.join(rootDir, 'crlf_notes.txt');
+    const originalCRLF = 'line1\r\nline2\r\nline3\r\n';
+    fs.writeFileSync(filePath, originalCRLF, 'utf8');
+
+    const proposedLF = 'line1\nCHANGED\nline3\n';
+    const expectedCRLF = 'line1\r\nCHANGED\r\nline3\r\n';
+
+    mockEnsureCorrectFileContent.mockResolvedValue(proposedLF);
+
+    const params = { file_path: filePath, content: proposedLF };
+    const invocation = tool.build(params);
+    const result = await invocation.execute({
+      abortSignal: new AbortController().signal,
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(fs.readFileSync(filePath, 'utf8')).toBe(expectedCRLF);
+    const display = result.returnDisplay as FileDiff;
+    expect(display.newContent).toBe(expectedCRLF);
+    expect(result.display?.result).toEqual(
+      expect.objectContaining({
+        type: 'diff',
+        beforeText: originalCRLF,
+        afterText: expectedCRLF,
+      }),
+    );
+  });
 });
