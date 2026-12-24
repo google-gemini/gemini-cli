@@ -224,6 +224,18 @@ describe('Trusted Folders', () => {
       );
       expect(folders.isPathTrusted('/parent/other')).toBe(true);
     });
+
+    it('prioritizes shorter sibling DO_NOT_TRUST over longer stored TRUST_PARENT rule', () => {
+      const folders = setup({
+        '/workspace/long-infrastructure-service-module':
+          TrustLevel.TRUST_PARENT,
+        '/workspace/short': TrustLevel.DO_NOT_TRUST,
+      });
+
+      expect(folders.isPathTrusted('/workspace/short')).toBe(false);
+      expect(folders.isPathTrusted('/workspace/short/file.txt')).toBe(false);
+      expect(folders.isPathTrusted('/workspace/other')).toBe(true);
+    });
   });
 
   describe('setValue', () => {
@@ -331,6 +343,24 @@ describe('Trusted Folders', () => {
 
       expect(isWorkspaceTrusted(mockSettings, '/projectA/untrusted')).toEqual({
         isTrusted: false,
+        source: 'file',
+      });
+    });
+
+    it('should prioritize sibling DO_NOT_TRUST over a longer stored TRUST_PARENT rule', () => {
+      const config = {
+        '/workspace/long-infrastructure-service-module':
+          TrustLevel.TRUST_PARENT,
+        '/workspace/short': TrustLevel.DO_NOT_TRUST,
+      };
+      fs.writeFileSync(trustedFoldersPath, JSON.stringify(config), 'utf-8');
+
+      expect(isWorkspaceTrusted(mockSettings, '/workspace/short')).toEqual({
+        isTrusted: false,
+        source: 'file',
+      });
+      expect(isWorkspaceTrusted(mockSettings, '/workspace/other')).toEqual({
+        isTrusted: true,
         source: 'file',
       });
     });
