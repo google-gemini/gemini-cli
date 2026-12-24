@@ -123,7 +123,14 @@ export async function isStrictlyApproved(
     const trimmed = cmdString.trim();
     if (!trimmed) return true;
 
-    const parsedArgs = shellParse(trimmed).map(extractStringFromParseEntry);
+    let parsedArgs: string[];
+    try {
+      parsedArgs = shellParse(trimmed, (key) => `$${key}`).map(
+        extractStringFromParseEntry,
+      );
+    } catch {
+      return false;
+    }
     if (parsedArgs.length === 0) return true;
 
     const root = parsedArgs[0];
@@ -304,7 +311,9 @@ export function isKnownSafeCommand(
         const trimmed = cmd.trim();
         if (!trimmed) return true;
 
-        const parsed = shellParse(trimmed).map(extractStringFromParseEntry);
+        const parsed = shellParse(trimmed, (key) => `$${key}`).map(
+          extractStringFromParseEntry,
+        );
         if (parsed.length === 0) return true;
 
         return isSafeToCallWithExec(parsed, cwd, workspaceRoot);
@@ -329,6 +338,92 @@ export function isKnownSafeCommand(
  * @param workspaceRoot - Optional workspace boundary.
  * @returns true if the command is strictly read-only and safe.
  */
+const GREP_VALUE_SHORT_FLAGS = new Set([
+  'e',
+  'f',
+  'm',
+  'A',
+  'B',
+  'C',
+  'd',
+  'D',
+]);
+const RG_VALUE_SHORT_FLAGS = new Set([
+  'e',
+  'f',
+  'g',
+  'G',
+  't',
+  'T',
+  'A',
+  'B',
+  'C',
+  'm',
+  'j',
+  'M',
+  'd',
+  'E',
+  'r',
+]);
+
+/**
+ * Extracts a pattern-file path from a short-option cluster containing `-f`
+ * (e.g., `-f/etc/passwd`, `-if/etc/passwd`, `-Ff /etc/passwd`), stopping early
+ * if an earlier short option consumes the rest of the token as a non-file value.
+ */
+function extractClusteredShortFileArg(
+  arg: string,
+  nextArg: string | undefined,
+  valueShortFlags: ReadonlySet<string>,
+):
+  | { matched: true; fileArg: string | undefined; consumedNext: boolean }
+  | { matched: false } {
+  if (!arg.startsWith('-') || arg.startsWith('--') || arg.length < 2) {
+    return { matched: false };
+  }
+  for (let j = 1; j < arg.length; j++) {
+    const ch = arg[j];
+    if (ch === 'f') {
+      if (j < arg.length - 1) {
+        return {
+          matched: true,
+          fileArg: arg.slice(j + 1),
+          consumedNext: false,
+        };
+      }
+      return { matched: true, fileArg: nextArg, consumedNext: true };
+    }
+    if (valueShortFlags.has(ch)) {
+      return { matched: false };
+    }
+  }
+  return { matched: false };
+}
+
+/**
+ * Checks whether a short-option cluster contains a target flag letter before
+ * any value-taking short option consumes the remainder of the token.
+ */
+function hasClusteredShortFlag(
+  arg: string,
+  targetFlag: string,
+  valueShortFlags: ReadonlySet<string>,
+): boolean {
+  if (!arg.startsWith('-') || arg.startsWith('--') || arg.length < 2) {
+    return false;
+  }
+  for (let j = 1; j < arg.length; j++) {
+    const ch = arg[j];
+    if (ch === targetFlag) {
+      return true;
+    }
+    if (valueShortFlags.has(ch)) {
+      return false;
+    }
+  }
+  return false;
+}
+
 function isSafeToCallWithExec(
   args: string[],
   cwd?: string,
@@ -441,6 +536,11 @@ function isSafeToCallWithExec(
           if (arg === '-') {
             continue;
           }
+          // GNU wc --files0-from (and getopt_long abbreviations down to --f)
+          // reads file paths indirectly from stdin or an in-workspace file.
+          if (cmd === 'wc' && arg.startsWith('--f')) {
+            return false;
+          }
           if (arg.startsWith('-')) {
             if (arg.includes('=')) {
               const val = arg.slice(arg.indexOf('=') + 1);
@@ -483,18 +583,41 @@ function isSafeToCallWithExec(
           if (arg === '-') {
             continue;
           }
-          if (arg.startsWith('-f') || arg.startsWith('--file')) {
-            let fileArg: string | undefined;
-            if (arg.startsWith('--file=')) {
-              fileArg = arg.slice(7);
-            } else if (arg === '--file') {
-              fileArg = args[++i];
-            } else {
-              fileArg = arg.length > 2 ? arg.slice(2) : args[++i];
+          if (
+            arg.startsWith('--der') ||
+            hasClusteredShortFlag(arg, 'R', GREP_VALUE_SHORT_FLAGS) ||
+            hasClusteredShortFlag(arg, 'S', GREP_VALUE_SHORT_FLAGS)
+          ) {
+            return false;
+          }
+          if (arg === '--file' || arg.startsWith('--file=')) {
+            const fileArg = arg.startsWith('--file=')
+              ? arg.slice(7)
+              : args[++i];
+            if (
+              !fileArg ||
+              isPathEscapingWorkspace(fileArg, effectiveWorkspace, effectiveCwd)
+            ) {
+              return false;
+            }
+            continue;
+          }
+          const shortFileMatch = extractClusteredShortFileArg(
+            arg,
+            args[i + 1],
+            GREP_VALUE_SHORT_FLAGS,
+          );
+          if (shortFileMatch.matched) {
+            if (shortFileMatch.consumedNext) {
+              i++;
             }
             if (
-              fileArg &&
-              isPathEscapingWorkspace(fileArg, effectiveWorkspace, effectiveCwd)
+              !shortFileMatch.fileArg ||
+              isPathEscapingWorkspace(
+                shortFileMatch.fileArg,
+                effectiveWorkspace,
+                effectiveCwd,
+              )
             ) {
               return false;
             }
@@ -566,13 +689,57 @@ function isSafeToCallWithExec(
       '-fprint',
       '-fprint0',
       '-fprintf',
+      '-L',
+      '-follow',
+      '-files0-from',
     ]);
-    if (args.some((arg) => unsafeOptions.has(arg))) {
+    if (
+      args.some(
+        (arg) => unsafeOptions.has(arg) || arg.startsWith('-files0-from='),
+      )
+    ) {
       return false;
     }
+    let passedDoubleDash = false;
+    let seenNonOption = false;
     for (let i = 1; i < args.length; i++) {
       const arg = args[i];
-      if (arg.startsWith('-')) continue;
+      if (!passedDoubleDash) {
+        if (arg === '--') {
+          passedDoubleDash = true;
+          continue;
+        }
+        if (/^-[HLPEXdsx]*L/.test(arg)) {
+          return false;
+        }
+        if (arg.startsWith('-')) {
+          if (arg.includes('=')) {
+            const val = arg.slice(arg.indexOf('=') + 1);
+            if (
+              isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd)
+            ) {
+              return false;
+            }
+            continue;
+          }
+          // BSD/macOS find accepts leading `-f <path>`, `-f<path>`, and
+          // clustered options like `-Hf<path>` / `-Lf<path>` before paths.
+          if (!seenNonOption && /^-[HLPEXdsx]*f/.test(arg)) {
+            const fIdx = arg.indexOf('f');
+            const pathArg =
+              fIdx < arg.length - 1 ? arg.slice(fIdx + 1) : args[++i];
+            if (
+              !pathArg ||
+              isPathEscapingWorkspace(pathArg, effectiveWorkspace, effectiveCwd)
+            ) {
+              return false;
+            }
+            continue;
+          }
+          continue;
+        }
+      }
+      seenNonOption = true;
       if (isPathEscapingWorkspace(arg, effectiveWorkspace, effectiveCwd)) {
         return false;
       }
@@ -583,7 +750,7 @@ function isSafeToCallWithExec(
   if (isRipgrepCommand(cmd)) {
     if (!isTrustedCommandPath(cmd, TRUSTED_RIPGREP_EXECUTABLES)) return false;
 
-    if (hasUnsafeRipgrepArgs(args)) {
+    if (hasUnsafeRipgrepArgs(args, { blockFollow: true })) {
       return false;
     }
 
@@ -1564,23 +1731,6 @@ function isUniqCommandDangerous(args: string[]): boolean {
 
 const RG_UNSAFE_LONG_FLAGS_WITH_ARGS = new Set(['--pre', '--hostname-bin']);
 const RG_UNSAFE_LONG_FLAGS_WITHOUT_ARGS = new Set(['--search-zip']);
-const RG_VALUE_SHORT_FLAGS = new Set([
-  'A',
-  'B',
-  'C',
-  'd',
-  'e',
-  'E',
-  'f',
-  'g',
-  'G',
-  'j',
-  'm',
-  'M',
-  'r',
-  't',
-  'T',
-]);
 const RG_VALUE_LONG_FLAGS = new Set([
   '--after-context',
   '--before-context',
@@ -1626,9 +1776,14 @@ const RG_VALUE_LONG_FLAGS = new Set([
  * Checks whether a ripgrep (`rg`) invocation uses an unsafe execution flag
  * (`--pre`, `--hostname-bin`, `--search-zip`, or `-z`, including clustered
  * short flags such as `-iz`) before `--`, while skipping option values of
- * value-taking flags such as `-e` or `-g`.
+ * value-taking flags such as `-e` or `-g`. When `blockFollow` is true, also
+ * rejects symlink-following flags (`-L` / `--follow`, including clustered `-iL`).
  */
-function hasUnsafeRipgrepArgs(args: string[]): boolean {
+function hasUnsafeRipgrepArgs(
+  args: string[],
+  options?: { blockFollow?: boolean },
+): boolean {
+  const blockFollow = options?.blockFollow ?? false;
   for (let i = 1; i < args.length; i++) {
     const arg = args[i];
     if (arg === '--') {
@@ -1638,7 +1793,10 @@ function hasUnsafeRipgrepArgs(args: string[]): boolean {
       continue;
     }
     if (arg.startsWith('--')) {
-      if (RG_UNSAFE_LONG_FLAGS_WITHOUT_ARGS.has(arg)) {
+      if (
+        RG_UNSAFE_LONG_FLAGS_WITHOUT_ARGS.has(arg) ||
+        (blockFollow && arg === '--follow')
+      ) {
         return true;
       }
       for (const opt of RG_UNSAFE_LONG_FLAGS_WITH_ARGS) {
@@ -1654,7 +1812,7 @@ function hasUnsafeRipgrepArgs(args: string[]): boolean {
     if (arg.startsWith('-')) {
       for (let j = 1; j < arg.length; j++) {
         const ch = arg[j];
-        if (ch === 'z') {
+        if (ch === 'z' || (blockFollow && ch === 'L')) {
           return true;
         }
         if (RG_VALUE_SHORT_FLAGS.has(ch)) {

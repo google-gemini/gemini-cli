@@ -246,6 +246,7 @@ describe('shell argument expansion handling', () => {
         '/usr/bin/rg -iz pattern .',
         '/usr/bin/rg -niz pattern .',
         '/usr/bin/rg -e -- -iz pattern .',
+        '/usr/bin/rg -e -- -L .',
         '/usr/bin/rg --in paths.txt root',
         '/usr/bin/rg -G -- --pre=sh pattern .',
         '/usr/bin/rg --glob-not -- -z pattern .',
@@ -295,6 +296,15 @@ describe('shell argument expansion handling', () => {
           ).toBe(PolicyDecision.ASK_USER);
         });
       }
+
+      it('fails closed to ASK_USER when shellParse throws on malformed parameter substitution even with an ALLOW rule', async () => {
+        expect(
+          await decide('rm -rf / "${a:-\'${\'}"', mode, [
+            DEFAULT_SHELL_RULE,
+            ALLOW_ALL_SHELL_RULE,
+          ]),
+        ).toBe(PolicyDecision.ASK_USER);
+      });
     },
   );
 });

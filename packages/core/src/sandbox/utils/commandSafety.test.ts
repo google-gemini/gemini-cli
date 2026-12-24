@@ -130,6 +130,18 @@ describe('commandSafety', () => {
       expect(
         isKnownSafeCommand(['/usr/bin/rg', '--regexp', '--', '-z', 'pattern']),
       ).toBe(false);
+      expect(isKnownSafeCommand(['/usr/bin/rg', '-e', '--', '-L', '.'])).toBe(
+        false,
+      );
+      expect(isKnownSafeCommand(['/usr/bin/rg', '-e', '--', '-iL', '.'])).toBe(
+        false,
+      );
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '-e', '--', '--follow', '.']),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['/usr/bin/rg', '-e', '--', '--pre=cat', '.']),
+      ).toBe(false);
       expect(isKnownSafeCommand(['/usr/bin/rg', '--pre=cat', 'pattern'])).toBe(
         false,
       );
@@ -625,6 +637,10 @@ describe('commandSafety', () => {
           ),
         ).toBe(false);
       });
+
+      it('fails closed when shellParse throws on malformed parameter substitution', async () => {
+        expect(await isStrictlyApproved('echo', ['${}'], ['echo'])).toBe(false);
+      });
     });
   });
 
@@ -771,6 +787,186 @@ describe('commandSafety', () => {
           workspaceDir,
         ),
       ).toBe(false);
+
+      // Clustered short flags containing -f with attached out-of-workspace path
+      expect(
+        isKnownSafeCommand(
+          ['grep', `-if${outsideFile}`, 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['grep', `-Ff${outsideFile}`, 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['grep', `-Ef${outsideFile}`, 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+
+      mockTrustedCommandRealpath((targetPath, orig) => {
+        const str = String(targetPath);
+        if (
+          str === path.resolve('/usr/bin/rg') ||
+          str === path.resolve('/usr/bin')
+        ) {
+          return str;
+        }
+        return orig(targetPath);
+      });
+      vi.mocked(paths.isTrustedSystemPath).mockReturnValue(true);
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/rg', `-if${outsideFile}`, 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/rg', `-Ff${outsideFile}`, 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+
+      // Symlink-dereferencing flags can traverse symlinks pointing outside workspace
+      expect(
+        isKnownSafeCommand(
+          ['grep', '-R', 'foo', '.'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['grep', '-iRn', 'foo', '.'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['grep', '-rS', 'foo', '.'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['grep', '--dereference-recursive', 'foo', '.'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['grep', '--deref', 'foo', '.'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['grep', '--der', 'foo', '.'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/rg', '-L', 'foo', '.'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/rg', '-iL', 'foo', '.'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/rg', '-iz', 'foo', '.'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/rg', '--follow', 'foo', '.'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+
+      // Legitimate grep/rg options must remain allowed (including attached -f<file>
+      // whose filename contains R, S, L, or z)
+      expect(
+        isKnownSafeCommand(
+          ['grep', '--files-with-matches', 'foo', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['grep', '-rn', 'foo', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['grep', '-e/etc/foo', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['grep', '-eR', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['grep', '-fREADME.md', 'foo', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['grep', '-fSecrets.txt', 'foo', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/rg', '-fLICENSE', 'foo', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['/usr/bin/rg', '-fzip.txt', 'foo', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
     });
 
     it('should reject cd with switches escaping workspace and bare cd escaping', () => {
@@ -808,6 +1004,105 @@ describe('commandSafety', () => {
           workspaceDir,
         ),
       ).toBe(false);
+      // BSD find attached -f<path> / clustered -Hf<path> and GNU -files0-from=<path>
+      expect(
+        isKnownSafeCommand(
+          ['find', `-f${outsideDir}`],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['find', `-Hf${outsideDir}`],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['find', '.', `-files0-from=${path.join(outsideDir, 'outside.txt')}`],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      // Unconditional rejection of -files0-from (stdin `-` or in-workspace path list)
+      expect(
+        isKnownSafeCommand(
+          ['find', '-files0-from', '-'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['find', '-files0-from=-'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['find', '-files0-from', './in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['find', '-files0-from=in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      // Unconditional rejection of wc --files0-from (including stdin `-` and GNU abbreviations)
+      expect(
+        isKnownSafeCommand(
+          ['wc', '--files0-from=-'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['wc', '--files0-from', '-'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['wc', '--files0-from=in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['wc', '--f=-'], workspaceDir, workspaceDir),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['wc', '-l', 'in_workspace.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(['find', '-L', '.'], workspaceDir, workspaceDir),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['find', '.', '-HL'], workspaceDir, workspaceDir),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['find', '.', '-follow'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(['find', '.', '-false'], workspaceDir, workspaceDir),
+      ).toBe(true);
     });
 
     it('should reject file-reading commands with options containing relative paths escaping workspace', () => {
