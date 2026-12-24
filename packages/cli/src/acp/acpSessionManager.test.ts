@@ -37,6 +37,26 @@ vi.mock('../config/config.js', () => ({
   loadCliConfig: vi.fn(),
 }));
 
+const buildAvailableModelsCalls = vi.hoisted(
+  () => [] as Array<[unknown, unknown]>,
+);
+vi.mock('./acpUtils.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./acpUtils.js')>();
+  return {
+    ...actual,
+    // Record the settings each caller passes while keeping the real
+    // implementation, so tests that assert on its output or its failures are
+    // unaffected.
+    buildAvailableModels: (
+      config: Parameters<typeof actual.buildAvailableModels>[0],
+      settings: Parameters<typeof actual.buildAvailableModels>[1],
+    ) => {
+      buildAvailableModelsCalls.push([config, settings]);
+      return actual.buildAvailableModels(config, settings);
+    },
+  };
+});
+
 vi.mock('../config/settings.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../config/settings.js')>();
   return {
@@ -144,6 +164,7 @@ describe('AcpSessionManager', () => {
   });
 
   afterEach(() => {
+    buildAvailableModelsCalls.length = 0;
     vi.restoreAllMocks();
   });
 
@@ -434,6 +455,69 @@ describe('AcpSessionManager', () => {
         conversation: expect.objectContaining({ sessionId }),
       }),
     );
+  });
+
+  it('should load a session with the workspace settings of its cwd, not the startup ones', async () => {
+    const testDir = await fs.mkdtemp(path.join(os.tmpdir(), 'acp-load-set-'));
+    const sessionId = 'test-session-workspace-settings';
+    const storage = new Storage(testDir, sessionId);
+    await storage.initialize();
+    const chatsDir = path.join(storage.getProjectTempDir(), 'chats');
+    await fs.mkdir(chatsDir, { recursive: true });
+    await fs.writeFile(
+      path.join(chatsDir, `session-2026-09-30-${sessionId.slice(0, 8)}.jsonl`),
+      JSON.stringify({
+        sessionId,
+        projectHash: 'test-hash',
+        startTime: new Date().toISOString(),
+        lastUpdated: new Date().toISOString(),
+        kind: 'main',
+        messages: [],
+      }) + '\n',
+    );
+
+    // The workspace's settings (what loadSettings(cwd) reads) carry an MCP
+    // server the adapter's startup settings (mockSettings) lack, so the two
+    // are distinguishable in what reaches loadCliConfig.
+    const workspaceServer = { command: 'workspace-mcp' };
+    (loadSettings as unknown as Mock).mockImplementation(() => ({
+      merged: {
+        security: {
+          auth: { selectedType: AuthType.LOGIN_WITH_GOOGLE },
+        },
+        mcpServers: { 'workspace-server': workspaceServer },
+      },
+      setValue: vi.fn(),
+    }));
+
+    (loadCliConfig as unknown as Mock).mockClear();
+    await manager.loadSession(
+      {
+        sessionId,
+        cwd: testDir,
+        mcpServers: [],
+      },
+      {},
+    );
+
+    expect(loadCliConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mcpServers: expect.objectContaining({
+          'workspace-server': workspaceServer,
+        }),
+      }),
+      sessionId,
+      mockArgv,
+      expect.objectContaining({ cwd: testDir }),
+    );
+
+    // The advertised models must come from the workspace settings too, the
+    // same way newSession builds them, not from the startup ones.
+    const lastModelsCall =
+      buildAvailableModelsCalls[buildAvailableModelsCalls.length - 1];
+    expect(lastModelsCall?.[1]).toMatchObject({
+      merged: { mcpServers: { 'workspace-server': workspaceServer } },
+    });
   });
 
   it('should successfully load an ACP session with conversational content', async () => {
