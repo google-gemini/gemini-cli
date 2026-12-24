@@ -668,6 +668,12 @@ export async function processSingleFileContent(
         // Use BOM-aware reader to avoid leaving a BOM character in content and to support UTF-16/32 transparently
         const content = await readFileWithEncoding(filePath, stats);
         const lines = content.split(/\r?\n/);
+        // A trailing newline leaves an extra empty element after the split.
+        // Drop it so a file that ends in a newline is not counted as one line
+        // too many (which made complete reads look truncated, issue #30823).
+        if (content.endsWith('\n') && lines.length > 1) {
+          lines.pop();
+        }
         const originalLineCount = lines.length;
 
         let sliceStart = 0;
