@@ -227,8 +227,11 @@ class ReadBackgroundOutputInvocation extends BaseToolInvocation<
       }
 
       // Discard a partial first line when we started reading mid-line, unless
-      // it is the only line available (an oversized line): keep its tail then.
-      if (!startsOnLineBoundary && logLines.length > 1) {
+      // only blank lines follow it (an oversized line): keep its tail then.
+      if (
+        !startsOnLineBoundary &&
+        logLines.slice(1).some((line) => line.trim() !== '')
+      ) {
         logLines.shift();
       }
 

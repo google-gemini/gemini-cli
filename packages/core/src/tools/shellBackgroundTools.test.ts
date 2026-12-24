@@ -496,6 +496,19 @@ describe('Background Tools', () => {
       expect(result.llmContent).not.toContain('x');
     });
 
+    it('keeps the tail of an oversized line followed only by blank lines', async () => {
+      const result = await readLog(`${'A'.repeat(70_000)}\n\n`);
+
+      expect(result.llmContent).toMatch(/^Partial Log Output/);
+      expect(result.llmContent).toContain('A'.repeat(capBytes - 2));
+    });
+
+    it('returns the blank line when only the last line is requested', async () => {
+      const result = await readLog(`${'A'.repeat(70_000)}\n\n`, 1);
+
+      expect(result.llmContent).toBe('Partial Log Output (last 64 KB):\n');
+    });
+
     it('does not split a multi-byte UTF-8 character at the read boundary', async () => {
       // 3-byte characters: the 64 KB window starts on a continuation byte.
       const result = await readLog('€'.repeat(30_000));
