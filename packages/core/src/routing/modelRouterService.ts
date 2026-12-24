@@ -80,7 +80,6 @@ export class ModelRouterService {
       this.config.getNumericalRoutingEnabled(),
       this.config.getResolvedClassifierThreshold(),
     ]);
-    const classifierThreshold = String(thresholdValue);
 
     let failed = false;
     let error_message: string | undefined;
@@ -125,7 +124,7 @@ export class ModelRouterService {
         error_message,
         this.config.getApprovalMode(),
         enableNumericalRouting,
-        classifierThreshold,
+        String(decision?.metadata?.classifierThreshold ?? thresholdValue),
       );
       logModelRouting(this.config, event);
     }

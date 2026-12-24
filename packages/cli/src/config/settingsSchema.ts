@@ -1250,6 +1250,17 @@ const SETTINGS_SCHEMA = {
           ref: 'ModelResolution',
         },
       },
+      numericalRouting: {
+        type: 'array',
+        label: 'Numerical Routing',
+        category: 'Model',
+        requiresRestart: true,
+        default: DEFAULT_MODEL_CONFIGS.numericalRouting,
+        description:
+          'Map complexity scores to models. List rules in increasing order of minScore (1–100). The highest minScore at or below the score wins. Scores below the first rule use the standard Flash/Pro threshold.',
+        showInDialog: false,
+        ref: 'NumericalRouting',
+      },
       modelChains: {
         type: 'object',
         label: 'Model Chains',
@@ -3602,6 +3613,22 @@ export const SETTINGS_SCHEMA_DEFINITIONS: Record<
 
             target: { type: 'string' },
           },
+        },
+      },
+    },
+  },
+  NumericalRouting: {
+    type: 'array',
+    items: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['minScore', 'model'],
+      properties: {
+        minScore: { type: 'integer', minimum: 1, maximum: 100 },
+        model: {
+          type: 'string',
+          pattern: '\\S',
+          not: { pattern: '^\\s*models/\\s*$' },
         },
       },
     },

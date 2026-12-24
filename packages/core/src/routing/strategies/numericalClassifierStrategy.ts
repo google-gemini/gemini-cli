@@ -217,6 +217,7 @@ export class NumericalClassifierStrategy implements RoutingStrategy {
         model: selectedModel,
         metadata: {
           source: `NumericalClassifier (${groupLabel})`,
+          classifierThreshold: threshold,
           latencyMs,
           reasoning: `[Score: ${score} / Threshold: ${threshold}] ${routerResponse.complexity_reasoning}`,
         },
@@ -233,8 +234,17 @@ export class NumericalClassifierStrategy implements RoutingStrategy {
   ): Promise<{
     threshold: number;
     groupLabel: string;
-    modelAlias: typeof FLASH_MODEL | typeof PRO_MODEL;
+    modelAlias: string;
   }> {
+    const rule = config.modelConfigService.getNumericalRoutingRule(score);
+    if (rule) {
+      return {
+        threshold: rule.minScore,
+        groupLabel: 'Configured',
+        modelAlias: rule.model,
+      };
+    }
+
     const threshold = await config.getResolvedClassifierThreshold();
     const remoteThresholdValue = await config.getClassifierThreshold();
 
