@@ -414,6 +414,89 @@ describe('Gemini Client (client.ts)', () => {
   });
 
   describe('resumeChat', () => {
+    it('keeps the resumed session artifacts when the startup chat shared its id', async () => {
+      const history: Content[] = [
+        { role: 'user', parts: [{ text: 'continue please' }] },
+      ];
+      const resumedSessionData = {
+        conversation: { sessionId: 'resumed-session-id', messages: [] },
+        filePath: '/tmp/resumed.jsonl',
+      };
+
+      const previousRecorder = {
+        getConversationFilePath: vi.fn().mockReturnValue('/tmp/startup.jsonl'),
+        getSessionId: vi.fn().mockReturnValue('resumed-session-id'),
+        deleteCurrentSessionIfNotResumableAsync: vi.fn(),
+        deleteAbandonedConversationFileAsync: vi.fn(),
+      };
+      client['chat'] = {
+        getChatRecordingService: vi.fn().mockReturnValue(previousRecorder),
+      } as unknown as GeminiChat;
+      vi.spyOn(
+        client as unknown as { startChat: () => Promise<unknown> },
+        'startChat',
+      ).mockResolvedValue({
+        getLastPromptTokenCount: vi.fn().mockReturnValue(0),
+      });
+
+      await client.resumeChat(
+        history,
+        resumedSessionData as unknown as Parameters<
+          GeminiClient['resumeChat']
+        >[1],
+      );
+
+      // The startup chat runs under the resumed session's id, so its
+      // session-keyed artifacts belong to the resumed session: only the
+      // abandoned startup conversation file may be removed.
+      expect(
+        previousRecorder.deleteAbandonedConversationFileAsync,
+      ).toHaveBeenCalledTimes(1);
+      expect(
+        previousRecorder.deleteCurrentSessionIfNotResumableAsync,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('fully cleans up a startup session with a different id', async () => {
+      const history: Content[] = [
+        { role: 'user', parts: [{ text: 'continue please' }] },
+      ];
+      const resumedSessionData = {
+        conversation: { sessionId: 'resumed-session-id', messages: [] },
+        filePath: '/tmp/resumed.jsonl',
+      };
+
+      const previousRecorder = {
+        getConversationFilePath: vi.fn().mockReturnValue('/tmp/startup.jsonl'),
+        getSessionId: vi.fn().mockReturnValue('startup-session-id'),
+        deleteCurrentSessionIfNotResumableAsync: vi.fn(),
+        deleteAbandonedConversationFileAsync: vi.fn(),
+      };
+      client['chat'] = {
+        getChatRecordingService: vi.fn().mockReturnValue(previousRecorder),
+      } as unknown as GeminiChat;
+      vi.spyOn(
+        client as unknown as { startChat: () => Promise<unknown> },
+        'startChat',
+      ).mockResolvedValue({
+        getLastPromptTokenCount: vi.fn().mockReturnValue(0),
+      });
+
+      await client.resumeChat(
+        history,
+        resumedSessionData as unknown as Parameters<
+          GeminiClient['resumeChat']
+        >[1],
+      );
+
+      expect(
+        previousRecorder.deleteCurrentSessionIfNotResumableAsync,
+      ).toHaveBeenCalledTimes(1);
+      expect(
+        previousRecorder.deleteAbandonedConversationFileAsync,
+      ).not.toHaveBeenCalled();
+    });
+
     it('should update telemetry token count when a chat is resumed', async () => {
       const history: Content[] = [
         { role: 'user', parts: [{ text: 'resumed message' }] },

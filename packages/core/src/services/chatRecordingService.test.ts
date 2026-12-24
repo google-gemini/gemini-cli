@@ -1145,6 +1145,61 @@ describe('ChatRecordingService', () => {
     });
   });
 
+  describe('deleteAbandonedConversationFileAsync', () => {
+    it('deletes the abandoned conversation file but keeps the shared session artifacts', async () => {
+      await chatRecordingService.initialize();
+      const conversationFile = chatRecordingService.getConversationFilePath();
+      expect(conversationFile).not.toBeNull();
+
+      // Artifacts keyed by the session id, shared with the session being
+      // resumed: the startup file must go, these must stay.
+      const toolOutputDir = path.join(
+        testTempDir,
+        'tool-outputs',
+        'session-test-session-id',
+      );
+      fs.mkdirSync(toolOutputDir, { recursive: true });
+      fs.writeFileSync(path.join(toolOutputDir, 'output.txt'), 'data');
+      const logPath = path.join(
+        testTempDir,
+        'logs',
+        'session-test-session-id.jsonl',
+      );
+      fs.mkdirSync(path.dirname(logPath), { recursive: true });
+      fs.writeFileSync(logPath, '{}\n');
+      const planPath = path.join(
+        testTempDir,
+        'test-session-id',
+        'plans',
+        'billing.md',
+      );
+      fs.mkdirSync(path.dirname(planPath), { recursive: true });
+      fs.writeFileSync(planPath, 'plan');
+
+      await chatRecordingService.deleteAbandonedConversationFileAsync();
+
+      expect(fs.existsSync(conversationFile!)).toBe(false);
+      expect(fs.existsSync(toolOutputDir)).toBe(true);
+      expect(fs.existsSync(logPath)).toBe(true);
+      expect(fs.existsSync(planPath)).toBe(true);
+    });
+
+    it('keeps a conversation file with a real user message', async () => {
+      await chatRecordingService.initialize();
+      chatRecordingService.recordMessage({
+        type: 'user',
+        content: 'Help me debug this test',
+        model: 'gemini-pro',
+      });
+      const conversationFile = chatRecordingService.getConversationFilePath();
+      expect(conversationFile).not.toBeNull();
+
+      await chatRecordingService.deleteAbandonedConversationFileAsync();
+
+      expect(fs.existsSync(conversationFile!)).toBe(true);
+    });
+  });
+
   describe('deleteCurrentSessionIfNotResumableAsync', () => {
     it('should delete a startup-only session', async () => {
       await chatRecordingService.initialize();
