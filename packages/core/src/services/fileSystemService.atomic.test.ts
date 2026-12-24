@@ -101,6 +101,33 @@ describe('StandardFileSystemService atomicity', () => {
     await expect(fsp.readdir(dir)).resolves.toEqual(['clean.txt']);
   });
 
+  // Windows path-length limits differ from the 255-byte name limit tested here.
+  describe.skipIf(process.platform === 'win32')('long file names', () => {
+    it.each([
+      ['215 ASCII bytes', 'a'.repeat(211) + '.txt'],
+      ['255 ASCII bytes', 'a'.repeat(251) + '.txt'],
+      ['244 bytes of multi-byte characters', 'あ'.repeat(80) + '.txt'],
+    ])('creates a file whose name is %s long', async (_label, name) => {
+      const filePath = path.join(dir, name);
+
+      await service.writeTextFile(filePath, 'hello');
+
+      await expect(fsp.readFile(filePath, 'utf-8')).resolves.toBe('hello');
+      await expect(fsp.readdir(dir)).resolves.toEqual([name]);
+    });
+
+    it('overwrites an existing file with a long name', async () => {
+      const name = 'b'.repeat(250) + '.txt';
+      const filePath = path.join(dir, name);
+      await fsp.writeFile(filePath, 'before');
+
+      await service.writeTextFile(filePath, 'after');
+
+      await expect(fsp.readFile(filePath, 'utf-8')).resolves.toBe('after');
+      await expect(fsp.readdir(dir)).resolves.toEqual([name]);
+    });
+  });
+
   it('updates the target of a symlink without replacing the symlink itself', async () => {
     const targetPath = path.join(dir, 'target.txt');
     const symlinkPath = path.join(dir, 'link.txt');

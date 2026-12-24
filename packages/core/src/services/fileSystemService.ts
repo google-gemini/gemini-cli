@@ -35,6 +35,9 @@ export interface FileSystemService {
 /** Rename retries, for transient Windows lock errors. */
 const RENAME_MAX_RETRIES = 5;
 
+/** Most filesystems cap a single file name at 255 bytes. */
+const MAX_FILE_NAME_BYTES = 255;
+
 /**
  * Standard file system implementation
  */
@@ -92,7 +95,12 @@ export class StandardFileSystemService implements FileSystemService {
     // The temp file must share a directory with the destination so that the
     // rename stays within one filesystem, and must be uniquely named so that
     // concurrent writers do not clobber each other's temp file.
-    const tmpPath = `${realPath}.${randomUUID()}.tmp`;
+    const uuid = randomUUID();
+    const siblingTmpPath = `${realPath}.${uuid}.tmp`;
+    const tmpPath =
+      Buffer.byteLength(path.basename(siblingTmpPath)) <= MAX_FILE_NAME_BYTES
+        ? siblingTmpPath
+        : path.join(path.dirname(realPath), `.${uuid}.tmp`);
 
     // A fresh temp file does not inherit the destination's permissions, so
     // without this, replacing a 0600 file would silently widen it to the
