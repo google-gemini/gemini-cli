@@ -11,6 +11,19 @@ topics on:
 ## Authentication or login errors
 
 - **Error:
+  `This client is no longer supported for Gemini Code Assist for individuals.`**
+
+  - **Cause:** Gemini Code Assist can return `UNSUPPORTED_CLIENT` even when
+    Gemini CLI loads your cached credentials. Signing in again with the same
+    account won't change your eligibility.
+
+  - **Solution:** If you use Gemini Code Assist for individuals, follow the
+    [Antigravity CLI migration guide](https://antigravity.google/docs/cli/gcli-migration).
+    If your organization provides Gemini Code Assist Standard or Enterprise,
+    sign in with your work account and
+    [set your Google Cloud project](../get-started/authentication.mdx#set-gcp).
+
+- **Error:
   `You must be a named user on your organization's Gemini Code Assist Standard edition subscription to use this service. Please contact your administrator to request an entitlement to Gemini Code Assist Standard edition.`**
 
   - **Cause:** This error might occur if Gemini CLI detects the
