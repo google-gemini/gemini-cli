@@ -4,10 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import {
+  describe,
+  it,
+  expect,
+  vi,
+  beforeEach,
+  afterEach,
+  type MockInstance,
+} from 'vitest';
 import { OAuth2AuthProvider } from './oauth2-provider.js';
 import type { OAuth2AuthConfig } from './types.js';
 import type { AgentCard } from '@a2a-js/sdk';
+import { OAuthUtils, OAuthSecurityError } from '../../mcp/oauth-utils.js';
 
 // Mock DefaultAgentCardResolver from @a2a-js/sdk/client.
 const mockResolve = vi.fn();
@@ -715,6 +724,268 @@ describe('OAuth2AuthProvider', () => {
         expect.anything(),
         expect.anything(),
         undefined,
+      );
+    });
+
+    describe('oauth2MetadataUrl discovery (RFC 8414)', () => {
+      const metadataUrl =
+        'https://auth.example.com/.well-known/oauth-authorization-server';
+      const cardWithMetadata = {
+        securitySchemes: {
+          myOauth: {
+            type: 'oauth2' as const,
+            oauth2MetadataUrl: metadataUrl,
+            flows: { authorizationCode: { scopes: { read: 'Read' } } },
+          },
+        },
+      } as unknown as AgentCard;
+      const validMetadata = {
+        issuer: 'https://auth.example.com',
+        authorization_endpoint: 'https://auth.example.com/meta/authorize',
+        token_endpoint: 'https://auth.example.com/meta/token',
+        registration_endpoint: 'https://auth.example.com/meta/register',
+      };
+      const configWithoutUrls = () =>
+        createConfig({ authorization_url: undefined, token_url: undefined });
+
+      let fetchSpy: MockInstance<
+        typeof OAuthUtils.fetchAuthorizationServerMetadata
+      >;
+
+      beforeEach(() => {
+        fetchSpy = vi
+          .spyOn(OAuthUtils, 'fetchAuthorizationServerMetadata')
+          .mockResolvedValue(validMetadata);
+      });
+
+      afterEach(() => {
+        fetchSpy.mockRestore();
+      });
+
+      function expectAuthUrls(authorizationUrl: string, tokenUrl: string) {
+        expect(vi.mocked(buildAuthorizationUrl)).toHaveBeenCalledWith(
+          expect.objectContaining({ authorizationUrl, tokenUrl }),
+          expect.anything(),
+          expect.anything(),
+          undefined,
+        );
+      }
+
+      it('should discover endpoints from oauth2MetadataUrl when URLs are missing', async () => {
+        const provider = new OAuth2AuthProvider(
+          configWithoutUrls(),
+          'meta-agent',
+          cardWithMetadata,
+        );
+        await provider.initialize();
+        await provider.headers();
+
+        expect(fetchSpy).toHaveBeenCalledWith(metadataUrl);
+        expectAuthUrls(
+          'https://auth.example.com/meta/authorize',
+          'https://auth.example.com/meta/token',
+        );
+        expect(provider.getRegistrationUrl()).toBe(
+          'https://auth.example.com/meta/register',
+        );
+      });
+
+      it('should derive the expected issuer from a path-scoped metadata URL', async () => {
+        fetchSpy.mockResolvedValue({
+          ...validMetadata,
+          issuer: 'https://auth.example.com/tenant',
+        });
+        const card = {
+          securitySchemes: {
+            myOauth: {
+              type: 'oauth2' as const,
+              oauth2MetadataUrl:
+                'https://auth.example.com/.well-known/oauth-authorization-server/tenant',
+              flows: { authorizationCode: { scopes: {} } },
+            },
+          },
+        } as unknown as AgentCard;
+
+        const provider = new OAuth2AuthProvider(
+          configWithoutUrls(),
+          'meta-agent',
+          card,
+        );
+        await provider.initialize();
+        await provider.headers();
+
+        expectAuthUrls(
+          'https://auth.example.com/meta/authorize',
+          'https://auth.example.com/meta/token',
+        );
+      });
+
+      it('should discover endpoints from oauth2MetadataUrl of a card fetched from agentCardUrl', async () => {
+        mockResolve.mockResolvedValue(cardWithMetadata);
+
+        const provider = new OAuth2AuthProvider(
+          configWithoutUrls(),
+          'meta-agent',
+          undefined,
+          'https://example.com/.well-known/agent-card.json',
+        );
+        await provider.initialize();
+        await provider.headers();
+
+        expectAuthUrls(
+          'https://auth.example.com/meta/authorize',
+          'https://auth.example.com/meta/token',
+        );
+      });
+
+      it('should keep a configured URL and only fill the missing one from metadata', async () => {
+        const provider = new OAuth2AuthProvider(
+          createConfig({ token_url: undefined }),
+          'meta-agent',
+          cardWithMetadata,
+        );
+        await provider.initialize();
+        await provider.headers();
+
+        expectAuthUrls(
+          'https://auth.example.com/authorize',
+          'https://auth.example.com/meta/token',
+        );
+      });
+
+      it('should prefer agent card flow URLs over metadata endpoints', async () => {
+        const agentCard = {
+          securitySchemes: {
+            myOauth: {
+              type: 'oauth2' as const,
+              oauth2MetadataUrl: metadataUrl,
+              flows: {
+                authorizationCode: {
+                  authorizationUrl: 'https://card.example.com/auth',
+                  scopes: {},
+                },
+              },
+            },
+          },
+        } as unknown as AgentCard;
+
+        const provider = new OAuth2AuthProvider(
+          configWithoutUrls(),
+          'meta-agent',
+          agentCard,
+        );
+        await provider.initialize();
+        await provider.headers();
+
+        expectAuthUrls(
+          'https://card.example.com/auth',
+          'https://auth.example.com/meta/token',
+        );
+      });
+
+      it('should keep a configured registration_url over the metadata one', async () => {
+        const provider = new OAuth2AuthProvider(
+          createConfig({
+            authorization_url: undefined,
+            token_url: undefined,
+            registration_url: 'https://auth.example.com/configured/register',
+          }),
+          'meta-agent',
+          cardWithMetadata,
+        );
+        await provider.initialize();
+        await provider.headers();
+
+        expect(provider.getRegistrationUrl()).toBe(
+          'https://auth.example.com/configured/register',
+        );
+      });
+
+      it('should not fetch metadata when explicit URLs are configured', async () => {
+        const provider = new OAuth2AuthProvider(
+          createConfig(),
+          'meta-agent',
+          cardWithMetadata,
+        );
+        await provider.initialize();
+        await provider.headers();
+
+        expect(fetchSpy).not.toHaveBeenCalled();
+      });
+
+      it('should not fetch metadata when a valid cached token exists', async () => {
+        const provider = new OAuth2AuthProvider(
+          configWithoutUrls(),
+          'meta-agent',
+          cardWithMetadata,
+        );
+        getTokenStorage().getCredentials.mockResolvedValue({
+          serverName: 'meta-agent',
+          token: { accessToken: 'cached-token', tokenType: 'Bearer' },
+          updatedAt: Date.now(),
+        });
+        await provider.initialize();
+        const headers = await provider.headers();
+
+        expect(headers).toEqual({ Authorization: 'Bearer cached-token' });
+        expect(fetchSpy).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        [
+          'the metadata cannot be fetched',
+          () => fetchSpy.mockResolvedValue(null),
+        ],
+        [
+          'the metadata URL fails validation',
+          () =>
+            fetchSpy.mockRejectedValue(
+              new OAuthSecurityError('Private network URL is not allowed.'),
+            ),
+        ],
+        [
+          'the metadata has no issuer',
+          () =>
+            fetchSpy.mockResolvedValue({
+              ...validMetadata,
+              issuer: undefined as unknown as string,
+            }),
+        ],
+        [
+          'the issuer does not match the metadata URL',
+          () =>
+            fetchSpy.mockResolvedValue({
+              ...validMetadata,
+              issuer: 'https://other.example.com',
+              authorization_endpoint: 'https://other.example.com/authorize',
+              token_endpoint: 'https://other.example.com/token',
+            }),
+        ],
+        [
+          'an endpoint does not share the issuer origin',
+          () =>
+            fetchSpy.mockResolvedValue({
+              ...validMetadata,
+              authorization_endpoint: 'https://evil.example.com/authorize',
+            }),
+        ],
+      ])(
+        'should load and report missing URLs at auth time when %s',
+        async (_name, setup) => {
+          setup();
+          const provider = new OAuth2AuthProvider(
+            configWithoutUrls(),
+            'meta-agent',
+            cardWithMetadata,
+          );
+
+          await expect(provider.initialize()).resolves.toBeUndefined();
+          await expect(provider.headers()).rejects.toThrow(
+            /requires authorization_url and token_url/,
+          );
+          expect(fetchSpy).toHaveBeenCalledWith(metadataUrl);
+          expect(provider.getRegistrationUrl()).toBeUndefined();
+        },
       );
     });
 

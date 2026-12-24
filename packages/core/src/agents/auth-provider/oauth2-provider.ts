@@ -9,6 +9,12 @@ import type { AgentCard } from '@a2a-js/sdk';
 import { BaseA2AAuthProvider } from './base-provider.js';
 import type { OAuth2AuthConfig } from './types.js';
 import { MCPOAuthTokenStorage } from '../../mcp/oauth-token-storage.js';
+import {
+  OAuthUtils,
+  OAuthSecurityError,
+  areIssuersEqual,
+  extractOAuthUrlOrigin,
+} from '../../mcp/oauth-utils.js';
 import type { OAuthToken } from '../../mcp/token-storage/types.js';
 import {
   generatePKCEParams,
@@ -44,6 +50,10 @@ export class OAuth2AuthProvider extends BaseA2AAuthProvider {
   private authorizationUrl: string | undefined;
   private tokenUrl: string | undefined;
   private scopes: string[] | undefined;
+  /** Dynamic client registration endpoint — from config or RFC 8414 metadata. */
+  private registrationUrl: string | undefined;
+  /** RFC 8414 authorization server metadata URL from the agent card. */
+  private oauth2MetadataUrl: string | undefined;
 
   constructor(
     private readonly config: OAuth2AuthConfig,
@@ -61,6 +71,7 @@ export class OAuth2AuthProvider extends BaseA2AAuthProvider {
     this.authorizationUrl = config.authorization_url;
     this.tokenUrl = config.token_url;
     this.scopes = config.scopes;
+    this.registrationUrl = config.registration_url;
 
     // Fall back to agent card's OAuth2 security scheme if user config is incomplete.
     this.mergeAgentCardDefaults(agentCard);
@@ -115,6 +126,12 @@ export class OAuth2AuthProvider extends BaseA2AAuthProvider {
    * Refresh an expired token or run interactive browser-based authentication.
    */
   private async acquireToken(): Promise<OAuthToken> {
+    // OAuth URLs are needed from here on; if still missing, discover them
+    // from the RFC 8414 metadata (deferred so a valid cached token needs no fetch).
+    if ((!this.authorizationUrl || !this.tokenUrl) && this.oauth2MetadataUrl) {
+      await this.fetchAuthorizationServerMetadataDefaults();
+    }
+
     // 1. Expired but has refresh token → attempt silent refresh.
     if (
       this.cachedToken?.refreshToken &&
@@ -209,6 +226,15 @@ export class OAuth2AuthProvider extends BaseA2AAuthProvider {
     return headers;
   }
 
+  /**
+   * Return the dynamic client registration endpoint, if configured or
+   * discovered from the authorization server metadata. Not used by this
+   * provider yet; exposed for dynamic client registration support.
+   */
+  getRegistrationUrl(): string | undefined {
+    return this.registrationUrl;
+  }
+
   // ---------------------------------------------------------------------------
   // Private helpers
   // ---------------------------------------------------------------------------
@@ -228,6 +254,7 @@ export class OAuth2AuthProvider extends BaseA2AAuthProvider {
         this.authorizationUrl ??= flow.authorizationUrl;
         this.tokenUrl ??= flow.tokenUrl;
         this.scopes ??= Object.keys(flow.scopes);
+        this.oauth2MetadataUrl ??= scheme.oauth2MetadataUrl;
         break; // Use the first matching scheme.
       }
     }
@@ -255,6 +282,81 @@ export class OAuth2AuthProvider extends BaseA2AAuthProvider {
   }
 
   /**
+   * Fetch the RFC 8414 authorization server metadata from `oauth2MetadataUrl`
+   * and fill in the authorization, token, and registration endpoints that are
+   * still missing. Failures are logged and leave the URLs unresolved, so the
+   * missing-URL error is reported when interactive auth is attempted.
+   */
+  private async fetchAuthorizationServerMetadataDefaults(): Promise<void> {
+    const metadataUrl = this.oauth2MetadataUrl;
+    if (!metadataUrl) return;
+
+    try {
+      debugLogger.debug(
+        `[OAuth2AuthProvider] Fetching OAuth authorization server metadata from ${metadataUrl}`,
+      );
+      const metadata =
+        await OAuthUtils.fetchAuthorizationServerMetadata(metadataUrl);
+      if (!metadata) {
+        debugLogger.warn(
+          `[OAuth2AuthProvider] Could not fetch OAuth authorization server metadata from ${metadataUrl}`,
+        );
+        return;
+      }
+
+      if (typeof metadata.issuer !== 'string' || !metadata.issuer) {
+        throw new OAuthSecurityError(
+          'Authorization server metadata is missing the required "issuer" field.',
+        );
+      }
+
+      // RFC 8414 Section 3.3: the issuer MUST match the authorization server
+      // the metadata was retrieved for.
+      const expectedIssuer = this.issuerFromMetadataUrl(metadataUrl);
+      const issuerMatches = expectedIssuer
+        ? areIssuersEqual(metadata.issuer, expectedIssuer)
+        : extractOAuthUrlOrigin(metadata.issuer, 'issuer') ===
+          extractOAuthUrlOrigin(metadataUrl, 'oauth2MetadataUrl');
+      if (!issuerMatches) {
+        throw new OAuthSecurityError(
+          `Authorization server metadata issuer "${metadata.issuer}" does not match metadata URL "${metadataUrl}".`,
+        );
+      }
+
+      // Also validates that every endpoint shares the issuer's origin.
+      const discovered = OAuthUtils.metadataToOAuthConfig(metadata);
+      // `||=` (not `??=`) so empty URLs from a normalized agent card are filled too.
+      this.authorizationUrl ||= discovered.authorizationUrl;
+      this.tokenUrl ||= discovered.tokenUrl;
+      this.registrationUrl ||= discovered.registrationUrl;
+      debugLogger.debug(
+        `[OAuth2AuthProvider] Discovered OAuth endpoints from ${metadataUrl}`,
+      );
+    } catch (error) {
+      debugLogger.warn(
+        `[OAuth2AuthProvider] Could not discover OAuth endpoints from ${metadataUrl}: ${getErrorMessage(error)}`,
+      );
+    }
+  }
+
+  /**
+   * Derive the issuer from an RFC 8414 / OpenID Connect well-known metadata
+   * URL, or return undefined if the URL is not in a well-known form.
+   */
+  private issuerFromMetadataUrl(metadataUrl: string): string | undefined {
+    const url = new URL(metadataUrl);
+    const match =
+      /^\/\.well-known\/(?:oauth-authorization-server|openid-configuration)(\/.*)?$/.exec(
+        url.pathname,
+      ) ??
+      /^(.*)\/\.well-known\/(?:oauth-authorization-server|openid-configuration)$/.exec(
+        url.pathname,
+      );
+    if (!match) return undefined;
+    return `${url.protocol}//${url.host}${match[1] ?? ''}`;
+  }
+
+  /**
    * Run a full OAuth 2.0 Authorization Code + PKCE flow through the browser.
    */
   private async authenticateInteractively(): Promise<OAuthToken> {
@@ -267,7 +369,7 @@ export class OAuth2AuthProvider extends BaseA2AAuthProvider {
     if (!this.authorizationUrl || !this.tokenUrl) {
       throw new Error(
         `OAuth2 authentication for agent "${this.agentName}" requires authorization_url and token_url. ` +
-          'Provide them in the auth config or ensure the agent card exposes an oauth2 security scheme.',
+          'Provide them in the auth config or ensure the agent card exposes an oauth2 security scheme with these URLs or an oauth2MetadataUrl.',
       );
     }
 
