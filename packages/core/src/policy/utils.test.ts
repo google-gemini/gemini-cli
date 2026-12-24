@@ -8,6 +8,7 @@ import { expect, describe, it } from 'vitest';
 import {
   escapeRegex,
   buildArgsPatterns,
+  buildParamArgsPattern,
   isSafeRegExp,
   compileArgsPattern,
   COMMAND_PREFIX_BOUNDARY,
@@ -144,6 +145,29 @@ describe('policy/utils', () => {
       );
 
       expect(differences).toEqual([]);
+    });
+  });
+
+  describe('buildParamArgsPattern', () => {
+    it('matches the stableStringify output for the same arguments', () => {
+      const pattern = buildParamArgsPattern('file_path', 'src/index.ts');
+      const regex = SafeRegExp.compile(pattern);
+      expect(regex).not.toBeNull();
+      const args = stableStringify({ file_path: 'src/index.ts' });
+      expect(regex!.test(args)).toBe(true);
+    });
+
+    it('does not match a different value or a nested property', () => {
+      const pattern = buildParamArgsPattern('file_path', 'src/index.ts');
+      const regex = SafeRegExp.compile(pattern)!;
+      expect(
+        regex.test(stableStringify({ file_path: 'src/other.ts' })),
+      ).toBe(false);
+      expect(
+        regex.test(
+          stableStringify({ nested: { file_path: 'src/index.ts' } }),
+        ),
+      ).toBe(false);
     });
   });
 
