@@ -164,6 +164,101 @@ PermissionError: [Errno 13] Permission denied: '/etc/test_sandbox_denial'`;
     expect(parsed?.filePaths).toContain('/mnt/usb/test');
   });
 
+  it.each([
+    [
+      'a quoted path with a space',
+      "Error: EPERM: operation not permitted, open '/Users/u/Library/Application Support/App/new.txt'",
+      '/Users/u/Library/Application Support/App/new.txt',
+    ],
+    [
+      'a quoted path with a space on a read-only file system',
+      "Error: EROFS: read-only file system, open '/home/u/My Files/new.txt'",
+      '/home/u/My Files/new.txt',
+    ],
+    [
+      'a quoted path with a space after another system call',
+      "Error: EPERM: operation not permitted, mkdir '/Users/u/My Files/new'",
+      '/Users/u/My Files/new',
+    ],
+    [
+      'a quoted path with an apostrophe',
+      'touch: cannot touch "/home/u/it\'s here/new.txt": Permission denied',
+      "/home/u/it's here/new.txt",
+    ],
+    [
+      'an unquoted path with a space',
+      'touch: /Users/u/Library/Application Support/App/new.txt: Operation not permitted',
+      '/Users/u/Library/Application Support/App/new.txt',
+    ],
+    [
+      'an unquoted path that ends in a name with a space',
+      'ls: /Users/u/Library/Application Support: Operation not permitted',
+      '/Users/u/Library/Application Support',
+    ],
+    [
+      'an unquoted path with a space before other words',
+      'could not open /Users/u/My Files/new.txt for writing: Permission denied',
+      '/Users/u/My Files/new.txt',
+    ],
+    [
+      'an unquoted path with a space after a syscall name',
+      'open /Users/u/Library/Application Support/gh/config.yml: operation not permitted',
+      '/Users/u/Library/Application Support/gh/config.yml',
+    ],
+    [
+      'an npm path line with a space',
+      'npm error code EPERM\nnpm error path /Users/u/Library/Application Support/npm/_cacache',
+      '/Users/u/Library/Application Support/npm/_cacache',
+    ],
+    [
+      'a quoted path in a non-Latin script',
+      "PermissionError: [Errno 13] Permission denied: '/home/u/Документы/new.txt'",
+      '/home/u/Документы/new.txt',
+    ],
+    [
+      'an unquoted path in a non-Latin script',
+      '/usr/local/bin/bash: line 1: /home/u/データ/new.txt: Permission denied',
+      '/home/u/データ/new.txt',
+    ],
+    [
+      'a path with a combining mark',
+      "Error: EACCES: permission denied, open '/Users/jose\u0301/new.txt'",
+      '/Users/jose\u0301/new.txt',
+    ],
+    [
+      'a path in typographic quotes',
+      'mkdir: cannot create directory ‘/home/u/Documents/new’: Read-only file system',
+      '/home/u/Documents/new',
+    ],
+    [
+      'only the denied path when two paths are listed',
+      'mv: rename /Users/u/a b to /Users/u/My Files/b: Operation not permitted',
+      '/Users/u/My Files/b',
+    ],
+  ])('should extract %s in full', (_description, output, expected) => {
+    const parsed = parsePosixSandboxDenials({
+      output,
+    } as unknown as ShellExecutionResult);
+    expect(parsed?.filePaths).toEqual([expected]);
+  });
+
+  it.each([
+    [
+      'a quote inside a quoted path',
+      "Error: EACCES: permission denied, open '/home/u/it's here/new.txt'",
+    ],
+    [
+      'a space in a path without a clear end',
+      'Access denied to /Users/u/My Files/new.txt',
+    ],
+  ])('should not report a shortened path for %s', (_description, output) => {
+    const parsed = parsePosixSandboxDenials({
+      output,
+    } as unknown as ShellExecutionResult);
+    expect(parsed).toBeDefined();
+    expect(parsed?.filePaths).toBeUndefined();
+  });
+
   it('should reject paths with directory traversal', () => {
     const output = 'ls: /etc/shadow/../../etc/passwd: Operation not permitted';
     const parsed = parsePosixSandboxDenials({

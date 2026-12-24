@@ -57,6 +57,53 @@ export function sanitizeExtractedPath(p: string): string | undefined {
   return normalized;
 }
 
+const DENIAL =
+  '(?:operation not permitted|permission denied|read-only file system)';
+const GAP = String.raw`[ \t\r:,[\]]*`;
+
+// A quoted path runs to its closing quote, so it can contain spaces. GNU tools
+// print typographic quotes in UTF-8 locales. The lookarounds skip a name that
+// contains a quote itself, because its end is ambiguous.
+const QUOTED_PATH = String.raw`(?:(?<!')'([/~][^'\n]*)'|"([/~][^"\n]*)"|‘([/~][^’\n]*)’)(?![\p{L}\p{N}$\\])`;
+
+// Text up to the next `: `. A space before `/` or `~` starts another path.
+const PATH_TEXT = String.raw`(?:(?!:\s|[ \t][/~])[^\n])*`;
+
+// In `tool: /path: message` both ends are known, so the path can contain spaces.
+const PATH_AFTER_COLON = String.raw`(?:^|:[ \t]+)([/~]${PATH_TEXT}):`;
+
+// In `could not open /path for writing: message` the words after the last slash
+// may not belong to the path, so it ends at the first space there.
+const PATH_IN_TEXT = String.raw`(?:^|[ \t[])([/~](?:${PATH_TEXT}/)?[^\s/:,\]'"]*)(?:[ \t][^\n/:]*)?`;
+
+// `\w` is ASCII-only, so letters, marks and digits are matched by Unicode property.
+const PATH_CHARS = String.raw`\p{L}\p{M}\p{N}_.\-`;
+
+// Where the end is not known, an unquoted path ends at whitespace. If the next
+// word contains a slash, the space is probably part of the path, so the path is
+// skipped instead of cut.
+const UNQUOTED_END = String.raw`(?=$|[\s"'’)\]:,;])(?![ \t]+[^\s/~]+/)`;
+
+/** Formats in which tools name the path they were denied. */
+const DENIED_PATH_FORMATS = [
+  // format: /path: operation not permitted
+  String.raw`(?:${QUOTED_PATH}|${PATH_AFTER_COLON}|${PATH_IN_TEXT})${GAP}${DENIAL}`,
+  // format: operation not permitted, open '/path' or Permission denied: '/path'
+  String.raw`${DENIAL}[^'"‘\n]{0,80}${QUOTED_PATH}`,
+  // format: operation not permitted, open /path
+  String.raw`${DENIAL}${GAP}\w+${GAP}([/~](?:[${PATH_CHARS}/:~]*[${PATH_CHARS}/~])?)${UNQUOTED_END}`,
+  // format: npm error path /path or npm ERR! path /path
+  String.raw`npm[\s!]*[a-z]*err[a-z!]*[\s!]+path[\s!]*([/~][^\n]*?)[ \t\r]*$`,
+  // format: FileNotFoundError: [Errno 2] No such file or directory: '/path' (sometimes returned in sandbox denials if directory is hidden)
+  String.raw`filenotfounderror[^'"‘\n]{0,80}${QUOTED_PATH}`,
+].map((format) => new RegExp(format, 'gimu'));
+
+// Any absolute path with at least two segments.
+const ANY_PATH_FORMAT = new RegExp(
+  String.raw`(?=['"‘\s[\]]?/[^/\n]+/[^/\n])(?:${QUOTED_PATH}|(?:^|[\s[\]])((?:/[${PATH_CHARS}]+){2,})${UNQUOTED_END})`,
+  'gmu',
+);
+
 /**
  * Common POSIX-style sandbox denial detection.
  * Used by macOS and Linux sandbox managers.
@@ -119,44 +166,20 @@ export function parsePosixSandboxDenials(
   }
 
   const filePaths = new Set<string>();
-
-  // Extract denied paths (POSIX absolute paths or home-relative paths starting with ~)
-  const regexes = [
-    // format: /path: operation not permitted
-    /(?:^|\s)['"]?((?:\/|~)(?:[\w.\-/:~]*[\w.\-/~])?)['"]?[\s:,'"[\]]*operation not permitted/gi,
-    // format: operation not permitted, open '/path'
-    /operation not permitted[\s:,'"[\]]*open[\s:,'"[\]]*['"]?((?:\/|~)(?:[\w.\-/:~]*[\w.\-/~])?)['"]?/gi,
-    // format: permission denied, open '/path'
-    /permission denied[\s:,'"[\]]*open[\s:,'"[\]]*['"]?((?:\/|~)(?:[\w.\-/:~]*[\w.\-/~])?)['"]?/gi,
-    // format: npm error path /path or npm ERR! path /path
-    /npm[\s!]*[A-Za-z]*err[A-Za-z!]*[\s!]+path[\s!]*((?:\/|~)(?:[\w.\-/:~]*[\w.\-/~])?)/gi,
-    // format: eacces: permission denied, mkdir '/path'
-    /eacces[\s:,'"[\]]*permission denied[\s:,'"[\]]*\w+[\s:,'"[\]]*['"]?((?:\/|~)[\w.\-/:~]*[\w.\-/~])?/gi,
-    // format: PermissionError: [Errno 13] Permission denied: '/path'
-    /permissionerror[\s:,'"[\]]*(?:[^'"]*)['"]((?:\/|~)[\w.\-/:~]*[\w.\-/~])?['"]/gi,
-    // format: FileNotFoundError: [Errno 2] No such file or directory: '/path' (sometimes returned in sandbox denials if directory is hidden)
-    /filenotfounderror[\s:,'"[\]]*(?:[^'"]*)['"]((?:\/|~)[\w.\-/:~]*[\w.\-/~])?['"]/gi,
-    // format: Error: EACCES: permission denied, open '/path'
-    /error[\s:,'"[\]]*eacces[\s:,'"[\]]*permission denied[\s:,'"[\]]*(?:[^'"]*)['"]((?:\/|~)[\w.\-/:~]*[\w.\-/~])?['"]/gi,
-  ];
-
-  for (const regex of regexes) {
-    let match;
-    while ((match = regex.exec(fullText)) !== null) {
-      const sanitized = sanitizeExtractedPath(match[1]);
+  const addPaths = (format: RegExp) => {
+    for (const match of fullText.matchAll(format)) {
+      const path = match.slice(1).find((group) => group !== undefined);
+      const sanitized = path && sanitizeExtractedPath(path);
       if (sanitized) filePaths.add(sanitized);
     }
-  }
+  };
+
+  // Extract denied paths (POSIX absolute paths or home-relative paths starting with ~)
+  DENIED_PATH_FORMATS.forEach(addPaths);
 
   // Fallback heuristic: look for any absolute path in the output if it was a file denial
   if (isFileDenial && filePaths.size === 0) {
-    const fallbackRegex =
-      /(?:^|[\s"'[\]])(\/[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)+)(?:$|[\s"'[\]:])/gi;
-    let m;
-    while ((m = fallbackRegex.exec(fullText)) !== null) {
-      const sanitized = sanitizeExtractedPath(m[1]);
-      if (sanitized) filePaths.add(sanitized);
-    }
+    addPaths(ANY_PATH_FORMAT);
   }
 
   if (cacheKey && cache) {
