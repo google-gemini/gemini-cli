@@ -46,7 +46,12 @@ function createWasmPlugins() {
             : path.join(resolveDir, specifier);
         }
 
-        return { path: resolvedPath, namespace: 'wasm-embedded' };
+        // esbuild emits this path verbatim, and wasmLoader reads it from cwd.
+        const relativePath = path
+          .relative(process.cwd(), resolvedPath)
+          .split(path.sep)
+          .join('/');
+        return { path: relativePath, namespace: 'wasm-embedded' };
       });
     },
   };
