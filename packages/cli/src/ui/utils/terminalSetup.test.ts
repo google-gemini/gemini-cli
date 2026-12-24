@@ -199,6 +199,32 @@ describe('terminalSetup', () => {
       expect(result.success).toBe(true);
       expect(mocks.writeFile).toHaveBeenCalled();
     });
+
+    it('keeps JSONC comments attached to their keybinding across setup runs', async () => {
+      process.env['TERM_PROGRAM'] = 'vscode';
+      mocks.readFile.mockResolvedValue(`[
+  { "key": "ctrl+b", "command": "workbench.action.terminal.sendSequence", "args": { "text": "\\u0007" } },
+  // reload the window
+  { "key": "ctrl+alt+u", "command": "workbench.action.reloadWindow" }, // custom binding
+]`);
+
+      const result = await terminalSetup();
+
+      expect(result.success).toBe(true);
+      const written: unknown = mocks.writeFile.mock.calls[0][1];
+      expect(written).toContain('\\u0007');
+      expect(written).toMatch(
+        /\/\/ reload the window\s*\{\s*"key": "ctrl\+alt\+u"/,
+      );
+      expect(written).toMatch(
+        /"workbench\.action\.reloadWindow"\s*\}\s*\/\/ custom binding/,
+      );
+
+      mocks.readFile.mockResolvedValue(written);
+      await expect(shouldPromptForTerminalSetup()).resolves.toBe(false);
+      await expect(terminalSetup()).resolves.toMatchObject({ success: true });
+      expect(mocks.writeFile).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('shouldPromptForTerminalSetup', () => {
