@@ -3112,6 +3112,13 @@
           "markdownDescription": "Defines a custom shell command for invoking discovered tools. The command must take the tool name as the first argument, read JSON arguments from stdin, and emit JSON results on stdout.\n\n- Category: `Tools`\n- Requires restart: `yes`",
           "type": "string"
         },
+        "callTimeout": {
+          "title": "Tool Call Timeout",
+          "description": "Maximum duration in seconds for a single tool call before it is timed out (0 = disabled).",
+          "markdownDescription": "Maximum duration in seconds for a single tool call before it is timed out (0 = disabled).\n\n- Category: `Tools`\n- Requires restart: `no`\n- Default: `0`",
+          "default": 0,
+          "type": "number"
+        },
         "useRipgrep": {
           "title": "Use Ripgrep",
           "description": "Use ripgrep for file content search instead of the fallback implementation. Provides faster search performance.",
