@@ -2325,6 +2325,57 @@ describe('mcp-client', () => {
         });
       });
 
+      describe('with $ characters in expanded header environment values', () => {
+        beforeEach(() => {
+          vi.stubEnv('MCP_API_TOKEN', 'pa$word$$w0rd$&w0rd');
+          vi.stubEnv('MCP_BRACED_TOKEN', 'pa$word$$w0rd');
+        });
+
+        afterEach(() => {
+          vi.unstubAllEnvs();
+        });
+
+        it('preserves $ characters verbatim when expanding HTTP headers', async () => {
+          const transport = await createTransport(
+            'test-server',
+            {
+              url: 'http://test-server',
+              headers: {
+                Authorization: 'Bearer $MCP_API_TOKEN',
+                'X-Braced-Token': '${MCP_BRACED_TOKEN}',
+                'X-Alt-Token':
+                  '${MCP_BRACED_TOKEN:+Prefix }${MCP_BRACED_TOKEN}',
+              },
+            },
+            false,
+            {
+              ...MOCK_CONTEXT,
+              sanitizationConfig: {
+                ...EMPTY_CONFIG,
+                allowedEnvironmentVariables: [
+                  'MCP_API_TOKEN',
+                  'MCP_BRACED_TOKEN',
+                ],
+              },
+            },
+          );
+
+          expect(unwrap(transport)).toBeInstanceOf(
+            StreamableHTTPClientTransport,
+          );
+          expect(unwrap(transport)).toMatchObject({
+            _url: new URL('http://test-server'),
+            _requestInit: {
+              headers: {
+                Authorization: 'Bearer pa$word$$w0rd$&w0rd',
+                'X-Braced-Token': 'pa$word$$w0rd',
+                'X-Alt-Token': 'Prefix pa$word$$w0rd',
+              },
+            },
+          });
+        });
+      });
+
       it('with type="http" creates StreamableHTTPClientTransport', async () => {
         const transport = await createTransport(
           'test-server',
@@ -2726,6 +2777,57 @@ describe('mcp-client', () => {
             'Value is expanded-value',
           );
           expect(callArgs.env!['SECRET_KEY']).toBe('intentional-secret-123');
+        });
+      });
+
+      describe('when host environment values contain $', () => {
+        beforeEach(() => {
+          vi.stubEnv('DATABASE_URL', 'postgres://app:pa$word@db/prod');
+          vi.stubEnv('MCP_PASS', 'pa$$w0rd$&w0rd');
+        });
+
+        afterEach(() => {
+          vi.unstubAllEnvs();
+        });
+
+        it('preserves $ characters verbatim when expanding stdio mcpServerConfig.env', async () => {
+          const mockedTransport = vi
+            .spyOn(SdkClientStdioLib, 'StdioClientTransport')
+            .mockReturnValue({} as SdkClientStdioLib.StdioClientTransport);
+
+          await createTransport(
+            'test-server',
+            {
+              command: 'test-command',
+              env: {
+                DATABASE_URL: '$DATABASE_URL',
+                BRACED_URL: '${DATABASE_URL}',
+                FALLBACK_URL: '${UNSET_URL:-$DATABASE_URL}',
+                PASS: '$MCP_PASS',
+              },
+            },
+            false,
+            {
+              ...MOCK_CONTEXT,
+              sanitizationConfig: {
+                ...EMPTY_CONFIG,
+                allowedEnvironmentVariables: ['DATABASE_URL', 'MCP_PASS'],
+              },
+            },
+          );
+
+          const callArgs = mockedTransport.mock.calls[0][0];
+          expect(callArgs.env).toBeDefined();
+          expect(callArgs.env!['DATABASE_URL']).toBe(
+            'postgres://app:pa$word@db/prod',
+          );
+          expect(callArgs.env!['BRACED_URL']).toBe(
+            'postgres://app:pa$word@db/prod',
+          );
+          expect(callArgs.env!['FALLBACK_URL']).toBe(
+            'postgres://app:pa$word@db/prod',
+          );
+          expect(callArgs.env!['PASS']).toBe('pa$$w0rd$&w0rd');
         });
       });
 
