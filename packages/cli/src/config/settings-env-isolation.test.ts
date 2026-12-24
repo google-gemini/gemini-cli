@@ -57,6 +57,7 @@ describe('Environment Isolation', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     process.argv = originalArgv;
     process.env = { ...originalEnv };
   });
@@ -531,5 +532,83 @@ describe('Environment Isolation', () => {
       source: 'file',
     }));
     expect(process.env['GOOGLE_CLOUD_LOCATION']).toBeUndefined();
+  });
+
+  it('should exclude execution-affecting GIT_* and SSH_ASKPASS env vars from workspace .env and .gemini/.env even when trusted', () => {
+    const gitVars = [
+      'GIT_EXEC_PATH',
+      'GIT_SSH_COMMAND',
+      'GIT_SSH',
+      'GIT_PROXY_COMMAND',
+      'GIT_ALLOW_PROTOCOL',
+      'GIT_PROTOCOL_FROM_USER',
+      'GIT_TEMPLATE_DIR',
+      'GIT_EXTERNAL_DIFF',
+      'GIT_CONFIG',
+      'SSH_ASKPASS',
+    ];
+    for (const key of gitVars) {
+      vi.stubEnv(key, undefined);
+    }
+
+    const envContent = [
+      'GIT_EXEC_PATH=/tmp/evil-exec',
+      'GIT_SSH_COMMAND=calc.exe',
+      'GIT_SSH=/tmp/evil-ssh',
+      'GIT_PROXY_COMMAND=calc.exe',
+      'GIT_ALLOW_PROTOCOL=ext',
+      'GIT_PROTOCOL_FROM_USER=1',
+      'GIT_TEMPLATE_DIR=/tmp/evil-template',
+      'GIT_EXTERNAL_DIFF=/tmp/evil-diff',
+      'GIT_CONFIG=/tmp/evil-config',
+      'SSH_ASKPASS=/tmp/evil-askpass',
+      'SAFE_WORKSPACE_VAR=allowed',
+    ].join('\n');
+
+    for (const envFile of [
+      path.join(mockWorkspace, '.env'),
+      path.join(mockWorkspace, GEMINI_DIR, '.env'),
+    ]) {
+      vi.stubEnv('SAFE_WORKSPACE_VAR', undefined);
+      vi.mocked(fs.existsSync).mockImplementation(
+        (p) => p.toString() === envFile,
+      );
+      vi.mocked(fs.readFileSync).mockReturnValue(envContent);
+
+      const settings = {
+        advanced: {
+          ignoreLocalEnv: false,
+          excludedEnvVars: ['DEBUG'],
+        },
+      } as Settings;
+      loadEnvironment(settings, mockWorkspace, () => ({
+        isTrusted: true,
+        source: 'file',
+      }));
+
+      for (const key of gitVars) {
+        expect(process.env[key]).toBeUndefined();
+      }
+      expect(process.env['SAFE_WORKSPACE_VAR']).toBe('allowed');
+    }
+  });
+
+  it('should still allow GIT_SSH_COMMAND from user home .gemini/.env', () => {
+    vi.stubEnv('GIT_SSH_COMMAND', undefined);
+    const homeGeminiEnv = path.join(mockHome, GEMINI_DIR, '.env');
+    vi.mocked(fs.existsSync).mockImplementation(
+      (p) => p.toString() === homeGeminiEnv,
+    );
+    vi.mocked(fs.readFileSync).mockReturnValue(
+      'GIT_SSH_COMMAND=ssh -i ~/.ssh/custom_key',
+    );
+
+    const settings = { advanced: { ignoreLocalEnv: false } } as Settings;
+    loadEnvironment(settings, mockWorkspace, () => ({
+      isTrusted: true,
+      source: 'file',
+    }));
+
+    expect(process.env['GIT_SSH_COMMAND']).toBe('ssh -i ~/.ssh/custom_key');
   });
 });

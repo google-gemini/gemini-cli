@@ -1226,7 +1226,7 @@ async function resolveWorktreeSettings(
   try {
     const { stdout } = await execa('git', ['rev-parse', '--show-toplevel'], {
       cwd,
-      env: getSafeGitEnv(),
+      env: getSafeGitEnv(process.env, { allowRemoteSsh: false }),
     });
     const toplevel = stdout.trim();
     const projectRoot = await getProjectRootForWorktree(toplevel);
@@ -1246,7 +1246,7 @@ async function resolveWorktreeSettings(
   try {
     const { stdout } = await execa('git', ['rev-parse', 'HEAD'], {
       cwd: worktreePath,
-      env: getSafeGitEnv(),
+      env: getSafeGitEnv(process.env, { allowRemoteSsh: false }),
     });
     worktreeBaseSha = stdout.trim();
   } catch (e: unknown) {
