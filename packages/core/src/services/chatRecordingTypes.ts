@@ -115,6 +115,8 @@ export interface ConversationRecord {
   memoryScratchpad?: MemoryScratchpad;
   /** Workspace directories added during the session via /dir add */
   directories?: string[];
+  /** Approval mode persisted for the session (e.g. ACP session/set_mode) */
+  approvalMode?: string;
   /** The kind of conversation (main agent or subagent) */
   kind?: 'main' | 'subagent';
   /** Metadata about the subagent execution when kind is 'subagent' */

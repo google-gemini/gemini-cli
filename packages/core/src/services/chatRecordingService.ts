@@ -601,6 +601,7 @@ function createJsonlRecordAccumulator(options?: LoadConversationOptions) {
       summary: metadata.summary,
       memoryScratchpad: metadata.memoryScratchpad,
       directories: metadata.directories,
+      approvalMode: metadata.approvalMode,
       kind: metadata.kind,
       subagentMetadata: metadata.subagentMetadata,
       messages: options?.metadataOnly ? [] : loadedMessages,
@@ -758,6 +759,7 @@ export class ChatRecordingService {
               lastUpdated: this.cachedConversation.lastUpdated,
               kind: this.cachedConversation.kind,
               directories: this.cachedConversation.directories,
+              approvalMode: this.cachedConversation.approvalMode,
               summary: this.cachedConversation.summary,
               subagentMetadata: this.cachedConversation.subagentMetadata,
             };
@@ -1323,6 +1325,15 @@ export class ChatRecordingService {
         'Error saving subagent metadata to chat history.',
         error,
       );
+    }
+  }
+
+  recordApprovalMode(approvalMode: string): void {
+    if (!this.conversationFile) return;
+    try {
+      this.updateMetadata({ approvalMode });
+    } catch (error) {
+      debugLogger.error('Error saving approval mode to chat history.', error);
     }
   }
 
