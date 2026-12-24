@@ -382,6 +382,53 @@ describe('ShellTool', () => {
       expect(fs.existsSync(extractedTmpFile)).toBe(false);
     });
 
+    it('should keep login-shell semantics when executing a bash -lc wrapper', async () => {
+      const invocation = shellTool.build({
+        command: "bash -lc 'shopt -q login_shell && echo login'",
+      });
+      const promise = invocation.execute({ abortSignal: mockAbortSignal });
+      resolveShellExecution();
+      await promise;
+
+      const executed = mockShellExecutionService.mock.calls[0][0] as string;
+      // The wrapper must reach the shell intact so profile files are read;
+      // executing only the unwrapped payload would run it in the tool's
+      // own non-login shell.
+      expect(executed).toContain(
+        "bash -lc 'shopt -q login_shell && echo login'",
+      );
+    });
+
+    it('should keep login-shell semantics for bash -l -c and --login wrappers', async () => {
+      for (const command of [
+        "bash -l -c 'echo login'",
+        "bash --login -c 'echo login'",
+        "bash -cl 'echo login'",
+      ]) {
+        mockShellExecutionService.mockClear();
+        const invocation = shellTool.build({ command });
+        const promise = invocation.execute({ abortSignal: mockAbortSignal });
+        resolveShellExecution();
+        await promise;
+
+        const executed = mockShellExecutionService.mock.calls[0][0] as string;
+        expect(executed).toContain(command);
+      }
+    });
+
+    it('should still unwrap a non-login bash -c wrapper when executing', async () => {
+      const invocation = shellTool.build({
+        command: "bash -c 'echo plain'",
+      });
+      const promise = invocation.execute({ abortSignal: mockAbortSignal });
+      resolveShellExecution();
+      await promise;
+
+      const executed = mockShellExecutionService.mock.calls[0][0] as string;
+      expect(executed).toContain('echo plain');
+      expect(executed).not.toContain("bash -c 'echo plain'");
+    });
+
     it('should skip and log unrecognized non-numeric lines in background PID output', async () => {
       const debugErrorSpy = vi.spyOn(debugLogger, 'error');
       const invocation = shellTool.build({ command: 'my-command &' });

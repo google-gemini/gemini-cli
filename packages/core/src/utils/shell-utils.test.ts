@@ -21,6 +21,7 @@ import {
   parseCommandDetails,
   splitCommands,
   stripShellWrapper,
+  hasLoginShellWrapper,
   extractWrappedShellCommands,
   commandInvokesExecutable,
   normalizeCommand,
@@ -608,6 +609,35 @@ describe('stripShellWrapper', () => {
     const multiLine = 'bash -c "hg commit -m \\"title\n\nbody\\""';
     const expected = 'hg commit -m "title\n\nbody"';
     expect(stripShellWrapper(multiLine)).toEqual(expected);
+  });
+});
+
+describe('hasLoginShellWrapper', () => {
+  it('detects login-shell wrappers that stripShellWrapper unwraps', () => {
+    expect(hasLoginShellWrapper('bash -lc "git diff"')).toBe(true);
+    expect(hasLoginShellWrapper("zsh -lc 'ls -la'")).toBe(true);
+    expect(hasLoginShellWrapper('sh -lc "echo hi"')).toBe(true);
+    expect(hasLoginShellWrapper('bash -cl "git status"')).toBe(true);
+    expect(hasLoginShellWrapper('bash -l -c "git diff"')).toBe(true);
+    expect(hasLoginShellWrapper('bash --login -c "git diff"')).toBe(true);
+    expect(hasLoginShellWrapper('/bin/bash -lc "echo hi"')).toBe(true);
+    expect(hasLoginShellWrapper('  bash  -lc  "echo hi"  ')).toBe(true);
+  });
+
+  it('does not flag non-login wrappers or plain commands', () => {
+    expect(hasLoginShellWrapper('bash -c "ls -l"')).toBe(false);
+    expect(hasLoginShellWrapper('sh -c "ls -l"')).toBe(false);
+    expect(hasLoginShellWrapper('bash -l')).toBe(false);
+    expect(hasLoginShellWrapper('ls -l')).toBe(false);
+    expect(hasLoginShellWrapper('bash -C "ls"')).toBe(false);
+    expect(hasLoginShellWrapper('bash -lC ls')).toBe(false);
+    expect(hasLoginShellWrapper('cmd.exe /c "dir"')).toBe(false);
+    expect(
+      hasLoginShellWrapper('powershell.exe -NoProfile -Command "dir"'),
+    ).toBe(false);
+    // A login wrapper nested inside a non-login wrapper is not outermost;
+    // stripping the outer wrapper leaves it intact for execution.
+    expect(hasLoginShellWrapper('bash -c "bash -lc \'echo hi\'"')).toBe(false);
   });
 });
 
