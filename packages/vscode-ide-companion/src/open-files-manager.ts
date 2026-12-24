@@ -10,6 +10,7 @@ import type {
   File,
   IdeContext,
 } from '@google/gemini-cli-core/src/ide/types.js';
+import { isSamePath } from './utils/path.js';
 
 export const MAX_FILES = 10;
 const MAX_SELECTED_TEXT_LENGTH = 16384; // 16 KiB limit
@@ -127,8 +128,8 @@ export class OpenFilesManager implements vscode.Disposable {
     }
 
     // Remove if it exists
-    const index = this.openFiles.findIndex(
-      (f) => f.path === editor.document.uri.fsPath,
+    const index = this.openFiles.findIndex((f) =>
+      isSamePath(f.path, editor.document.uri.fsPath),
     );
     if (index !== -1) {
       this.openFiles.splice(index, 1);
@@ -151,7 +152,9 @@ export class OpenFilesManager implements vscode.Disposable {
 
   private remove(uri: vscode.Uri) {
     this.flushPendingSelection();
-    const index = this.openFiles.findIndex((f) => f.path === uri.fsPath);
+    const index = this.openFiles.findIndex((f) =>
+      isSamePath(f.path, uri.fsPath),
+    );
     if (index !== -1) {
       this.openFiles.splice(index, 1);
     }
@@ -159,15 +162,17 @@ export class OpenFilesManager implements vscode.Disposable {
 
   private rename(oldUri: vscode.Uri, newUri: vscode.Uri) {
     this.flushPendingSelection();
-    const index = this.openFiles.findIndex((f) => f.path === oldUri.fsPath);
+    const index = this.openFiles.findIndex((f) =>
+      isSamePath(f.path, oldUri.fsPath),
+    );
     if (index !== -1) {
       this.openFiles[index].path = newUri.fsPath;
     }
   }
 
   private updateActiveContext(editor: vscode.TextEditor) {
-    const file = this.openFiles.find(
-      (f) => f.path === editor.document.uri.fsPath,
+    const file = this.openFiles.find((f) =>
+      isSamePath(f.path, editor.document.uri.fsPath),
     );
     if (!file || !file.isActive) {
       return;
