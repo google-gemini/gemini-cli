@@ -7,6 +7,7 @@
 import type { PartListUnion } from '@google/genai';
 import { parseSlashCommand } from './utils/commands.js';
 import {
+  ACTIVATE_SKILL_TOOL_NAME,
   FatalInputError,
   Logger,
   uiTelemetryService,
@@ -16,6 +17,7 @@ import { CommandService } from './services/CommandService.js';
 import { BuiltinCommandLoader } from './services/BuiltinCommandLoader.js';
 import { FileCommandLoader } from './services/FileCommandLoader.js';
 import { McpPromptLoader } from './services/McpPromptLoader.js';
+import { SkillCommandLoader } from './services/SkillCommandLoader.js';
 import type { CommandContext } from './ui/commands/types.js';
 import { createNonInteractiveUI } from './ui/noninteractive/nonInteractiveUi.js';
 import type { LoadedSettings } from './config/settings.js';
@@ -43,6 +45,7 @@ export const handleSlashCommand = async (
   const commandService = await CommandService.create(
     [
       new BuiltinCommandLoader(config),
+      new SkillCommandLoader(config),
       new McpPromptLoader(config),
       new FileCommandLoader(config),
     ],
@@ -90,6 +93,34 @@ export const handleSlashCommand = async (
         switch (result.type) {
           case 'submit_prompt':
             return result.content;
+          case 'tool':
+            // Commands such as skill activation (`/skill-name`) resolve to a
+            // tool call. Non-interactive mode cannot schedule a UI tool call,
+            // so we forward the command's follow-up prompt to the model, which
+            // then invokes the tool (e.g. `activate_skill`) itself. If no
+            // follow-up prompt is provided there is nothing we can forward, so
+            // we fail loudly rather than silently doing nothing.
+            if (!result.postSubmitPrompt) {
+              throw new FatalInputError(
+                'Exiting due to a tool action without a follow-up prompt, which is not supported in non-interactive mode.',
+              );
+            }
+            // The skill loader sends only the user's arguments as the prompt
+            // when they are provided (`/my-skill fix the test` -> "fix the
+            // test"). The interactive UI activates the skill itself, but here
+            // the model must do it, so make sure the skill name always reaches
+            // the model.
+            if (
+              result.toolName === ACTIVATE_SKILL_TOOL_NAME &&
+              typeof result.toolArgs?.['name'] === 'string'
+            ) {
+              const skillName = result.toolArgs['name'];
+              const skillPrompt = `Use the skill ${skillName}`;
+              if (result.postSubmitPrompt !== skillPrompt) {
+                return `${skillPrompt}. ${result.postSubmitPrompt}`;
+              }
+            }
+            return result.postSubmitPrompt;
           case 'confirm_shell_commands':
             // This result indicates a command attempted to confirm shell commands.
             // However note that currently, ShellTool is excluded in non-interactive
