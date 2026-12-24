@@ -7,6 +7,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   getSettingsSchema,
+  MergeStrategy,
   SETTINGS_SCHEMA_DEFINITIONS,
   type SettingCollectionDefinition,
   type SettingDefinition,
@@ -546,6 +547,55 @@ describe('SettingsSchema', () => {
       expect(model.description).toBe(
         'The model to use for the classifier. Only tested on `gemma3-1b-gpu-custom`.',
       );
+
+      const mode = classifier.properties.mode;
+      expect(mode).toBeDefined();
+      expect(mode.type).toBe('enum');
+      expect(mode.category).toBe('Experimental');
+      expect(mode.default).toBe('auto');
+      expect(mode.requiresRestart).toBe(true);
+      expect(mode.showInDialog).toBe(false);
+      expect(mode.options?.map((o) => o.value)).toEqual([
+        'auto',
+        'binary',
+        'numerical',
+      ]);
+    });
+
+    it('should have modelConfigs.numericalRouting setting in schema', () => {
+      const numericalRouting =
+        getSettingsSchema().modelConfigs.properties.numericalRouting;
+      expect(numericalRouting).toBeDefined();
+      expect(numericalRouting.type).toBe('array');
+      expect(numericalRouting.label).toBe('Numerical Routing Rules');
+      expect(numericalRouting.category).toBe('Model');
+      expect(numericalRouting.default).toBeUndefined();
+      expect(numericalRouting.requiresRestart).toBe(true);
+      expect(numericalRouting.showInDialog).toBe(false);
+      expect(numericalRouting.mergeStrategy).toBe(MergeStrategy.REPLACE);
+      expect(numericalRouting.items).toEqual({
+        type: 'object',
+        ref: 'NumericalRoutingRule',
+      });
+
+      const ruleDef = SETTINGS_SCHEMA_DEFINITIONS['NumericalRoutingRule'];
+      expect(ruleDef).toBeDefined();
+      expect(ruleDef['type']).toBe('object');
+      expect(ruleDef['additionalProperties']).toBe(false);
+      expect(ruleDef['required']).toEqual(['maxScore', 'model']);
+      const props = ruleDef['properties'] as Record<
+        string,
+        Record<string, unknown>
+      >;
+      expect(props['maxScore']).toMatchObject({
+        type: 'integer',
+        minimum: 1,
+        maximum: 100,
+      });
+      expect(props['model']).toMatchObject({
+        type: 'string',
+        minLength: 1,
+      });
     });
 
     it('should have adk setting in schema', () => {

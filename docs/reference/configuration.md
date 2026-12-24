@@ -1620,6 +1620,16 @@ their corresponding top-level category object in your `settings.json` file.
 
   - **Requires restart:** Yes
 
+- **`modelConfigs.numericalRouting`** (array):
+  - **Description:** Custom complexity score bands for numerical auto-routing.
+    Each rule maps an inclusive `maxScore` (1-100, strictly ascending) to a
+    target model ID, tier alias (`flash-lite`, `flash`, `pro`), or custom model
+    alias. If the final rule's `maxScore` is below 100, higher scores fall back
+    to `pro`. Workspace settings replace user-level rules; set to `[]` in a
+    workspace to clear user rules.
+  - **Default:** `undefined`
+  - **Requires restart:** Yes
+
 #### `agents`
 
 - **`agents.overrides`** (object):
@@ -2244,6 +2254,16 @@ their corresponding top-level category object in your `settings.json` file.
   - **Description:** The model to use for the classifier. Only tested on
     `gemma3-1b-gpu-custom`.
   - **Default:** `"gemma3-1b-gpu-custom"`
+  - **Requires restart:** Yes
+
+- **`experimental.gemmaModelRouter.classifier.mode`** (enum):
+
+  - **Description:** Classification mode for the local Gemma router. `auto` uses
+    1-100 numerical scoring when `modelConfigs.numericalRouting` rules are
+    configured and binary Flash/Pro routing otherwise. `binary` always uses
+    binary Flash/Pro routing. `numerical` always uses 1-100 numerical scoring.
+  - **Default:** `"auto"`
+  - **Values:** `"auto"`, `"binary"`, `"numerical"`
   - **Requires restart:** Yes
 
 - **`experimental.stressTestProfile`** (boolean):

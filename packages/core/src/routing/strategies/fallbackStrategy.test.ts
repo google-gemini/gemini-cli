@@ -15,6 +15,9 @@ import {
   DEFAULT_GEMINI_MODEL,
   DEFAULT_GEMINI_FLASH_MODEL,
   DEFAULT_GEMINI_MODEL_AUTO,
+  GEMINI_MODEL_ALIAS_AUTO,
+  PREVIEW_GEMINI_FLASH_MODEL,
+  PREVIEW_GEMINI_MODEL,
 } from '../../config/models.js';
 import { selectModelForAvailability } from '../../availability/policyHelpers.js';
 
@@ -200,5 +203,183 @@ describe('FallbackStrategy', () => {
     );
 
     expect(decision).toBeNull();
+  });
+
+  describe('with custom numerical routing rules', () => {
+    const createConfigWithNumericalRules = (
+      rules: Array<{ maxScore: number; model: string }>,
+    ): Config =>
+      createMockConfig({
+        getModelAvailabilityService: vi.fn().mockReturnValue(mockService),
+        getModel: vi.fn().mockReturnValue(GEMINI_MODEL_ALIAS_AUTO),
+        getHasAccessToPreviewModel: vi.fn().mockReturnValue(true),
+        modelConfigService: {
+          getNumericalRoutingRules: vi.fn().mockReturnValue(rules),
+          hasAlias: vi.fn().mockReturnValue(false),
+        } as unknown as Config['modelConfigService'],
+      });
+
+    it('should return null when pro is unavailable but gemini-2.5-flash is available', async () => {
+      const configWithRules = createConfigWithNumericalRules([
+        { maxScore: 40, model: 'gemini-2.5-flash' },
+        { maxScore: 80, model: PREVIEW_GEMINI_FLASH_MODEL },
+        { maxScore: 100, model: 'pro' },
+      ]);
+
+      vi.mocked(mockService.snapshot).mockImplementation((model) =>
+        model === PREVIEW_GEMINI_MODEL
+          ? { available: false, reason: 'quota' }
+          : { available: true },
+      );
+
+      const decision = await strategy.route(
+        mockContext,
+        configWithRules,
+        mockClient,
+        mockLocalLiteRtLmClient,
+      );
+
+      expect(decision).toBeNull();
+      expect(mockService.snapshot).toHaveBeenCalledWith('gemini-2.5-flash');
+      expect(selectModelForAvailability).not.toHaveBeenCalled();
+    });
+
+    it('should return null when pro and gemini-2.5-flash are unavailable but gemini-3-flash-preview is available', async () => {
+      const configWithRules = createConfigWithNumericalRules([
+        { maxScore: 40, model: 'gemini-2.5-flash' },
+        { maxScore: 80, model: PREVIEW_GEMINI_FLASH_MODEL },
+        { maxScore: 100, model: 'pro' },
+      ]);
+
+      vi.mocked(mockService.snapshot).mockImplementation((model) =>
+        model === PREVIEW_GEMINI_FLASH_MODEL
+          ? { available: true }
+          : { available: false, reason: 'quota' },
+      );
+
+      const decision = await strategy.route(
+        mockContext,
+        configWithRules,
+        mockClient,
+        mockLocalLiteRtLmClient,
+      );
+
+      expect(decision).toBeNull();
+      expect(mockService.snapshot).toHaveBeenCalledWith('gemini-2.5-flash');
+      expect(mockService.snapshot).toHaveBeenCalledWith(
+        PREVIEW_GEMINI_FLASH_MODEL,
+      );
+      expect(selectModelForAvailability).not.toHaveBeenCalled();
+    });
+
+    it('should return null when last rule has maxScore < 100 and configured band is unavailable but implicit pro is available', async () => {
+      const configWithRules = createConfigWithNumericalRules([
+        { maxScore: 50, model: 'gemini-2.5-flash' },
+      ]);
+
+      vi.mocked(mockService.snapshot).mockImplementation((model) =>
+        model === PREVIEW_GEMINI_MODEL
+          ? { available: true }
+          : { available: false, reason: 'quota' },
+      );
+
+      const decision = await strategy.route(
+        mockContext,
+        configWithRules,
+        mockClient,
+        mockLocalLiteRtLmClient,
+      );
+
+      expect(decision).toBeNull();
+      expect(mockService.snapshot).toHaveBeenCalledWith('gemini-2.5-flash');
+      expect(mockService.snapshot).toHaveBeenCalledWith(PREVIEW_GEMINI_MODEL);
+      expect(selectModelForAvailability).not.toHaveBeenCalled();
+    });
+
+    it('should fall back via selectModelForAvailability when all effective target models including implicit pro are unavailable', async () => {
+      const configWithRules = createConfigWithNumericalRules([
+        { maxScore: 50, model: 'gemini-2.5-flash' },
+      ]);
+
+      vi.mocked(mockService.snapshot).mockReturnValue({
+        available: false,
+        reason: 'quota',
+      });
+      vi.mocked(selectModelForAvailability).mockReturnValue({
+        selectedModel: 'gemini-2.5-flash',
+        skipped: [
+          { model: PREVIEW_GEMINI_MODEL, reason: 'quota' },
+          { model: 'gemini-2.5-flash', reason: 'quota' },
+        ],
+      });
+
+      const decision = await strategy.route(
+        mockContext,
+        configWithRules,
+        mockClient,
+        mockLocalLiteRtLmClient,
+      );
+
+      expect(mockService.snapshot).toHaveBeenCalledTimes(2);
+      expect(mockService.snapshot).toHaveBeenCalledWith('gemini-2.5-flash');
+      expect(mockService.snapshot).toHaveBeenCalledWith(PREVIEW_GEMINI_MODEL);
+      expect(selectModelForAvailability).toHaveBeenCalledWith(
+        configWithRules,
+        GEMINI_MODEL_ALIAS_AUTO,
+      );
+      expect(decision).toEqual({
+        model: 'gemini-2.5-flash',
+        metadata: {
+          source: 'fallback',
+          latencyMs: 0,
+          reasoning:
+            'Model auto is unavailable (quota). Using fallback: gemini-2.5-flash',
+        },
+      });
+    });
+
+    it('should fall back via selectModelForAvailability when all unique explicit target models are unavailable', async () => {
+      const configWithRules = createConfigWithNumericalRules([
+        { maxScore: 40, model: 'gemini-2.5-flash' },
+        { maxScore: 80, model: PREVIEW_GEMINI_FLASH_MODEL },
+        { maxScore: 100, model: 'pro' },
+      ]);
+
+      vi.mocked(mockService.snapshot).mockReturnValue({
+        available: false,
+        reason: 'capacity',
+      });
+      vi.mocked(selectModelForAvailability).mockReturnValue({
+        selectedModel: 'gemini-2.5-flash',
+        skipped: [],
+      });
+
+      const decision = await strategy.route(
+        mockContext,
+        configWithRules,
+        mockClient,
+        mockLocalLiteRtLmClient,
+      );
+
+      expect(mockService.snapshot).toHaveBeenCalledTimes(3);
+      expect(mockService.snapshot).toHaveBeenCalledWith('gemini-2.5-flash');
+      expect(mockService.snapshot).toHaveBeenCalledWith(
+        PREVIEW_GEMINI_FLASH_MODEL,
+      );
+      expect(mockService.snapshot).toHaveBeenCalledWith(PREVIEW_GEMINI_MODEL);
+      expect(selectModelForAvailability).toHaveBeenCalledWith(
+        configWithRules,
+        GEMINI_MODEL_ALIAS_AUTO,
+      );
+      expect(decision).toEqual({
+        model: 'gemini-2.5-flash',
+        metadata: {
+          source: 'fallback',
+          latencyMs: 0,
+          reasoning:
+            'Model auto is unavailable (capacity). Using fallback: gemini-2.5-flash',
+        },
+      });
+    });
   });
 });

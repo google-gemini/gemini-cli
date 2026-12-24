@@ -132,4 +132,64 @@ test-reminder`,
       }),
     );
   });
+
+  it('should strip ```json markdown code fences before parsing JSON', async () => {
+    mockGenerateContent.mockResolvedValue({
+      text: '```json\n{"complexity_reasoning": "Simple task.", "complexity_score": 15}\n```',
+    });
+
+    const client = new LocalLiteRtLmClient(mockConfig);
+    const result = await client.generateJson([], 'test-instruction');
+
+    expect(result).toEqual({
+      complexity_reasoning: 'Simple task.',
+      complexity_score: 15,
+    });
+  });
+
+  it('should strip bare ``` markdown code fences with surrounding whitespace before parsing JSON', async () => {
+    mockGenerateContent.mockResolvedValue({
+      text: '  ```\r\n  {"key": "value"}\r\n  ```  ',
+    });
+
+    const client = new LocalLiteRtLmClient(mockConfig);
+    const result = await client.generateJson([], 'test-instruction');
+
+    expect(result).toEqual({ key: 'value' });
+  });
+
+  it('should throw if markdown code fences contain empty or invalid JSON', async () => {
+    mockGenerateContent.mockResolvedValue({
+      text: '```json\n\n```',
+    });
+
+    const client = new LocalLiteRtLmClient(mockConfig);
+    await expect(client.generateJson([], 'test-instruction')).rejects.toThrow(
+      SyntaxError,
+    );
+  });
+
+  it('should throw if parsed JSON is not a plain object', async () => {
+    mockGenerateContent.mockResolvedValue({
+      text: '```json\n[1, 2, 3]\n```',
+    });
+
+    const client = new LocalLiteRtLmClient(mockConfig);
+    await expect(client.generateJson([], 'test-instruction')).rejects.toThrow(
+      'Invalid JSON response format from Local LLM',
+    );
+  });
+
+  it('should strip compact single-line ```json{...}``` fences without whitespace', async () => {
+    mockGenerateContent.mockResolvedValue({
+      text: '```json{"complexity_score":10,"complexity_reasoning":"trivial"}```',
+    });
+
+    const client = new LocalLiteRtLmClient(mockConfig);
+    const result = await client.generateJson([], 'test-instruction');
+    expect(result).toEqual({
+      complexity_score: 10,
+      complexity_reasoning: 'trivial',
+    });
+  });
 });

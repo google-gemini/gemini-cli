@@ -6,6 +6,10 @@
 
 import { z } from 'zod';
 import {
+  NumericalRoutingRuleSchema,
+  NumericalRoutingSchema,
+} from '@google/gemini-cli-core';
+import {
   getSettingsSchema,
   type SettingDefinition,
   type SettingCollectionDefinition,
@@ -25,9 +29,28 @@ function buildZodSchemaFromJsonSchema(def: any): z.ZodTypeAny {
   if (def.type === 'string') {
     // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
     if (def.enum) return z.enum(def.enum as [string, ...string[]]);
+    if (typeof def.minLength === 'number') {
+      return z.string().min(def.minLength);
+    }
     return buildPrimitiveSchema('string');
   }
-  if (def.type === 'number') return buildPrimitiveSchema('number');
+  if (def.type === 'integer') {
+    let intSchema = z.number().int();
+    if (typeof def.minimum === 'number') {
+      intSchema = intSchema.min(def.minimum);
+    }
+    if (typeof def.maximum === 'number') {
+      intSchema = intSchema.max(def.maximum);
+    }
+    return intSchema;
+  }
+  if (def.type === 'number') {
+    return buildPrimitiveSchema(
+      'number',
+      typeof def.minimum === 'number' ? def.minimum : undefined,
+      typeof def.maximum === 'number' ? def.maximum : undefined,
+    );
+  }
   if (def.type === 'boolean') return buildPrimitiveSchema('boolean');
 
   if (def.type === 'array') {
@@ -129,13 +152,19 @@ function buildObjectShapeFromProperties(
 function buildPrimitiveSchema(
   type: 'string' | 'number' | 'boolean',
   minimum?: number,
+  maximum?: number,
 ): z.ZodTypeAny {
   switch (type) {
     case 'string':
       return z.string();
     case 'number': {
-      const numberSchema =
-        minimum !== undefined ? z.number().min(minimum) : z.number();
+      let numberSchema = z.number();
+      if (minimum !== undefined) {
+        numberSchema = numberSchema.min(minimum);
+      }
+      if (maximum !== undefined) {
+        numberSchema = numberSchema.max(maximum);
+      }
       return z.preprocess((val) => {
         if (typeof val === 'string' && val.trim() !== '') {
           const num = Number(val);
@@ -164,6 +193,7 @@ const REF_SCHEMAS: Record<string, z.ZodTypeAny> = {};
 for (const [name, def] of Object.entries(SETTINGS_SCHEMA_DEFINITIONS)) {
   REF_SCHEMAS[name] = buildZodSchemaFromJsonSchema(def);
 }
+REF_SCHEMAS['NumericalRoutingRule'] = NumericalRoutingRuleSchema;
 
 /**
  * Recursively builds a Zod schema from a SettingDefinition
@@ -201,7 +231,9 @@ function buildZodSchemaFromDefinition(
     }
 
     case 'array':
-      if (definition.items) {
+      if (definition.items?.ref === 'NumericalRoutingRule') {
+        baseSchema = NumericalRoutingSchema;
+      } else if (definition.items) {
         const itemSchema = buildZodSchemaFromCollection(definition.items);
         baseSchema = z.array(itemSchema);
       } else {

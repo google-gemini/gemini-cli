@@ -128,8 +128,17 @@ describe('Dynamic Configuration Parity', () => {
   });
 
   it('resolveClassifierModel should match legacy behavior.', () => {
-    const classifierTiers = [GEMINI_MODEL_ALIAS_PRO, GEMINI_MODEL_ALIAS_FLASH];
+    const classifierTiers = [
+      GEMINI_MODEL_ALIAS_PRO,
+      GEMINI_MODEL_ALIAS_FLASH,
+      GEMINI_MODEL_ALIAS_FLASH_LITE,
+      'gemini-2.5-flash',
+      PREVIEW_GEMINI_FLASH_MODEL,
+      GEMMA_4_26B_A4B_IT_MODEL,
+      'gemini-3.1-flash-lite-preview',
+    ];
     const anchorModels = [
+      GEMINI_MODEL_ALIAS_AUTO,
       PREVIEW_GEMINI_MODEL_AUTO,
       DEFAULT_GEMINI_MODEL_AUTO,
       PREVIEW_GEMINI_MODEL,
@@ -696,6 +705,112 @@ describe('resolveClassifierModel', () => {
         true,
       ),
     ).toBe(PREVIEW_GEMINI_3_1_CUSTOM_TOOLS_MODEL);
+  });
+
+  it('should preserve concrete non-pro classifier target models in both legacy and dynamic modes', () => {
+    expect(
+      resolveClassifierModel(
+        GEMINI_MODEL_ALIAS_AUTO,
+        'gemini-2.5-flash',
+        false,
+        false,
+        true,
+        legacyConfig,
+      ),
+    ).toBe('gemini-2.5-flash');
+    expect(
+      resolveClassifierModel(
+        GEMINI_MODEL_ALIAS_AUTO,
+        'gemini-2.5-flash',
+        false,
+        false,
+        true,
+        dynamicConfig,
+      ),
+    ).toBe('gemini-2.5-flash');
+
+    expect(
+      resolveClassifierModel(
+        GEMINI_MODEL_ALIAS_AUTO,
+        GEMMA_4_26B_A4B_IT_MODEL,
+        false,
+        false,
+        true,
+        legacyConfig,
+      ),
+    ).toBe(GEMMA_4_26B_A4B_IT_MODEL);
+    expect(
+      resolveClassifierModel(
+        GEMINI_MODEL_ALIAS_AUTO,
+        GEMMA_4_26B_A4B_IT_MODEL,
+        false,
+        false,
+        true,
+        dynamicConfig,
+      ),
+    ).toBe(GEMMA_4_26B_A4B_IT_MODEL);
+
+    expect(
+      resolveClassifierModel(
+        GEMINI_MODEL_ALIAS_AUTO,
+        GEMINI_MODEL_ALIAS_FLASH_LITE,
+        false,
+        false,
+        true,
+        legacyConfig,
+      ),
+    ).toBe(BASE_GEMINI_FLASH_LITE_MODEL);
+    expect(
+      resolveClassifierModel(
+        GEMINI_MODEL_ALIAS_AUTO,
+        GEMINI_MODEL_ALIAS_FLASH_LITE,
+        false,
+        false,
+        true,
+        dynamicConfig,
+      ),
+    ).toBe(BASE_GEMINI_FLASH_LITE_MODEL);
+  });
+
+  it('should downgrade preview models in dynamic mode when hasAccessToPreview is false even without an explicit modelIdResolutions rule', () => {
+    const customService = new ModelConfigService({
+      ...DEFAULT_MODEL_CONFIGS,
+      modelDefinitions: {
+        ...DEFAULT_MODEL_CONFIGS.modelDefinitions,
+        'gemini-3.1-flash-lite-preview': {
+          tier: 'flash-lite',
+          family: 'gemini-3',
+          isPreview: true,
+        },
+      },
+    });
+    const noPreviewDynamicConfig = {
+      getExperimentalDynamicModelConfiguration: () => true,
+      getHasAccessToPreviewModel: () => false,
+      modelConfigService: customService,
+    } as unknown as Config;
+
+    expect(
+      resolveClassifierModel(
+        GEMINI_MODEL_ALIAS_AUTO,
+        'gemini-3.1-flash-lite-preview',
+        false,
+        false,
+        false,
+        noPreviewDynamicConfig,
+      ),
+    ).toBe(BASE_GEMINI_FLASH_LITE_MODEL);
+
+    expect(
+      resolveClassifierModel(
+        GEMINI_MODEL_ALIAS_AUTO,
+        PREVIEW_GEMINI_FLASH_MODEL,
+        false,
+        false,
+        false,
+        noPreviewDynamicConfig,
+      ),
+    ).toBe(BASE_GEMINI_FLASH_MODEL);
   });
 });
 
