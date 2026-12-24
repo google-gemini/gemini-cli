@@ -7,6 +7,7 @@
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { IgnoreFileParser } from './ignoreFileParser.js';
 import * as fs from 'node:fs/promises';
+import nodeFs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { GEMINI_IGNORE_FILE_NAME } from '../config/constants.js';
@@ -104,6 +105,78 @@ describe('IgnoreFileParser', () => {
       const patterns = ['*.a', '*.b'];
       const parser = new IgnoreFileParser(projectRoot, patterns, true);
       expect(parser.getPatterns()).toEqual(patterns);
+    });
+  });
+
+  describe('Absolute and Home-Directory Ignore File Paths', () => {
+    it('should load and report an absolute ignore file path outside projectRoot', async () => {
+      const externalDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'external-ignore-test-'),
+      );
+      try {
+        const externalIgnorePath = path.join(externalDir, 'gemini-ignore');
+        await fs.writeFile(externalIgnorePath, 'secret/\n*.key');
+
+        const parser = new IgnoreFileParser(projectRoot, externalIgnorePath);
+
+        expect(parser.hasPatterns()).toBe(true);
+        expect(parser.isIgnored('secret/x.txt', false)).toBe(true);
+        expect(parser.isIgnored('api.key', false)).toBe(true);
+        expect(parser.isIgnored('public.txt', false)).toBe(false);
+        expect(parser.getIgnoreFilePaths()).toEqual([externalIgnorePath]);
+      } finally {
+        await fs.rm(externalDir, { recursive: true, force: true });
+      }
+    });
+
+    it('should expand leading ~/ using homedir when loading and reporting ignore files', () => {
+      const fakeHome = nodeFs.mkdtempSync(
+        path.join(os.tmpdir(), 'ignore-home-test-'),
+      );
+      vi.stubEnv('GEMINI_CLI_HOME', fakeHome);
+      try {
+        const homeIgnorePath = path.join(fakeHome, '.config', 'gemini-ignore');
+        nodeFs.mkdirSync(path.dirname(homeIgnorePath), { recursive: true });
+        nodeFs.writeFileSync(homeIgnorePath, 'credentials.json');
+
+        const parser = new IgnoreFileParser(
+          projectRoot,
+          '~/.config/gemini-ignore',
+        );
+
+        expect(parser.hasPatterns()).toBe(true);
+        expect(parser.isIgnored('credentials.json', false)).toBe(true);
+        expect(parser.isIgnored('readme.md', false)).toBe(false);
+        expect(parser.getIgnoreFilePaths()).toEqual([homeIgnorePath]);
+      } finally {
+        vi.unstubAllEnvs();
+        nodeFs.rmSync(fakeHome, { recursive: true, force: true });
+      }
+    });
+
+    it('should preserve priority order when mixing absolute and relative ignore files', async () => {
+      const externalDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'external-prio-test-'),
+      );
+      try {
+        const externalPrimary = path.join(externalDir, 'global.ignore');
+        await fs.writeFile(externalPrimary, '!secret/keep.txt');
+        await createTestFile('local.ignore', 'secret/*.txt');
+
+        const parser = new IgnoreFileParser(projectRoot, [
+          externalPrimary,
+          'local.ignore',
+        ]);
+
+        expect(parser.isIgnored('secret/drop.txt', false)).toBe(true);
+        expect(parser.isIgnored('secret/keep.txt', false)).toBe(false);
+        expect(parser.getIgnoreFilePaths()).toEqual([
+          path.join(projectRoot, 'local.ignore'),
+          externalPrimary,
+        ]);
+      } finally {
+        await fs.rm(externalDir, { recursive: true, force: true });
+      }
     });
   });
 });
