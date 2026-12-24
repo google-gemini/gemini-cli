@@ -215,8 +215,13 @@ function coalesce(history: HistoryTurn[]): HistoryTurn[] {
         },
       };
     } else {
-      // Shallow clone the turn and content so we don't mutate the original history array structure
-      result.push({ id: turn.id, content: { ...turn.content } });
+      // Clone the turn, content, and parts array: later hardening stages
+      // push sentinel/synthetic parts and replace signature parts in place,
+      // and those repairs must not leak into the caller's durable history.
+      result.push({
+        id: turn.id,
+        content: { ...turn.content, parts: [...(turn.content.parts || [])] },
+      });
     }
   }
   return result;
