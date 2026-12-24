@@ -83,17 +83,102 @@ function deriveShortIdFromFileName(fileName: string): string | null {
 }
 
 /**
- * Cleans up associated artifacts (logs, tool-outputs, directory) for a session.
+ * Reads the full sessionId from a session file's first JSONL line or legacy JSON body.
  */
-async function cleanupSessionAndSubagentsAsync(
+async function readSessionIdFromFile(
+  filePath: string,
+): Promise<string | undefined> {
+  try {
+    const CHUNK_SIZE = 4096;
+    const buffer = Buffer.alloc(CHUNK_SIZE);
+    let fd: fs.FileHandle | undefined;
+    try {
+      fd = await fs.open(filePath, 'r');
+      const { bytesRead } = await fd.read(buffer, 0, CHUNK_SIZE, 0);
+      if (bytesRead > 0) {
+        const contentChunk = buffer.toString('utf8', 0, bytesRead);
+        const newlineIndex = contentChunk.indexOf('\n');
+        const firstLine =
+          newlineIndex !== -1
+            ? contentChunk.substring(0, newlineIndex)
+            : contentChunk;
+
+        try {
+          const record: unknown = JSON.parse(firstLine);
+          if (isSessionIdRecord(record)) {
+            return record.sessionId;
+          }
+        } catch {
+          // Ignore first line parse error, try full parse for legacy pretty-printed JSON
+        }
+      }
+    } finally {
+      if (fd !== undefined) {
+        await fd.close();
+      }
+    }
+
+    const fileContent = await fs.readFile(filePath, 'utf8');
+    const content: unknown = JSON.parse(fileContent);
+    if (isSessionIdRecord(content)) {
+      return content.sessionId;
+    }
+  } catch {
+    // If read/parse fails, skip getting sessionId
+  }
+  return undefined;
+}
+
+/**
+ * Returns true if the session entry represents a subagent session
+ * (either via parsed metadata kind or legacy `-subagent-` filename marker).
+ */
+function isSubagentEntry(entry: SessionFileEntry): boolean {
+  return entry.status === 'subagent' || entry.fileName.includes('-subagent-');
+}
+
+/**
+ * Computes the effective activity timestamp (in ms) for a session entry
+ * as the latest finite value between an optional parsed ISO timestamp and file mtimeMs.
+ */
+function getEntryActivityMs(
+  entry: SessionFileEntry,
+  parsedIsoMs?: number,
+): number | undefined {
+  const mtimeMs =
+    entry.mtimeMs !== undefined && Number.isFinite(entry.mtimeMs)
+      ? entry.mtimeMs
+      : undefined;
+  const isoMs =
+    parsedIsoMs !== undefined && Number.isFinite(parsedIsoMs)
+      ? parsedIsoMs
+      : undefined;
+
+  if (mtimeMs !== undefined && isoMs !== undefined) {
+    return Math.max(isoMs, mtimeMs);
+  }
+  return mtimeMs ?? isoMs;
+}
+
+/**
+ * Cleans up associated artifacts (logs, tool-outputs, and optionally subagent directory) for a session.
+ */
+async function cleanupSessionArtifactsAsync(
   sessionId: string,
   config: Config,
+  includeSubagentDir: boolean,
 ): Promise<void> {
   const tempDir = config.storage.getProjectTempDir();
   const chatsDir = path.join(tempDir, 'chats');
 
   await deleteSessionArtifactsAsync(sessionId, tempDir);
-  await deleteSubagentSessionDirAndArtifactsAsync(sessionId, chatsDir, tempDir);
+  if (includeSubagentDir) {
+    await deleteSubagentSessionDirAndArtifactsAsync(
+      sessionId,
+      chatsDir,
+      tempDir,
+    );
+  }
 }
 
 /**
@@ -131,7 +216,9 @@ export async function cleanupExpiredSessions(
       return { ...result, disabled: true };
     }
 
-    const allFiles = await getAllSessionFiles(chatsDir, config.getSessionId());
+    const allFiles = await getAllSessionFiles(chatsDir, config.getSessionId(), {
+      includeStats: true,
+    });
     result.scanned = allFiles.length;
 
     if (allFiles.length === 0) {
@@ -144,118 +231,36 @@ export async function cleanupExpiredSessions(
       retentionConfig,
     );
 
-    const processedShortIds = new Set<string>();
-
     // Delete all sessions that need to be deleted
     for (const sessionToDelete of sessionsToDelete) {
       try {
-        const shortId = deriveShortIdFromFileName(sessionToDelete.fileName);
+        const sessionPath = path.join(chatsDir, sessionToDelete.fileName);
+        const fullSessionId =
+          sessionToDelete.sessionId ??
+          sessionToDelete.sessionInfo?.id ??
+          (await readSessionIdFromFile(sessionPath));
 
-        if (shortId) {
-          if (processedShortIds.has(shortId)) {
-            continue;
-          }
-          processedShortIds.add(shortId);
+        const currentSessionId = config.getSessionId();
+        if (
+          sessionToDelete.isCurrentSession ||
+          (fullSessionId && fullSessionId === currentSessionId)
+        ) {
+          continue;
+        }
 
-          const matchingFiles = allFiles
-            .map((f) => f.fileName)
-            .filter(
-              (f) =>
-                f.startsWith(SESSION_FILE_PREFIX) &&
-                (f.endsWith(`-${shortId}.json`) ||
-                  f.endsWith(`-${shortId}.jsonl`)),
-            );
+        await fs.unlink(sessionPath);
+        result.deleted++;
 
-          for (const file of matchingFiles) {
-            const filePath = path.join(chatsDir, file);
-            let fullSessionId: string | undefined;
+        if (fullSessionId) {
+          await cleanupSessionArtifactsAsync(
+            fullSessionId,
+            config,
+            !isSubagentEntry(sessionToDelete),
+          );
+        }
 
-            try {
-              // Try to read file to get full sessionId
-              try {
-                const CHUNK_SIZE = 4096;
-                const buffer = Buffer.alloc(CHUNK_SIZE);
-                let fd: fs.FileHandle | undefined;
-                try {
-                  fd = await fs.open(filePath, 'r');
-                  const { bytesRead } = await fd.read(buffer, 0, CHUNK_SIZE, 0);
-                  if (bytesRead > 0) {
-                    const contentChunk = buffer.toString('utf8', 0, bytesRead);
-                    const newlineIndex = contentChunk.indexOf('\n');
-                    const firstLine =
-                      newlineIndex !== -1
-                        ? contentChunk.substring(0, newlineIndex)
-                        : contentChunk;
-
-                    try {
-                      const record: unknown = JSON.parse(firstLine);
-                      if (isSessionIdRecord(record)) {
-                        fullSessionId = record.sessionId;
-                      }
-                    } catch {
-                      // Ignore first line parse error, try full parse for legacy pretty-printed JSON
-                    }
-                  }
-                } finally {
-                  if (fd !== undefined) {
-                    await fd.close();
-                  }
-                }
-
-                if (!fullSessionId) {
-                  const fileContent = await fs.readFile(filePath, 'utf8');
-                  const content: unknown = JSON.parse(fileContent);
-                  if (isSessionIdRecord(content)) {
-                    fullSessionId = content.sessionId;
-                  }
-                }
-              } catch {
-                // If read/parse fails, skip getting sessionId, just delete the file below
-              }
-
-              // Delete the session file
-              if (!fullSessionId || fullSessionId !== config.getSessionId()) {
-                await fs.unlink(filePath);
-
-                if (fullSessionId) {
-                  await cleanupSessionAndSubagentsAsync(fullSessionId, config);
-                }
-                result.deleted++;
-              } else {
-                result.skipped++;
-              }
-            } catch (error) {
-              // Ignore ENOENT (file already deleted)
-              if (
-                error instanceof Error &&
-                'code' in error &&
-                error.code === 'ENOENT'
-              ) {
-                // File already deleted, do nothing.
-              } else {
-                debugLogger.warn(
-                  `Failed to delete matching file ${file}: ${error instanceof Error ? error.message : 'Unknown error'}`,
-                );
-                result.failed++;
-              }
-            }
-          }
-        } else {
-          // Fallback to old logic
-          const sessionPath = path.join(chatsDir, sessionToDelete.fileName);
-          await fs.unlink(sessionPath);
-
-          const sessionId = sessionToDelete.sessionInfo?.id;
-          if (sessionId) {
-            await cleanupSessionAndSubagentsAsync(sessionId, config);
-          }
-
-          if (config.getDebugMode()) {
-            debugLogger.debug(
-              `Deleted fallback session: ${sessionToDelete.fileName}`,
-            );
-          }
-          result.deleted++;
+        if (config.getDebugMode()) {
+          debugLogger.debug(`Deleted session: ${sessionToDelete.fileName}`);
         }
       } catch (error) {
         // Ignore ENOENT (file already deleted)
@@ -304,19 +309,9 @@ export async function identifySessionsToDelete(
   retentionConfig: SessionRetentionSettings,
 ): Promise<SessionFileEntry[]> {
   const sessionsToDelete: SessionFileEntry[] = [];
-
-  // All corrupted files should be deleted
-  sessionsToDelete.push(
-    ...allFiles.filter((entry) => entry.sessionInfo === null),
-  );
-
-  // Now handle valid sessions based on retention policy
-  const validSessions = allFiles.filter((entry) => entry.sessionInfo !== null);
-  if (validSessions.length === 0) {
-    return sessionsToDelete;
-  }
-
   const now = new Date();
+  const minRetentionCutoffMs =
+    now.getTime() - resolveMinRetentionMs(retentionConfig.minRetention);
 
   // Calculate cutoff date for age-based retention
   let cutoffDate: Date | null = null;
@@ -331,50 +326,123 @@ export async function identifySessionsToDelete(
     }
   }
 
-  // Sort valid sessions by lastUpdated (newest first) for count-based retention
-  const sortedValidSessions = [...validSessions].sort(
-    (a, b) =>
-      new Date(b.sessionInfo!.lastUpdated).getTime() -
-      new Date(a.sessionInfo!.lastUpdated).getTime(),
-  );
+  // Handle valid sessions based on retention policy
+  const validSessions = allFiles.filter((entry) => entry.sessionInfo !== null);
+  if (validSessions.length > 0) {
+    const getValidSortTime = (entry: SessionFileEntry): number =>
+      getEntryActivityMs(entry, Date.parse(entry.sessionInfo!.lastUpdated)) ??
+      0;
 
-  // Separate deletable sessions from the active session
-  const deletableSessions = sortedValidSessions.filter(
-    (entry) => !entry.sessionInfo!.isCurrentSession,
-  );
+    // Sort valid sessions by effective activity (newest first) for count-based retention
+    const sortedValidSessions = [...validSessions].sort(
+      (a, b) => getValidSortTime(b) - getValidSortTime(a),
+    );
 
-  // Calculate how many deletable sessions to keep (accounting for the active session)
-  const hasActiveSession = sortedValidSessions.some(
-    (e) => e.sessionInfo!.isCurrentSession,
-  );
-  const maxDeletableSessions =
-    retentionConfig.maxCount && hasActiveSession
-      ? Math.max(0, retentionConfig.maxCount - 1)
-      : retentionConfig.maxCount;
+    // Separate deletable sessions from the active session
+    const deletableSessions = sortedValidSessions.filter(
+      (entry) =>
+        !entry.isCurrentSession && !entry.sessionInfo!.isCurrentSession,
+    );
 
-  for (let i = 0; i < deletableSessions.length; i++) {
-    const entry = deletableSessions[i];
-    const session = entry.sessionInfo!;
+    // Calculate how many deletable sessions to keep (accounting for the active session)
+    const hasActiveSession = sortedValidSessions.some((e) =>
+      Boolean(e.isCurrentSession || e.sessionInfo!.isCurrentSession),
+    );
+    const maxDeletableSessions =
+      retentionConfig.maxCount && hasActiveSession
+        ? Math.max(0, retentionConfig.maxCount - 1)
+        : retentionConfig.maxCount;
 
-    let shouldDelete = false;
+    for (let i = 0; i < deletableSessions.length; i++) {
+      const entry = deletableSessions[i];
+      const session = entry.sessionInfo!;
 
-    // Age-based retention check
-    if (cutoffDate) {
-      const lastUpdatedDate = new Date(session.lastUpdated);
-      const isExpired = lastUpdatedDate < cutoffDate;
-      if (isExpired) {
+      const effectiveActivityMs = getEntryActivityMs(
+        entry,
+        Date.parse(session.lastUpdated),
+      );
+      if (
+        effectiveActivityMs === undefined ||
+        effectiveActivityMs >= minRetentionCutoffMs
+      ) {
+        continue;
+      }
+
+      let shouldDelete = false;
+
+      // Age-based retention check
+      if (cutoffDate && effectiveActivityMs < cutoffDate.getTime()) {
         shouldDelete = true;
+      }
+
+      // Count-based retention check (keep only N most recent deletable sessions)
+      if (maxDeletableSessions !== undefined && i >= maxDeletableSessions) {
+        shouldDelete = true;
+      }
+
+      if (shouldDelete) {
+        sessionsToDelete.push(entry);
+      }
+    }
+  }
+
+  // Handle non_resumable, subagent, and corrupted entries (sessionInfo === null)
+  const nonValidEntries = allFiles.filter(
+    (entry) => entry.sessionInfo === null,
+  );
+  const subagentEntries: SessionFileEntry[] = [];
+
+  for (const entry of nonValidEntries) {
+    if (entry.isCurrentSession) {
+      continue;
+    }
+    if (entry.status === 'subagent') {
+      subagentEntries.push(entry);
+      continue;
+    }
+
+    const parsedIsoMs =
+      entry.status === 'non_resumable' && entry.lastUpdated
+        ? Date.parse(entry.lastUpdated)
+        : undefined;
+    const effectiveActivityMs = getEntryActivityMs(entry, parsedIsoMs);
+    if (
+      effectiveActivityMs !== undefined &&
+      effectiveActivityMs < minRetentionCutoffMs
+    ) {
+      sessionsToDelete.push(entry);
+    }
+  }
+
+  if (subagentEntries.length > 0) {
+    const toDeleteSet = new Set(sessionsToDelete);
+    const retainedNonSubagentShortIds = new Set<string>();
+    for (const entry of allFiles) {
+      if (!isSubagentEntry(entry) && !toDeleteSet.has(entry)) {
+        const shortId = deriveShortIdFromFileName(entry.fileName);
+        if (shortId) {
+          retainedNonSubagentShortIds.add(shortId);
+        }
       }
     }
 
-    // Count-based retention check (keep only N most recent deletable sessions)
-    if (maxDeletableSessions !== undefined) {
-      if (i >= maxDeletableSessions) {
-        shouldDelete = true;
+    for (const entry of subagentEntries) {
+      const effectiveActivityMs = getEntryActivityMs(
+        entry,
+        entry.lastUpdated ? Date.parse(entry.lastUpdated) : undefined,
+      );
+      if (
+        effectiveActivityMs === undefined ||
+        effectiveActivityMs >= minRetentionCutoffMs
+      ) {
+        continue;
       }
-    }
 
-    if (shouldDelete) {
+      const shortId = deriveShortIdFromFileName(entry.fileName);
+      if (shortId && retainedNonSubagentShortIds.has(shortId)) {
+        continue;
+      }
+
       sessionsToDelete.push(entry);
     }
   }
@@ -409,6 +477,24 @@ function parseRetentionPeriod(period: string): number {
 }
 
 /**
+ * Resolves the minimum retention period in milliseconds, falling back to DEFAULT_MIN_RETENTION.
+ */
+function resolveMinRetentionMs(
+  minRetention: string | undefined,
+  debugMode = false,
+): number {
+  const period = minRetention || DEFAULT_MIN_RETENTION;
+  try {
+    return parseRetentionPeriod(period);
+  } catch (error) {
+    if (debugMode) {
+      debugLogger.warn(`Failed to parse minRetention: ${error}`);
+    }
+    return parseRetentionPeriod(DEFAULT_MIN_RETENTION);
+  }
+}
+
+/**
  * Validates retention configuration
  */
 function validateRetentionConfig(
@@ -431,16 +517,10 @@ function validateRetentionConfig(
 
     // Enforce minimum retention period
     const minRetention = retentionConfig.minRetention || DEFAULT_MIN_RETENTION;
-    let minRetentionMs: number;
-    try {
-      minRetentionMs = parseRetentionPeriod(minRetention);
-    } catch (error) {
-      // If minRetention format is invalid, fall back to default
-      if (config.getDebugMode()) {
-        debugLogger.warn(`Failed to parse minRetention: ${error}`);
-      }
-      minRetentionMs = parseRetentionPeriod(DEFAULT_MIN_RETENTION);
-    }
+    const minRetentionMs = resolveMinRetentionMs(
+      retentionConfig.minRetention,
+      config.getDebugMode(),
+    );
 
     if (maxAgeMs < minRetentionMs) {
       return `maxAge cannot be less than minRetention (${minRetention})`;

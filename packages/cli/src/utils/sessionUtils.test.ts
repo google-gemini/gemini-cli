@@ -12,6 +12,8 @@ import {
   formatRelativeTime,
   SessionError,
   convertSessionToHistoryFormats,
+  getAllSessionFiles,
+  getSessionFiles,
 } from './sessionUtils.js';
 import {
   SESSION_FILE_PREFIX,
@@ -1594,5 +1596,235 @@ describe('convertSessionToHistoryFormats', () => {
     } else {
       throw new Error('Expected tool_group history item');
     }
+  });
+});
+
+describe('getAllSessionFiles and getSessionFiles', () => {
+  let tmpDir: string;
+  let chatsDir: string;
+
+  beforeEach(async () => {
+    tmpDir = await fs.mkdtemp(path.join(process.cwd(), '.tmp-session-utils-'));
+    chatsDir = path.join(tmpDir, 'chats');
+    await fs.mkdir(chatsDir, { recursive: true });
+  });
+
+  afterEach(async () => {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('classifies valid, non_resumable, subagent (including empty), and corrupted entries cleanly', async () => {
+    const validFile = `${SESSION_FILE_PREFIX}2026-12-18T10-00-valid111.jsonl`;
+    await fs.writeFile(
+      path.join(chatsDir, validFile),
+      JSON.stringify({
+        sessionId: 'valid111-full-uuid',
+        projectHash: 'hash',
+        startTime: '2026-12-18T10:00:00.000Z',
+        lastUpdated: '2026-12-18T10:05:00.000Z',
+      }) +
+        '\n' +
+        JSON.stringify({
+          id: 'm1',
+          type: 'user',
+          content: 'Hello',
+          timestamp: '2026-12-18T10:00:00.000Z',
+        }) +
+        '\n',
+    );
+
+    const nonResumableFile = `${SESSION_FILE_PREFIX}2026-12-18T10-01-empty222.jsonl`;
+    await fs.writeFile(
+      path.join(chatsDir, nonResumableFile),
+      JSON.stringify({
+        sessionId: 'empty222-full-uuid',
+        projectHash: 'hash',
+        startTime: '2026-12-18T10:01:00.000Z',
+        lastUpdated: '2026-12-18T10:02:00.000Z',
+      }) + '\n',
+    );
+
+    const emptySubagentFile = `${SESSION_FILE_PREFIX}2026-12-18T10-02-sub33333.jsonl`;
+    await fs.writeFile(
+      path.join(chatsDir, emptySubagentFile),
+      JSON.stringify({
+        sessionId: 'sub33333-full-uuid',
+        projectHash: 'hash',
+        kind: 'subagent',
+        startTime: '2026-12-18T10:02:00.000Z',
+        lastUpdated: '2026-12-18T10:03:00.000Z',
+      }) + '\n',
+    );
+
+    const corruptFile = `${SESSION_FILE_PREFIX}2026-12-18T10-03-bad44444.jsonl`;
+    await fs.writeFile(path.join(chatsDir, corruptFile), '{not valid json');
+
+    const withoutStats = await getAllSessionFiles(chatsDir);
+    const byNameWithoutStats = new Map(
+      withoutStats.map((e) => [e.fileName, e]),
+    );
+    expect(byNameWithoutStats.get(validFile)?.mtimeMs).toBeUndefined();
+    expect(byNameWithoutStats.get(nonResumableFile)?.mtimeMs).toBeUndefined();
+    expect(byNameWithoutStats.get(emptySubagentFile)?.mtimeMs).toBeUndefined();
+    expect(byNameWithoutStats.get(corruptFile)?.mtimeMs).toBeUndefined();
+
+    const withStats = await getAllSessionFiles(chatsDir, undefined, {
+      includeStats: true,
+    });
+    const byName = new Map(withStats.map((e) => [e.fileName, e]));
+
+    expect(byName.get(validFile)).toMatchObject({
+      fileName: validFile,
+      status: 'valid',
+      sessionId: 'valid111-full-uuid',
+      lastUpdated: '2026-12-18T10:05:00.000Z',
+      isCurrentSession: false,
+    });
+    expect(typeof byName.get(validFile)?.mtimeMs).toBe('number');
+    expect(byName.get(validFile)?.sessionInfo?.id).toBe('valid111-full-uuid');
+
+    expect(byName.get(nonResumableFile)).toMatchObject({
+      fileName: nonResumableFile,
+      sessionInfo: null,
+      status: 'non_resumable',
+      sessionId: 'empty222-full-uuid',
+      lastUpdated: '2026-12-18T10:02:00.000Z',
+      isCurrentSession: false,
+    });
+    expect(typeof byName.get(nonResumableFile)?.mtimeMs).toBe('number');
+
+    expect(byName.get(emptySubagentFile)).toMatchObject({
+      fileName: emptySubagentFile,
+      sessionInfo: null,
+      status: 'subagent',
+      sessionId: 'sub33333-full-uuid',
+      lastUpdated: '2026-12-18T10:03:00.000Z',
+      isCurrentSession: false,
+    });
+    expect(typeof byName.get(emptySubagentFile)?.mtimeMs).toBe('number');
+
+    expect(byName.get(corruptFile)).toMatchObject({
+      fileName: corruptFile,
+      sessionInfo: null,
+      status: 'corrupted',
+      isCurrentSession: false,
+    });
+    expect(byName.get(corruptFile)?.sessionId).toBeUndefined();
+    expect(typeof byName.get(corruptFile)?.mtimeMs).toBe('number');
+
+    // getSessionFiles filters to valid sessions only
+    const validOnly = await getSessionFiles(chatsDir);
+    expect(validOnly).toHaveLength(1);
+    expect(validOnly[0].id).toBe('valid111-full-uuid');
+  });
+
+  it('matches isCurrentSession exactly when sessionId is known and falls back to 8-char prefix only for corrupted files', async () => {
+    const sharedPrefix = 'abc12345';
+    const currentId = `${sharedPrefix}-current-session`;
+    const otherIdWithSamePrefix = `${sharedPrefix}-other-session`;
+
+    const currentNonResumableFile = `${SESSION_FILE_PREFIX}2026-12-18T10-00-unrelated.jsonl`;
+    await fs.writeFile(
+      path.join(chatsDir, currentNonResumableFile),
+      JSON.stringify({
+        sessionId: currentId,
+        projectHash: 'hash',
+        startTime: '2026-12-18T10:00:00.000Z',
+        lastUpdated: '2026-12-18T10:00:00.000Z',
+      }) + '\n',
+    );
+
+    const collidingValidFile = `${SESSION_FILE_PREFIX}2026-12-18T09-00-${sharedPrefix}.jsonl`;
+    await fs.writeFile(
+      path.join(chatsDir, collidingValidFile),
+      JSON.stringify({
+        sessionId: otherIdWithSamePrefix,
+        projectHash: 'hash',
+        startTime: '2026-12-18T09:00:00.000Z',
+        lastUpdated: '2026-12-18T09:05:00.000Z',
+      }) +
+        '\n' +
+        JSON.stringify({
+          id: 'm1',
+          type: 'user',
+          content: 'Different session with colliding shortId',
+          timestamp: '2026-12-18T09:00:00.000Z',
+        }) +
+        '\n',
+    );
+
+    const corruptPrefixMatchFile = `${SESSION_FILE_PREFIX}2026-12-18T10-01-${sharedPrefix}.jsonl`;
+    await fs.writeFile(
+      path.join(chatsDir, corruptPrefixMatchFile),
+      'corrupted',
+    );
+
+    const entries = await getAllSessionFiles(chatsDir, currentId);
+    const byName = new Map(entries.map((e) => [e.fileName, e]));
+
+    // Exact match works for non_resumable even when filename does not contain currentId
+    expect(byName.get(currentNonResumableFile)?.isCurrentSession).toBe(true);
+    // Colliding 8-char prefix does NOT falsely match when sessionId differs
+    expect(byName.get(collidingValidFile)?.isCurrentSession).toBe(false);
+    expect(byName.get(collidingValidFile)?.sessionInfo?.isCurrentSession).toBe(
+      false,
+    );
+    // Corrupted file uses 8-char prefix fallback when currentSessionId.length >= 8
+    expect(byName.get(corruptPrefixMatchFile)?.isCurrentSession).toBe(true);
+
+    // Corrupted fallback requires currentSessionId.length >= 8
+    const shortIdCorruptFile = `${SESSION_FILE_PREFIX}2026-12-18T10-02-short.jsonl`;
+    await fs.writeFile(path.join(chatsDir, shortIdCorruptFile), 'corrupted');
+    const shortEntries = await getAllSessionFiles(chatsDir, 'short');
+    const shortCorruptEntry = shortEntries.find(
+      (e) => e.fileName === shortIdCorruptFile,
+    );
+    expect(shortCorruptEntry?.isCurrentSession).toBe(false);
+  });
+
+  it('anchors fallback current-session matching to trailing -<shortId>.json(l) suffix for custom session IDs', async () => {
+    const unrelatedCorruptFile = `${SESSION_FILE_PREFIX}2026-12-18T10-00-other123.jsonl`;
+    const matchingCustomCorruptFile = `${SESSION_FILE_PREFIX}2026-12-18T10-01-session-.jsonl`;
+    const matchingLegacyJsonFile = `${SESSION_FILE_PREFIX}2026-12-18T10-02-session-.json`;
+
+    await fs.writeFile(
+      path.join(chatsDir, unrelatedCorruptFile),
+      'corrupted unrelated',
+    );
+    await fs.writeFile(
+      path.join(chatsDir, matchingCustomCorruptFile),
+      'corrupted custom',
+    );
+    await fs.writeFile(
+      path.join(chatsDir, matchingLegacyJsonFile),
+      'corrupted custom legacy',
+    );
+
+    const entries = await getAllSessionFiles(chatsDir, 'session-my-debug');
+    const byName = new Map(entries.map((e) => [e.fileName, e]));
+
+    expect(byName.get(unrelatedCorruptFile)?.isCurrentSession).toBe(false);
+    expect(byName.get(matchingCustomCorruptFile)?.isCurrentSession).toBe(true);
+    expect(byName.get(matchingLegacyJsonFile)?.isCurrentSession).toBe(true);
+
+    // Sanitizes special characters to match chatRecordingService filename generation
+    const sanitizedSuffixCorruptFile = `${SESSION_FILE_PREFIX}2026-12-18T10-03-foo_bar_.jsonl`;
+    await fs.writeFile(
+      path.join(chatsDir, sanitizedSuffixCorruptFile),
+      'corrupted sanitized',
+    );
+    const sanitizedEntries = await getAllSessionFiles(
+      chatsDir,
+      'foo/bar!baz-123',
+    );
+    const sanitizedByName = new Map(
+      sanitizedEntries.map((e) => [e.fileName, e]),
+    );
+    expect(
+      sanitizedByName.get(sanitizedSuffixCorruptFile)?.isCurrentSession,
+    ).toBe(true);
+    expect(sanitizedByName.get(unrelatedCorruptFile)?.isCurrentSession).toBe(
+      false,
+    );
   });
 });

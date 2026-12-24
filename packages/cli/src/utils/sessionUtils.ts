@@ -7,6 +7,7 @@
 import {
   checkExhaustive,
   partListUnionToString,
+  sanitizeFilenamePart,
   SESSION_FILE_PREFIX,
   CoreToolCallStatus,
   type Storage,
@@ -121,13 +122,32 @@ export interface SessionInfo {
 }
 
 /**
+ * Classification of a scanned session file.
+ */
+export type SessionFileStatus =
+  | 'valid'
+  | 'non_resumable'
+  | 'subagent'
+  | 'corrupted';
+
+/**
  * Represents a session file, which may be valid or corrupted.
  */
 export interface SessionFileEntry {
   /** Full filename including .json extension */
   fileName: string;
-  /** Parsed session info if valid, null if corrupted */
+  /** Parsed session info if valid, null if corrupted or non-resumable/subagent */
   sessionInfo: SessionInfo | null;
+  /** Classification of the session file */
+  status?: SessionFileStatus;
+  /** File modification timestamp in milliseconds */
+  mtimeMs?: number;
+  /** Parsed session ID when available */
+  sessionId?: string;
+  /** ISO timestamp of last activity when available */
+  lastUpdated?: string;
+  /** Whether this entry belongs to the current active session */
+  isCurrentSession?: boolean;
 }
 
 /**
@@ -223,6 +243,8 @@ export const formatRelativeTime = (
 export interface GetSessionOptions {
   /** Whether to load full message content (needed for search) */
   includeFullContent?: boolean;
+  /** Whether to stat every session file to populate mtimeMs */
+  includeStats?: boolean;
 }
 
 /**
@@ -255,27 +277,79 @@ export const getAllSessionFiles = async (
       )
       .sort(); // Sort by filename, which includes timestamp
 
+    const safeCurrentShortId = currentSessionId
+      ? sanitizeFilenamePart(currentSessionId).slice(0, 8)
+      : '';
+    const isFallbackCurrentSession = (file: string): boolean =>
+      Boolean(
+        safeCurrentShortId.length === 8 &&
+          (file.endsWith(`-${safeCurrentShortId}.json`) ||
+            file.endsWith(`-${safeCurrentShortId}.jsonl`)),
+      );
+
     const sessionPromises = sessionFiles.map(
       async (file): Promise<SessionFileEntry> => {
         const filePath = path.join(chatsDir, file);
+        const fileStat = options.includeStats
+          ? await fs.stat(filePath).catch(() => undefined)
+          : undefined;
+        const mtimeMs = fileStat?.mtimeMs;
         try {
           const content = await loadConversationRecord(filePath, {
             metadataOnly: !options.includeFullContent,
           });
-          if (!content) {
-            return { fileName: file, sessionInfo: null };
+          if (!content || !content.sessionId) {
+            // Missing file/content or required fields - treat as corrupted
+            return {
+              fileName: file,
+              sessionInfo: null,
+              status: 'corrupted',
+              mtimeMs,
+              isCurrentSession: isFallbackCurrentSession(file),
+            };
           }
 
-          // Validate required fields
-          if (!content.sessionId) {
-            // Missing required fields - treat as corrupted
-            return { fileName: file, sessionInfo: null };
+          const isCurrentSession = Boolean(
+            currentSessionId && content.sessionId === currentSessionId,
+          );
+
+          // Skip subagent sessions - these are implementation details of a tool call
+          // and shouldn't be surfaced for resumption in the main agent history.
+          // Check before !hasResumableContent so empty subagent files keep status 'subagent'.
+          if (content.kind === 'subagent') {
+            return {
+              fileName: file,
+              sessionInfo: null,
+              status: 'subagent',
+              mtimeMs,
+              sessionId: content.sessionId,
+              lastUpdated: content.lastUpdated || content.startTime,
+              isCurrentSession,
+            };
+          }
+
+          // Skip sessions with no resumable conversation content, including
+          // startup-only, system-only, command-only, and internal-context-only
+          // sessions.
+          if (!content.hasResumableContent) {
+            return {
+              fileName: file,
+              sessionInfo: null,
+              status: 'non_resumable',
+              mtimeMs,
+              sessionId: content.sessionId,
+              lastUpdated: content.lastUpdated || content.startTime,
+              isCurrentSession,
+            };
           }
 
           const fileTimestamp =
             !content.startTime || !content.lastUpdated
               ? (
-                  await fs.stat(filePath).catch(() => undefined)
+                  fileStat ??
+                  (!options.includeStats
+                    ? await fs.stat(filePath).catch(() => undefined)
+                    : undefined)
                 )?.mtime.toISOString()
               : undefined;
           const fallbackTimestamp = fileTimestamp ?? new Date().toISOString();
@@ -284,25 +358,9 @@ export const getAllSessionFiles = async (
           const lastUpdated =
             content.lastUpdated || content.startTime || fallbackTimestamp;
 
-          // Skip sessions with no resumable conversation content, including
-          // startup-only, system-only, command-only, and internal-context-only
-          // sessions.
-          if (!content.hasResumableContent) {
-            return { fileName: file, sessionInfo: null };
-          }
-
-          // Skip subagent sessions - these are implementation details of a tool call
-          // and shouldn't be surfaced for resumption in the main agent history.
-          if (content.kind === 'subagent') {
-            return { fileName: file, sessionInfo: null };
-          }
-
           const firstUserMessage = content.firstUserMessage
             ? cleanMessage(content.firstUserMessage)
             : extractFirstUserMessage(content.messages);
-          const isCurrentSession = currentSessionId
-            ? file.includes(currentSessionId.slice(0, 8))
-            : false;
 
           let fullContent: string | undefined;
           let messages:
@@ -340,10 +398,24 @@ export const getAllSessionFiles = async (
             messages,
           };
 
-          return { fileName: file, sessionInfo };
+          return {
+            fileName: file,
+            sessionInfo,
+            status: 'valid',
+            mtimeMs,
+            sessionId: content.sessionId,
+            lastUpdated,
+            isCurrentSession,
+          };
         } catch {
           // File is corrupted (can't read or parse JSON)
-          return { fileName: file, sessionInfo: null };
+          return {
+            fileName: file,
+            sessionInfo: null,
+            status: 'corrupted',
+            mtimeMs,
+            isCurrentSession: isFallbackCurrentSession(file),
+          };
         }
       },
     );
@@ -377,7 +449,7 @@ export const getSessionFiles = async (
   // Filter out corrupted files and extract SessionInfo
   const validSessions = allFiles
     .filter(
-      (entry): entry is { fileName: string; sessionInfo: SessionInfo } =>
+      (entry): entry is SessionFileEntry & { sessionInfo: SessionInfo } =>
         entry.sessionInfo !== null,
     )
     .map((entry) => entry.sessionInfo);
