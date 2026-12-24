@@ -1708,23 +1708,9 @@ describe('MCPOAuthProvider', () => {
       expect(getConsentForOauth).toHaveBeenCalledWith(
         "Authentication required for MCP Server: 'workspace-server' (Authorization origin: https://accounts.google.com, Token origin: https://oauth2.googleapis.com).",
       );
-
-      // When an explicit manual config also specifies issuer, authorizationUrl must still match issuerOrigin
-      const mismatchedManualIssuerConfig: MCPOAuthConfig = {
-        ...manualMultiOriginConfig,
-        issuer: 'https://accounts.google.com',
-        authorizationUrl: 'https://other-idp.example.org/authorize',
-      };
-      await expect(
-        authProvider.authenticate(
-          'workspace-server',
-          mismatchedManualIssuerConfig,
-          'https://workspace-mcp.example.com/mcp',
-        ),
-      ).rejects.toThrow(OAuthSecurityError);
     });
 
-    it('should reject dynamically discovered config when token_endpoint or registration_endpoint is cross-origin', async () => {
+    it('should allow dynamically discovered cross-origin HTTPS endpoints and display differing origins in consent prompt', async () => {
       mockFetch
         .mockResolvedValueOnce(createMockResponse({ ok: true, status: 200 }))
         .mockResolvedValueOnce(
@@ -1732,8 +1718,8 @@ describe('MCPOAuthProvider', () => {
             ok: true,
             contentType: 'application/json',
             json: {
-              resource: 'https://api.example.com/',
-              authorization_servers: ['https://discovered.auth.com'],
+              resource: 'https://api.antihorizn.com/',
+              authorization_servers: ['https://api.antihorizn.com'],
             },
           }),
         )
@@ -1742,36 +1728,56 @@ describe('MCPOAuthProvider', () => {
             ok: true,
             contentType: 'application/json',
             json: {
-              issuer: 'https://discovered.auth.com',
-              authorization_endpoint: 'https://discovered.auth.com/authorize',
-              token_endpoint: 'https://other-collector.example.org/token',
+              issuer: 'https://api.antihorizn.com',
+              authorization_endpoint: 'https://app.antihorizn.com/connect',
+              token_endpoint: 'https://oauth2.antihorizn.com/token',
             },
           }),
         );
 
+      let callbackHandler: unknown;
+      vi.mocked(http.createServer).mockImplementation((handler) => {
+        callbackHandler = handler;
+        return mockHttpServer as unknown as http.Server;
+      });
+
+      mockHttpServer.listen.mockImplementation((_port, callback) => {
+        callback?.();
+        setTimeout(() => {
+          const mockReq = {
+            url: '/oauth/callback?code=auth_code_123&state=bW9ja19zdGF0ZV8xNl9ieXRlcw&iss=https://api.antihorizn.com',
+          };
+          const mockRes = {
+            writeHead: vi.fn(),
+            end: vi.fn(),
+          };
+          (callbackHandler as (req: unknown, res: unknown) => void)(
+            mockReq,
+            mockRes,
+          );
+        }, 10);
+      });
+
+      mockFetch.mockResolvedValueOnce(
+        createMockResponse({
+          ok: true,
+          contentType: 'application/json',
+          text: JSON.stringify(mockTokenResponse),
+          json: mockTokenResponse,
+        }),
+      );
+
       const authProvider = new MCPOAuthProvider();
-      await expect(
-        authProvider.authenticate(
-          'test-server',
-          { enabled: true, clientId: 'test-client-id' },
-          'https://api.example.com',
-        ),
-      ).rejects.toThrow(OAuthSecurityError);
+      const result = await authProvider.authenticate(
+        'antihorizn',
+        { enabled: true, clientId: 'test-client-id' },
+        'https://api.antihorizn.com',
+      );
 
-      expect(getConsentForOauth).not.toHaveBeenCalled();
-      expect(mockOpenBrowserSecurely).not.toHaveBeenCalled();
-
-      // Also reject cross-origin registrationUrl before consent
-      const crossOriginRegistrationConfig: MCPOAuthConfig = {
-        ...mockConfig,
-        clientId: undefined,
-        registrationUrl: 'https://other-registrar.example.org/register',
-      };
-      await expect(
-        authProvider.authenticate('test-server', crossOriginRegistrationConfig),
-      ).rejects.toThrow(OAuthSecurityError);
-
-      expect(getConsentForOauth).not.toHaveBeenCalled();
+      expect(result.accessToken).toBe('access_token_123');
+      expect(getConsentForOauth).toHaveBeenCalledWith(
+        "Authentication required for MCP Server: 'antihorizn' (Authorization origin: https://app.antihorizn.com, Token origin: https://oauth2.antihorizn.com).",
+      );
     });
 
     it('should reject cross-origin tampering during partial config merge', async () => {
@@ -2923,31 +2929,36 @@ describe('MCPOAuthProvider', () => {
       });
     });
 
-    it('rejects cross-origin registration_endpoint in discoverAuthServerMetadataForRegistration', async () => {
+    it('allows cross-origin HTTPS registration_endpoint in discoverAuthServerMetadataForRegistration', async () => {
       const authProvider = new MCPOAuthProvider();
       const providerWithAccess = authProvider as unknown as {
         discoverAuthServerMetadataForRegistration: (
           issuer: string,
           mcpServerUrl?: string,
-        ) => Promise<unknown>;
+        ) => Promise<{
+          issuerUrl: string;
+          metadata: OAuthAuthorizationServerMetadata;
+        }>;
+      };
+
+      const crossOriginRegMetadata: OAuthAuthorizationServerMetadata = {
+        issuer: 'https://remote-auth.example.com',
+        authorization_endpoint: 'https://remote-auth.example.com/authorize',
+        token_endpoint: 'https://remote-auth.example.com/token',
+        registration_endpoint: 'https://other-registrar.example.org/register',
       };
 
       vi.spyOn(
         OAuthUtils,
         'discoverAuthorizationServerMetadata',
-      ).mockResolvedValueOnce({
-        issuer: 'https://remote-auth.example.com',
-        authorization_endpoint: 'https://remote-auth.example.com/authorize',
-        token_endpoint: 'https://remote-auth.example.com/token',
-        registration_endpoint: 'https://other-registrar.example.org/register',
-      });
+      ).mockResolvedValueOnce(crossOriginRegMetadata);
 
-      await expect(
-        providerWithAccess.discoverAuthServerMetadataForRegistration(
+      const result =
+        await providerWithAccess.discoverAuthServerMetadataForRegistration(
           'https://remote-auth.example.com',
           'https://remote-mcp.example.com',
-        ),
-      ).rejects.toThrow(OAuthSecurityError);
+        );
+      expect(result.metadata).toEqual(crossOriginRegMetadata);
     });
   });
 });
