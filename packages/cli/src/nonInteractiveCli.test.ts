@@ -23,6 +23,7 @@ import {
   CoreEvent,
   CoreToolCallStatus,
   JsonStreamEventType,
+  SHELL_TOOL_NAME,
   TRUE_EMPTY_RESPONSE_MESSAGE,
 } from '@google/gemini-cli-core';
 import type { Part } from '@google/genai';
@@ -3151,6 +3152,76 @@ describe('runNonInteractive', () => {
         expect.stringContaining('[WARNING] --raw-output is enabled'),
       );
     });
+
+    it.each([false, true])(
+      'reports non-zero shell exits in stream-json and continues the turn (agent session: %s)',
+      async (useAgentSession) => {
+        vi.mocked(
+          mockConfig.getAgentSessionNoninteractiveEnabled,
+        ).mockReturnValue(useAgentSession);
+        vi.mocked(mockConfig.getOutputFormat).mockReturnValue(
+          OutputFormat.STREAM_JSON,
+        );
+        vi.spyOn(uiTelemetryService, 'getMetrics').mockReturnValue(
+          MOCK_SESSION_METRICS,
+        );
+        const request = {
+          callId: 'shell-1',
+          name: SHELL_TOOL_NAME,
+          args: { command: 'exit 42' },
+          isClientInitiated: false,
+          prompt_id: 'prompt-shell',
+        };
+        mockSchedulerSchedule.mockResolvedValue([
+          {
+            status: CoreToolCallStatus.Success,
+            request,
+            response: {
+              callId: request.callId,
+              responseParts: [{ text: 'Exit Code: 42' }],
+              resultDisplay: 'partial output',
+              data: { isError: true, exitCode: 42 },
+            },
+          },
+        ]);
+        mockGeminiClient.sendMessageStream
+          .mockReturnValueOnce(
+            createStreamFromEvents([
+              { type: GeminiEventType.ToolCallRequest, value: request },
+            ]),
+          )
+          .mockReturnValueOnce(
+            createStreamFromEvents([
+              { type: GeminiEventType.Content, value: 'Recovered' },
+            ]),
+          );
+
+        await runNonInteractive({
+          config: mockConfig,
+          settings: mockSettings,
+          input: 'Run command',
+          prompt_id: request.prompt_id,
+        });
+
+        const events = getWrittenOutput()
+          .trim()
+          .split('\n')
+          .map((line): unknown => JSON.parse(line));
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            type: JsonStreamEventType.TOOL_RESULT,
+            tool_id: request.callId,
+            status: 'error',
+            output: 'partial output',
+            error: {
+              type: ToolErrorType.SHELL_EXECUTE_ERROR,
+              message: 'Command exited with code 42',
+            },
+          }),
+        );
+        expect(mockGeminiClient.sendMessageStream).toHaveBeenCalledTimes(2);
+      },
+    );
 
     it('should report cancelled tool calls as success in stream-json mode (legacy parity)', async () => {
       const toolCallEvent: ServerGeminiStreamEvent = {

@@ -49,6 +49,7 @@ import { handleSlashCommand } from './nonInteractiveCliCommands.js';
 import { ConsolePatcher } from './ui/utils/ConsolePatcher.js';
 import { handleAtCommand } from './ui/hooks/atCommandProcessor.js';
 import {
+  getShellExitError,
   handleError,
   handleToolError,
   handleCancellationError,
@@ -576,12 +577,18 @@ export async function runNonInteractive(
             const requestInfo = completedToolCall.request;
 
             if (streamFormatter) {
+              const shellError = getShellExitError(
+                requestInfo.name,
+                toolResponse.data,
+              );
               streamFormatter.emitEvent({
                 type: JsonStreamEventType.TOOL_RESULT,
                 timestamp: new Date().toISOString(),
                 tool_id: requestInfo.callId,
                 status:
-                  completedToolCall.status === 'error' ? 'error' : 'success',
+                  completedToolCall.status === 'error' || shellError
+                    ? 'error'
+                    : 'success',
                 output:
                   typeof toolResponse.resultDisplay === 'string'
                     ? toolResponse.resultDisplay
@@ -591,7 +598,7 @@ export async function runNonInteractive(
                       type: toolResponse.errorType || 'TOOL_EXECUTION_ERROR',
                       message: toolResponse.error.message,
                     }
-                  : undefined,
+                  : shellError,
               });
             }
 

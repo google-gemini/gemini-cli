@@ -1503,6 +1503,43 @@ EOF`;
       expect(result.llmContent).not.toContain('Exit Code:');
     });
 
+    it('preserves a non-zero exit code when summarizing shell output', async () => {
+      vi.mocked(mockConfig.getSummarizeToolOutputConfig).mockReturnValue({
+        [SHELL_TOOL_NAME]: { tokenBudget: 1000 },
+      });
+      vi.mocked(summarizer.summarizeToolOutput).mockResolvedValue('summary');
+      const invocation = shellTool.build({ command: 'exit 42' });
+      const promise = invocation.execute({ abortSignal: mockAbortSignal });
+      resolveShellExecution({ output: 'partial output', exitCode: 42 });
+
+      const result = await promise;
+      expect(result.llmContent).toContain('summary');
+      expect(result.data).toEqual({ isError: true, exitCode: 42 });
+    });
+
+    it('preserves background execution data when summarizing shell output', async () => {
+      vi.mocked(mockConfig.getSummarizeToolOutputConfig).mockReturnValue({
+        [SHELL_TOOL_NAME]: { tokenBudget: 1000 },
+      });
+      vi.mocked(summarizer.summarizeToolOutput).mockResolvedValue('summary');
+      const invocation = shellTool.build({ command: 'npm run dev' });
+      const promise = invocation.execute({ abortSignal: mockAbortSignal });
+      resolveShellExecution({
+        backgrounded: true,
+        exitCode: null,
+        pid: 12345,
+        output: 'Server started',
+      });
+
+      const result = await promise;
+      expect(result.llmContent).toContain('summary');
+      expect(result.data).toEqual({
+        pid: 12345,
+        command: 'npm run dev',
+        initialOutput: 'Server started',
+      });
+    });
+
     it('should include Exit Code when command fails (non-zero exit code)', async () => {
       const invocation = shellTool.build({ command: 'false' });
       const promise = invocation.execute({ abortSignal: mockAbortSignal });

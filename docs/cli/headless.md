@@ -29,7 +29,9 @@ Returns a stream of newline-delimited JSON (JSONL) events.
   - `init`: Session metadata (session ID, model).
   - `message`: User and assistant message chunks.
   - `tool_use`: Tool call requests with arguments.
-  - `tool_result`: Output from executed tools.
+  - `tool_result`: Output from executed tools. When a shell command exits with a
+    nonzero code, the event reports `"status": "error"` and includes the exit
+    code in `error.message`. The session can continue after a failed command.
   - `error`: Non-fatal warnings and system errors.
   - `result`: Final outcome with aggregated statistics and per-model token usage
     breakdowns.
