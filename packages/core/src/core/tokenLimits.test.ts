@@ -4,13 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect } from 'vitest';
+import { createHash } from 'node:crypto';
+import { describe, it, expect, afterEach } from 'vitest';
 import {
   tokenLimit,
   outputTokenLimit,
   DEFAULT_TOKEN_LIMIT,
   DEFAULT_OUTPUT_TOKEN_LIMIT,
 } from './tokenLimits.js';
+import {
+  registerModelListingFacts,
+  clearModelMetadataFacts,
+} from './modelsMetadata.js';
 import {
   BASE_GEMINI_FLASH_LITE_MODEL,
   BASE_GEMINI_FLASH_MODEL,
@@ -93,5 +98,60 @@ describe('outputTokenLimit', () => {
 
   it('should have the correct default output token limit value', () => {
     expect(DEFAULT_OUTPUT_TOKEN_LIMIT).toBe(65_536);
+  });
+});
+
+describe('models-metadata describedby integration', () => {
+  afterEach(() => {
+    clearModelMetadataFacts();
+  });
+
+  function makeListing(
+    modelId: string,
+    limit: { context?: number; output?: number },
+  ) {
+    const raw = Buffer.from(JSON.stringify({ layer: 'model', limit }), 'utf8');
+    return {
+      data: [
+        {
+          id: modelId,
+          describedby: [
+            {
+              mediaType: 'application/json',
+              size: raw.length,
+              digest:
+                'sha256:' + createHash('sha256').update(raw).digest('hex'),
+              data: raw.toString('base64'),
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  it('prefers verified listing facts over bundled defaults', () => {
+    registerModelListingFacts(
+      makeListing('custom-model', { context: 512_000, output: 16_384 }),
+    );
+    expect(tokenLimit('custom-model')).toBe(512_000);
+    expect(outputTokenLimit('custom-model')).toBe(16_384);
+
+    registerModelListingFacts(
+      makeListing(DEFAULT_GEMINI_MODEL, { context: 2_000_000, output: 32_768 }),
+    );
+    expect(tokenLimit(DEFAULT_GEMINI_MODEL)).toBe(2_000_000);
+    expect(outputTokenLimit(DEFAULT_GEMINI_MODEL)).toBe(32_768);
+  });
+
+  it('falls back to bundled defaults when descriptor digest is tampered', () => {
+    const listing = makeListing(DEFAULT_GEMINI_MODEL, {
+      context: 123,
+      output: 456,
+    });
+    listing.data[0].describedby[0].digest = 'sha256:' + '0'.repeat(64);
+    registerModelListingFacts(listing, () => {});
+
+    expect(tokenLimit(DEFAULT_GEMINI_MODEL)).toBe(1_048_576);
+    expect(outputTokenLimit(DEFAULT_GEMINI_MODEL)).toBe(65_536);
   });
 });
