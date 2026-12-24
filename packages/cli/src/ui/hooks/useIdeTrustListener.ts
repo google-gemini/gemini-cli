@@ -32,6 +32,7 @@ export function useIdeTrustListener() {
   const [connectionStatus, setConnectionStatus] = useState<IDEConnectionStatus>(
     IDEConnectionStatus.Disconnected,
   );
+  const hasInitializedTrust = useRef(false);
   const previousTrust = useRef<boolean | undefined>(undefined);
   const [restartReason, setRestartReason] = useState<RestartReason>('NONE');
   const [needsRestart, setNeedsRestart] = useState(false);
@@ -78,13 +79,18 @@ export function useIdeTrustListener() {
   useEffect(() => {
     const currentTrust = isWorkspaceTrusted(settings.merged).isTrusted;
     // Trigger a restart if the overall trust status for the CLI has changed,
-    // but not on the initial trust value.
+    // but not on the initial trust evaluation. When transitioning from
+    // undecided (`undefined`), only trigger a restart if the IDE actually
+    // supplied a trust value (avoiding spurious restarts when the user
+    // selects "Don't trust" locally without an IDE).
     if (
-      previousTrust.current !== undefined &&
-      previousTrust.current !== currentTrust
+      hasInitializedTrust.current &&
+      previousTrust.current !== currentTrust &&
+      (previousTrust.current !== undefined || isIdeTrusted !== undefined)
     ) {
       setNeedsRestart(true);
     }
+    hasInitializedTrust.current = true;
     previousTrust.current = currentTrust;
   }, [isIdeTrusted, settings.merged]);
 

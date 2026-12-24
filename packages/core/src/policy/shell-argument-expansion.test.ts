@@ -230,6 +230,15 @@ describe('shell argument expansion handling', () => {
           ).toBe(PolicyDecision.ASK_USER);
         });
       }
+
+      it('fails closed to ASK_USER when shellParse throws on malformed parameter substitution even with an ALLOW rule', async () => {
+        expect(
+          await decide('rm -rf / "${a:-\'${\'}"', mode, [
+            DEFAULT_SHELL_RULE,
+            ALLOW_ALL_SHELL_RULE,
+          ]),
+        ).toBe(PolicyDecision.ASK_USER);
+      });
     },
   );
 });

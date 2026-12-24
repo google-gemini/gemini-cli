@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import os from 'node:os';
 import path from 'node:path';
 import { type FunctionCall } from '@google/genai';
 import {
@@ -25,6 +26,7 @@ import {
 } from '../utils/shell-utils.js';
 import { runWithCommandParseCache } from '../utils/shell-parse-cache.js';
 import { parse as shellParse } from 'shell-quote';
+import { tokenizeWindowsShellCommand } from '../sandbox/windows/commandSafety.js';
 import { isSubpath } from '../utils/paths.js';
 import {
   PolicyDecision,
@@ -64,6 +66,19 @@ import {
   NoopSandboxManager,
   type SandboxPermissions,
 } from '../services/sandboxManager.js';
+
+function parseShellArgsForPolicy(command: string): string[] | null {
+  try {
+    if (os.platform() === 'win32') {
+      return tokenizeWindowsShellCommand(command);
+    }
+    return shellParse(command, (key) => `$${key}`).map(
+      extractStringFromParseEntry,
+    );
+  } catch {
+    return null;
+  }
+}
 
 const MAX_POLICY_WRAPPER_DEPTH = 5;
 
@@ -448,8 +463,16 @@ export class PolicyEngine {
     }
     await initializeShellParsers();
     try {
-      const parsedObjArgs = shellParse(command);
-      const parsedArgs = parsedObjArgs.map(extractStringFromParseEntry);
+      const parsedArgs = parseShellArgsForPolicy(command);
+      if (parsedArgs === null) {
+        if (this.approvalMode === ApprovalMode.YOLO) {
+          return decision;
+        }
+        debugLogger.debug(
+          `[PolicyEngine.check] Failed to parse shell command arguments, forcing ASK_USER: ${command}`,
+        );
+        return PolicyDecision.ASK_USER;
+      }
 
       const workspace =
         typeof this.sandboxManager.getWorkspace === 'function'
@@ -831,8 +854,9 @@ export class PolicyEngine {
       effectiveCwd !== workspace &&
       !isSubpath(workspace, effectiveCwd) &&
       this.approvalMode !== ApprovalMode.YOLO;
-    const parsedObjArgs = shellParse(command);
-    const parsedArgs = parsedObjArgs.map(extractStringFromParseEntry);
+    const parsedArgsOrNull = parseShellArgsForPolicy(command);
+    const parsedArgs = parsedArgsOrNull ?? [];
+    const hasUnparseableArgs = parsedArgsOrNull === null;
     const isUntrustedGit =
       !this.isTrustedFolder() && containsGitCommand(command, parsedArgs);
     const isDangerous =
@@ -849,6 +873,7 @@ export class PolicyEngine {
       !hasTopLevelRedirectionDowngrade &&
       !hasTopLevelCommandSubstitutionDowngrade &&
       !hasTopLevelHeuristicDowngrade &&
+      !hasUnparseableArgs &&
       !isOutsideWorkspace &&
       !isUntrustedGit &&
       !isDangerous &&
