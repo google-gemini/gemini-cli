@@ -304,6 +304,79 @@ describe('mcp-client', () => {
       consoleWarnSpy.mockRestore();
     });
 
+    it('should assign unique registry names when discovered tools exceed 63 chars and differ only in middle (#28970)', async () => {
+      const mockedClient = {
+        connect: vi.fn(),
+        discover: vi.fn(),
+        disconnect: vi.fn(),
+        getStatus: vi.fn(),
+        registerCapabilities: vi.fn(),
+        setRequestHandler: vi.fn(),
+        setNotificationHandler: vi.fn(),
+        getServerCapabilities: vi.fn().mockReturnValue({ tools: {} }),
+        listTools: vi.fn().mockResolvedValue({
+          tools: [
+            {
+              name: 'createConfluencePageWithAttachmentsAndPermissions',
+              inputSchema: { type: 'object', properties: {} },
+            },
+            {
+              name: 'deleteConfluencePageWithAttachmentsAndPermissions',
+              inputSchema: { type: 'object', properties: {} },
+            },
+          ],
+        }),
+        listPrompts: vi.fn().mockResolvedValue({ prompts: [] }),
+        request: vi.fn().mockResolvedValue({}),
+      };
+      vi.mocked(ClientLib.Client).mockReturnValue(
+        mockedClient as unknown as ClientLib.Client,
+      );
+      vi.spyOn(SdkClientStdioLib, 'StdioClientTransport').mockReturnValue(
+        {} as SdkClientStdioLib.StdioClientTransport,
+      );
+      const mockedToolRegistry = {
+        registerTool: vi.fn(),
+        sortTools: vi.fn(),
+        getToolsByServer: vi.fn().mockReturnValue([]),
+        getMessageBus: vi.fn().mockReturnValue(undefined),
+      } as unknown as ToolRegistry;
+      const promptRegistry = {
+        registerPrompt: vi.fn(),
+        getPromptsByServer: vi.fn().mockReturnValue([]),
+        removePromptsByServer: vi.fn(),
+      } as unknown as PromptRegistry;
+      const resourceRegistry = {
+        getResourcesByServer: vi.fn().mockReturnValue([]),
+        setResourcesForServer: vi.fn(),
+        removeResourcesByServer: vi.fn(),
+      } as unknown as ResourceRegistry;
+      const client = new McpClient(
+        'atlassian-rovo-mcp-server-cloud',
+        { command: 'test-command' },
+        workspaceContext,
+        MOCK_CONTEXT,
+        false,
+        '0.0.1',
+      );
+      await client.connect();
+      await client.discoverInto(MOCK_CONTEXT, {
+        toolRegistry: mockedToolRegistry,
+        promptRegistry,
+        resourceRegistry,
+      });
+
+      expect(mockedToolRegistry.registerTool).toHaveBeenCalledTimes(2);
+      const registeredTools = vi
+        .mocked(mockedToolRegistry.registerTool)
+        .mock.calls.map((call) => call[0]);
+      const names = registeredTools.map((t) => t.name);
+      expect(new Set(names).size).toBe(2);
+      for (const name of names) {
+        expect(name.length).toBeLessThanOrEqual(63);
+      }
+    });
+
     it('should propagate errors when discovering prompts', async () => {
       const mockedClient = {
         connect: vi.fn(),

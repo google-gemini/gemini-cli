@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { createHash } from 'node:crypto';
 import { safeJsonStringify } from '../utils/safeJsonStringify.js';
 import { debugLogger } from '../utils/debugLogger.js';
 import {
@@ -720,30 +721,38 @@ function getStringifiedResultForDisplay(rawResponse: Part[]): string {
  * @see https://docs.cloud.google.com/vertex-ai/generative-ai/docs/model-reference/function-calling#functiondeclaration
  */
 const MAX_FUNCTION_NAME_LENGTH = 64;
+const TRUNCATED_HASH_LENGTH = 8;
+const TRUNCATED_HEAD_LENGTH = 27;
 
 /** Visible for testing */
 export function generateValidName(name: string) {
   // Enforce the mcp_ prefix for all generated MCP tool names
-  let validToolname = name.startsWith('mcp_') ? name : `mcp_${name}`;
+  const canonicalName = name.startsWith('mcp_') ? name : `mcp_${name}`;
 
   // Replace invalid characters with underscores to conform to Gemini API:
   // ^[a-zA-Z_][a-zA-Z0-9_\-.:]{0,63}$
-  validToolname = validToolname.replace(/[^a-zA-Z0-9_\-.:]/g, '_');
+  let validToolname = canonicalName.replace(/[^a-zA-Z0-9_\-.:]/g, '_');
 
   // Ensure it starts with a letter or underscore
   if (/^[^a-zA-Z_]/.test(validToolname)) {
     validToolname = `_${validToolname}`;
   }
 
-  // If longer than the API limit, replace middle with '...'
+  // If longer than the API limit, embed a short digest of the canonical name
+  // between the retained head and tail so truncated names stay unique and valid.
   // Note: We use 63 instead of 64 to be safe, as some environments have off-by-one behaviors.
   const safeLimit = MAX_FUNCTION_NAME_LENGTH - 1;
   if (validToolname.length > safeLimit) {
     debugLogger.warn(
       `Truncating MCP tool name "${validToolname}" to fit within the 64 character limit. This tool may require user approval.`,
     );
-    validToolname =
-      validToolname.slice(0, 30) + '...' + validToolname.slice(-30);
+    const digest = createHash('sha256')
+      .update(canonicalName)
+      .digest('hex')
+      .slice(0, TRUNCATED_HASH_LENGTH);
+    const tailLength =
+      safeLimit - TRUNCATED_HEAD_LENGTH - TRUNCATED_HASH_LENGTH - 2;
+    validToolname = `${validToolname.slice(0, TRUNCATED_HEAD_LENGTH)}_${digest}_${validToolname.slice(-tailLength)}`;
   }
 
   return validToolname;
