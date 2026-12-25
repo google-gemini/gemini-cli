@@ -31,6 +31,7 @@ vi.unmock('../config/storage.js');
 
 vi.mock('../utils/security.js', () => ({
   isDirectorySecure: vi.fn().mockResolvedValue({ secure: true }),
+  isFileAndDirectorySecureSync: vi.fn().mockReturnValue({ secure: true }),
 }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
