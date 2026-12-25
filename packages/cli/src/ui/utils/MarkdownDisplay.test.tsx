@@ -5,9 +5,42 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { MarkdownDisplay } from './MarkdownDisplay.js';
+import { MarkdownDisplay, parseTableRow } from './MarkdownDisplay.js';
 import { LoadedSettings } from '../../config/settings.js';
 import { renderWithProviders } from '../../test-utils/render.js';
+
+describe('parseTableRow', () => {
+  it.each([
+    { line: '| |', expected: [''] },
+    { line: '  | a | b |  ', expected: ['a', 'b'] },
+    { line: '| a\\|b | | c |', expected: ['a|b', '', 'c'] },
+    { line: '||x\\|y||', expected: ['', 'x|y', ''] },
+    { line: '| \\|a | b\\||', expected: ['|a', 'b|'] },
+    { line: '| a | b\\||', expected: ['a', 'b|'] },
+    { line: '| a | b\\| |', expected: ['a', 'b|'] },
+    { line: '| a | b\\\\|', expected: ['a', 'b\\\\'] },
+    { line: '| a\\\\| b |', expected: ['a\\\\', 'b'] },
+    { line: '| a\\\\\\|b | c |', expected: ['a\\\\|b', 'c'] },
+    { line: '| `a\\|b` | c |', expected: ['`a|b`', 'c'] },
+  ])('parses $line', ({ line, expected }) => {
+    expect(parseTableRow(line)).toEqual(expected);
+  });
+
+  it('preserves backslashes in Windows paths', () => {
+    const line = String.raw`| C:\Users\foo | \\server\share |`;
+    expect(parseTableRow(line)).toEqual([
+      String.raw`C:\Users\foo`,
+      String.raw`\\server\share`,
+    ]);
+  });
+
+  it.each(['||', 'a | b |', '| a | b', '| a | b \\|', '| a | b \\\\\\|'])(
+    'rejects invalid row %s',
+    (line) => {
+      expect(parseTableRow(line)).toBeNull();
+    },
+  );
+});
 
 describe('<MarkdownDisplay />', () => {
   const baseProps = {
@@ -152,6 +185,60 @@ Test
       );
       expect(lastFrame()).toMatchSnapshot();
       unmount();
+    });
+
+    async function renderTable(lines: string[]) {
+      const { lastFrame, unmount } = await renderWithProviders(
+        <MarkdownDisplay {...baseProps} text={lines.join(eol)} />,
+      );
+      const frame = lastFrame();
+      unmount();
+      return frame
+        .split('\n')
+        .filter((line) => line.startsWith('│'))
+        .map((line) =>
+          line
+            .split('│')
+            .slice(1, -1)
+            .map((cell) => cell.trim()),
+        );
+    }
+
+    it('renders escaped pipes in headers, code, and text', async () => {
+      const rows = await renderTable([
+        '| Option (A\\|B) | Default |',
+        '| --- | --- |',
+        '| `string\\|number` | Yes |',
+        '| read\\|write\\|list | No |',
+        '| a | b\\||',
+        '| | Last |',
+      ]);
+
+      expect(rows).toEqual([
+        ['Option (A|B)', 'Default'],
+        ['string|number', 'Yes'],
+        ['read|write|list', 'No'],
+        ['a', 'b|'],
+        ['', 'Last'],
+      ]);
+    });
+
+    it('keeps trailing cells after even and odd backslash runs', async () => {
+      const rows = await renderTable([
+        '| Value | Result |',
+        '| --- | --- |',
+        String.raw`| a\\| Even |`,
+        String.raw`| a\\\|b | Odd |`,
+        '| `a\\\\\\|b` | Code |',
+      ]);
+
+      // Only prose goes through the additional LaTeX unescaping pass.
+      expect(rows).toEqual([
+        ['Value', 'Result'],
+        [String.raw`a\\`, 'Even'],
+        [String.raw`a\|b`, 'Odd'],
+        [String.raw`a\\|b`, 'Code'],
+      ]);
     });
 
     it('handles a table at the end of the input', async () => {
