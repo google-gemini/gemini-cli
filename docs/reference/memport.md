@@ -92,9 +92,11 @@ The processor automatically detects and prevents circular imports:
 
 ### File access security
 
-The `validateImportPath` function ensures that imports are only allowed from
-specified directories, preventing access to sensitive files outside the allowed
-scope.
+Gemini CLI resolves symbolic links and checks that the target stays within an
+allowed directory. Within that directory, imports follow the same path
+restrictions as workspace files. For example, you can't import `.env`,
+`.env.local`, or files under `.git` or `node_modules`. You can import templates
+named `.env.example`, `.env.sample`, `.env.template`, or `.env.dist`.
 
 ### Maximum import depth
 
