@@ -38,19 +38,36 @@ function runTests(files, pattern, model, cwd = process.cwd()) {
     `🚀 Running tests in ${filesToRun} with pattern: ${pattern?.slice(0, 100)}...`,
   );
 
+  const reportPath = path.join(outputDir, 'report.json');
   try {
-    const cmd = `npx vitest run --config evals/vitest.config.ts ${filesToRun} -t "${pattern}" --reporter=json --reporter=default --outputFile="${path.join(outputDir, 'report.json')}"`;
-    execSync(cmd, {
-      cwd,
-      stdio: 'inherit',
-      env: { ...process.env, RUN_EVALS: '1', GEMINI_MODEL: model },
-    });
+    // Invoke Vitest directly instead of through a shell so test names and
+    // paths containing shell metacharacters are passed through untouched.
+    const vitestBin = path.join(cwd, 'node_modules', 'vitest', 'vitest.mjs');
+    execFileSync(
+      process.execPath,
+      [
+        vitestBin,
+        'run',
+        '--config',
+        'evals/vitest.config.ts',
+        ...filesToRun.split(/\s+/).filter(Boolean),
+        '-t',
+        pattern,
+        '--reporter=json',
+        '--reporter=default',
+        `--outputFile=${reportPath}`,
+      ],
+      {
+        cwd,
+        stdio: 'inherit',
+        env: { ...process.env, RUN_EVALS: '1', GEMINI_MODEL: model },
+      },
+    );
   } catch {
     // Vitest returns a non-zero exit code when tests fail. This is expected.
     // We continue execution and handle the failures by parsing the JSON report.
   }
 
-  const reportPath = path.join(outputDir, 'report.json');
   return fs.existsSync(reportPath)
     ? JSON.parse(fs.readFileSync(reportPath, 'utf-8'))
     : null;
