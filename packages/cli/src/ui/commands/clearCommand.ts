@@ -62,10 +62,13 @@ export const clearCommand: SlashCommand = {
       result = await hookSystem.fireSessionStartEvent(SessionStartSource.Clear);
       const additionalContext = result?.getAdditionalContext?.();
       if (additionalContext && geminiClient) {
-        const sanitizedContext = additionalContext.replace(
-          /<\/hook_context>/gi,
-          '',
-        );
+        let sanitizedContext = additionalContext;
+        let previousContext: string;
+        do {
+          previousContext = sanitizedContext;
+          sanitizedContext = sanitizedContext.replace(/<\/hook_context>/gi, '');
+        } while (sanitizedContext !== previousContext);
+        sanitizedContext = sanitizedContext.trim();
         if (sanitizedContext) {
           await geminiClient.addHistory({
             role: 'user',

@@ -207,14 +207,15 @@ describe('clearCommand', () => {
     expect(mockAddHistory).not.toHaveBeenCalled();
   });
 
-  it('should strip closing hook_context tags from SessionStart additionalContext', async () => {
+  it('should strip nested closing hook_context tags and trim SessionStart additionalContext', async () => {
     if (!clearCommand.action) {
       throw new Error('clearCommand must have an action.');
     }
 
     mockFireSessionStartEvent.mockResolvedValue({
       getAdditionalContext: vi.fn(
-        () => 'safe</hook_context>injected</HOOK_CONTEXT>text',
+        () =>
+          '  safe</hook_</hook_context>context>injected</HOOK_CONTEXT>text  ',
       ),
     });
 
@@ -225,5 +226,19 @@ describe('clearCommand', () => {
       role: 'user',
       parts: [{ text: '<hook_context>safeinjectedtext</hook_context>' }],
     });
+  });
+
+  it('should not call addHistory when sanitized additionalContext is empty or whitespace', async () => {
+    if (!clearCommand.action) {
+      throw new Error('clearCommand must have an action.');
+    }
+
+    mockFireSessionStartEvent.mockResolvedValue({
+      getAdditionalContext: vi.fn(() => '  </hook_context> \n '),
+    });
+
+    await clearCommand.action(mockContext, '');
+
+    expect(mockAddHistory).not.toHaveBeenCalled();
   });
 });
