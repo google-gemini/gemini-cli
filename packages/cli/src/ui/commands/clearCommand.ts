@@ -66,7 +66,10 @@ export const clearCommand: SlashCommand = {
         let previousContext: string;
         do {
           previousContext = sanitizedContext;
-          sanitizedContext = sanitizedContext.replace(/<\/hook_context>/gi, '');
+          sanitizedContext = sanitizedContext.replace(
+            /<\/\s*hook_context\s*>/gi,
+            '',
+          );
         } while (sanitizedContext !== previousContext);
         sanitizedContext = sanitizedContext.trim();
         if (sanitizedContext) {

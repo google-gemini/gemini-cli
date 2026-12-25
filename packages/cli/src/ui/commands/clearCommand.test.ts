@@ -215,7 +215,7 @@ describe('clearCommand', () => {
     mockFireSessionStartEvent.mockResolvedValue({
       getAdditionalContext: vi.fn(
         () =>
-          '  safe</hook_</hook_context>context>injected</HOOK_CONTEXT>text  ',
+          '  safe</hook_</hook_context >context>injected</ HOOK_CONTEXT >text  ',
       ),
     });
 
