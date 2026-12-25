@@ -25,6 +25,7 @@ import type { AgentLoopContext } from '../config/agent-loop-context.js';
 import type { HistoryTurn } from '../core/agentChatHistory.js';
 import { partListUnionToString } from '../core/geminiRequest.js';
 import { isIgnoredUserContent } from '../utils/sessionUtils.js';
+import { getFileDiffFromResultDisplay } from '../utils/fileDiffUtils.js';
 import {
   SESSION_FILE_PREFIX,
   MAX_HISTORY_MESSAGES,
@@ -41,6 +42,7 @@ import {
   type MessagePatchRecord,
   type MetadataUpdateRecord,
   type PartialMetadataRecord,
+  type SummarizedEditsRecord,
 } from './chatRecordingTypes.js';
 export * from './chatRecordingTypes.js';
 
@@ -93,6 +95,12 @@ function isMetadataUpdateRecord(
   record: unknown,
 ): record is MetadataUpdateRecord {
   return isObjectProperty(record, '$set');
+}
+
+function isSummarizedEditsRecord(
+  record: unknown,
+): record is SummarizedEditsRecord {
+  return isObjectProperty(record, '$summarizedEdits');
 }
 
 function isPartialMetadataRecord(
@@ -277,6 +285,14 @@ function createJsonlRecordAccumulator(options?: LoadConversationOptions) {
     string,
     { isUser: boolean; isResumable: boolean }
   >();
+  // Every message record ever appended to the file, including records that
+  // later patches removed from the active conversation. Used to recover the
+  // file edits of turns summarized away by chat compression.
+  const archivedMessages = new Map<string, MessageRecord>();
+  const summarizedEditsLinks: Array<{
+    targetId: string;
+    sourceIds: string[];
+  }> = [];
   let isTrackingMemoryScratchpadFreshness = false;
   let memoryScratchpadIsStale = false;
   let firstUserMessageStr: string | undefined;
@@ -461,11 +477,26 @@ function createJsonlRecordAccumulator(options?: LoadConversationOptions) {
         }
 
         if (!options?.metadataOnly) {
+          archivedMessages.set(id, record);
           messagesMap.set(id, record);
           if (options?.maxMessages && messagesMap.size > options.maxMessages) {
             const firstKey = messagesMap.keys().next().value;
             if (typeof firstKey === 'string') messagesMap.delete(firstKey);
           }
+        }
+      } else if (isSummarizedEditsRecord(record)) {
+        const payload = record.$summarizedEdits;
+        if (
+          isStringProperty(payload, 'targetId') &&
+          Array.isArray(payload.sourceIds)
+        ) {
+          const sourceIds = payload.sourceIds.filter(
+            (id): id is string => typeof id === 'string',
+          );
+          summarizedEditsLinks.push({
+            targetId: payload.targetId,
+            sourceIds,
+          });
         }
       } else if (isMetadataUpdateRecord(record)) {
         if (hasProperty(record.$set, 'memoryScratchpad')) {
@@ -496,6 +527,7 @@ function createJsonlRecordAccumulator(options?: LoadConversationOptions) {
                   isResumable,
                 });
               } else {
+                archivedMessages.set(id, msg);
                 messagesMap.set(id, msg);
               }
 
@@ -537,6 +569,7 @@ function createJsonlRecordAccumulator(options?: LoadConversationOptions) {
                   isResumable,
                 });
               } else {
+                archivedMessages.set(id, msg);
                 messagesMap.set(id, msg);
               }
 
@@ -564,11 +597,92 @@ function createJsonlRecordAccumulator(options?: LoadConversationOptions) {
     }
   };
 
+  const collectSummarizedToolCalls = (
+    sourceIds: readonly string[],
+    linksByTarget: ReadonlyMap<
+      string,
+      Array<SummarizedEditsRecord['$summarizedEdits']>
+    >,
+    visitedSourceIds: Set<string>,
+    seenToolCallIds: Set<string>,
+  ): ToolCallRecord[] => {
+    const collected: ToolCallRecord[] = [];
+    for (const sourceId of sourceIds) {
+      if (visitedSourceIds.has(sourceId)) {
+        continue;
+      }
+      visitedSourceIds.add(sourceId);
+      const record = archivedMessages.get(sourceId);
+      if (record?.type === 'gemini' && record.toolCalls) {
+        for (const toolCall of record.toolCalls) {
+          if (
+            !seenToolCallIds.has(toolCall.id) &&
+            getFileDiffFromResultDisplay(toolCall.resultDisplay)
+          ) {
+            seenToolCallIds.add(toolCall.id);
+            collected.push(toolCall);
+          }
+        }
+      }
+      // A summarized turn may itself have been summarized earlier (chained
+      // compressions), so expand any links targeting it as well.
+      for (const nestedLink of linksByTarget.get(sourceId) ?? []) {
+        collected.push(
+          ...collectSummarizedToolCalls(
+            nestedLink.sourceIds,
+            linksByTarget,
+            visitedSourceIds,
+            seenToolCallIds,
+          ),
+        );
+      }
+    }
+    return collected;
+  };
+
+  const attachSummarizedToolCalls = (): void => {
+    if (options?.metadataOnly || summarizedEditsLinks.length === 0) {
+      return;
+    }
+    const linksByTarget = new Map<
+      string,
+      Array<SummarizedEditsRecord['$summarizedEdits']>
+    >();
+    for (const link of summarizedEditsLinks) {
+      const existing = linksByTarget.get(link.targetId);
+      if (existing) {
+        existing.push(link);
+      } else {
+        linksByTarget.set(link.targetId, [link]);
+      }
+    }
+    for (const link of summarizedEditsLinks) {
+      const target = messagesMap.get(link.targetId);
+      if (!target || target.type !== 'gemini') {
+        continue;
+      }
+      const recovered = collectSummarizedToolCalls(
+        link.sourceIds,
+        linksByTarget,
+        new Set<string>(),
+        new Set<string>(),
+      );
+      if (recovered.length === 0) {
+        continue;
+      }
+      target.summarizedToolCalls = [
+        ...(target.summarizedToolCalls ?? []),
+        ...recovered,
+      ];
+    }
+  };
+
   const finalize = (): LoadedConversationResult | null => {
     if (!metadata.sessionId || !metadata.projectHash) {
       return null;
     }
 
+    attachSummarizedToolCalls();
     const loadedMessages = Array.from(messagesMap.values());
     const metadataFirstUserMessage =
       loadedMessages.find(
@@ -699,6 +813,7 @@ export class ChatRecordingService {
   private messageMetaMap = new Map<string, MessageMeta>();
   private toolCallMetaMap = new Map<string, ToolCallMeta>();
   private hasEvictedMessages = false;
+  private hasSummarizedEdits = false;
   private fullConversationCache: WeakRef<ConversationRecord> | null = null;
   private isCacheDirty = true;
   private ensuredConversationDir: string | null = null;
@@ -1160,6 +1275,38 @@ export class ChatRecordingService {
     });
   }
 
+  /**
+   * Records that chat compression replaced the given messages with a summary
+   * message, so `/rewind` can recover the file edits those turns produced
+   * from the append-only session log.
+   */
+  recordSummarizedEdits(
+    targetMessageId: string,
+    sourceMessageIds: readonly string[],
+  ): void {
+    if (
+      !this.conversationFile ||
+      !this.cachedConversation ||
+      sourceMessageIds.length === 0
+    ) {
+      return;
+    }
+    try {
+      this.appendRecord({
+        $summarizedEdits: {
+          targetId: targetMessageId,
+          sourceIds: [...sourceMessageIds],
+        },
+      });
+      this.hasSummarizedEdits = true;
+    } catch (error) {
+      debugLogger.error(
+        'Error recording summarized edits in chat history.',
+        error,
+      );
+    }
+  }
+
   recordThought(thought: ThoughtSummary): void {
     if (!this.conversationFile) return;
     this.queuedThoughts.push({
@@ -1328,7 +1475,7 @@ export class ChatRecordingService {
 
   getConversation(): ConversationRecord | null {
     if (!this.conversationFile || !this.cachedConversation) return null;
-    if (!this.hasEvictedMessages) {
+    if (!this.hasEvictedMessages && !this.hasSummarizedEdits) {
       return this.cachedConversation;
     }
     const cachedFull = !this.isCacheDirty
@@ -1356,7 +1503,7 @@ export class ChatRecordingService {
    */
   async getConversationAsync(): Promise<ConversationRecord | null> {
     if (!this.conversationFile || !this.cachedConversation) return null;
-    if (!this.hasEvictedMessages) {
+    if (!this.hasEvictedMessages && !this.hasSummarizedEdits) {
       return this.cachedConversation;
     }
     const cachedFull = !this.isCacheDirty
