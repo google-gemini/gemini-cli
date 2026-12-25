@@ -14,16 +14,19 @@
  * model drift and PR-introduced regressions.
  */
 
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { quote } from 'shell-quote';
 import { escapeRegex } from './eval_utils.js';
 
 /**
  * Runs a set of tests using Vitest and returns the results.
+ * @param {string} [cwd] Directory to run the tests from. Defaults to the
+ * current working directory. Used to run the baseline in a separate worktree.
  */
-function runTests(files, pattern, model) {
+function runTests(files, pattern, model, cwd = process.cwd()) {
   const outputDir = path.resolve(
     process.cwd(),
     `evals/logs/pr-run-${Date.now()}`,
@@ -38,6 +41,7 @@ function runTests(files, pattern, model) {
   try {
     const cmd = `npx vitest run --config evals/vitest.config.ts ${filesToRun} -t "${pattern}" --reporter=json --reporter=default --outputFile="${path.join(outputDir, 'report.json')}"`;
     execSync(cmd, {
+      cwd,
       stdio: 'inherit',
       env: { ...process.env, RUN_EVALS: '1', GEMINI_MODEL: model },
     });
@@ -160,7 +164,30 @@ async function runRetries(testName, results, files, model) {
 }
 
 /**
+ * Resolves the ref to use for the baseline run, preferring the remote-tracking
+ * branch so a stale local 'main' is not used.
+ */
+function resolveBaselineRef() {
+  for (const ref of ['origin/main', 'main']) {
+    try {
+      execFileSync('git', ['rev-parse', '--verify', '--quiet', ref], {
+        stdio: 'ignore',
+      });
+      return ref;
+    } catch {
+      // Try the next candidate.
+    }
+  }
+  throw new Error("Could not resolve 'main' or 'origin/main'.");
+}
+
+/**
  * Verifies a potential regression against the 'main' branch.
+ *
+ * The baseline is checked out and built in its own temporary worktree. Building
+ * it in the PR's checkout would reuse ignored build artifacts from the PR
+ * (most notably `bundle/gemini.js`, which `TestRig` runs), making `main` look
+ * like it fails the same way the PR does.
  */
 async function verifyBaseline(testName, results, files, model) {
   console.log('\n--- Step 3: Dynamic Baseline Verification ---');
@@ -168,17 +195,28 @@ async function verifyBaseline(testName, results, files, model) {
     `⚠️ Potential regression detected. Verifying baseline on 'main'...`,
   );
 
+  const baselineRef = resolveBaselineRef();
+  const baselineDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), 'gemini-cli-eval-baseline-'),
+  );
+  // `git worktree add` requires the target directory to not exist yet.
+  fs.rmSync(baselineDir, { recursive: true, force: true });
+
   try {
-    execSync('git stash push -m "eval-regression-check-stash"', {
-      stdio: 'inherit',
-    });
-    const hasStash = execSync('git stash list')
-      .toString()
-      .includes('eval-regression-check-stash');
-    execSync('git checkout main', { stdio: 'inherit' });
+    execFileSync(
+      'git',
+      ['worktree', 'add', '--detach', baselineDir, baselineRef],
+      { stdio: 'inherit' },
+    );
 
     console.log(
-      `\n--- Running Baseline Verification on 'main' (Best-of-3) ---`,
+      `\n--- Building Baseline '${baselineRef}' in ${baselineDir} ---`,
+    );
+    execSync('npm ci', { cwd: baselineDir, stdio: 'inherit' });
+    execSync('npm run build', { cwd: baselineDir, stdio: 'inherit' });
+
+    console.log(
+      `\n--- Running Baseline Verification on '${baselineRef}' (Best-of-3) ---`,
     );
     let baselinePasses = 0;
     let baselineTotal = 0;
@@ -186,7 +224,12 @@ async function verifyBaseline(testName, results, files, model) {
     while (baselinePasses === 0 && baselineTotal < 3) {
       baselineTotal++;
       console.log(`  Baseline Attempt ${baselineTotal}...`);
-      const baselineRun = runTests(files, escapeRegex(testName), model);
+      const baselineRun = runTests(
+        files,
+        escapeRegex(testName),
+        model,
+        baselineDir,
+      );
       if (findAssertion(baselineRun, testName)?.status === 'passed') {
         baselinePasses++;
         console.log(`  ✅ Baseline Attempt ${baselineTotal} passed.`);
@@ -195,29 +238,33 @@ async function verifyBaseline(testName, results, files, model) {
       }
     }
 
-    execSync('git checkout -', { stdio: 'inherit' });
-    if (hasStash) execSync('git stash pop', { stdio: 'inherit' });
-
     if (baselinePasses === 0) {
       console.log(
-        `  ℹ️ Test also fails on 'main'. Marking as PRE-EXISTING (Cleared).`,
+        `  ℹ️ Test also fails on '${baselineRef}'. Marking as PRE-EXISTING (Cleared).`,
       );
       results[testName].status = 'pre-existing';
       results[testName].passed = results[testName].total; // Clear for report
     } else {
       console.log(
-        `  ❌ Test passes on 'main' but fails in PR. Marking as CONFIRMED REGRESSION.`,
+        `  ❌ Test passes on '${baselineRef}' but fails in PR. Marking as CONFIRMED REGRESSION.`,
       );
       results[testName].status = 'regression';
     }
   } catch (error) {
     console.error(`  ❌ Failed to verify baseline: ${error.message}`);
-
-    // Best-effort cleanup: try to return to the original branch.
+  } finally {
+    // Best-effort cleanup of the temporary worktree.
     try {
-      execSync('git checkout -', { stdio: 'ignore' });
+      execFileSync('git', ['worktree', 'remove', '--force', baselineDir], {
+        stdio: 'ignore',
+      });
     } catch {
-      // Ignore checkout errors during cleanup to avoid hiding the original error.
+      fs.rmSync(baselineDir, { recursive: true, force: true });
+      try {
+        execFileSync('git', ['worktree', 'prune'], { stdio: 'ignore' });
+      } catch {
+        // Ignore prune errors during cleanup.
+      }
     }
   }
 }
