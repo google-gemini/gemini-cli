@@ -50,7 +50,7 @@ jobs:
           persist-credentials: false
 
       - name: 'Set up Node.js'
-        uses: 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020' # ratchet:actions/setup-node@v4
+        uses: 'actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444' # ratchet:actions/setup-node@v5
         with:
           node-version-file: '.nvmrc'
           cache: 'npm'
@@ -93,7 +93,7 @@ jobs:
 
       - name: 'Upload Logs'
         if: 'always()'
-        uses: 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' # ratchet:actions/upload-artifact@v4
+        uses: 'actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f' # ratchet:actions/upload-artifact@v6
         with:
           name: 'eval-logs-${{ matrix.model }}-${{ matrix.run_attempt }}'
           path: 'evals/logs'
@@ -111,7 +111,7 @@ jobs:
           persist-credentials: false
 
       - name: 'Download Logs'
-        uses: 'actions/download-artifact@cc203385981b70ca67e1cc392babf9cc229d5806' # ratchet:actions/download-artifact@v4
+        uses: 'actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131' # ratchet:actions/download-artifact@v7
         with:
           path: 'artifacts'
 
