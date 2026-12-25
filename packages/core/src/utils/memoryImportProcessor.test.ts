@@ -12,6 +12,7 @@ import * as path from 'node:path';
 import { marked } from 'marked';
 import { processImports, validateImportPath } from './memoryImportProcessor.js';
 import { debugLogger } from './debugLogger.js';
+import { isNodeError } from './errors.js';
 
 // Helper function to create platform-agnostic test paths
 function testPath(...segments: string[]): string {
@@ -694,6 +695,119 @@ describe('memoryImportProcessor', () => {
       expect(result.content).toContain('Root @./a.md');
       expect(result.content).toContain('A @./b.md');
       expect(result.content).toContain('B content');
+    });
+  });
+
+  describe('workspace path restrictions', () => {
+    let root: string;
+
+    beforeEach(() => {
+      root = fsSync.mkdtempSync(path.join(os.tmpdir(), 'gemini-import-'));
+      mockedFs.access.mockImplementation(fsSync.promises.access);
+      mockedFs.readFile.mockImplementation(fsSync.promises.readFile);
+    });
+
+    afterEach(() => {
+      fsSync.rmSync(root, { recursive: true, force: true });
+    });
+
+    it.each(['flat', 'tree'] as const)(
+      'rejects blocked imports before reading files in %s mode',
+      async (format) => {
+        const blocked = [
+          '.env',
+          '.env.local',
+          '.git/config',
+          'node_modules/a.md',
+          '.ENV.TEST',
+          'gha-creds-test.json',
+        ];
+        for (const name of blocked) {
+          const file = path.join(root, name);
+          fsSync.mkdirSync(path.dirname(file), { recursive: true });
+          fsSync.writeFileSync(file, 'DUMMY_KEY=placeholder');
+        }
+        const base = path.join(root, 'docs');
+        fsSync.mkdirSync(base);
+        const content = blocked.map((name) => `@../${name}`).join('\n');
+        const result = await processImports(
+          content,
+          base,
+          false,
+          undefined,
+          root,
+          format,
+        );
+
+        expect(result.content).not.toContain('DUMMY_KEY=placeholder');
+        expect(mockedFs.readFile).not.toHaveBeenCalled();
+        if (format === 'tree') {
+          for (const name of blocked) {
+            expect(result.content).toContain(
+              `<!-- Import failed: ../${name} - Path traversal attempt -->`,
+            );
+          }
+        } else {
+          expect(result.content).toContain(content);
+        }
+      },
+    );
+
+    it.each(['.git', 'node_modules'])(
+      'allows Markdown and environment templates under a project inside %s',
+      async (ancestor) => {
+        const project = path.join(root, ancestor, 'project');
+        fsSync.mkdirSync(project, { recursive: true });
+        const files = [
+          'notes.md',
+          '.env.example',
+          '.env.sample',
+          '.env.template',
+          '.env.dist',
+        ];
+        for (const name of files) {
+          fsSync.writeFileSync(path.join(project, name), `Content of ${name}`);
+        }
+        const content = files.map((name) => `@./${name}`).join('\n');
+        const result = await processImports(
+          content,
+          project,
+          false,
+          undefined,
+          project,
+        );
+        for (const name of files) {
+          expect(result.content).toContain(`Content of ${name}`);
+        }
+      },
+    );
+
+    it.runIf(process.platform === 'darwin')(
+      'ignores different casing above the project root on macOS',
+      () => {
+        const project = path.join(root, 'Projects', '.git', 'worktree');
+        const base = path.join(root, 'projects', '.git', 'worktree');
+        expect(validateImportPath('notes.md', base, [project])).toBe(true);
+        expect(validateImportPath('.env', base, [project])).toBe(false);
+      },
+    );
+
+    it('rejects a symlink to a blocked file inside the project', ({ skip }) => {
+      const target = path.join(root, '.env');
+      fsSync.writeFileSync(target, 'DUMMY_KEY=placeholder');
+      try {
+        fsSync.symlinkSync(target, path.join(root, 'notes.md'), 'file');
+      } catch (err) {
+        if (
+          process.platform === 'win32' &&
+          isNodeError(err) &&
+          err.code === 'EPERM'
+        ) {
+          skip();
+        }
+        throw err;
+      }
+      expect(validateImportPath('notes.md', root, [root])).toBe(false);
     });
   });
 
