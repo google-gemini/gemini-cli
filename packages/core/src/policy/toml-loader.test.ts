@@ -4,21 +4,40 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import {
+  describe,
+  it,
+  expect,
+  beforeEach,
+  afterEach,
+  vi,
+  type TestContext,
+} from 'vitest';
 import {
   PolicyDecision,
   ApprovalMode,
   PRIORITY_SUBAGENT_TOOL,
 } from './types.js';
-import * as fs from 'node:fs/promises';
+import type { Stats } from 'node:fs';
+import fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import {
   loadPoliciesFromToml,
+  readPolicyFiles,
   validateMcpPolicyToolNames,
   type PolicyLoadResult,
 } from './toml-loader.js';
+import { isNodeError } from '../utils/errors.js';
+import { Storage } from '../config/storage.js';
+import * as security from '../utils/security.js';
+import { PolicyIntegrityManager } from './integrity.js';
+import {
+  ADMIN_POLICY_TIER,
+  USER_POLICY_TIER,
+  WORKSPACE_POLICY_TIER,
+} from './config.js';
 import { PolicyEngine } from './policy-engine.js';
 import { SafeRegExp } from './safe-regex.js';
 import { stableStringify } from './stable-stringify.js';
@@ -35,6 +54,329 @@ function getErrors(result: PolicyLoadResult): PolicyLoadResult['errors'] {
 function getWarnings(result: PolicyLoadResult): PolicyLoadResult['errors'] {
   return result.errors.filter((e) => e.severity === 'warning');
 }
+
+const validPolicy =
+  '[[rule]]\ntoolName = "glob"\ndecision = "allow"\npriority = 100\n';
+
+describe('policy directory entries', () => {
+  const policyDir = path.resolve('policies');
+  const directory = { isDirectory: () => true, isFile: () => false } as Stats;
+  const file = { isDirectory: () => false, isFile: () => true } as Stats;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  // Exercise link handling even on Windows hosts that cannot create symlinks.
+  function mockDirectory(
+    links: Record<string, Stats | Error>,
+    files: string[] = [],
+  ) {
+    const entries = [
+      ...Object.keys(links).map((name) => ({
+        name,
+        isFile: () => false,
+        isSymbolicLink: () => true,
+      })),
+      ...files.map((name) => ({ name, isFile: () => true })),
+    ];
+    vi.spyOn(fs, 'readdir').mockResolvedValue(
+      entries as unknown as Awaited<ReturnType<typeof fs.readdir>>,
+    );
+    vi.spyOn(fs, 'stat').mockImplementation(async (p) => {
+      if (p === policyDir) {
+        return directory;
+      }
+      const target = links[path.basename(p.toString())];
+      if (target instanceof Error) {
+        throw target;
+      }
+      return target;
+    });
+    return vi.spyOn(fs, 'readFile').mockResolvedValue(validPolicy);
+  }
+
+  it('reads a symlink resolving to a regular file', async () => {
+    const readFile = mockDirectory({ 'link.toml': file });
+    const result = await loadPoliciesFromToml([policyDir], () => 4);
+
+    expect(result.errors).toEqual([]);
+    expect(result.rules).toMatchObject([
+      { toolName: 'glob', source: 'User: link.toml' },
+    ]);
+    const filePath = path.join(policyDir, 'link.toml');
+    expect(fs.stat).toHaveBeenCalledWith(filePath);
+    expect(readFile).toHaveBeenCalledWith(filePath, 'utf-8');
+    expect(await readPolicyFiles(policyDir)).toEqual([
+      { path: filePath, content: validPolicy },
+    ]);
+  });
+
+  it('checks workspace links against the real directory and hashes only accepted files', async () => {
+    const root = path.resolve('real-policies');
+    const inside = path.join(root, 'nested', 'target');
+    const outside = path.join(root + '-other', 'target');
+    const link = path.join(policyDir, 'outside.toml');
+    const readFile = mockDirectory(
+      { 'inside.toml': file, 'outside.toml': file },
+      ['valid.toml'],
+    );
+    vi.spyOn(fs, 'realpath').mockImplementation(async (p) => {
+      if (p === policyDir) return root;
+      return p === link ? outside : inside;
+    });
+    const storagePath = path.resolve('integrity.json');
+    vi.spyOn(Storage, 'getPolicyIntegrityStoragePath').mockReturnValue(
+      storagePath,
+    );
+    readFile.mockImplementation(async (p) =>
+      p === storagePath ? '{}' : validPolicy,
+    );
+
+    const result = await loadPoliciesFromToml(
+      [policyDir],
+      () => WORKSPACE_POLICY_TIER,
+    );
+    expect(result.rules.map((rule) => rule.source)).toEqual([
+      'Workspace: inside.toml',
+      'Workspace: valid.toml',
+    ]);
+    expect(result.errors).toEqual([
+      {
+        filePath: link,
+        fileName: 'outside.toml',
+        tier: 'workspace',
+        errorType: 'file_read',
+        message: 'Symlink points outside the workspace policy directory',
+        details: outside,
+      },
+    ]);
+    const manager = new PolicyIntegrityManager();
+    const workspace = await manager.checkIntegrity(
+      'workspace',
+      'id',
+      policyDir,
+    );
+    expect(workspace.fileCount).toBe(2);
+    expect(readFile).toHaveBeenCalledWith(inside, 'utf-8');
+    expect(readFile).not.toHaveBeenCalledWith(link, 'utf-8');
+    expect(readFile).not.toHaveBeenCalledWith(outside, 'utf-8');
+    const user = await manager.checkIntegrity('user', 'id', policyDir);
+    expect(user.fileCount).toBe(3);
+  });
+
+  it('keeps valid siblings but fails integrity if realpath fails', async () => {
+    mockDirectory({ 'bad.toml': file }, ['valid.toml']);
+    const error = new Error('cannot resolve target');
+    vi.spyOn(fs, 'realpath').mockImplementation(async (p) => {
+      if (p === policyDir) return policyDir;
+      throw error;
+    });
+    const result = await loadPoliciesFromToml(
+      [policyDir],
+      () => WORKSPACE_POLICY_TIER,
+    );
+    expect(result.rules).toMatchObject([{ source: 'Workspace: valid.toml' }]);
+    expect(result.errors).toMatchObject([
+      { fileName: 'bad.toml', errorType: 'file_read', details: error.message },
+    ]);
+    await expect(
+      readPolicyFiles(policyDir, { scope: 'workspace' }),
+    ).rejects.toBe(error);
+  });
+
+  it('checks system paths before reading and reports only the insecure link', async () => {
+    const readFile = mockDirectory({ 'bad.toml': file, 'good.toml': file }, [
+      'valid.toml',
+    ]);
+    vi.spyOn(Storage, 'getSystemPoliciesDir').mockReturnValue(policyDir);
+    vi.spyOn(fs, 'realpath').mockResolvedValue(policyDir);
+    const bad = path.join(policyDir, 'bad.toml');
+    const check = vi
+      .spyOn(security, 'isFileAndDirectorySecureSync')
+      .mockImplementation((p) =>
+        p === bad
+          ? { secure: false, reason: 'Insecure target directory' }
+          : { secure: true },
+      );
+    const result = await loadPoliciesFromToml(
+      [policyDir],
+      () => ADMIN_POLICY_TIER,
+    );
+    expect(check).toHaveBeenCalledWith(bad);
+    expect(check).toHaveBeenCalledWith(path.join(policyDir, 'good.toml'));
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(readFile).not.toHaveBeenCalledWith(bad, 'utf-8');
+    expect(result.rules.map((rule) => rule.source)).toEqual([
+      'Admin: good.toml',
+      'Admin: valid.toml',
+    ]);
+    expect(result.errors).toEqual([
+      {
+        filePath: bad,
+        fileName: 'bad.toml',
+        tier: 'admin',
+        errorType: 'file_read',
+        message: 'Insecure system policy file',
+        details: 'Insecure target directory',
+      },
+    ]);
+  });
+
+  it.each([USER_POLICY_TIER, ADMIN_POLICY_TIER])(
+    'does not restrict supplemental links at tier %i',
+    async (tier) => {
+      mockDirectory({ 'link.toml': file });
+      vi.spyOn(Storage, 'getSystemPoliciesDir').mockReturnValue(
+        path.resolve('system'),
+      );
+      const check = vi
+        .spyOn(security, 'isFileAndDirectorySecureSync')
+        .mockReturnValue({ secure: false });
+      const result = await loadPoliciesFromToml([policyDir], () => tier);
+      expect(result.errors).toEqual([]);
+      expect(result.rules).toHaveLength(1);
+      expect(check).not.toHaveBeenCalled();
+    },
+  );
+
+  it('reports a single-file read error without adding an Error prefix', async () => {
+    const filePath = path.join(policyDir, 'single.toml');
+    const error = new Error('read failed');
+    vi.spyOn(fs, 'stat').mockResolvedValue(file);
+    vi.spyOn(fs, 'readFile').mockRejectedValue(error);
+    const result = await loadPoliciesFromToml(
+      [filePath],
+      () => USER_POLICY_TIER,
+    );
+    expect(result.errors).toEqual([
+      {
+        filePath,
+        fileName: 'single.toml',
+        tier: 'user',
+        errorType: 'file_read',
+        message: 'Failed to read policy file',
+        details: 'read failed',
+      },
+    ]);
+    await expect(readPolicyFiles(filePath)).rejects.toBe(error);
+  });
+
+  it('preserves plain error details on a policy path failure', async () => {
+    vi.spyOn(fs, 'stat').mockRejectedValue(new Error('stat failed'));
+    const result = await loadPoliciesFromToml(
+      [policyDir],
+      () => USER_POLICY_TIER,
+    );
+    expect(result.errors).toMatchObject([
+      {
+        message: 'Failed to read policy path',
+        details: 'stat failed',
+      },
+    ]);
+  });
+
+  it('does not read directory targets or resolve non-TOML links', async () => {
+    const readFile = mockDirectory({
+      'dir.toml': directory,
+      'ignored.txt': file,
+    });
+    const result = await loadPoliciesFromToml([policyDir], () => 4);
+
+    expect(result.rules).toEqual([]);
+    expect(result.errors).toEqual([]);
+    expect(await readPolicyFiles(policyDir)).toEqual([]);
+    expect(fs.stat).not.toHaveBeenCalledWith(
+      path.join(policyDir, 'ignored.txt'),
+    );
+    expect(readFile).not.toHaveBeenCalled();
+  });
+
+  it('reports each unresolved link but skips dangling and cyclic links for integrity', async () => {
+    mockDirectory(
+      {
+        'broken.toml': Object.assign(new Error('missing'), { code: 'ENOENT' }),
+        'cycle.toml': Object.assign(new Error('loop'), { code: 'ELOOP' }),
+        'notdir.toml': Object.assign(new Error('not a directory'), {
+          code: 'ENOTDIR',
+        }),
+      },
+      ['valid.toml'],
+    );
+
+    const result = await loadPoliciesFromToml([policyDir], () => 4);
+    expect(result.rules).toMatchObject([{ source: 'User: valid.toml' }]);
+    expect(result.errors).toEqual([
+      {
+        fileName: 'broken.toml',
+        filePath: path.join(policyDir, 'broken.toml'),
+        tier: 'user',
+        errorType: 'file_read',
+        message: 'Could not resolve symlink',
+        details: 'missing',
+      },
+      {
+        fileName: 'cycle.toml',
+        filePath: path.join(policyDir, 'cycle.toml'),
+        tier: 'user',
+        errorType: 'file_read',
+        message: 'Could not resolve symlink',
+        details: 'loop',
+      },
+      {
+        fileName: 'notdir.toml',
+        filePath: path.join(policyDir, 'notdir.toml'),
+        tier: 'user',
+        errorType: 'file_read',
+        message: 'Could not resolve symlink',
+        details: 'not a directory',
+      },
+    ]);
+    expect(await readPolicyFiles(policyDir)).toEqual([
+      { path: path.join(policyDir, 'valid.toml'), content: validPolicy },
+    ]);
+  });
+
+  it.each([
+    ['stat', 'EACCES', 'Could not resolve symlink'],
+    ['readFile', 'EACCES', 'Failed to read policy file'],
+    ['readFile', 'ENOENT', 'Failed to read policy file'],
+    ['readFile', 'ELOOP', 'Failed to read policy file'],
+    ['readFile', 'ENOTDIR', 'Failed to read policy file'],
+  ])(
+    'keeps valid rules but rejects integrity reads on %s %s',
+    async (operation, code, message) => {
+      const error = Object.assign(new Error('failed'), { code });
+      const filePath = path.join(policyDir, 'bad.toml');
+      if (operation === 'stat') {
+        mockDirectory({ 'bad.toml': error }, ['valid.toml']);
+      } else {
+        mockDirectory({}, ['bad.toml', 'valid.toml']).mockImplementation(
+          async (p) => {
+            if (p === filePath) {
+              throw error;
+            }
+            return validPolicy;
+          },
+        );
+      }
+
+      const result = await loadPoliciesFromToml([policyDir], () => 4);
+      expect(result.rules).toMatchObject([{ source: 'User: valid.toml' }]);
+      expect(result.errors).toEqual([
+        {
+          fileName: 'bad.toml',
+          filePath,
+          tier: 'user',
+          errorType: 'file_read',
+          message,
+          details: error.message,
+        },
+      ]);
+      await expect(readPolicyFiles(policyDir)).rejects.toBe(error);
+    },
+  );
+});
 
 describe('policy-toml-loader', () => {
   let tempDir: string;
@@ -62,6 +404,221 @@ describe('policy-toml-loader', () => {
     const getPolicyTier = (_dir: string) => 1;
     return loadPoliciesFromToml([tempDir], getPolicyTier);
   }
+
+  describe('policy directory symlinks', () => {
+    let policyDir: string;
+
+    beforeEach(async () => {
+      policyDir = path.join(tempDir, 'policies');
+      await fs.mkdir(policyDir);
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    async function createSymlinkOrSkip(
+      target: string,
+      linkPath: string,
+      type: 'file' | 'dir',
+      ctx: TestContext,
+    ): Promise<void> {
+      try {
+        await fs.symlink(target, linkPath, type);
+      } catch (e) {
+        if (
+          process.platform === 'win32' &&
+          isNodeError(e) &&
+          e.code === 'EPERM'
+        ) {
+          ctx.skip(
+            'Symlink creation requires elevated privileges or Developer Mode on Windows',
+          );
+        }
+        throw e;
+      }
+    }
+
+    it('loads absolute, relative, and chained links by their .toml names', async (ctx) => {
+      const target = path.join(tempDir, 'external-policy');
+      const intermediate = path.join(tempDir, 'intermediate');
+      await fs.writeFile(target, validPolicy);
+      await createSymlinkOrSkip(target, intermediate, 'file', ctx);
+      const links = [
+        ['absolute.toml', target],
+        ['relative.toml', path.relative(policyDir, target)],
+        ['chained.toml', intermediate],
+      ];
+      for (const [name, destination] of links) {
+        await createSymlinkOrSkip(
+          destination,
+          path.join(policyDir, name),
+          'file',
+          ctx,
+        );
+      }
+
+      const result = await loadPoliciesFromToml([policyDir], () => 4);
+      expect(result.errors).toEqual([]);
+      expect(result.rules.map((rule) => rule.source).sort()).toEqual([
+        'User: absolute.toml',
+        'User: chained.toml',
+        'User: relative.toml',
+      ]);
+      const files = await readPolicyFiles(policyDir);
+      expect(files).toHaveLength(links.length);
+      for (const [name] of links) {
+        expect(files).toContainEqual({
+          path: path.join(policyDir, name),
+          content: validPolicy,
+        });
+      }
+    });
+
+    it('excludes a chained workspace escape from loading and hashing', async (ctx) => {
+      const inside = path.join(policyDir, 'target');
+      const outside = path.join(tempDir, 'external');
+      const intermediate = path.join(policyDir, 'intermediate');
+      const escape = path.join(policyDir, 'escape.toml');
+      await fs.writeFile(path.join(policyDir, 'valid.toml'), validPolicy);
+      await fs.writeFile(inside, validPolicy);
+      await fs.writeFile(outside, validPolicy);
+      await createSymlinkOrSkip(
+        inside,
+        path.join(policyDir, 'inside.toml'),
+        'file',
+        ctx,
+      );
+      vi.spyOn(Storage, 'getPolicyIntegrityStoragePath').mockReturnValue(
+        path.join(tempDir, 'integrity.json'),
+      );
+      const manager = new PolicyIntegrityManager();
+      const before = await manager.checkIntegrity('workspace', 'id', policyDir);
+      expect(before.fileCount).toBe(2);
+
+      await createSymlinkOrSkip(outside, intermediate, 'file', ctx);
+      await createSymlinkOrSkip(intermediate, escape, 'file', ctx);
+      const result = await loadPoliciesFromToml(
+        [policyDir],
+        () => WORKSPACE_POLICY_TIER,
+      );
+      expect(result.rules.map((rule) => rule.source).sort()).toEqual([
+        'Workspace: inside.toml',
+        'Workspace: valid.toml',
+      ]);
+      expect(result.errors).toMatchObject([
+        { filePath: escape, errorType: 'file_read' },
+      ]);
+      expect(
+        await manager.checkIntegrity('workspace', 'id', policyDir),
+      ).toEqual(before);
+      await fs.writeFile(inside, 'changed');
+      expect(
+        (await manager.checkIntegrity('workspace', 'id', policyDir)).hash,
+      ).not.toBe(before.hash);
+    });
+
+    it('checks both secure and insecure system symlinks by their original paths', async (ctx) => {
+      const target = path.join(tempDir, 'managed-policy');
+      const good = path.join(policyDir, 'secure.toml');
+      const bad = path.join(policyDir, 'insecure.toml');
+      await fs.writeFile(target, validPolicy);
+      await createSymlinkOrSkip(target, good, 'file', ctx);
+      await createSymlinkOrSkip(target, bad, 'file', ctx);
+      vi.spyOn(Storage, 'getSystemPoliciesDir').mockReturnValue(policyDir);
+      const check = vi
+        .spyOn(security, 'isFileAndDirectorySecureSync')
+        .mockImplementation((p) =>
+          p === good
+            ? { secure: true }
+            : { secure: false, reason: 'Wrong owner' },
+        );
+      const result = await loadPoliciesFromToml(
+        [policyDir],
+        () => ADMIN_POLICY_TIER,
+      );
+      expect(check).toHaveBeenCalledWith(good);
+      expect(check).toHaveBeenCalledWith(bad);
+      expect(result.rules).toMatchObject([{ source: 'Admin: secure.toml' }]);
+      expect(result.errors).toMatchObject([
+        { filePath: bad, details: 'Wrong owner' },
+      ]);
+    });
+
+    it('checks a system policy reached through a linked directory', async () => {
+      const linkedDir = path.join(tempDir, 'system');
+      await fs.symlink(policyDir, linkedDir, 'junction');
+      await fs.writeFile(path.join(policyDir, 'rule.toml'), validPolicy);
+      vi.spyOn(Storage, 'getSystemPoliciesDir').mockReturnValue(linkedDir);
+      const check = vi
+        .spyOn(security, 'isFileAndDirectorySecureSync')
+        .mockReturnValue({
+          secure: false,
+          reason: 'Insecure ancestor',
+        });
+      const result = await loadPoliciesFromToml(
+        [linkedDir],
+        () => ADMIN_POLICY_TIER,
+      );
+      expect(check).toHaveBeenCalledWith(path.join(linkedDir, 'rule.toml'));
+      expect(result.rules).toEqual([]);
+      expect(result.errors).toMatchObject([{ details: 'Insecure ancestor' }]);
+    });
+
+    it('ignores directory targets and links without the .toml suffix', async (ctx) => {
+      const directory = path.join(tempDir, 'directory');
+      const target = path.join(tempDir, 'external.toml');
+      await fs.mkdir(directory);
+      await fs.writeFile(target, validPolicy);
+      await createSymlinkOrSkip(
+        directory,
+        path.join(policyDir, 'dir.toml'),
+        'dir',
+        ctx,
+      );
+      await createSymlinkOrSkip(
+        target,
+        path.join(policyDir, 'ignored.txt'),
+        'file',
+        ctx,
+      );
+
+      const result = await loadPoliciesFromToml([policyDir], () => 4);
+      expect(result.rules).toEqual([]);
+      expect(result.errors).toEqual([]);
+      expect(await readPolicyFiles(policyDir)).toEqual([]);
+    });
+
+    it('reports broken and cyclic links but still reads valid siblings', async (ctx) => {
+      const sibling = path.join(policyDir, 'valid.toml');
+      const broken = path.join(policyDir, 'broken.toml');
+      const cycle = path.join(policyDir, 'cycle.toml');
+      await fs.writeFile(sibling, validPolicy);
+      await createSymlinkOrSkip(
+        path.join(tempDir, 'missing'),
+        broken,
+        'file',
+        ctx,
+      );
+      await createSymlinkOrSkip(cycle, cycle, 'file', ctx);
+
+      const result = await loadPoliciesFromToml([policyDir], () => 4);
+      expect(result.rules).toMatchObject([{ source: 'User: valid.toml' }]);
+      expect(result.errors).toHaveLength(2);
+      for (const filePath of [broken, cycle]) {
+        expect(result.errors).toContainEqual(
+          expect.objectContaining({
+            filePath,
+            errorType: 'file_read',
+            message: 'Could not resolve symlink',
+          }),
+        );
+      }
+      expect(await readPolicyFiles(policyDir)).toEqual([
+        { path: sibling, content: validPolicy },
+      ]);
+    });
+  });
 
   describe('loadPoliciesFromToml', () => {
     it('should load and parse a simple policy file', async () => {

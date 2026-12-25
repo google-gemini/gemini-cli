@@ -23,11 +23,15 @@ import {
 } from '../tools/tool-names.js';
 import { getToolSuggestion } from '../utils/tool-utils.js';
 import levenshtein from 'fast-levenshtein';
+import type { Dirent } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import toml from '@iarna/toml';
 import { z, type ZodError } from 'zod';
-import { isNodeError } from '../utils/errors.js';
+import { Storage } from '../config/storage.js';
+import { getErrorMessage, isNodeError } from '../utils/errors.js';
+import { isSubpath, normalizePath } from '../utils/paths.js';
+import { isFileAndDirectorySecureSync } from '../utils/security.js';
 import { MCP_TOOL_PREFIX, formatMcpToolName } from '../tools/mcp-tool.js';
 
 /**
@@ -172,44 +176,162 @@ export interface PolicyFile {
   content: string;
 }
 
-/**
- * Reads policy files from a directory or a single file.
- *
- * @param policyPath Path to a directory or a .toml file.
- * @returns Array of PolicyFile objects.
- */
-export async function readPolicyFiles(
+interface PolicyFileFailure {
+  filePath: string;
+  error: unknown;
+  message: string;
+  kind: 'resolution' | 'rejected' | 'read';
+}
+
+export interface ReadPolicyFilesOptions {
+  scope?: PolicyFileError['tier'] | 'system';
+}
+
+async function readPolicyFilesWithErrors(
   policyPath: string,
-): Promise<PolicyFile[]> {
-  let filesToLoad: string[] = [];
-  let baseDir = '';
+  { scope }: ReadPolicyFilesOptions = {},
+) {
+  const files: PolicyFile[] = [];
+  const failures: PolicyFileFailure[] = [];
+  let entries: Dirent[] = [];
+  let singleFilePath: string | undefined;
 
   try {
     const stats = await fs.stat(policyPath);
     if (stats.isDirectory()) {
-      baseDir = policyPath;
-      const dirEntries = await fs.readdir(policyPath, { withFileTypes: true });
-      filesToLoad = dirEntries
-        .filter((entry) => entry.isFile() && entry.name.endsWith('.toml'))
-        .map((entry) => entry.name);
+      entries = await fs.readdir(policyPath, { withFileTypes: true });
     } else if (stats.isFile() && policyPath.endsWith('.toml')) {
-      baseDir = path.dirname(policyPath);
-      filesToLoad = [path.basename(policyPath)];
+      singleFilePath = path.normalize(policyPath);
     }
   } catch (e) {
     if (isNodeError(e) && e.code === 'ENOENT') {
-      return [];
+      return { files, failures };
     }
     throw e;
   }
 
-  const results: PolicyFile[] = [];
-  for (const file of filesToLoad) {
-    const filePath = path.join(baseDir, file);
-    const content = await fs.readFile(filePath, 'utf-8');
-    results.push({ path: filePath, content });
+  let realPolicyDir: string | undefined;
+  let linkedSystemDir: boolean | undefined;
+  async function readFile(filePath: string, mayBeSymlink: boolean) {
+    try {
+      let readPath = filePath;
+      if (scope === 'workspace' && mayBeSymlink) {
+        realPolicyDir ??= await fs.realpath(path.dirname(filePath));
+        readPath = await fs.realpath(filePath);
+        if (!isSubpath(realPolicyDir, readPath)) {
+          failures.push({
+            filePath,
+            kind: 'rejected',
+            message: 'Symlink points outside the workspace policy directory',
+            error: readPath,
+          });
+          return;
+        }
+      }
+      // A regular entry can still be reached through a linked system directory.
+      // Avoid a synchronous ACL check for every ordinary, unlinked system file.
+      if (scope === 'system' && !mayBeSymlink) {
+        linkedSystemDir ??=
+          normalizePath(await fs.realpath(policyPath)) !==
+          normalizePath(policyPath);
+      }
+      if (scope === 'system' && (mayBeSymlink || linkedSystemDir)) {
+        const { secure, reason } = isFileAndDirectorySecureSync(filePath);
+        if (!secure) {
+          failures.push({
+            filePath,
+            kind: 'rejected',
+            message: 'Insecure system policy file',
+            error: reason ?? 'Ownership or permissions check failed',
+          });
+          return;
+        }
+      }
+      const content = await fs.readFile(readPath, 'utf-8');
+      files.push({ path: filePath, content });
+    } catch (error) {
+      failures.push({
+        filePath,
+        error,
+        message: 'Failed to read policy file',
+        kind: 'read',
+      });
+    }
   }
-  return results;
+
+  if (singleFilePath) {
+    await readFile(singleFilePath, true);
+  }
+
+  for (const entry of entries) {
+    if (!entry.name.endsWith('.toml')) {
+      continue;
+    }
+
+    const isRegularFile = entry.isFile();
+    const isSymlink =
+      !isRegularFile &&
+      typeof entry.isSymbolicLink === 'function' &&
+      entry.isSymbolicLink();
+    if (!isRegularFile && !isSymlink) {
+      continue;
+    }
+
+    const filePath = path.join(policyPath, entry.name);
+    if (isSymlink) {
+      try {
+        const targetStats = await fs.stat(filePath);
+        if (!targetStats.isFile()) {
+          continue;
+        }
+      } catch (error) {
+        failures.push({
+          filePath,
+          error,
+          message: 'Could not resolve symlink',
+          kind: 'resolution',
+        });
+        continue;
+      }
+    }
+
+    await readFile(filePath, isSymlink);
+  }
+  return { files, failures };
+}
+
+/**
+ * Reads policy files from a directory or a single file.
+ *
+ * @param policyPath Path to a directory or a .toml file.
+ * @param options Apply the same file security checks as policy loading.
+ * @returns Array of PolicyFile objects.
+ */
+export async function readPolicyFiles(
+  policyPath: string,
+  options?: ReadPolicyFilesOptions,
+): Promise<PolicyFile[]> {
+  const { files, failures } = await readPolicyFilesWithErrors(
+    policyPath,
+    options,
+  );
+  // Exclude rejected and broken links from integrity, but never hide failed reads.
+  for (const { error, kind } of failures) {
+    if (kind === 'rejected') {
+      continue;
+    }
+    if (
+      kind === 'resolution' &&
+      isNodeError(error) &&
+      (error.code === 'ENOENT' ||
+        error.code === 'ELOOP' ||
+        error.code === 'ENOTDIR')
+    ) {
+      continue;
+    }
+    throw error;
+  }
+  return files;
 }
 
 /**
@@ -339,7 +461,7 @@ function transformPriority(priority: number, tier: number): number {
  * 4. Collects detailed error information for any failures
  *
  * @param policyPaths Array of paths (directories or files) to scan for policy files
- * @param getPolicyTier Function to determine tier (1-4) for a path
+ * @param getPolicyTier Function to determine tier (1-5) for a path
  * @returns Object containing successfully parsed rules and any errors encountered
  */
 export async function loadPoliciesFromToml(
@@ -354,10 +476,27 @@ export async function loadPoliciesFromToml(
     const tier = getPolicyTier(p);
     const tierName = getTierName(tier);
 
-    let policyFiles: PolicyFile[] = [];
+    let policyFiles: PolicyFile[];
 
     try {
-      policyFiles = await readPolicyFiles(p);
+      // Supplemental --admin-policy paths share the admin tier, not its system checks.
+      const isSystemPolicy =
+        tierName === 'admin' &&
+        normalizePath(p) === normalizePath(Storage.getSystemPoliciesDir());
+      const { files, failures } = await readPolicyFilesWithErrors(p, {
+        scope: isSystemPolicy ? 'system' : tierName,
+      });
+      policyFiles = files;
+      for (const { filePath, message, error } of failures) {
+        errors.push({
+          filePath,
+          fileName: path.basename(filePath),
+          tier: tierName,
+          errorType: 'file_read',
+          message,
+          details: getErrorMessage(error),
+        });
+      }
     } catch (e) {
       errors.push({
         filePath: p,
@@ -365,7 +504,7 @@ export async function loadPoliciesFromToml(
         tier: tierName,
         errorType: 'file_read',
         message: `Failed to read policy path`,
-        details: isNodeError(e) ? e.message : String(e),
+        details: getErrorMessage(e),
       });
       continue;
     }
@@ -726,7 +865,7 @@ export async function loadPoliciesFromToml(
             tier: tierName,
             errorType: 'file_read',
             message: 'Failed to read policy file',
-            details: isNodeError(e) ? e.message : String(e),
+            details: getErrorMessage(e),
           });
         }
       }

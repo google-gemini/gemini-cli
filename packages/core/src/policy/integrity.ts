@@ -43,7 +43,7 @@ export class PolicyIntegrityManager {
     policyDir: string,
   ): Promise<IntegrityResult> {
     const { hash: currentHash, fileCount } =
-      await PolicyIntegrityManager.calculateIntegrityHash(policyDir);
+      await PolicyIntegrityManager.calculateIntegrityHash(policyDir, scope);
     const storedData = await this.loadIntegrityData();
     const key = this.getIntegrityKey(scope, identifier);
     const storedHash = storedData[key];
@@ -82,13 +82,17 @@ export class PolicyIntegrityManager {
    * The hash includes the relative file path and content to detect renames and modifications.
    *
    * @param policyDir The directory containing the policy files.
+   * @param scope Policy scope used to apply workspace containment.
    * @returns The calculated hash and file count
    */
   private static async calculateIntegrityHash(
     policyDir: string,
+    scope: string,
   ): Promise<{ hash: string; fileCount: number }> {
     try {
-      const files = await readPolicyFiles(policyDir);
+      const files = await readPolicyFiles(policyDir, {
+        scope: scope === 'workspace' ? scope : undefined,
+      });
 
       // Sort files by path to ensure deterministic hashing
       files.sort((a, b) => a.path.localeCompare(b.path));
