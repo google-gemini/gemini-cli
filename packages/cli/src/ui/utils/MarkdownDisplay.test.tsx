@@ -254,6 +254,35 @@ Some text before.
       unmount();
     });
 
+    it('renders a heading immediately following a table with escaped pipes', async () => {
+      const text = [
+        '| Option (A\\|B) | Default |',
+        '| --- | --- |',
+        '| `string\\|number` | Yes |',
+        '### Header After Table',
+      ].join(eol);
+      const { lastFrame, unmount } = await renderWithProviders(
+        <MarkdownDisplay {...baseProps} text={text} />,
+      );
+      const frame = lastFrame();
+      unmount();
+
+      const rows = frame
+        .split('\n')
+        .filter((line) => line.startsWith('│'))
+        .map((line) =>
+          line
+            .split('│')
+            .slice(1, -1)
+            .map((cell) => cell.trim()),
+        );
+      expect(rows).toEqual([
+        ['Option (A|B)', 'Default'],
+        ['string|number', 'Yes'],
+      ]);
+      expect(frame).toContain('Header After Table');
+    });
+
     it('inserts a single space between paragraphs', async () => {
       const text = `Paragraph 1.
 
