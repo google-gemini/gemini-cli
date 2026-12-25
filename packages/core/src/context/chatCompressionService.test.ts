@@ -110,6 +110,64 @@ describe('findCompressSplitPoint', () => {
     ];
     expect(findCompressSplitPoint(historyWithEmptyParts, 0.5)).toBe(2);
   });
+
+  it('should split on a model(functionCall) boundary after a functionResponse in a single-user-turn tool loop', () => {
+    const history: Content[] = [
+      { role: 'user', parts: [{ text: 'Refactor the repository.' }] },
+    ];
+    for (let i = 1; i <= 5; i++) {
+      history.push({
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: `call_${i}`,
+              name: 'run_shell_command',
+              args: { cmd: `step ${i}` },
+            },
+          },
+        ],
+      });
+      history.push({
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: `call_${i}`,
+              name: 'run_shell_command',
+              response: { output: 'ok'.repeat(50) },
+            },
+          },
+        ],
+      });
+    }
+
+    const splitPoint = findCompressSplitPoint(history, 0.7);
+    expect(splitPoint).toBeGreaterThan(0);
+    expect(history[splitPoint].role).toBe('model');
+    expect(
+      history[splitPoint].parts?.some((part) => !!part.functionCall),
+    ).toBe(true);
+    expect(history[splitPoint - 1].role).toBe('user');
+    expect(
+      history[splitPoint - 1].parts?.some((part) => !!part.functionResponse),
+    ).toBe(true);
+  });
+
+  it('should return 0 for a single-user-turn loop with only one call/response pair', () => {
+    const history: Content[] = [
+      { role: 'user', parts: [{ text: 'Run one tool.' }] },
+      {
+        role: 'model',
+        parts: [{ functionCall: { name: 'foo', args: {} } }],
+      },
+      {
+        role: 'user',
+        parts: [{ functionResponse: { name: 'foo', response: { ok: true } } }],
+      },
+    ];
+    expect(findCompressSplitPoint(history, 0.7)).toBe(0);
+  });
 });
 
 describe('modelStringToModelConfigAlias', () => {
@@ -280,6 +338,105 @@ describe('ChatCompressionService', () => {
     );
     expect(result.info.compressionStatus).toBe(CompressionStatus.NOOP);
     expect(result.newHistory).toBeNull();
+  });
+
+  it('should compress a single-user-turn multi-tool loop while preserving strict user/model alternation', async () => {
+    const history: Content[] = [
+      { role: 'user', parts: [{ text: 'Refactor the entire repository.' }] },
+    ];
+    for (let i = 1; i <= 5; i++) {
+      history.push({
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: `call_${i}`,
+              name: 'run_shell_command',
+              args: { cmd: `step ${i}` },
+            },
+          },
+        ],
+      });
+      history.push({
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: `call_${i}`,
+              name: 'run_shell_command',
+              response: { output: `output_${i}` },
+            },
+          },
+        ],
+      });
+    }
+
+    vi.mocked(mockChat.getHistory).mockReturnValue(history);
+    vi.mocked(mockChat.getLastPromptTokenCount).mockReturnValue(800);
+    vi.mocked(tokenLimit).mockReturnValue(1000);
+    vi.mocked(mockConfig.getCompressionThreshold).mockResolvedValue(0.5);
+
+    const result = await service.compress(
+      mockChat,
+      mockPromptId,
+      false,
+      mockModel,
+      mockConfig,
+      false,
+    );
+
+    expect(result.info.compressionStatus).toBe(CompressionStatus.COMPRESSED);
+    expect(result.newHistory).not.toBeNull();
+    const newHistory = result.newHistory!;
+    expect(newHistory[0].role).toBe('user');
+    expect(newHistory[0].parts?.[0].text).toBe('Verified Summary');
+    expect(newHistory[1].role).toBe('model');
+    expect(newHistory[1].parts?.some((p) => !!p.functionCall)).toBe(true);
+    for (let i = 1; i < newHistory.length; i++) {
+      expect(newHistory[i].role).not.toBe(newHistory[i - 1].role);
+    }
+  });
+
+  it('should return CONTENT_TRUNCATED instead of NOOP when splitPoint is 0 and truncation reduced tokens', async () => {
+    const history: Content[] = [
+      { role: 'user', parts: [{ text: 'Run one tool.' }] },
+      {
+        role: 'model',
+        parts: [{ functionCall: { id: 'call_1', name: 'shell', args: {} } }],
+      },
+      {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'call_1',
+              name: 'shell',
+              response: { output: 'ok' },
+            },
+          },
+        ],
+      },
+    ];
+    vi.mocked(mockChat.getHistory).mockReturnValue(history);
+    vi.mocked(mockChat.getLastPromptTokenCount).mockReturnValue(10_000);
+    vi.mocked(tokenLimit).mockReturnValue(1_000_000);
+
+    const result = await service.compress(
+      mockChat,
+      mockPromptId,
+      true,
+      mockModel,
+      mockConfig,
+      false,
+    );
+
+    expect(result.info.compressionStatus).toBe(
+      CompressionStatus.CONTENT_TRUNCATED,
+    );
+    expect(result.newHistory).not.toBeNull();
+    expect(result.info.newTokenCount).toBeLessThan(
+      result.info.originalTokenCount,
+    );
   });
 
   it('should compress if over token threshold with verification turn', async () => {
