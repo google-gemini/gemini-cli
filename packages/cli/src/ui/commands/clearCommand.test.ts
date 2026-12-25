@@ -33,7 +33,7 @@ describe('clearCommand', () => {
 
   beforeEach(() => {
     mockResetChat = vi.fn().mockResolvedValue(undefined);
-    mockAddHistory = vi.fn().mockResolvedValue(undefined);
+    mockAddHistory = vi.fn();
     mockHintClear = vi.fn();
     mockFireSessionStartEvent = vi.fn().mockResolvedValue(undefined);
     const mockGetChatRecordingService = vi.fn();
