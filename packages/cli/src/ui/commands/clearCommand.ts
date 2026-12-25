@@ -73,7 +73,7 @@ export const clearCommand: SlashCommand = {
         } while (sanitizedContext !== previousContext);
         sanitizedContext = sanitizedContext.trim();
         if (sanitizedContext) {
-          await geminiClient.addHistory({
+          geminiClient.addHistory({
             role: 'user',
             parts: [
               { text: `<hook_context>${sanitizedContext}</hook_context>` },
