@@ -7,6 +7,7 @@
 import type {
   ConversationRecord,
   MessageRecord,
+  ToolCallRecord,
 } from '@google/gemini-cli-core';
 import fs from 'node:fs/promises';
 import * as Diff from 'diff';
@@ -62,6 +63,20 @@ export function isToolResponseMessage(msg: MessageRecord): boolean {
 }
 
 /**
+ * Returns the tool calls recorded on a gemini message, including file-editing
+ * tool calls recovered from turns that chat compression summarized away.
+ * Summarized calls happened before the message's own calls, so they come first.
+ */
+function getMessageToolCalls(msg: MessageRecord): readonly ToolCallRecord[] {
+  if (msg.type !== 'gemini') {
+    return [];
+  }
+  const summarized = msg.summarizedToolCalls ?? [];
+  const own = msg.toolCalls ?? [];
+  return summarized.length === 0 ? own : [...summarized, ...own];
+}
+
+/**
  * Calculates file change statistics for a single turn.
  * A turn is defined as the sequence of messages starting after the given user message
  * and continuing until the next user message or the end of the conversation.
@@ -89,8 +104,8 @@ export function calculateTurnStats(
       break; // Stop at next user message
     }
 
-    if (msg.type === 'gemini' && msg.toolCalls) {
-      for (const toolCall of msg.toolCalls) {
+    if (msg.type === 'gemini') {
+      for (const toolCall of getMessageToolCalls(msg)) {
         const fileDiff = getFileDiffFromResultDisplay(toolCall.resultDisplay);
         if (fileDiff) {
           hasEdits = true;
@@ -140,8 +155,8 @@ export function calculateRewindImpact(
     const msg = conversation.messages[i];
     // Do NOT break on user message - we want total impact
 
-    if (msg.type === 'gemini' && msg.toolCalls) {
-      for (const toolCall of msg.toolCalls) {
+    if (msg.type === 'gemini') {
+      for (const toolCall of getMessageToolCalls(msg)) {
         const fileDiff = getFileDiffFromResultDisplay(toolCall.resultDisplay);
         if (fileDiff) {
           hasEdits = true;
@@ -196,9 +211,10 @@ export async function revertFileChanges(
   // Iterate backwards from the end to the message being rewound (exclusive of the messageId itself)
   for (let i = conversation.messages.length - 1; i > messageIndex; i--) {
     const msg = conversation.messages[i];
-    if (msg.type === 'gemini' && msg.toolCalls) {
-      for (let j = msg.toolCalls.length - 1; j >= 0; j--) {
-        const toolCall = msg.toolCalls[j];
+    if (msg.type === 'gemini') {
+      const toolCalls = getMessageToolCalls(msg);
+      for (let j = toolCalls.length - 1; j >= 0; j--) {
+        const toolCall = toolCalls[j];
         const fileDiff = getFileDiffFromResultDisplay(toolCall.resultDisplay);
         if (fileDiff) {
           const { filePath, fileName, newContent, originalContent, isNewFile } =
