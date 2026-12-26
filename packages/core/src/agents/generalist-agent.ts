@@ -6,7 +6,7 @@
 
 import { z } from 'zod';
 import type { AgentLoopContext } from '../config/agent-loop-context.js';
-import { getCoreSystemPrompt } from '../core/prompts.js';
+import { PromptProvider } from '../prompts/promptProvider.js';
 import type { LocalAgentDefinition } from './types.js';
 
 import { ApprovalMode } from '../policy/types.js';
@@ -65,12 +65,15 @@ export const GeneralistAgent = (
     };
   },
   get promptConfig() {
+    // Suppress subagent delegation instructions to match the excluded
+    // invoke_agent tool so generalist operates as a self-contained worker.
     return {
-      systemPrompt: getCoreSystemPrompt(
-        context.config,
+      systemPrompt: new PromptProvider().getCoreSystemPrompt(
+        context,
         /*userMemory=*/ undefined,
         /*interactiveOverride=*/ false,
         /*topicUpdateNarrationOverride=*/ false,
+        /*disableSubagents=*/ true,
       ),
       query: '${request}',
     };

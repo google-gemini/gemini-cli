@@ -201,9 +201,17 @@ function ruleMatches(
     }
   }
 
-  // Check subagent if specified (only for PolicyRule, SafetyCheckerRule doesn't have it)
+  // Check subagent if specified (only for PolicyRule, SafetyCheckerRule doesn't have it).
+  // Derived message buses chain scopes as "parent/child"; match a single-name
+  // rule against the executing leaf subagent while keeping path rules exact.
   if ('subagent' in rule && rule.subagent !== undefined) {
-    if (rule.subagent !== subagent) {
+    if (!subagent) {
+      return false;
+    }
+    const matchesSubagent = rule.subagent.includes('/')
+      ? subagent === rule.subagent
+      : subagent === rule.subagent || subagent.endsWith(`/${rule.subagent}`);
+    if (!matchesSubagent) {
       return false;
     }
   }

@@ -49,6 +49,7 @@ export class PromptProvider {
     userMemory?: string | HierarchicalMemory,
     interactiveOverride?: boolean,
     topicUpdateNarrationOverride?: boolean,
+    disableSubagents: boolean = false,
   ): string {
     const systemMdResolution = resolvePathFromEnv(
       process.env['GEMINI_SYSTEM_MD'],
@@ -161,7 +162,7 @@ export class PromptProvider {
                 name: d.name,
                 description: d.description,
               })),
-          enabledToolNames.has(AGENT_TOOL_NAME),
+          !disableSubagents && enabledToolNames.has(AGENT_TOOL_NAME),
         ),
         agentSkills: this.withSection(
           'agentSkills',
@@ -182,8 +183,9 @@ export class PromptProvider {
             return {
               interactive: interactiveMode,
               enableCodebaseInvestigator:
+                !disableSubagents &&
                 agentRegistry.getDefinition(CodebaseInvestigatorAgent.name) !==
-                undefined,
+                  undefined,
               enableWriteTodosTool: enabledToolNames.has(WRITE_TODOS_TOOL_NAME),
               enableEnterPlanModeTool: enabledToolNames.has(
                 ENTER_PLAN_MODE_TOOL_NAME,

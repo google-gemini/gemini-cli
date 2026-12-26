@@ -332,6 +332,71 @@ describe('PolicyEngine', () => {
       expect(decision).toBe(PolicyDecision.DENY);
     });
 
+    it('should match single-name subagent rules against derived parent/child subagent scopes', async () => {
+      const rules: PolicyRule[] = [
+        { toolName: 'run_shell_command', decision: PolicyDecision.ALLOW },
+        { toolName: 'write_file', decision: PolicyDecision.ALLOW },
+        {
+          toolName: 'run_shell_command',
+          subagent: 'worker',
+          decision: PolicyDecision.ASK_USER,
+          priority: 10,
+        },
+        {
+          toolName: 'write_file',
+          subagent: 'coordinator/worker',
+          decision: PolicyDecision.DENY,
+          priority: 10,
+        },
+      ];
+
+      engine = new PolicyEngine({ rules });
+
+      expect(
+        (
+          await engine.check(
+            { name: 'run_shell_command' },
+            undefined,
+            undefined,
+            'coordinator/worker',
+          )
+        ).decision,
+      ).toBe(PolicyDecision.ASK_USER);
+
+      expect(
+        (
+          await engine.check(
+            { name: 'run_shell_command' },
+            undefined,
+            undefined,
+            'coordinator/other-worker',
+          )
+        ).decision,
+      ).toBe(PolicyDecision.ALLOW);
+
+      expect(
+        (
+          await engine.check(
+            { name: 'write_file' },
+            undefined,
+            undefined,
+            'coordinator/worker',
+          )
+        ).decision,
+      ).toBe(PolicyDecision.DENY);
+
+      expect(
+        (
+          await engine.check(
+            { name: 'write_file' },
+            undefined,
+            undefined,
+            'other/worker',
+          )
+        ).decision,
+      ).toBe(PolicyDecision.ALLOW);
+    });
+
     it('should apply wildcard rules (no toolName)', async () => {
       const rules: PolicyRule[] = [
         { toolName: '*', decision: PolicyDecision.DENY }, // Applies to all tools

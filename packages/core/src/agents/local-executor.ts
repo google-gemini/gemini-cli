@@ -103,6 +103,9 @@ import {
 import type { InjectionSource } from '../config/injectionService.js';
 import {
   createScopedWorkspaceContext,
+  getWorkspaceContextOverride,
+  hasScopedAutoMemoryExtractionWriteAccess,
+  hasScopedMemoryInboxAccess,
   runWithScopedAutoMemoryExtractionWriteAccess,
   runWithScopedMemoryInboxAccess,
   runWithScopedWorkspaceContext,
@@ -319,7 +322,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
           'name' in toolRef &&
           'build' in toolRef
         ) {
-          agentToolRegistry.registerTool(toolRef);
+          registerToolInstance(toolRef);
         }
         // Note: Raw `FunctionDeclaration` objects in the config don't need to be
         // registered; their schemas are passed directly to the model later.
@@ -336,8 +339,19 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       ? (agentRegistry?.getAllDefinitions?.() ?? [])
       : Array.from(allowedAgentsMap.values());
     const currentAgentDepth = (context.agentDepth ?? 0) + 1;
+    const coreTools = context.config.getCoreTools?.();
+    const isAgentToolEnabledByCoreTools =
+      !coreTools ||
+      coreTools.some(
+        (toolName) =>
+          toolName === AGENT_TOOL_NAME ||
+          toolName === 'AgentTool' ||
+          toolName.startsWith(`${AGENT_TOOL_NAME}(`) ||
+          toolName.startsWith('AgentTool('),
+      );
 
     if (
+      isAgentToolEnabledByCoreTools &&
       resolvedAllowedAgents.length > 0 &&
       currentAgentDepth < MAX_AGENT_DEPTH
     ) {
@@ -671,29 +685,51 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
   async run(inputs: AgentInputs, signal: AbortSignal): Promise<OutputObject> {
     const runWithWorkspaceScope = () => {
       // If the agent definition declares additional workspace directories,
-      // wrap execution in a scoped workspace context. All calls to
-      // Config.getWorkspaceContext() within this scope will see the extended
-      // directories, without mutating the shared Config.
+      // wrap execution in a scoped workspace context built from the un-scoped
+      // base workspace (clearing any parent subagent's override first).
       const dirs = this.definition.workspaceDirectories;
+      const hasParentWorkspaceOverride =
+        getWorkspaceContextOverride() !== undefined;
       if (dirs && dirs.length > 0) {
-        const scopedCtx = createScopedWorkspaceContext(
-          this.context.config.getWorkspaceContext(),
-          dirs,
-        );
+        const baseCtx = hasParentWorkspaceOverride
+          ? runWithScopedWorkspaceContext(undefined, () =>
+              this.context.config.getWorkspaceContext(),
+            )
+          : this.context.config.getWorkspaceContext();
+        const scopedCtx = createScopedWorkspaceContext(baseCtx, dirs);
         return runWithScopedWorkspaceContext(scopedCtx, () =>
+          this.runInternal(inputs, signal),
+        );
+      }
+      if (hasParentWorkspaceOverride) {
+        return runWithScopedWorkspaceContext(undefined, () =>
           this.runInternal(inputs, signal),
         );
       }
       return this.runInternal(inputs, signal);
     };
 
-    const runWithInboxScope = () =>
-      this.definition.memoryInboxAccess
-        ? runWithScopedMemoryInboxAccess(runWithWorkspaceScope)
-        : runWithWorkspaceScope();
+    const runWithInboxScope = () => {
+      if (this.definition.memoryInboxAccess) {
+        return runWithScopedMemoryInboxAccess(runWithWorkspaceScope, true);
+      }
+      if (hasScopedMemoryInboxAccess()) {
+        return runWithScopedMemoryInboxAccess(runWithWorkspaceScope, false);
+      }
+      return runWithWorkspaceScope();
+    };
 
     if (this.definition.autoMemoryExtractionWriteAccess) {
-      return runWithScopedAutoMemoryExtractionWriteAccess(runWithInboxScope);
+      return runWithScopedAutoMemoryExtractionWriteAccess(
+        runWithInboxScope,
+        true,
+      );
+    }
+    if (hasScopedAutoMemoryExtractionWriteAccess()) {
+      return runWithScopedAutoMemoryExtractionWriteAccess(
+        runWithInboxScope,
+        false,
+      );
     }
 
     return runWithInboxScope();

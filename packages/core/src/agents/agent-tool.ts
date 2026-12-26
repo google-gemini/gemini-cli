@@ -109,6 +109,20 @@ export class AgentTool extends BaseDeclarativeTool<
     }
   }
 
+  override clone(messageBus?: MessageBus): this {
+    const cloned = super.clone(messageBus);
+    if (messageBus) {
+      // Keep the nested invocation context aligned with the cloned bus so
+      // cloned instances cannot fall back to a trusted parent bus.
+      Object.defineProperty(cloned, 'context', {
+        value: { ...this.context, messageBus },
+        writable: false,
+        configurable: true,
+      });
+    }
+    return cloned;
+  }
+
   protected createInvocation(
     params: { agent_name: string; prompt: string },
     messageBus: MessageBus,

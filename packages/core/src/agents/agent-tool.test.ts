@@ -376,5 +376,15 @@ describe('AgentTool', () => {
         `Maximum subagent nesting depth (${MAX_AGENT_DEPTH}) reached. Cannot invoke subagent 'TestLocalAgent'.`,
       );
     });
+
+    it('should update nested context messageBus when cloned', () => {
+      const derivedBus = createMockMessageBus();
+      const clonedTool = tool.clone(derivedBus);
+
+      expect(clonedTool).not.toBe(tool);
+      expect(clonedTool.messageBus).toBe(derivedBus);
+      expect(clonedTool['context'].messageBus).toBe(derivedBus);
+      expect(tool['context'].messageBus).toBe(mockConfig.messageBus);
+    });
   });
 });

@@ -18,7 +18,9 @@ import { WorkspaceContext } from '../utils/workspaceContext.js';
  *
  * This follows the same pattern as `toolCallContext` and `promptIdContext`.
  */
-const workspaceContextOverride = new AsyncLocalStorage<WorkspaceContext>();
+const workspaceContextOverride = new AsyncLocalStorage<
+  WorkspaceContext | undefined
+>();
 const memoryInboxAccessOverride = new AsyncLocalStorage<boolean>();
 const autoMemoryExtractionWriteAccessOverride =
   new AsyncLocalStorage<boolean>();
@@ -34,14 +36,15 @@ export function getWorkspaceContextOverride(): WorkspaceContext | undefined {
 /**
  * Runs a function with a scoped workspace context override.
  * Any calls to `Config.getWorkspaceContext()` within `fn` will return
- * the scoped context instead of the default.
+ * the scoped context instead of the default (or clear an inherited override
+ * when `scopedContext` is undefined).
  *
- * @param scopedContext The workspace context to use within the scope.
+ * @param scopedContext The workspace context to use within the scope, or undefined to clear.
  * @param fn The function to run.
  * @returns The result of the function.
  */
 export function runWithScopedWorkspaceContext<T>(
-  scopedContext: WorkspaceContext,
+  scopedContext: WorkspaceContext | undefined,
   fn: () => T,
 ): T {
   return workspaceContextOverride.run(scopedContext, fn);
@@ -56,12 +59,15 @@ export function hasScopedMemoryInboxAccess(): boolean {
 }
 
 /**
- * Runs a function with access to the canonical auto-memory inbox patch files.
- * This is intended for the background extraction agent only; the main agent
- * continues to have the inbox carved out of its normal temp-dir access.
+ * Runs a function with access to the canonical auto-memory inbox patch files
+ * explicitly set to `enabled` (default true). Passing false isolates nested
+ * child subagents from inheriting a parent's inbox access.
  */
-export function runWithScopedMemoryInboxAccess<T>(fn: () => T): T {
-  return memoryInboxAccessOverride.run(true, fn);
+export function runWithScopedMemoryInboxAccess<T>(
+  fn: () => T,
+  enabled = true,
+): T {
+  return memoryInboxAccessOverride.run(enabled, fn);
 }
 
 /**
@@ -73,14 +79,15 @@ export function hasScopedAutoMemoryExtractionWriteAccess(): boolean {
 }
 
 /**
- * Runs a function with the auto-memory extraction write allowlist active.
- * This prevents the background extractor from writing active memory files
- * directly; it may only write extracted skills and canonical inbox patches.
+ * Runs a function with the auto-memory extraction write allowlist explicitly
+ * set to `enabled` (default true). Passing false isolates nested child
+ * subagents from inheriting a parent's extraction write restriction.
  */
 export function runWithScopedAutoMemoryExtractionWriteAccess<T>(
   fn: () => T,
+  enabled = true,
 ): T {
-  return autoMemoryExtractionWriteAccessOverride.run(true, fn);
+  return autoMemoryExtractionWriteAccessOverride.run(enabled, fn);
 }
 
 /**

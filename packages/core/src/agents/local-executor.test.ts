@@ -248,6 +248,9 @@ import {
   createScopedWorkspaceContext,
   runWithScopedAutoMemoryExtractionWriteAccess,
   runWithScopedMemoryInboxAccess,
+  hasScopedAutoMemoryExtractionWriteAccess,
+  hasScopedMemoryInboxAccess,
+  getWorkspaceContextOverride,
 } from '../config/scoped-config.js';
 const mockedRunWithScopedWorkspaceContext = vi.mocked(
   runWithScopedWorkspaceContext,
@@ -5266,15 +5269,18 @@ describe('LocalAgentExecutor', () => {
       const agentTool = executor['toolRegistry'].getTool(AGENT_TOOL_NAME);
       expect(agentTool).toBeInstanceOf(AgentTool);
       expect(executor['toolRegistry'].getTool(LS_TOOL_NAME)).toBeDefined();
+      if (!agentTool) {
+        throw new Error('Expected AgentTool to be registered');
+      }
 
-      const schema = agentTool!.schema.parametersJsonSchema as {
+      const schema = agentTool.schema.parametersJsonSchema as {
         properties: { agent_name: { enum?: string[] } };
       };
       expect(schema.properties.agent_name.enum).toEqual(['worker-agent']);
-      expect(agentTool!.description).toContain(
+      expect(agentTool.description).toContain(
         '- worker-agent: Description for worker-agent',
       );
-      expect(agentTool!.description).not.toContain('other-agent');
+      expect(agentTool.description).not.toContain('other-agent');
     });
 
     it('should support self-recursion when an agent lists its own name in tools', async () => {
@@ -5292,7 +5298,10 @@ describe('LocalAgentExecutor', () => {
 
       const agentTool = executor['toolRegistry'].getTool(AGENT_TOOL_NAME);
       expect(agentTool).toBeInstanceOf(AgentTool);
-      const schema = agentTool!.schema.parametersJsonSchema as {
+      if (!agentTool) {
+        throw new Error('Expected AgentTool to be registered');
+      }
+      const schema = agentTool.schema.parametersJsonSchema as {
         properties: { agent_name: { enum?: string[] } };
       };
       expect(schema.properties.agent_name.enum).toEqual(['recursive-worker']);
@@ -5312,7 +5321,10 @@ describe('LocalAgentExecutor', () => {
 
       const agentTool = executor['toolRegistry'].getTool(AGENT_TOOL_NAME);
       expect(agentTool).toBeInstanceOf(AgentTool);
-      const schema = agentTool!.schema.parametersJsonSchema as {
+      if (!agentTool) {
+        throw new Error('Expected AgentTool to be registered');
+      }
+      const schema = agentTool.schema.parametersJsonSchema as {
         properties: { agent_name: { enum?: string[] } };
       };
       expect(schema.properties.agent_name.enum).toEqual([
@@ -5553,8 +5565,10 @@ describe('LocalAgentExecutor', () => {
           const req = requests[0];
           executedTools.push(req.name);
           const tool = options.toolRegistry.getTool(req.name);
-          expect(tool).toBeDefined();
-          const invocation = tool!.build(req.args);
+          if (!tool) {
+            throw new Error(`Expected tool '${req.name}' to be registered`);
+          }
+          const invocation = tool.build(req.args);
           const toolResult = await invocation.execute({
             abortSignal: options.signal,
           });
@@ -5562,7 +5576,7 @@ describe('LocalAgentExecutor', () => {
             {
               status: CoreToolCallStatus.Success,
               request: req,
-              tool: tool!,
+              tool,
               invocation,
               response: {
                 callId: req.callId,
@@ -5595,6 +5609,227 @@ describe('LocalAgentExecutor', () => {
           COMPLETE_TASK_TOOL_NAME,
           COMPLETE_TASK_TOOL_NAME,
         ]);
+      } finally {
+        mockScheduleAgentTools.mockReset();
+      }
+    });
+
+    it('should isolate parent AsyncLocalStorage scopes when running nested child subagents', async () => {
+      const child = makeAgentDef('child-agent', [LS_TOOL_NAME]);
+      registerAgentDefinitions([child]);
+
+      let observedChildInboxAccess: boolean | undefined;
+      let observedChildWriteAccess: boolean | undefined;
+      let observedChildWorkspaceOverride: unknown;
+
+      const parent: LocalAgentDefinition = {
+        ...makeAgentDef('privileged-parent', ['child-agent']),
+        memoryInboxAccess: true,
+        autoMemoryExtractionWriteAccess: true,
+        workspaceDirectories: ['/tmp/parent-only-dir'],
+      };
+
+      const parentExecutor = await LocalAgentExecutor.create(
+        parent,
+        mockConfig,
+        onActivity,
+      );
+
+      mockModelResponse([
+        {
+          name: AGENT_TOOL_NAME,
+          id: 'p-call-1',
+          args: { agent_name: 'child-agent', prompt: 'Check scopes' },
+        },
+      ]);
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          id: 'c-call-1',
+          args: { result: 'child-ok' },
+        },
+      ]);
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          id: 'p-call-2',
+          args: { result: 'parent-ok' },
+        },
+      ]);
+
+      let callCount = 0;
+      mockScheduleAgentTools.mockImplementation(
+        async (_cfg, requests, options) => {
+          callCount += 1;
+          if (callCount === 2) {
+            observedChildInboxAccess = hasScopedMemoryInboxAccess();
+            observedChildWriteAccess =
+              hasScopedAutoMemoryExtractionWriteAccess();
+            observedChildWorkspaceOverride = getWorkspaceContextOverride();
+          }
+          const req = requests[0];
+          const tool = options.toolRegistry.getTool(req.name);
+          if (!tool) {
+            throw new Error(`Expected tool '${req.name}'`);
+          }
+          const invocation = tool.build(req.args);
+          const toolResult = await invocation.execute({
+            abortSignal: options.signal,
+          });
+          return [
+            {
+              status: CoreToolCallStatus.Success,
+              request: req,
+              tool,
+              invocation,
+              response: {
+                callId: req.callId,
+                responseParts: [
+                  {
+                    functionResponse: {
+                      name: req.name,
+                      id: req.callId,
+                      response: { output: toolResult.llmContent },
+                    },
+                  },
+                ],
+                resultDisplay: toolResult.returnDisplay,
+                data: toolResult.data,
+                error: undefined,
+                errorType: undefined,
+              },
+            },
+          ];
+        },
+      );
+
+      try {
+        const result = await parentExecutor.run({ query: 'Go' }, signal);
+        expect(result.terminate_reason).toBe(AgentTerminateMode.GOAL);
+        expect(observedChildInboxAccess).toBe(false);
+        expect(observedChildWriteAccess).toBe(false);
+        expect(observedChildWorkspaceOverride).toBeUndefined();
+      } finally {
+        mockScheduleAgentTools.mockReset();
+      }
+    });
+
+    it('should respect coreTools restrictions by omitting invoke_agent when excluded', async () => {
+      const worker = makeAgentDef('worker-agent', [LS_TOOL_NAME]);
+      registerAgentDefinitions([worker]);
+      vi.spyOn(mockConfig, 'getCoreTools').mockReturnValue([LS_TOOL_NAME]);
+
+      const coordinator = makeAgentDef('coordinator', [
+        LS_TOOL_NAME,
+        'worker-agent',
+      ]);
+      const executor = await LocalAgentExecutor.create(
+        coordinator,
+        mockConfig,
+        onActivity,
+      );
+
+      expect(executor['toolRegistry'].getTool(AGENT_TOOL_NAME)).toBeUndefined();
+      expect(executor['toolRegistry'].getTool(LS_TOOL_NAME)).toBeDefined();
+    });
+
+    it('should support session-mode multi-level delegation and propagate AbortSignal to nested children', async () => {
+      vi.useRealTimers();
+      vi.spyOn(mockConfig, 'isAgentSessionSubagentEnabled').mockReturnValue(
+        true,
+      );
+
+      const worker = makeAgentDef('worker-agent', [LS_TOOL_NAME]);
+      const coordinator = makeAgentDef('coordinator', ['worker-agent']);
+      registerAgentDefinitions([worker, coordinator]);
+
+      const l1Executor = await LocalAgentExecutor.create(
+        coordinator,
+        mockConfig,
+        onActivity,
+      );
+
+      mockModelResponse([
+        {
+          name: AGENT_TOOL_NAME,
+          id: 'coord-call-1',
+          args: { agent_name: 'worker-agent', prompt: 'Work' },
+        },
+      ]);
+
+      mockSendMessageStream.mockImplementationOnce(
+        async (_modelKey, _params, _promptId, childSignal: AbortSignal) =>
+          (async function* () {
+            await new Promise<void>((_resolve, reject) => {
+              if (childSignal.aborted) {
+                const err = new Error('Aborted');
+                err.name = 'AbortError';
+                reject(err);
+                return;
+              }
+              childSignal.addEventListener(
+                'abort',
+                () => {
+                  const err = new Error('Aborted');
+                  err.name = 'AbortError';
+                  reject(err);
+                },
+                { once: true },
+              );
+            });
+            yield {
+              type: StreamEventType.CHUNK,
+              value: createMockResponseChunk([]),
+            } as StreamEvent;
+          })(),
+      );
+
+      const parentAbort = new AbortController();
+      let childAbortObserved = false;
+
+      mockScheduleAgentTools.mockImplementationOnce(
+        async (_cfg, requests, options) => {
+          const req = requests[0];
+          const tool = options.toolRegistry.getTool(req.name);
+          if (!tool) {
+            throw new Error(`Expected tool '${req.name}'`);
+          }
+          const invocation = tool.build(req.args);
+          setTimeout(() => parentAbort.abort(), 15);
+          try {
+            await invocation.execute({ abortSignal: options.signal });
+          } catch (err) {
+            if (err instanceof Error && err.name === 'AbortError') {
+              childAbortObserved = true;
+              return [
+                {
+                  status: CoreToolCallStatus.Cancelled,
+                  request: req,
+                  tool,
+                  invocation,
+                  response: {
+                    callId: req.callId,
+                    responseParts: [],
+                    resultDisplay: 'Cancelled',
+                    error: err,
+                    errorType: undefined,
+                  },
+                },
+              ];
+            }
+            throw err;
+          }
+          return [];
+        },
+      );
+
+      try {
+        const result = await l1Executor.run(
+          { query: 'Start' },
+          parentAbort.signal,
+        );
+        expect(childAbortObserved).toBe(true);
+        expect(result.terminate_reason).toBe(AgentTerminateMode.ABORTED);
       } finally {
         mockScheduleAgentTools.mockReset();
       }
