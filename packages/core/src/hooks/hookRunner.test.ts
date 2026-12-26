@@ -583,6 +583,44 @@ describe('HookRunner', () => {
       expect(executionOrder).toEqual(['./hook1.sh', './hook2.sh']);
     });
 
+    it('should stop executing remaining hooks when a hook blocks or sets continue=false', async () => {
+      const configs: HookConfig[] = [
+        { type: HookType.Command, command: './guard.sh' },
+        { type: HookType.Command, command: './observer.sh' },
+      ];
+
+      mockSpawn.mockStdoutOn.mockImplementation(
+        (event: string, callback: (data: Buffer) => void) => {
+          if (event === 'data') {
+            setImmediate(() =>
+              callback(
+                Buffer.from(
+                  JSON.stringify({ decision: 'deny', reason: 'blocked' }),
+                ),
+              ),
+            );
+          }
+        },
+      );
+      mockSpawn.mockProcessOn.mockImplementation(
+        (event: string, callback: (code: number) => void) => {
+          if (event === 'close') {
+            setImmediate(() => callback(0));
+          }
+        },
+      );
+
+      const results = await hookRunner.executeHooksSequential(
+        configs,
+        HookEventName.AfterTool,
+        mockInput,
+      );
+
+      expect(results).toHaveLength(1);
+      expect(results[0].output?.decision).toBe('deny');
+      expect(spawn).toHaveBeenCalledTimes(1);
+    });
+
     it('should call onHookStart and onHookEnd callbacks sequentially', async () => {
       const configs: HookConfig[] = [
         { name: 'hook1', type: HookType.Command, command: './hook1.sh' },
