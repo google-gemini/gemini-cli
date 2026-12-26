@@ -49,7 +49,9 @@ function isStringProperty<T extends string>(
   return hasProperty(obj, prop) && typeof obj[prop] === 'string';
 }
 
-function isSessionIdRecord(record: unknown): record is { sessionId: string } {
+function isSessionIdRecord(
+  record: unknown,
+): record is { sessionId: string; kind?: string } {
   return isStringProperty(record, 'sessionId');
 }
 
@@ -149,10 +151,15 @@ export async function cleanupExpiredSessions(
     );
     const retainedFileNames = new Set<string>();
     const retainedSessionIds = new Set<string>();
+    const retainedShortIds = new Set<string>();
     for (const entry of allFiles) {
       if (entry.sessionInfo !== null && !filesToDeleteSet.has(entry.fileName)) {
         retainedFileNames.add(entry.fileName);
         retainedSessionIds.add(entry.sessionInfo.id);
+        const sId = deriveShortIdFromFileName(entry.fileName);
+        if (sId) {
+          retainedShortIds.add(sId);
+        }
       }
     }
 
@@ -194,6 +201,7 @@ export async function cleanupExpiredSessions(
 
             const filePath = path.join(chatsDir, file);
             let fullSessionId: string | undefined;
+            let recordKind: string | undefined;
 
             try {
               // Try to read file to get full sessionId
@@ -216,6 +224,9 @@ export async function cleanupExpiredSessions(
                       const record: unknown = JSON.parse(firstLine);
                       if (isSessionIdRecord(record)) {
                         fullSessionId = record.sessionId;
+                        if (typeof record.kind === 'string') {
+                          recordKind = record.kind;
+                        }
                       }
                     } catch {
                       // Ignore first line parse error, try full parse for legacy pretty-printed JSON
@@ -232,14 +243,29 @@ export async function cleanupExpiredSessions(
                   const content: unknown = JSON.parse(fileContent);
                   if (isSessionIdRecord(content)) {
                     fullSessionId = content.sessionId;
+                    if (typeof content.kind === 'string') {
+                      recordKind = content.kind;
+                    }
                   }
                 }
               } catch {
                 // If read/parse fails, skip getting sessionId, just delete the file below
               }
 
-              // Delete the session file
-              if (!fullSessionId || fullSessionId !== config.getSessionId()) {
+              const activeSessionId = config.getSessionId();
+              const isRetainedFlatSubagent =
+                (file.includes('-subagent-') || recordKind === 'subagent') &&
+                Boolean(
+                  retainedShortIds.has(shortId) ||
+                    (activeSessionId && activeSessionId.startsWith(shortId)),
+                );
+
+              // Delete the session file unless it is the active session or a flat
+              // subagent belonging to an active/retained parent session.
+              if (
+                !isRetainedFlatSubagent &&
+                (!fullSessionId || fullSessionId !== activeSessionId)
+              ) {
                 await fs.unlink(filePath);
 
                 // Preserve session-keyed artifacts when another retained file

@@ -583,6 +583,39 @@ describe('Session Cleanup (Refactored)', () => {
       );
     });
 
+    it('should preserve flat subagent files while their parent session is retained', async () => {
+      const now = new Date().toISOString();
+      const parentFile = 'session-2026-12-26T10-00-abc12345.json';
+      const subFile = 'session-2026-12-26T10-01-subagent-abc12345.json';
+
+      await writeSessionFile({
+        id: 'abc12345-parent',
+        fileName: parentFile,
+        lastUpdated: now,
+      });
+      await fs.writeFile(
+        path.join(chatsDir, subFile),
+        JSON.stringify({
+          sessionId: 'sub-uuid-1',
+          kind: 'subagent',
+          startTime: now,
+          lastUpdated: now,
+          messages: [{ type: 'user', content: 'subagent task' }],
+        }),
+      );
+
+      const config = createMockConfig({ getSessionId: () => 'other-active' });
+      const settings: Settings = {
+        general: { sessionRetention: { enabled: true, maxAge: '10d' } },
+      };
+
+      const result = await cleanupExpiredSessions(config, settings);
+
+      expect(result.deleted).toBe(0);
+      expect(existsSync(path.join(chatsDir, parentFile))).toBe(true);
+      expect(existsSync(path.join(chatsDir, subFile))).toBe(true);
+    });
+
     it('should delete corrupted session files', async () => {
       // Write a corrupted file (invalid JSON)
       const corruptPath = path.join(chatsDir, 'session-corrupt.json');
