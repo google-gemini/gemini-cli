@@ -222,6 +222,38 @@ describe('ListCheckpointsCommand', () => {
     );
   });
 
+  it.each(['ENOENT', 'EACCES'])(
+    'keeps listing other checkpoints after a file read fails with %s',
+    async (code) => {
+      mockReaddir.mockResolvedValue([
+        'first.json',
+        'missing.json',
+        'last.json',
+      ]);
+      vi.mocked(fs.readFile)
+        .mockResolvedValueOnce('{"messageId":"id1"}')
+        .mockRejectedValueOnce(Object.assign(new Error(code), { code }))
+        .mockResolvedValueOnce('{"messageId":"id2"}');
+
+      const response = await listCommand.execute(context);
+
+      expect(response.data).toBe('Available Checkpoints:\n- `first`\n- `last`');
+    },
+  );
+
+  it('reports a read failure when no checkpoint can be read', async () => {
+    mockReaddir.mockResolvedValue(['unreadable.json']);
+    vi.mocked(fs.readFile).mockRejectedValue(
+      Object.assign(new Error('Permission denied'), { code: 'EACCES' }),
+    );
+
+    const response = await listCommand.execute(context);
+
+    expect(response.data).toBe(
+      'An unexpected error occurred while listing checkpoints.',
+    );
+  });
+
   it('reports no checkpoints when none of the files contain valid metadata', async () => {
     mockReaddir.mockResolvedValue(['some.json']);
     vi.mocked(fs.readFile).mockResolvedValue('{}');

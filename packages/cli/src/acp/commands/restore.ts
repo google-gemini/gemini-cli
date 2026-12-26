@@ -138,14 +138,21 @@ export class ListCheckpointsCommand implements Command {
       const jsonFiles = files.filter((file) => file.endsWith('.json'));
 
       const checkpointFiles = new Map<string, string>();
+      let readError: unknown;
       for (const file of jsonFiles) {
         const filePath = path.join(checkpointDir, file);
-        const data = await fs.readFile(filePath, 'utf-8');
-        checkpointFiles.set(file, data);
+        try {
+          const data = await fs.readFile(filePath, 'utf-8');
+          checkpointFiles.set(file, data);
+        } catch (error) {
+          // A single unreadable file should not hide other checkpoints.
+          readError = error;
+        }
       }
 
       const checkpointInfoList = getCheckpointInfoList(checkpointFiles);
       if (checkpointInfoList.length === 0) {
+        if (readError) throw readError;
         return { name: this.name, data: 'No checkpoints found.' };
       }
 
