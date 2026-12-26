@@ -153,6 +153,16 @@ export class HookRunner {
       onHookEnd?.(config, result);
       results.push(result);
 
+      // Stop sequential dispatch immediately once a hook blocks or requests stop
+      if (
+        result.output &&
+        (result.output.decision === 'block' ||
+          result.output.decision === 'deny' ||
+          result.output.continue === false)
+      ) {
+        break;
+      }
+
       // If the hook succeeded and has output, use it to modify the input for the next hook
       if (result.success && result.output) {
         currentInput = this.applyHookOutputToInput(
