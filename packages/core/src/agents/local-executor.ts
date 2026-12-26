@@ -71,9 +71,11 @@ import {
   DEFAULT_QUERY_STRING,
   DEFAULT_MAX_TURNS,
   DEFAULT_MAX_TIME_MINUTES,
+  MAX_AGENT_DEPTH,
   SubagentActivityErrorType,
   SUBAGENT_REJECTED_ERROR_PREFIX,
   SUBAGENT_CANCELLED_ERROR_MESSAGE,
+  type AgentDefinition,
   type LocalAgentDefinition,
   type AgentInputs,
   type OutputObject,
@@ -111,6 +113,7 @@ import {
   ACTIVATE_SKILL_TOOL_NAME,
   UPDATE_TOPIC_TOOL_NAME,
 } from '../tools/definitions/base-declarations.js';
+import { AGENT_TOOL_NAME } from '../tools/tool-names.js';
 
 /** A callback function to report on agent activity. */
 export type ActivityCallback = (activity: SubagentActivityEvent) => void;
@@ -174,6 +177,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       promptRegistry: this.promptRegistry,
       resourceRegistry: this.resourceRegistry,
       messageBus: this.toolRegistry.getMessageBus(),
+      agentDepth: (this.context.agentDepth ?? 0) + 1,
     };
   }
 
@@ -219,11 +223,12 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       }
     }
 
+    const agentId = randomUUID();
     const parentToolRegistry = context.toolRegistry;
 
     const registerToolInstance = (tool: AnyDeclarativeTool) => {
-      // Check if the tool is an agent tool to prevent recursion.
-      // We do not allow agents to call other agents.
+      // Never clone raw Kind.Agent tools directly from the parent registry;
+      // subagent access is granted explicitly via a depth-bounded scoped AgentTool.
       if (tool.kind === Kind.Agent) {
         return;
       }
@@ -237,13 +242,13 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       agentToolRegistry.registerTool(clonedTool);
     };
 
-    const registerToolByName = (toolName: string) => {
-      // Handle global wildcard
+    const registerNonAgentToolByName = (toolName: string): boolean => {
+      // Handle global wildcard (non-agent tools only)
       if (toolName === '*') {
         for (const tool of parentToolRegistry.getAllTools()) {
           registerToolInstance(tool);
         }
-        return;
+        return true;
       }
 
       // Handle MCP wildcards
@@ -254,7 +259,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
               registerToolInstance(tool);
             }
           }
-          return;
+          return true;
         }
 
         const parsed = parseMcpToolName(toolName);
@@ -264,22 +269,51 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
           )) {
             registerToolInstance(tool);
           }
-          return;
+          return true;
         }
       }
 
       // If the tool is referenced by name, retrieve it from the parent
       // registry and register it with the agent's isolated registry.
       const tool = parentToolRegistry.getTool(toolName);
-      if (tool) {
+      if (tool && tool.kind !== Kind.Agent) {
         registerToolInstance(tool);
+        return true;
       }
+
+      // Tools discovered from inline definition.mcpServers already live in
+      // agentToolRegistry; treat them as resolved to avoid false warnings.
+      if (agentToolRegistry.getTool(toolName)) {
+        return true;
+      }
+
+      return false;
     };
+
+    const allowedAgentsMap = new Map<string, AgentDefinition>();
+    let allowAllAgents = false;
+    const agentRegistry = context.config.getAgentRegistry?.();
 
     if (definition.toolConfig) {
       for (const toolRef of definition.toolConfig.tools) {
         if (typeof toolRef === 'string') {
-          registerToolByName(toolRef);
+          if (toolRef === AGENT_TOOL_NAME) {
+            allowAllAgents = true;
+            continue;
+          }
+
+          if (registerNonAgentToolByName(toolRef)) {
+            continue;
+          }
+
+          const targetAgent = agentRegistry?.getDefinition?.(toolRef);
+          if (targetAgent) {
+            allowedAgentsMap.set(targetAgent.name, targetAgent);
+          } else {
+            debugLogger.warn(
+              `[LocalAgentExecutor] Tool or subagent "${toolRef}" referenced by "${definition.name}" was not found and will be skipped.`,
+            );
+          }
         } else if (
           typeof toolRef === 'object' &&
           'name' in toolRef &&
@@ -291,10 +325,50 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
         // registered; their schemas are passed directly to the model later.
       }
     } else {
-      // If no tools are explicitly configured, default to all available tools.
+      // If no tools are explicitly configured, default to all non-agent tools.
+      // Omitting `tools` must never implicitly grant subagent invocation.
       for (const toolName of parentToolRegistry.getAllToolNames()) {
-        registerToolByName(toolName);
+        registerNonAgentToolByName(toolName);
       }
+    }
+
+    const resolvedAllowedAgents = allowAllAgents
+      ? (agentRegistry?.getAllDefinitions?.() ?? [])
+      : Array.from(allowedAgentsMap.values());
+    const currentAgentDepth = (context.agentDepth ?? 0) + 1;
+
+    if (
+      resolvedAllowedAgents.length > 0 &&
+      currentAgentDepth < MAX_AGENT_DEPTH
+    ) {
+      // Dynamic import avoids a static module cycle:
+      // local-executor -> agent-tool -> local-invocation -> local-executor.
+      const { AgentTool } = await import('./agent-tool.js');
+      // Nested subagents resolve their own declared tools from the session-level
+      // toolRegistry (not this caller's restricted registry) so a coordinator
+      // does not need to hold every tool of its specialists. The caller's
+      // private inline mcpServers stay isolated in agentToolRegistry, while the
+      // derived untrusted messageBus preserves subagent identity and policy checks.
+      const nestedContext: AgentLoopContext = {
+        config: context.config,
+        promptId: agentId,
+        parentSessionId: context.parentSessionId || context.promptId,
+        toolRegistry: parentToolRegistry,
+        promptRegistry: context.promptRegistry,
+        resourceRegistry: context.resourceRegistry,
+        messageBus: subagentMessageBus,
+        geminiClient: context.geminiClient,
+        sandboxManager: context.sandboxManager,
+        agentDepth: currentAgentDepth,
+      };
+      agentToolRegistry.registerTool(
+        new AgentTool(
+          nestedContext,
+          subagentMessageBus,
+          undefined,
+          resolvedAllowedAgents,
+        ),
+      );
     }
 
     agentToolRegistry.sortTools();
@@ -320,6 +394,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       agentResourceRegistry,
       onActivity,
       parentCallId,
+      agentId,
     );
   }
 
@@ -337,6 +412,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     resourceRegistry: ResourceRegistry,
     onActivity?: ActivityCallback,
     parentCallId?: string,
+    agentId: string = randomUUID(),
   ) {
     this.definition = definition;
     this.context = context;
@@ -348,7 +424,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     this.parentCallId = parentCallId;
     this.cache = new LRUCache<string, string>(10);
 
-    this.agentId = randomUUID();
+    this.agentId = agentId;
   }
 
   /**

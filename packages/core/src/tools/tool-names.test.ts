@@ -96,6 +96,48 @@ describe('tool-names', () => {
         isValidToolName('mcp_server_tool*', { allowWildcards: true }),
       ).toBe(false);
     });
+
+    it('should validate subagent slugs only when allowAgentNames is enabled', () => {
+      // Disabled by default
+      expect(isValidToolName('codebase_investigator')).toBe(false);
+      expect(isValidToolName('my-custom-agent')).toBe(false);
+
+      // Enabled
+      expect(
+        isValidToolName('codebase_investigator', { allowAgentNames: true }),
+      ).toBe(true);
+      expect(
+        isValidToolName('my-custom-agent_1', { allowAgentNames: true }),
+      ).toBe(true);
+      expect(isValidToolName('invoke_agent', { allowAgentNames: true })).toBe(
+        true,
+      );
+
+      // Still reject malformed MCP names and invalid slugs even with allowAgentNames
+      expect(isValidToolName('mcp__tool', { allowAgentNames: true })).toBe(
+        false,
+      );
+      expect(isValidToolName('mcp_server', { allowAgentNames: true })).toBe(
+        false,
+      );
+      expect(isValidToolName('mcp_server_', { allowAgentNames: true })).toBe(
+        false,
+      );
+      expect(
+        isValidToolName('mcp__*', {
+          allowWildcards: true,
+          allowAgentNames: true,
+        }),
+      ).toBe(false);
+      expect(isValidToolName('InvalidAgent', { allowAgentNames: true })).toBe(
+        false,
+      );
+      expect(isValidToolName('agent name', { allowAgentNames: true })).toBe(
+        false,
+      );
+      expect(isValidToolName('agent*', { allowAgentNames: true })).toBe(false);
+      expect(isValidToolName('', { allowAgentNames: true })).toBe(false);
+    });
   });
 
   describe('getToolAliases', () => {

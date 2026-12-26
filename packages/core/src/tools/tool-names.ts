@@ -297,12 +297,17 @@ export const PLAN_MODE_TOOLS = [
 ] as const;
 
 /**
+ * Slug pattern for valid subagent names (lowercase letters, digits, hyphens, underscores).
+ */
+export const AGENT_NAME_REGEX = /^[a-z0-9-_]+$/;
+
+/**
  * Validates if a tool name is syntactically valid.
  * Checks against built-in tools, discovered tools, and MCP naming conventions.
  */
 export function isValidToolName(
   name: string,
-  options: { allowWildcards?: boolean } = {},
+  options: { allowWildcards?: boolean; allowAgentNames?: boolean } = {},
 ): boolean {
   // Built-in tools
   if ((ALL_BUILTIN_TOOL_NAMES as readonly string[]).includes(name)) {
@@ -362,6 +367,13 @@ export function isValidToolName(
     }
 
     return false;
+  }
+
+  // Allow valid subagent slugs when requested; actual existence is resolved
+  // against AgentRegistry at execution time once all agent sources have loaded.
+  // Checked after isMcpToolName so malformed MCP names (e.g. mcp__tool) stay rejected.
+  if (options.allowAgentNames) {
+    return AGENT_NAME_REGEX.test(name);
   }
 
   return false;

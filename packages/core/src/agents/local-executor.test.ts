@@ -60,6 +60,7 @@ import { ResourceRegistry } from '../resources/resource-registry.js';
 import { DiscoveredMCPTool } from '../tools/mcp-tool.js';
 import { LSTool } from '../tools/ls.js';
 import {
+  AGENT_TOOL_NAME,
   COMPLETE_TASK_TOOL_NAME,
   LS_TOOL_NAME,
   READ_FILE_TOOL_NAME,
@@ -103,12 +104,16 @@ import {
 } from '../telemetry/types.js';
 import {
   AgentTerminateMode,
+  MAX_AGENT_DEPTH,
+  type AgentDefinition,
   type AgentInputs,
   type LocalAgentDefinition,
   type SubagentActivityEvent,
   type OutputConfig,
   SubagentActivityErrorType,
 } from './types.js';
+import { AgentTool } from './agent-tool.js';
+import { GeneralistAgent } from './generalist-agent.js';
 import { ApprovalMode } from '../policy/types.js';
 import {
   ToolConfirmationOutcome,
@@ -5211,6 +5216,388 @@ describe('LocalAgentExecutor', () => {
         expect(memoryPart?.text).not.toContain('<extension_context>');
         expect(memoryPart?.text).not.toContain('Extension memory rule');
       });
+    });
+  });
+
+  describe('subagent delegation', () => {
+    const makeAgentDef = (
+      name: string,
+      tools: string[],
+    ): LocalAgentDefinition => ({
+      kind: 'local',
+      name,
+      description: `Description for ${name}`,
+      inputConfig: {
+        inputSchema: {
+          type: 'object',
+          properties: { query: { type: 'string' } },
+        },
+      },
+      modelConfig: { model: 'gemini-test-model', generateContentConfig: {} },
+      runConfig: { maxTimeMinutes: 5, maxTurns: 5 },
+      promptConfig: { systemPrompt: `You are ${name}.` },
+      toolConfig: { tools },
+    });
+
+    const registerAgentDefinitions = (defs: AgentDefinition[]) => {
+      const byName = new Map(defs.map((d) => [d.name, d]));
+      vi.spyOn(mockConfig, 'getAgentRegistry').mockReturnValue({
+        getDefinition: (name: string) => byName.get(name),
+        getAllDefinitions: () => defs,
+        getAllAgentNames: () => Array.from(byName.keys()),
+      } as unknown as AgentRegistry);
+    };
+
+    it('should register a scoped invoke_agent tool when a subagent name is listed in tools', async () => {
+      const worker = makeAgentDef('worker-agent', [LS_TOOL_NAME]);
+      const other = makeAgentDef('other-agent', [READ_FILE_TOOL_NAME]);
+      registerAgentDefinitions([worker, other]);
+
+      const coordinator = makeAgentDef('coordinator', [
+        LS_TOOL_NAME,
+        'worker-agent',
+      ]);
+      const executor = await LocalAgentExecutor.create(
+        coordinator,
+        mockConfig,
+        onActivity,
+      );
+
+      const agentTool = executor['toolRegistry'].getTool(AGENT_TOOL_NAME);
+      expect(agentTool).toBeInstanceOf(AgentTool);
+      expect(executor['toolRegistry'].getTool(LS_TOOL_NAME)).toBeDefined();
+
+      const schema = agentTool!.schema.parametersJsonSchema as {
+        properties: { agent_name: { enum?: string[] } };
+      };
+      expect(schema.properties.agent_name.enum).toEqual(['worker-agent']);
+      expect(agentTool!.description).toContain(
+        '- worker-agent: Description for worker-agent',
+      );
+      expect(agentTool!.description).not.toContain('other-agent');
+    });
+
+    it('should support self-recursion when an agent lists its own name in tools', async () => {
+      const recursive = makeAgentDef('recursive-worker', [
+        LS_TOOL_NAME,
+        'recursive-worker',
+      ]);
+      registerAgentDefinitions([recursive]);
+
+      const executor = await LocalAgentExecutor.create(
+        recursive,
+        mockConfig,
+        onActivity,
+      );
+
+      const agentTool = executor['toolRegistry'].getTool(AGENT_TOOL_NAME);
+      expect(agentTool).toBeInstanceOf(AgentTool);
+      const schema = agentTool!.schema.parametersJsonSchema as {
+        properties: { agent_name: { enum?: string[] } };
+      };
+      expect(schema.properties.agent_name.enum).toEqual(['recursive-worker']);
+    });
+
+    it('should grant all registered subagents when invoke_agent is listed in tools', async () => {
+      const workerA = makeAgentDef('worker-a', [LS_TOOL_NAME]);
+      const workerB = makeAgentDef('worker-b', [READ_FILE_TOOL_NAME]);
+      registerAgentDefinitions([workerA, workerB]);
+
+      const coordinator = makeAgentDef('coordinator', [AGENT_TOOL_NAME]);
+      const executor = await LocalAgentExecutor.create(
+        coordinator,
+        mockConfig,
+        onActivity,
+      );
+
+      const agentTool = executor['toolRegistry'].getTool(AGENT_TOOL_NAME);
+      expect(agentTool).toBeInstanceOf(AgentTool);
+      const schema = agentTool!.schema.parametersJsonSchema as {
+        properties: { agent_name: { enum?: string[] } };
+      };
+      expect(schema.properties.agent_name.enum).toEqual([
+        'worker-a',
+        'worker-b',
+      ]);
+    });
+
+    it('should NOT grant any subagents for wildcard * or omitted toolConfig even when invoke_agent is in parentToolRegistry', async () => {
+      const worker = makeAgentDef('worker-agent', [LS_TOOL_NAME]);
+      registerAgentDefinitions([worker]);
+      parentToolRegistry.registerTool(
+        new AgentTool(mockConfig, mockConfig.messageBus),
+      );
+
+      const wildcardExecutor = await LocalAgentExecutor.create(
+        makeAgentDef('wildcard-agent', ['*']),
+        mockConfig,
+        onActivity,
+      );
+      expect(
+        wildcardExecutor['toolRegistry'].getTool(AGENT_TOOL_NAME),
+      ).toBeUndefined();
+      expect(
+        wildcardExecutor['toolRegistry'].getTool(LS_TOOL_NAME),
+      ).toBeDefined();
+
+      const omittedDef = makeAgentDef('omitted-agent', []);
+      omittedDef.toolConfig = undefined;
+      const omittedExecutor = await LocalAgentExecutor.create(
+        omittedDef,
+        mockConfig,
+        onActivity,
+      );
+      expect(
+        omittedExecutor['toolRegistry'].getTool(AGENT_TOOL_NAME),
+      ).toBeUndefined();
+      expect(
+        omittedExecutor['toolRegistry'].getTool(LS_TOOL_NAME),
+      ).toBeDefined();
+    });
+
+    it('should NOT grant invoke_agent to GeneralistAgent when parentToolRegistry includes AgentTool', async () => {
+      const worker = makeAgentDef('worker-agent', [LS_TOOL_NAME]);
+      registerAgentDefinitions([worker]);
+      parentToolRegistry.registerTool(
+        new AgentTool(mockConfig, mockConfig.messageBus),
+      );
+
+      const generalist = GeneralistAgent(mockConfig);
+      const executor = await LocalAgentExecutor.create(
+        generalist,
+        mockConfig,
+        onActivity,
+      );
+
+      expect(executor['toolRegistry'].getTool(AGENT_TOOL_NAME)).toBeUndefined();
+      expect(executor['toolRegistry'].getTool(LS_TOOL_NAME)).toBeDefined();
+    });
+
+    it('should warn on unknown tools/agents but not warn on inline mcpServers tools', async () => {
+      const warnSpy = vi
+        .spyOn(debugLogger, 'warn')
+        .mockImplementation(() => {});
+      registerAgentDefinitions([]);
+
+      const inlineTool = new MockTool({ name: 'mcp_inline_tool' });
+      mockMaybeDiscoverMcpServer.mockImplementationOnce(
+        async (
+          _name: string,
+          _cfg: unknown,
+          registries: { toolRegistry: ToolRegistry },
+        ) => {
+          registries.toolRegistry.registerTool(inlineTool);
+        },
+      );
+      vi.spyOn(mockConfig, 'getMcpClientManager').mockReturnValue({
+        maybeDiscoverMcpServer: mockMaybeDiscoverMcpServer,
+      } as unknown as ReturnType<typeof mockConfig.getMcpClientManager>);
+
+      const def: LocalAgentDefinition = {
+        ...makeAgentDef('inline-mcp-agent', [
+          'mcp_inline_tool',
+          'missing_tool_or_agent',
+        ]),
+        mcpServers: {
+          inline: { command: 'node', args: ['server.js'] },
+        },
+      };
+
+      try {
+        const executor = await LocalAgentExecutor.create(
+          def,
+          mockConfig,
+          onActivity,
+        );
+
+        expect(
+          executor['toolRegistry'].getTool('mcp_inline_tool'),
+        ).toBeDefined();
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining('missing_tool_or_agent'),
+        );
+        expect(warnSpy).not.toHaveBeenCalledWith(
+          expect.stringContaining('mcp_inline_tool'),
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('should configure nestedContext with parentToolRegistry, derived messageBus, root parentSessionId, and incremented agentDepth', async () => {
+      const worker = makeAgentDef('worker-agent', [LS_TOOL_NAME]);
+      registerAgentDefinitions([worker]);
+
+      const coordinator = makeAgentDef('coordinator', ['worker-agent']);
+      const rootSessionId = 'root-session-xyz';
+      const l1Context: AgentLoopContext = {
+        config: mockConfig,
+        promptId: rootSessionId,
+        toolRegistry: parentToolRegistry,
+        promptRegistry: mockConfig.promptRegistry,
+        resourceRegistry: mockConfig.resourceRegistry,
+        messageBus: mockConfig.messageBus,
+        geminiClient: mockConfig.geminiClient,
+        sandboxManager: mockConfig.sandboxManager,
+      };
+
+      const l1Executor = await LocalAgentExecutor.create(
+        coordinator,
+        l1Context,
+        onActivity,
+      );
+      const l1AgentTool = l1Executor['toolRegistry'].getTool(
+        AGENT_TOOL_NAME,
+      ) as AgentTool;
+      const l1NestedContext = l1AgentTool['context'];
+
+      expect(l1NestedContext.agentDepth).toBe(1);
+      expect(l1NestedContext.promptId).toBe(l1Executor.agentId);
+      expect(l1NestedContext.parentSessionId).toBe(rootSessionId);
+      expect(l1NestedContext.toolRegistry).toBe(parentToolRegistry);
+      expect(l1NestedContext.messageBus).not.toBe(mockConfig.messageBus);
+
+      // Creating the L2 worker using l1NestedContext preserves rootSessionId
+      // and lets worker resolve LS_TOOL_NAME even though coordinator lacked it.
+      const l2WorkerDef = makeAgentDef('worker-agent', [
+        LS_TOOL_NAME,
+        'worker-agent',
+      ]);
+      registerAgentDefinitions([l2WorkerDef]);
+      const l2Executor = await LocalAgentExecutor.create(
+        l2WorkerDef,
+        l1NestedContext,
+        onActivity,
+      );
+      expect(l2Executor['toolRegistry'].getTool(LS_TOOL_NAME)).toBeDefined();
+
+      const l2AgentTool = l2Executor['toolRegistry'].getTool(
+        AGENT_TOOL_NAME,
+      ) as AgentTool;
+      expect(l2AgentTool).toBeInstanceOf(AgentTool);
+      expect(l2AgentTool['context'].agentDepth).toBe(2);
+      expect(l2AgentTool['context'].parentSessionId).toBe(rootSessionId);
+    });
+
+    it('should omit invoke_agent once agentDepth reaches MAX_AGENT_DEPTH', async () => {
+      const recursive = makeAgentDef('recursive-agent', ['recursive-agent']);
+      registerAgentDefinitions([recursive]);
+
+      const depth2Context: AgentLoopContext = {
+        config: mockConfig,
+        promptId: 'depth-2-prompt',
+        parentSessionId: 'root-session',
+        toolRegistry: parentToolRegistry,
+        promptRegistry: mockConfig.promptRegistry,
+        resourceRegistry: mockConfig.resourceRegistry,
+        messageBus: mockConfig.messageBus,
+        geminiClient: mockConfig.geminiClient,
+        sandboxManager: mockConfig.sandboxManager,
+        agentDepth: MAX_AGENT_DEPTH - 1, // Next executor runs at depth MAX_AGENT_DEPTH
+      };
+
+      const depth3Executor = await LocalAgentExecutor.create(
+        recursive,
+        depth2Context,
+        onActivity,
+      );
+
+      expect(
+        depth3Executor['toolRegistry'].getTool(AGENT_TOOL_NAME),
+      ).toBeUndefined();
+    });
+
+    it('should execute a multi-level delegation from coordinator to worker via AgentTool', async () => {
+      const worker = makeAgentDef('worker-agent', [LS_TOOL_NAME]);
+      const coordinator = makeAgentDef('coordinator', ['worker-agent']);
+      registerAgentDefinitions([worker, coordinator]);
+
+      const l1Executor = await LocalAgentExecutor.create(
+        coordinator,
+        mockConfig,
+        onActivity,
+      );
+
+      // Turn 1 (coordinator): invoke worker-agent
+      mockModelResponse([
+        {
+          name: AGENT_TOOL_NAME,
+          id: 'coord-call-1',
+          args: {
+            agent_name: 'worker-agent',
+            prompt: 'Inspect directory',
+          },
+        },
+      ]);
+      // Turn 2 (worker): complete_task with worker findings
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          id: 'worker-call-1',
+          args: { result: 'worker-findings' },
+        },
+      ]);
+      // Turn 3 (coordinator): complete_task with combined summary
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          id: 'coord-call-2',
+          args: { result: 'coordinator-done: worker-findings' },
+        },
+      ]);
+
+      const executedTools: string[] = [];
+      mockScheduleAgentTools.mockImplementation(
+        async (_cfg, requests, options) => {
+          const req = requests[0];
+          executedTools.push(req.name);
+          const tool = options.toolRegistry.getTool(req.name);
+          expect(tool).toBeDefined();
+          const invocation = tool!.build(req.args);
+          const toolResult = await invocation.execute({
+            abortSignal: options.signal,
+          });
+          return [
+            {
+              status: CoreToolCallStatus.Success,
+              request: req,
+              tool: tool!,
+              invocation,
+              response: {
+                callId: req.callId,
+                responseParts: [
+                  {
+                    functionResponse: {
+                      name: req.name,
+                      id: req.callId,
+                      response: { output: toolResult.llmContent },
+                    },
+                  },
+                ],
+                resultDisplay: toolResult.returnDisplay,
+                data: toolResult.data,
+                error: undefined,
+                errorType: undefined,
+              },
+            },
+          ];
+        },
+      );
+
+      try {
+        const result = await l1Executor.run({ query: 'Start' }, signal);
+
+        expect(result.terminate_reason).toBe(AgentTerminateMode.GOAL);
+        expect(result.result).toBe('coordinator-done: worker-findings');
+        expect(executedTools).toEqual([
+          AGENT_TOOL_NAME,
+          COMPLETE_TASK_TOOL_NAME,
+          COMPLETE_TASK_TOOL_NAME,
+        ]);
+      } finally {
+        mockScheduleAgentTools.mockReset();
+      }
     });
   });
 });

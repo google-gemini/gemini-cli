@@ -56,6 +56,13 @@ export const DEFAULT_MAX_TURNS = 30;
 export const DEFAULT_MAX_TIME_MINUTES = 10;
 
 /**
+ * The maximum nesting depth for subagent-to-subagent delegation
+ * (Main session -> L1 -> L2 -> L3). Subagents at depth MAX_AGENT_DEPTH
+ * cannot delegate further.
+ */
+export const MAX_AGENT_DEPTH = 3;
+
+/**
  * Represents the validated input parameters passed to an agent upon invocation.
  * Used primarily for templating the system prompt. (Replaces ContextState)
  */

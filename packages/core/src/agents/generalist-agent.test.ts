@@ -8,6 +8,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { GeneralistAgent } from './generalist-agent.js';
 import { makeFakeConfig } from '../test-utils/config.js';
 import { ApprovalMode } from '../policy/types.js';
+import { AGENT_TOOL_NAME } from '../tools/tool-names.js';
 import type { ToolRegistry } from '../tools/tool-registry.js';
 import type { AgentRegistry } from './registry.js';
 
@@ -54,6 +55,30 @@ describe('GeneralistAgent', () => {
     expect(agent.promptConfig.systemPrompt).toContain('CLI agent');
     // Ensure it's non-interactive
     expect(agent.promptConfig.systemPrompt).toContain('non-interactive');
+  });
+
+  it('should exclude invoke_agent from its default tool list', () => {
+    const config = makeFakeConfig();
+    const mockToolRegistry = {
+      getAllToolNames: () => [
+        'read_file',
+        AGENT_TOOL_NAME,
+        'run_shell_command',
+      ],
+    } as unknown as ToolRegistry;
+    Object.defineProperty(config, 'toolRegistry', {
+      get: () => mockToolRegistry,
+    });
+    Object.defineProperty(config, 'config', {
+      get() {
+        return this;
+      },
+    });
+
+    const agent = GeneralistAgent(config);
+
+    expect(agent.toolConfig?.tools).toEqual(['read_file', 'run_shell_command']);
+    expect(agent.toolConfig?.tools).not.toContain(AGENT_TOOL_NAME);
   });
 
   it('should adjust its description dynamically based on the approval mode', () => {
