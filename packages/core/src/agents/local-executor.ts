@@ -71,9 +71,11 @@ import {
   DEFAULT_QUERY_STRING,
   DEFAULT_MAX_TURNS,
   DEFAULT_MAX_TIME_MINUTES,
+  MAX_AGENT_DEPTH,
   SubagentActivityErrorType,
   SUBAGENT_REJECTED_ERROR_PREFIX,
   SUBAGENT_CANCELLED_ERROR_MESSAGE,
+  type AgentDefinition,
   type LocalAgentDefinition,
   type AgentInputs,
   type OutputObject,
@@ -101,9 +103,14 @@ import {
 import type { InjectionSource } from '../config/injectionService.js';
 import {
   createScopedWorkspaceContext,
+  getWaitingForConfirmationCallback,
+  getWorkspaceContextOverride,
+  hasScopedAutoMemoryExtractionWriteAccess,
+  hasScopedMemoryInboxAccess,
   runWithScopedAutoMemoryExtractionWriteAccess,
   runWithScopedMemoryInboxAccess,
   runWithScopedWorkspaceContext,
+  runWithWaitingForConfirmationCallback,
 } from '../config/scoped-config.js';
 import { CompleteTaskTool } from '../tools/complete-task.js';
 import {
@@ -111,6 +118,7 @@ import {
   ACTIVATE_SKILL_TOOL_NAME,
   UPDATE_TOPIC_TOOL_NAME,
 } from '../tools/definitions/base-declarations.js';
+import { AGENT_TOOL_NAME } from '../tools/tool-names.js';
 
 /** A callback function to report on agent activity. */
 export type ActivityCallback = (activity: SubagentActivityEvent) => void;
@@ -163,6 +171,12 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
   private lastResolvedModel?: string;
   private cache: LRUCache<string, string>;
 
+  private get subagentScope(): string {
+    return this.context.subagentScope
+      ? `${this.context.subagentScope}/${this.definition.name}`
+      : this.definition.name;
+  }
+
   private get executionContext(): AgentLoopContext {
     return {
       config: this.context.config,
@@ -174,6 +188,8 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       promptRegistry: this.promptRegistry,
       resourceRegistry: this.resourceRegistry,
       messageBus: this.toolRegistry.getMessageBus(),
+      agentDepth: (this.context.agentDepth ?? 0) + 1,
+      subagentScope: this.subagentScope,
     };
   }
 
@@ -219,11 +235,12 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       }
     }
 
+    const agentId = randomUUID();
     const parentToolRegistry = context.toolRegistry;
 
     const registerToolInstance = (tool: AnyDeclarativeTool) => {
-      // Check if the tool is an agent tool to prevent recursion.
-      // We do not allow agents to call other agents.
+      // Never clone raw Kind.Agent tools directly from the parent registry;
+      // subagent access is granted explicitly via a depth-bounded scoped AgentTool.
       if (tool.kind === Kind.Agent) {
         return;
       }
@@ -237,13 +254,13 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       agentToolRegistry.registerTool(clonedTool);
     };
 
-    const registerToolByName = (toolName: string) => {
-      // Handle global wildcard
+    const registerNonAgentToolByName = (toolName: string): boolean => {
+      // Handle global wildcard (non-agent tools only)
       if (toolName === '*') {
         for (const tool of parentToolRegistry.getAllTools()) {
           registerToolInstance(tool);
         }
-        return;
+        return true;
       }
 
       // Handle MCP wildcards
@@ -254,7 +271,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
               registerToolInstance(tool);
             }
           }
-          return;
+          return true;
         }
 
         const parsed = parseMcpToolName(toolName);
@@ -264,37 +281,130 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
           )) {
             registerToolInstance(tool);
           }
-          return;
+          return true;
         }
       }
 
       // If the tool is referenced by name, retrieve it from the parent
       // registry and register it with the agent's isolated registry.
       const tool = parentToolRegistry.getTool(toolName);
-      if (tool) {
+      if (tool && tool.kind !== Kind.Agent) {
         registerToolInstance(tool);
+        return true;
       }
+
+      // Tools discovered from inline definition.mcpServers already live in
+      // agentToolRegistry; treat them as resolved to avoid false warnings.
+      if (agentToolRegistry.getTool(toolName)) {
+        return true;
+      }
+
+      return false;
     };
+
+    const allowedAgentsMap = new Map<string, AgentDefinition>();
+    let allowAllAgents = false;
+    const agentRegistry = context.config.getAgentRegistry?.();
 
     if (definition.toolConfig) {
       for (const toolRef of definition.toolConfig.tools) {
         if (typeof toolRef === 'string') {
-          registerToolByName(toolRef);
+          if (toolRef === AGENT_TOOL_NAME) {
+            allowAllAgents = true;
+            continue;
+          }
+
+          if (registerNonAgentToolByName(toolRef)) {
+            continue;
+          }
+
+          const targetAgent = agentRegistry?.getDefinition?.(toolRef);
+          if (targetAgent) {
+            allowedAgentsMap.set(targetAgent.name, targetAgent);
+          } else {
+            debugLogger.warn(
+              `[LocalAgentExecutor] Tool or subagent "${toolRef}" referenced by "${definition.name}" was not found and will be skipped.`,
+            );
+          }
         } else if (
           typeof toolRef === 'object' &&
           'name' in toolRef &&
           'build' in toolRef
         ) {
-          agentToolRegistry.registerTool(toolRef);
+          registerToolInstance(toolRef);
         }
         // Note: Raw `FunctionDeclaration` objects in the config don't need to be
         // registered; their schemas are passed directly to the model later.
       }
     } else {
-      // If no tools are explicitly configured, default to all available tools.
+      // If no tools are explicitly configured, default to all non-agent tools.
+      // Omitting `tools` must never implicitly grant subagent invocation.
       for (const toolName of parentToolRegistry.getAllToolNames()) {
-        registerToolByName(toolName);
+        registerNonAgentToolByName(toolName);
       }
+    }
+
+    const resolvedAllowedAgents = allowAllAgents
+      ? (agentRegistry?.getAllDefinitions?.() ?? [])
+      : Array.from(allowedAgentsMap.values());
+    const currentAgentDepth = (context.agentDepth ?? 0) + 1;
+    const subagentScope = context.subagentScope
+      ? `${context.subagentScope}/${definition.name}`
+      : definition.name;
+    const coreTools = context.config.getCoreTools?.();
+    const isAgentToolEnabledByCoreTools =
+      !coreTools ||
+      coreTools.some(
+        (toolName) =>
+          toolName === AGENT_TOOL_NAME ||
+          toolName === 'AgentTool' ||
+          toolName.startsWith(`${AGENT_TOOL_NAME}(`) ||
+          toolName.startsWith('AgentTool('),
+      );
+    const excludedTools = context.config.getExcludeTools?.();
+    const isAgentToolExcluded =
+      excludedTools?.has(AGENT_TOOL_NAME) ||
+      excludedTools?.has('AgentTool') ||
+      false;
+    const filteredAllowedAgents = excludedTools
+      ? resolvedAllowedAgents.filter((agent) => !excludedTools.has(agent.name))
+      : resolvedAllowedAgents;
+
+    if (
+      isAgentToolEnabledByCoreTools &&
+      !isAgentToolExcluded &&
+      filteredAllowedAgents.length > 0 &&
+      currentAgentDepth < MAX_AGENT_DEPTH
+    ) {
+      // Dynamic import avoids a static module cycle:
+      // local-executor -> agent-tool -> local-invocation -> local-executor.
+      const { AgentTool } = await import('./agent-tool.js');
+      // Nested subagents resolve their own declared tools from the session-level
+      // toolRegistry (not this caller's restricted registry) so a coordinator
+      // does not need to hold every tool of its specialists. The caller's
+      // private inline mcpServers stay isolated in agentToolRegistry, while the
+      // derived untrusted messageBus preserves subagent identity and policy checks.
+      const nestedContext: AgentLoopContext = {
+        config: context.config,
+        promptId: agentId,
+        parentSessionId: context.parentSessionId || context.promptId,
+        toolRegistry: parentToolRegistry,
+        promptRegistry: context.promptRegistry,
+        resourceRegistry: context.resourceRegistry,
+        messageBus: subagentMessageBus,
+        geminiClient: context.geminiClient,
+        sandboxManager: context.sandboxManager,
+        agentDepth: currentAgentDepth,
+        subagentScope,
+      };
+      agentToolRegistry.registerTool(
+        new AgentTool(
+          nestedContext,
+          subagentMessageBus,
+          undefined,
+          filteredAllowedAgents,
+        ),
+      );
     }
 
     agentToolRegistry.sortTools();
@@ -320,6 +430,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       agentResourceRegistry,
       onActivity,
       parentCallId,
+      agentId,
     );
   }
 
@@ -337,6 +448,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     resourceRegistry: ResourceRegistry,
     onActivity?: ActivityCallback,
     parentCallId?: string,
+    agentId: string = randomUUID(),
   ) {
     this.definition = definition;
     this.context = context;
@@ -348,7 +460,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     this.parentCallId = parentCallId;
     this.cache = new LRUCache<string, string>(10);
 
-    this.agentId = randomUUID();
+    this.agentId = agentId;
   }
 
   /**
@@ -595,29 +707,51 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
   async run(inputs: AgentInputs, signal: AbortSignal): Promise<OutputObject> {
     const runWithWorkspaceScope = () => {
       // If the agent definition declares additional workspace directories,
-      // wrap execution in a scoped workspace context. All calls to
-      // Config.getWorkspaceContext() within this scope will see the extended
-      // directories, without mutating the shared Config.
+      // wrap execution in a scoped workspace context built from the un-scoped
+      // base workspace (clearing any parent subagent's override first).
       const dirs = this.definition.workspaceDirectories;
+      const hasParentWorkspaceOverride =
+        getWorkspaceContextOverride() !== undefined;
       if (dirs && dirs.length > 0) {
-        const scopedCtx = createScopedWorkspaceContext(
-          this.context.config.getWorkspaceContext(),
-          dirs,
-        );
+        const baseCtx = hasParentWorkspaceOverride
+          ? runWithScopedWorkspaceContext(undefined, () =>
+              this.context.config.getWorkspaceContext(),
+            )
+          : this.context.config.getWorkspaceContext();
+        const scopedCtx = createScopedWorkspaceContext(baseCtx, dirs);
         return runWithScopedWorkspaceContext(scopedCtx, () =>
+          this.runInternal(inputs, signal),
+        );
+      }
+      if (hasParentWorkspaceOverride) {
+        return runWithScopedWorkspaceContext(undefined, () =>
           this.runInternal(inputs, signal),
         );
       }
       return this.runInternal(inputs, signal);
     };
 
-    const runWithInboxScope = () =>
-      this.definition.memoryInboxAccess
-        ? runWithScopedMemoryInboxAccess(runWithWorkspaceScope)
-        : runWithWorkspaceScope();
+    const runWithInboxScope = () => {
+      if (this.definition.memoryInboxAccess) {
+        return runWithScopedMemoryInboxAccess(runWithWorkspaceScope, true);
+      }
+      if (hasScopedMemoryInboxAccess()) {
+        return runWithScopedMemoryInboxAccess(runWithWorkspaceScope, false);
+      }
+      return runWithWorkspaceScope();
+    };
 
     if (this.definition.autoMemoryExtractionWriteAccess) {
-      return runWithScopedAutoMemoryExtractionWriteAccess(runWithInboxScope);
+      return runWithScopedAutoMemoryExtractionWriteAccess(
+        runWithInboxScope,
+        true,
+      );
+    }
+    if (hasScopedAutoMemoryExtractionWriteAccess()) {
+      return runWithScopedAutoMemoryExtractionWriteAccess(
+        runWithInboxScope,
+        false,
+      );
     }
 
     return runWithInboxScope();
@@ -642,12 +776,23 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       'Agent timed out.',
     );
 
-    // Track time spent waiting for user confirmation to credit it back to the agent.
+    const parentOnWaitingForConfirmation = getWaitingForConfirmationCallback();
+    // Ref-counted pause so parallel child waits never resume early, and nested
+    // subagents propagate confirmation pauses up to ancestor deadline timers.
+    let confirmationWaitCount = 0;
     const onWaitingForConfirmation = (waiting: boolean) => {
       if (waiting) {
-        deadlineTimer.pause();
-      } else {
-        deadlineTimer.resume();
+        confirmationWaitCount += 1;
+        if (confirmationWaitCount === 1) {
+          deadlineTimer.pause();
+          parentOnWaitingForConfirmation?.(true);
+        }
+      } else if (confirmationWaitCount > 0) {
+        confirmationWaitCount -= 1;
+        if (confirmationWaitCount === 0) {
+          deadlineTimer.resume();
+          parentOnWaitingForConfirmation?.(false);
+        }
       }
     };
 
@@ -1004,6 +1149,10 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       });
       throw error; // Re-throw other errors or external aborts.
     } finally {
+      if (confirmationWaitCount > 0) {
+        confirmationWaitCount = 0;
+        parentOnWaitingForConfirmation?.(false);
+      }
       deadlineTimer.abort();
       const durationMs = Date.now() - startTime;
       const recordedTerminateReason =
@@ -1461,19 +1610,19 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     if (toolRequests.length > 0) {
       let completedCalls: CompletedToolCall[];
       try {
-        completedCalls = await scheduleAgentTools(
-          this.context.config,
-          toolRequests,
-          {
-            schedulerId: promptId,
-            subagent: this.definition.name,
-            parentCallId: this.parentCallId,
-            toolRegistry: this.toolRegistry,
-            promptRegistry: this.promptRegistry,
-            resourceRegistry: this.resourceRegistry,
-            signal,
-            onWaitingForConfirmation,
-          },
+        completedCalls = await runWithWaitingForConfirmationCallback(
+          onWaitingForConfirmation,
+          () =>
+            scheduleAgentTools(this.context.config, toolRequests, {
+              schedulerId: promptId,
+              subagent: this.subagentScope,
+              parentCallId: this.parentCallId,
+              toolRegistry: this.toolRegistry,
+              promptRegistry: this.promptRegistry,
+              resourceRegistry: this.resourceRegistry,
+              signal,
+              onWaitingForConfirmation,
+            }),
         );
       } catch (error) {
         if (syncErrorCalls.length > 0) {

@@ -15,7 +15,11 @@ import {
 } from '../tools/tools.js';
 import { type AgentLoopContext } from '../config/agent-loop-context.js';
 import type { MessageBus } from '../confirmation-bus/message-bus.js';
-import type { AgentDefinition, AgentInputs } from './types.js';
+import {
+  MAX_AGENT_DEPTH,
+  type AgentDefinition,
+  type AgentInputs,
+} from './types.js';
 import { LocalSubagentInvocation } from './local-invocation.js';
 import { RemoteAgentInvocation } from './remote-invocation.js';
 import { LocalSessionInvocation } from './local-session-invocation.js';
@@ -33,6 +37,8 @@ import {
 } from '../telemetry/constants.js';
 import { AGENT_TOOL_NAME } from '../tools/tool-names.js';
 
+export { MAX_AGENT_DEPTH };
+
 /**
  * A unified tool for invoking subagents.
  *
@@ -45,24 +51,44 @@ export class AgentTool extends BaseDeclarativeTool<
   ToolResult
 > {
   static readonly Name = AGENT_TOOL_NAME;
+  private readonly allowedAgentNames?: ReadonlySet<string>;
 
   constructor(
     private readonly context: AgentLoopContext,
     messageBus: MessageBus,
     private readonly onAgentEvent?: (event: AgentEvent) => void,
+    allowedAgents?: readonly AgentDefinition[],
   ) {
+    const baseDescription =
+      'Invoke a subagent to perform a specific task or investigation.';
+    // Subagents do not receive the main agent's <available_subagents> prompt
+    // section, so list their granted subagents directly in the tool description.
+    const description =
+      allowedAgents && allowedAgents.length > 0
+        ? `${baseDescription}\n\nAvailable subagents:\n${allowedAgents
+            .map((agent) => `- ${agent.name}: ${agent.description}`)
+            .join('\n')}`
+        : baseDescription;
+
+    // Only attach an enum when at least one agent is allowed; Gemini's API
+    // rejects empty enum arrays with HTTP 400.
+    const agentNameSchema: Record<string, unknown> = {
+      type: 'string',
+      description: 'Name of the subagent to invoke',
+      ...(allowedAgents && allowedAgents.length > 0
+        ? { enum: allowedAgents.map((agent) => agent.name) }
+        : {}),
+    };
+
     super(
       AGENT_TOOL_NAME,
       'Invoke Subagent',
-      'Invoke a subagent to perform a specific task or investigation.',
+      description,
       Kind.Agent,
       {
         type: 'object',
         properties: {
-          agent_name: {
-            type: 'string',
-            description: 'Name of the subagent to invoke',
-          },
+          agent_name: agentNameSchema,
           prompt: {
             type: 'string',
             description:
@@ -75,6 +101,26 @@ export class AgentTool extends BaseDeclarativeTool<
       /* isOutputMarkdown */ true,
       /* canUpdateOutput */ true,
     );
+
+    if (allowedAgents !== undefined) {
+      this.allowedAgentNames = new Set(
+        allowedAgents.map((agent) => agent.name),
+      );
+    }
+  }
+
+  override clone(messageBus?: MessageBus): this {
+    const cloned = super.clone(messageBus);
+    if (messageBus) {
+      // Keep the nested invocation context aligned with the cloned bus so
+      // cloned instances cannot fall back to a trusted parent bus.
+      Object.defineProperty(cloned, 'context', {
+        value: { ...this.context, messageBus },
+        writable: false,
+        configurable: true,
+      });
+    }
+    return cloned;
   }
 
   protected createInvocation(
@@ -83,6 +129,22 @@ export class AgentTool extends BaseDeclarativeTool<
     _toolName?: string,
     _toolDisplayName?: string,
   ): ToolInvocation<{ agent_name: string; prompt: string }, ToolResult> {
+    const currentDepth = this.context.agentDepth ?? 0;
+    if (currentDepth >= MAX_AGENT_DEPTH) {
+      throw new Error(
+        `Maximum subagent nesting depth (${MAX_AGENT_DEPTH}) reached. Cannot invoke subagent '${params.agent_name}'.`,
+      );
+    }
+
+    if (
+      this.allowedAgentNames &&
+      !this.allowedAgentNames.has(params.agent_name)
+    ) {
+      throw new Error(
+        `Subagent '${params.agent_name}' is not available to this agent.`,
+      );
+    }
+
     const registry = this.context.config.getAgentRegistry();
     const definition = registry.getDefinition(params.agent_name);
 
