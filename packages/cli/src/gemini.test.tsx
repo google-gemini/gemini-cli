@@ -244,6 +244,7 @@ vi.mock('./utils/events.js', async (importOriginal) => {
 });
 
 import * as readStdinModule from './utils/readStdin.js';
+import * as promptInteractiveFdModule from './utils/promptInteractiveFd.js';
 
 vi.mock('./utils/sandbox.js', () => ({
   sandbox_command: vi.fn(() => ''), // Default to no sandbox command
@@ -1353,6 +1354,159 @@ describe('gemini.tsx main function exit codes', () => {
     } catch (e) {
       expect(e).toBeInstanceOf(MockProcessExitError);
       expect((e as MockProcessExitError).code).toBe(42);
+    }
+  });
+
+  it('should exit with 42 for invalid input combination (prompt-interactive-fd with non-TTY)', async () => {
+    vi.mocked(loadCliConfig).mockResolvedValue(createMockConfig());
+    vi.mocked(loadSettings).mockReturnValue(
+      createMockSettings({
+        merged: { security: { auth: {} }, ui: {} },
+      }),
+    );
+    vi.mocked(parseArguments).mockResolvedValue({
+      promptInteractiveFd: 3,
+    } as unknown as CliArgs);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (process.stdin as any).isTTY = false;
+
+    try {
+      await main();
+      expect.fail('Should have thrown MockProcessExitError');
+    } catch (e) {
+      expect(e).toBeInstanceOf(MockProcessExitError);
+      expect((e as MockProcessExitError).code).toBe(42);
+    }
+  });
+
+  it('should read initial interactive prompt verbatim from --prompt-interactive-fd', async () => {
+    vi.stubEnv('SANDBOX', 'sandbox-exec');
+    const verbatimPrompt = '  First line\n\tIndented @README.md  \n';
+    const readSpy = vi
+      .spyOn(promptInteractiveFdModule, 'readPromptFromFd')
+      .mockResolvedValue(verbatimPrompt);
+    const mockArgv = {
+      promptInteractiveFd: 3,
+      promptInteractive: undefined,
+    } as unknown as CliArgs;
+    vi.mocked(parseArguments).mockResolvedValue(mockArgv);
+    vi.mocked(loadSettings).mockReturnValue(
+      createMockSettings({
+        merged: { security: { auth: {} }, ui: {} },
+      }),
+    );
+    vi.mocked(loadCliConfig).mockResolvedValue(
+      createMockConfig({
+        isInteractive: vi.fn().mockReturnValue(true),
+        getQuestion: vi.fn().mockReturnValue(verbatimPrompt),
+      }),
+    );
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (process.stdin as any).isTTY = true;
+
+    await main();
+
+    expect(readSpy).toHaveBeenCalledWith(3);
+    expect(mockArgv.promptInteractive).toBe(verbatimPrompt);
+    expect(loadCliConfig).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.any(String),
+      expect.objectContaining({
+        promptInteractiveFd: 3,
+        promptInteractive: verbatimPrompt,
+      }),
+      expect.anything(),
+    );
+  });
+
+  it('should exit with 42 when reading from --prompt-interactive-fd fails', async () => {
+    vi.spyOn(promptInteractiveFdModule, 'readPromptFromFd').mockRejectedValue(
+      new Error('EBADF: bad file descriptor'),
+    );
+    vi.mocked(parseArguments).mockResolvedValue({
+      promptInteractiveFd: 9,
+    } as unknown as CliArgs);
+    vi.mocked(loadSettings).mockReturnValue(
+      createMockSettings({
+        merged: { security: { auth: {} }, ui: {} },
+      }),
+    );
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (process.stdin as any).isTTY = true;
+
+    try {
+      await main();
+      expect.fail('Should have thrown MockProcessExitError');
+    } catch (e) {
+      expect(e).toBeInstanceOf(MockProcessExitError);
+      expect((e as MockProcessExitError).code).toBe(42);
+    }
+  });
+
+  it('should strip --prompt-interactive-fd and forward prompt text into sandbox args', async () => {
+    vi.stubEnv('SANDBOX', '');
+    const originalArgv = process.argv;
+    process.argv = [
+      'node',
+      'gemini.js',
+      '--resume',
+      'session-1',
+      '--prompt-interactive-fd',
+      '3',
+    ];
+    try {
+      const verbatimPrompt = '  - leading dash\nsecond line  ';
+      vi.spyOn(promptInteractiveFdModule, 'readPromptFromFd').mockResolvedValue(
+        verbatimPrompt,
+      );
+      vi.mocked(loadSandboxConfig).mockResolvedValue(
+        createMockSandboxConfig({
+          command: 'docker',
+          image: 'test-image',
+        }),
+      );
+      vi.mocked(loadCliConfig).mockResolvedValue(
+        createMockConfig({
+          refreshAuth: vi.fn().mockResolvedValue(undefined),
+          getRemoteAdminSettings: vi.fn().mockReturnValue(undefined),
+          isInteractive: vi.fn().mockReturnValue(true),
+        }),
+      );
+      vi.mocked(loadSettings).mockReturnValue(
+        createMockSettings({
+          merged: { security: { auth: {} }, ui: {} },
+        }),
+      );
+      vi.mocked(parseArguments).mockResolvedValue({
+        promptInteractiveFd: 3,
+      } as unknown as CliArgs);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (process.stdin as any).isTTY = true;
+
+      const sandboxModule = await import('./utils/sandbox.js');
+
+      try {
+        await main();
+        expect.fail('Should have thrown MockProcessExitError');
+      } catch (e) {
+        expect(e).toBeInstanceOf(MockProcessExitError);
+        expect((e as MockProcessExitError).code).toBe(0);
+      }
+
+      expect(sandboxModule.start_sandbox).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.anything(),
+        expect.anything(),
+        [
+          'node',
+          'gemini.js',
+          '--resume',
+          'session-1',
+          `--prompt-interactive=${verbatimPrompt}`,
+        ],
+      );
+    } finally {
+      process.argv = originalArgv;
     }
   });
 

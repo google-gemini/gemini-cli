@@ -78,6 +78,7 @@ import { requestConsentNonInteractive } from './extensions/consent.js';
 import { promptForSetting } from './extensions/extensionSettings.js';
 import type { EventEmitter } from 'node:stream';
 import { runExitCleanup } from '../utils/cleanup.js';
+import { parsePromptInteractiveFdValue } from '../utils/promptInteractiveFd.js';
 
 export interface CliArgs {
   query: string | undefined;
@@ -86,6 +87,7 @@ export interface CliArgs {
   debug: boolean | undefined;
   prompt: string | undefined;
   promptInteractive: string | undefined;
+  promptInteractiveFd?: number | undefined;
   worktree?: string;
 
   yolo: boolean | undefined;
@@ -258,11 +260,22 @@ export async function parseArguments(
         return 'The flags --resume, --session-id, and --session-file are mutually exclusive. Please provide only one.';
       }
 
+      const hasPromptInteractiveFd = argv['promptInteractiveFd'] !== undefined;
+
       if (argv['prompt'] && hasPositionalQuery) {
         return 'Cannot use both a positional prompt and the --prompt (-p) flag together';
       }
+      if (hasPromptInteractiveFd && hasPositionalQuery) {
+        return 'Cannot use both a positional prompt and the --prompt-interactive-fd flag together';
+      }
       if (argv['prompt'] && argv['promptInteractive']) {
         return 'Cannot use both --prompt (-p) and --prompt-interactive (-i) together';
+      }
+      if (argv['prompt'] && hasPromptInteractiveFd) {
+        return 'Cannot use both --prompt (-p) and --prompt-interactive-fd together';
+      }
+      if (argv['promptInteractive'] !== undefined && hasPromptInteractiveFd) {
+        return 'Cannot use both --prompt-interactive (-i) and --prompt-interactive-fd together';
       }
       if (argv['yolo'] && argv['approvalMode']) {
         return 'Cannot use both --yolo (-y) and --approval-mode together. Use --approval-mode=yolo instead.';
@@ -314,6 +327,20 @@ export async function parseArguments(
           nargs: 1,
           description:
             'Execute the provided prompt and continue in interactive mode',
+        })
+        .option('prompt-interactive-fd', {
+          type: 'string',
+          nargs: 1,
+          description:
+            'Read the initial interactive prompt verbatim as UTF-8 from the specified file descriptor (>= 3) and continue in interactive mode',
+          coerce: (value: unknown): number => {
+            if (Array.isArray(value)) {
+              throw new Error(
+                'The --prompt-interactive-fd flag can only be specified once.',
+              );
+            }
+            return parsePromptInteractiveFdValue(value);
+          },
         })
         .option('skip-trust', {
           type: 'boolean',
@@ -602,6 +629,8 @@ export async function parseArguments(
       (Boolean(result['prompt']) &&
         !result['promptInteractive'] &&
         !result['prompt-interactive'] &&
+        result['promptInteractiveFd'] === undefined &&
+        result['prompt-interactive-fd'] === undefined &&
         !isInvalidConfigSubcommand);
 
     if (!isAllowedNonInteractive) {
@@ -620,7 +649,7 @@ export async function parseArguments(
   }
 
   // -p/--prompt forces non-interactive mode; positional args default to interactive in TTY
-  if (q && !result['prompt']) {
+  if (q && !result['prompt'] && result['promptInteractiveFd'] === undefined) {
     if (!isHeadlessMode()) {
       startupMessages.push(
         'Positional arguments now default to interactive mode. To run in non-interactive mode, use the --prompt (-p) flag.',
@@ -860,9 +889,10 @@ export async function loadCliConfig(
   }
 
   // -p/--prompt forces non-interactive (headless) mode
-  // -i/--prompt-interactive forces interactive mode with an initial prompt
+  // -i/--prompt-interactive and --prompt-interactive-fd force interactive mode with an initial prompt
   const interactive =
     !!argv.promptInteractive ||
+    argv.promptInteractiveFd !== undefined ||
     !!argv.acp ||
     !!argv.experimentalAcp ||
     (!isHeadlessMode({ prompt: argv.prompt, query: argv.query }) &&

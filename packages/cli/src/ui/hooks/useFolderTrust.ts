@@ -29,7 +29,10 @@ export const useFolderTrust = (
   addItem: (item: HistoryItemWithoutId, timestamp: number) => number,
 ) => {
   const [isTrusted, setIsTrusted] = useState<boolean | undefined>(undefined);
-  const [isFolderTrustDialogOpen, setIsFolderTrustDialogOpen] = useState(false);
+  const [isFolderTrustDialogOpen, setIsFolderTrustDialogOpen] = useState(() => {
+    const { isTrusted: trusted } = isWorkspaceTrusted(settings.merged);
+    return !isHeadlessMode() && trusted === undefined;
+  });
   const [discoveryResults, setDiscoveryResults] =
     useState<FolderDiscoveryResults | null>(null);
   const [isRestarting, setIsRestarting] = useState(false);
