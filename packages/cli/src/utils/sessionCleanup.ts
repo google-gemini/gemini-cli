@@ -144,29 +144,54 @@ export async function cleanupExpiredSessions(
       retentionConfig,
     );
 
-    const processedShortIds = new Set<string>();
+    const filesToDeleteSet = new Set(
+      sessionsToDelete.map((entry) => entry.fileName),
+    );
+    const retainedFileNames = new Set<string>();
+    const retainedSessionIds = new Set<string>();
+    for (const entry of allFiles) {
+      if (entry.sessionInfo !== null && !filesToDeleteSet.has(entry.fileName)) {
+        retainedFileNames.add(entry.fileName);
+        retainedSessionIds.add(entry.sessionInfo.id);
+      }
+    }
+
+    const processedFiles = new Set<string>();
 
     // Delete all sessions that need to be deleted
     for (const sessionToDelete of sessionsToDelete) {
       try {
+        if (processedFiles.has(sessionToDelete.fileName)) {
+          continue;
+        }
+
         const shortId = deriveShortIdFromFileName(sessionToDelete.fileName);
 
         if (shortId) {
-          if (processedShortIds.has(shortId)) {
-            continue;
-          }
-          processedShortIds.add(shortId);
-
-          const matchingFiles = allFiles
-            .map((f) => f.fileName)
-            .filter(
-              (f) =>
-                f.startsWith(SESSION_FILE_PREFIX) &&
-                (f.endsWith(`-${shortId}.json`) ||
-                  f.endsWith(`-${shortId}.jsonl`)),
-            );
+          // Only expand by shortId when an expired valid parent session is deleted
+          // (to sweep legacy flat subagent files), and never touch retained main sessions.
+          // Corrupted or header-only orphan files (sessionInfo === null, such as an
+          // interrupted `--resume` startup file) must only delete themselves.
+          const matchingFiles =
+            sessionToDelete.sessionInfo === null
+              ? [sessionToDelete.fileName]
+              : allFiles
+                  .map((f) => f.fileName)
+                  .filter(
+                    (f) =>
+                      !retainedFileNames.has(f) &&
+                      !processedFiles.has(f) &&
+                      f.startsWith(SESSION_FILE_PREFIX) &&
+                      (f.endsWith(`-${shortId}.json`) ||
+                        f.endsWith(`-${shortId}.jsonl`)),
+                  );
 
           for (const file of matchingFiles) {
+            if (retainedFileNames.has(file) || processedFiles.has(file)) {
+              continue;
+            }
+            processedFiles.add(file);
+
             const filePath = path.join(chatsDir, file);
             let fullSessionId: string | undefined;
 
@@ -217,7 +242,10 @@ export async function cleanupExpiredSessions(
               if (!fullSessionId || fullSessionId !== config.getSessionId()) {
                 await fs.unlink(filePath);
 
-                if (fullSessionId) {
+                // Preserve session-keyed artifacts when another retained file
+                // still represents this fullSessionId (e.g. an orphaned startup
+                // header file from `--resume` or a legacy `.json` -> `.jsonl` migration).
+                if (fullSessionId && !retainedSessionIds.has(fullSessionId)) {
                   await cleanupSessionAndSubagentsAsync(fullSessionId, config);
                 }
                 result.deleted++;
@@ -242,11 +270,12 @@ export async function cleanupExpiredSessions(
           }
         } else {
           // Fallback to old logic
+          processedFiles.add(sessionToDelete.fileName);
           const sessionPath = path.join(chatsDir, sessionToDelete.fileName);
           await fs.unlink(sessionPath);
 
           const sessionId = sessionToDelete.sessionInfo?.id;
-          if (sessionId) {
+          if (sessionId && !retainedSessionIds.has(sessionId)) {
             await cleanupSessionAndSubagentsAsync(sessionId, config);
           }
 
