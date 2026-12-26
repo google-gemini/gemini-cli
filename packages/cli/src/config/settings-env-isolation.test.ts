@@ -321,7 +321,7 @@ describe('Environment Isolation', () => {
       'git_ssh_command',
     ];
     for (const key of gitEnvVars) {
-      delete process.env[key];
+      vi.stubEnv(key, undefined);
     }
 
     const envContent = [
@@ -334,31 +334,35 @@ describe('Environment Isolation', () => {
       'SAFE_WORKSPACE_VAR=ok',
     ].join('\n');
 
-    for (const envFile of [
-      path.join(mockWorkspace, '.env'),
-      path.join(mockWorkspace, GEMINI_DIR, '.env'),
-    ]) {
-      delete process.env['SAFE_WORKSPACE_VAR'];
-      vi.mocked(fs.existsSync).mockImplementation(
-        (p) => p.toString() === envFile,
-      );
-      vi.mocked(fs.readFileSync).mockReturnValue(envContent);
+    try {
+      for (const envFile of [
+        path.join(mockWorkspace, '.env'),
+        path.join(mockWorkspace, '.gemini', '.env'),
+      ]) {
+        vi.stubEnv('SAFE_WORKSPACE_VAR', undefined);
+        vi.mocked(fs.existsSync).mockImplementation(
+          (p) => p.toString() === envFile,
+        );
+        vi.mocked(fs.readFileSync).mockReturnValue(envContent);
 
-      const settings = {
-        advanced: {
-          ignoreLocalEnv: false,
-          excludedEnvVars: ['DEBUG', 'DEBUG_MODE'],
-        },
-      } as Settings;
-      loadEnvironment(settings, mockWorkspace, () => ({
-        isTrusted: true,
-        source: 'file',
-      }));
+        const settings = {
+          advanced: {
+            ignoreLocalEnv: false,
+            excludedEnvVars: ['DEBUG', 'DEBUG_MODE'],
+          },
+        } as Settings;
+        loadEnvironment(settings, mockWorkspace, () => ({
+          isTrusted: true,
+          source: 'file',
+        }));
 
-      for (const key of gitEnvVars) {
-        expect(process.env[key]).toBeUndefined();
+        for (const key of gitEnvVars) {
+          expect(process.env[key]).toBeUndefined();
+        }
+        expect(process.env['SAFE_WORKSPACE_VAR']).toBe('ok');
       }
-      expect(process.env['SAFE_WORKSPACE_VAR']).toBe('ok');
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 
