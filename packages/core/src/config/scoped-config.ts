@@ -24,6 +24,9 @@ const workspaceContextOverride = new AsyncLocalStorage<
 const memoryInboxAccessOverride = new AsyncLocalStorage<boolean>();
 const autoMemoryExtractionWriteAccessOverride =
   new AsyncLocalStorage<boolean>();
+const waitingForConfirmationOverride = new AsyncLocalStorage<
+  ((waiting: boolean) => void) | undefined
+>();
 
 /**
  * Returns the current workspace context override, if any.
@@ -88,6 +91,29 @@ export function runWithScopedAutoMemoryExtractionWriteAccess<T>(
   enabled = true,
 ): T {
   return autoMemoryExtractionWriteAccessOverride.run(enabled, fn);
+}
+
+/**
+ * Returns the enclosing subagent's confirmation-wait callback, if any.
+ * Used by nested subagents so pausing for user confirmation also pauses
+ * ancestor subagent deadline timers.
+ */
+export function getWaitingForConfirmationCallback():
+  | ((waiting: boolean) => void)
+  | undefined {
+  return waitingForConfirmationOverride.getStore();
+}
+
+/**
+ * Runs a function with an `onWaitingForConfirmation` callback bound in
+ * AsyncLocalStorage so nested subagent executions can propagate wait state
+ * up to ancestor deadline timers.
+ */
+export function runWithWaitingForConfirmationCallback<T>(
+  callback: ((waiting: boolean) => void) | undefined,
+  fn: () => T,
+): T {
+  return waitingForConfirmationOverride.run(callback, fn);
 }
 
 /**

@@ -49,4 +49,10 @@ export interface AgentLoopContext {
    * 1 for a top-level subagent, 2 for a subagent invoked by a subagent, etc.).
    */
   readonly agentDepth?: number;
+
+  /**
+   * Hierarchical subagent scope path (e.g. "coordinator" at depth 1,
+   * "coordinator/worker" at depth 2), mirroring derived MessageBus scopes.
+   */
+  readonly subagentScope?: string;
 }

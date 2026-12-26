@@ -103,12 +103,14 @@ import {
 import type { InjectionSource } from '../config/injectionService.js';
 import {
   createScopedWorkspaceContext,
+  getWaitingForConfirmationCallback,
   getWorkspaceContextOverride,
   hasScopedAutoMemoryExtractionWriteAccess,
   hasScopedMemoryInboxAccess,
   runWithScopedAutoMemoryExtractionWriteAccess,
   runWithScopedMemoryInboxAccess,
   runWithScopedWorkspaceContext,
+  runWithWaitingForConfirmationCallback,
 } from '../config/scoped-config.js';
 import { CompleteTaskTool } from '../tools/complete-task.js';
 import {
@@ -169,6 +171,12 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
   private lastResolvedModel?: string;
   private cache: LRUCache<string, string>;
 
+  private get subagentScope(): string {
+    return this.context.subagentScope
+      ? `${this.context.subagentScope}/${this.definition.name}`
+      : this.definition.name;
+  }
+
   private get executionContext(): AgentLoopContext {
     return {
       config: this.context.config,
@@ -181,6 +189,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       resourceRegistry: this.resourceRegistry,
       messageBus: this.toolRegistry.getMessageBus(),
       agentDepth: (this.context.agentDepth ?? 0) + 1,
+      subagentScope: this.subagentScope,
     };
   }
 
@@ -339,6 +348,9 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       ? (agentRegistry?.getAllDefinitions?.() ?? [])
       : Array.from(allowedAgentsMap.values());
     const currentAgentDepth = (context.agentDepth ?? 0) + 1;
+    const subagentScope = context.subagentScope
+      ? `${context.subagentScope}/${definition.name}`
+      : definition.name;
     const coreTools = context.config.getCoreTools?.();
     const isAgentToolEnabledByCoreTools =
       !coreTools ||
@@ -349,10 +361,19 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
           toolName.startsWith(`${AGENT_TOOL_NAME}(`) ||
           toolName.startsWith('AgentTool('),
       );
+    const excludedTools = context.config.getExcludeTools?.();
+    const isAgentToolExcluded =
+      excludedTools?.has(AGENT_TOOL_NAME) ||
+      excludedTools?.has('AgentTool') ||
+      false;
+    const filteredAllowedAgents = excludedTools
+      ? resolvedAllowedAgents.filter((agent) => !excludedTools.has(agent.name))
+      : resolvedAllowedAgents;
 
     if (
       isAgentToolEnabledByCoreTools &&
-      resolvedAllowedAgents.length > 0 &&
+      !isAgentToolExcluded &&
+      filteredAllowedAgents.length > 0 &&
       currentAgentDepth < MAX_AGENT_DEPTH
     ) {
       // Dynamic import avoids a static module cycle:
@@ -374,13 +395,14 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
         geminiClient: context.geminiClient,
         sandboxManager: context.sandboxManager,
         agentDepth: currentAgentDepth,
+        subagentScope,
       };
       agentToolRegistry.registerTool(
         new AgentTool(
           nestedContext,
           subagentMessageBus,
           undefined,
-          resolvedAllowedAgents,
+          filteredAllowedAgents,
         ),
       );
     }
@@ -754,12 +776,23 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       'Agent timed out.',
     );
 
-    // Track time spent waiting for user confirmation to credit it back to the agent.
+    const parentOnWaitingForConfirmation = getWaitingForConfirmationCallback();
+    // Ref-counted pause so parallel child waits never resume early, and nested
+    // subagents propagate confirmation pauses up to ancestor deadline timers.
+    let confirmationWaitCount = 0;
     const onWaitingForConfirmation = (waiting: boolean) => {
       if (waiting) {
-        deadlineTimer.pause();
-      } else {
-        deadlineTimer.resume();
+        confirmationWaitCount += 1;
+        if (confirmationWaitCount === 1) {
+          deadlineTimer.pause();
+          parentOnWaitingForConfirmation?.(true);
+        }
+      } else if (confirmationWaitCount > 0) {
+        confirmationWaitCount -= 1;
+        if (confirmationWaitCount === 0) {
+          deadlineTimer.resume();
+          parentOnWaitingForConfirmation?.(false);
+        }
       }
     };
 
@@ -1116,6 +1149,10 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       });
       throw error; // Re-throw other errors or external aborts.
     } finally {
+      if (confirmationWaitCount > 0) {
+        confirmationWaitCount = 0;
+        parentOnWaitingForConfirmation?.(false);
+      }
       deadlineTimer.abort();
       const durationMs = Date.now() - startTime;
       const recordedTerminateReason =
@@ -1573,19 +1610,19 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     if (toolRequests.length > 0) {
       let completedCalls: CompletedToolCall[];
       try {
-        completedCalls = await scheduleAgentTools(
-          this.context.config,
-          toolRequests,
-          {
-            schedulerId: promptId,
-            subagent: this.definition.name,
-            parentCallId: this.parentCallId,
-            toolRegistry: this.toolRegistry,
-            promptRegistry: this.promptRegistry,
-            resourceRegistry: this.resourceRegistry,
-            signal,
-            onWaitingForConfirmation,
-          },
+        completedCalls = await runWithWaitingForConfirmationCallback(
+          onWaitingForConfirmation,
+          () =>
+            scheduleAgentTools(this.context.config, toolRequests, {
+              schedulerId: promptId,
+              subagent: this.subagentScope,
+              parentCallId: this.parentCallId,
+              toolRegistry: this.toolRegistry,
+              promptRegistry: this.promptRegistry,
+              resourceRegistry: this.resourceRegistry,
+              signal,
+              onWaitingForConfirmation,
+            }),
         );
       } catch (error) {
         if (syncErrorCalls.length > 0) {

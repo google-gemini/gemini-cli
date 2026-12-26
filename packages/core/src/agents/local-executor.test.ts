@@ -5684,6 +5684,313 @@ describe('LocalAgentExecutor', () => {
       expect(executor['toolRegistry'].getTool(LS_TOOL_NAME)).toBeDefined();
     });
 
+    it('should respect excludeTools for invoke_agent and specific subagent names', async () => {
+      registerAgentDefinitions([
+        makeAgentDef('worker-a', [LS_TOOL_NAME]),
+        makeAgentDef('worker-b', [READ_FILE_TOOL_NAME]),
+      ]);
+
+      const excludeAllSpy = vi
+        .spyOn(mockConfig, 'getExcludeTools')
+        .mockReturnValue(new Set([AGENT_TOOL_NAME]));
+      const blockedExecutor = await LocalAgentExecutor.create(
+        makeAgentDef('coordinator', [LS_TOOL_NAME, 'worker-a', 'worker-b']),
+        mockConfig,
+        onActivity,
+      );
+      expect(
+        blockedExecutor['toolRegistry'].getTool(AGENT_TOOL_NAME),
+      ).toBeUndefined();
+      excludeAllSpy.mockRestore();
+
+      const excludeOneSpy = vi
+        .spyOn(mockConfig, 'getExcludeTools')
+        .mockReturnValue(new Set(['worker-a']));
+      const filteredExecutor = await LocalAgentExecutor.create(
+        makeAgentDef('coordinator', [LS_TOOL_NAME, 'worker-a', 'worker-b']),
+        mockConfig,
+        onActivity,
+      );
+      expect(getScopedAgentTool(filteredExecutor).enumNames).toEqual([
+        'worker-b',
+      ]);
+      excludeOneSpy.mockRestore();
+    });
+
+    it('should propagate hierarchical subagentScope to nestedContext and scheduleAgentTools', async () => {
+      const worker = makeAgentDef('worker-agent', [READ_FILE_TOOL_NAME]);
+      const coordinator = makeAgentDef('coordinator', ['worker-agent']);
+      registerAgentDefinitions([worker, coordinator]);
+
+      const l1Executor = await LocalAgentExecutor.create(
+        coordinator,
+        mockConfig,
+        onActivity,
+      );
+      const l1NestedContext = (
+        l1Executor['toolRegistry'].getTool(AGENT_TOOL_NAME) as AgentTool
+      )['context'];
+      expect(l1NestedContext.subagentScope).toBe('coordinator');
+
+      mockModelResponse([
+        {
+          name: AGENT_TOOL_NAME,
+          id: 'coord-call-1',
+          args: { agent_name: 'worker-agent', prompt: 'Inspect file' },
+        },
+      ]);
+      mockModelResponse([
+        {
+          name: READ_FILE_TOOL_NAME,
+          id: 'worker-read-1',
+          args: {},
+        },
+      ]);
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          id: 'worker-done-1',
+          args: { result: 'worker-done' },
+        },
+      ]);
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          id: 'coord-done-1',
+          args: { result: 'coord-done' },
+        },
+      ]);
+
+      const observedSubagentScopes: Array<string | undefined> = [];
+      mockScheduleAgentTools.mockImplementation(
+        async (_cfg, requests, options) => {
+          observedSubagentScopes.push(options.subagent);
+          const req = requests[0];
+          const tool = options.toolRegistry.getTool(req.name)!;
+          const invocation = tool.build(req.args);
+          const toolResult = await invocation.execute({
+            abortSignal: options.signal,
+          });
+          return [
+            {
+              status: CoreToolCallStatus.Success,
+              request: req,
+              tool,
+              invocation,
+              response: {
+                callId: req.callId,
+                responseParts: [
+                  {
+                    functionResponse: {
+                      name: req.name,
+                      id: req.callId,
+                      response: { output: toolResult.llmContent },
+                    },
+                  },
+                ],
+                resultDisplay: toolResult.returnDisplay,
+                data: toolResult.data,
+                error: undefined,
+                errorType: undefined,
+              },
+            },
+          ];
+        },
+      );
+
+      const res = await l1Executor.run({ query: 'Start' }, signal);
+      expect(res.terminate_reason).toBe(AgentTerminateMode.GOAL);
+      expect(observedSubagentScopes).toEqual([
+        'coordinator',
+        'coordinator/worker-agent',
+        'coordinator/worker-agent',
+        'coordinator',
+      ]);
+    });
+
+    it('should pause ancestor subagent DeadlineTimer while nested child waits for confirmation and release on error', async () => {
+      const worker = makeAgentDef('worker-agent', [READ_FILE_TOOL_NAME]);
+      const coordinator: LocalAgentDefinition = {
+        ...makeAgentDef('coordinator', ['worker-agent']),
+        runConfig: { maxTimeMinutes: 0.01, maxTurns: 5 }, // 600ms timeout
+      };
+      registerAgentDefinitions([worker, coordinator]);
+
+      const l1Executor = await LocalAgentExecutor.create(
+        coordinator,
+        mockConfig,
+        onActivity,
+      );
+
+      mockModelResponse([
+        {
+          name: AGENT_TOOL_NAME,
+          id: 'coord-call-1',
+          args: { agent_name: 'worker-agent', prompt: 'Wait on confirm' },
+        },
+      ]);
+      mockModelResponse([
+        {
+          name: READ_FILE_TOOL_NAME,
+          id: 'worker-read-1',
+          args: {},
+        },
+      ]);
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          id: 'worker-done-1',
+          args: { result: 'worker-ok' },
+        },
+      ]);
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          id: 'coord-done-1',
+          args: { result: 'coord-ok' },
+        },
+      ]);
+
+      mockScheduleAgentTools.mockImplementation(
+        async (_cfg, requests, options) => {
+          const req = requests[0];
+          if (req.name === READ_FILE_TOOL_NAME) {
+            options.onWaitingForConfirmation?.(true);
+            options.onWaitingForConfirmation?.(true);
+            // Advance past coordinator's 600ms timeout while child waits
+            await vi.advanceTimersByTimeAsync(2000);
+            expect(options.signal.aborted).toBe(false);
+            // Releasing one of two concurrent waits must keep parent paused
+            options.onWaitingForConfirmation?.(false);
+            await vi.advanceTimersByTimeAsync(2000);
+            expect(options.signal.aborted).toBe(false);
+            options.onWaitingForConfirmation?.(false);
+          }
+          const tool = options.toolRegistry.getTool(req.name)!;
+          const invocation = tool.build(req.args);
+          const toolResult = await invocation.execute({
+            abortSignal: options.signal,
+          });
+          return [
+            {
+              status: CoreToolCallStatus.Success,
+              request: req,
+              tool,
+              invocation,
+              response: {
+                callId: req.callId,
+                responseParts: [
+                  {
+                    functionResponse: {
+                      name: req.name,
+                      id: req.callId,
+                      response: { output: toolResult.llmContent },
+                    },
+                  },
+                ],
+                resultDisplay: toolResult.returnDisplay,
+                data: toolResult.data,
+                error: undefined,
+                errorType: undefined,
+              },
+            },
+          ];
+        },
+      );
+
+      const result = await l1Executor.run({ query: 'Start' }, signal);
+      expect(result.terminate_reason).toBe(AgentTerminateMode.GOAL);
+      expect(result.result).toBe('coord-ok');
+
+      let sawCoordSignalAfterChildError: AbortSignal | undefined;
+      // Coordinator needs a tool to wait on after the child explodes
+      const coordinatorWithTool: LocalAgentDefinition = {
+        ...makeAgentDef('coordinator', [READ_FILE_TOOL_NAME, 'worker-agent']),
+        runConfig: { maxTimeMinutes: 0.01, maxTurns: 5 },
+      };
+      registerAgentDefinitions([worker, coordinatorWithTool]);
+      const l1Executor3 = await LocalAgentExecutor.create(
+        coordinatorWithTool,
+        mockConfig,
+        onActivity,
+      );
+      mockSendMessageStream.mockReset();
+      mockModelResponse([
+        {
+          name: AGENT_TOOL_NAME,
+          id: 'coord-call-3',
+          args: { agent_name: 'worker-agent', prompt: 'Throw while waiting' },
+        },
+      ]);
+      mockModelResponse([
+        {
+          name: READ_FILE_TOOL_NAME,
+          id: 'worker-read-3',
+          args: {},
+        },
+      ]);
+      mockModelResponse([
+        {
+          name: READ_FILE_TOOL_NAME,
+          id: 'coord-read-3',
+          args: {},
+        },
+      ]);
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          id: 'coord-grace-3',
+          args: { result: 'timed-out-grace' },
+        },
+      ]);
+
+      mockScheduleAgentTools.mockImplementation(
+        async (_cfg, requests, options) => {
+          const req = requests[0];
+          if (req.callId === 'worker-read-3') {
+            options.onWaitingForConfirmation?.(true);
+            throw new Error('Child exploded while waiting');
+          }
+          if (req.callId === 'coord-read-3') {
+            sawCoordSignalAfterChildError = options.signal;
+            await vi.advanceTimersByTimeAsync(700);
+          }
+          const tool = options.toolRegistry.getTool(req.name)!;
+          const invocation = tool.build(req.args);
+          const toolResult = await invocation.execute({
+            abortSignal: options.signal,
+          });
+          return [
+            {
+              status: CoreToolCallStatus.Success,
+              request: req,
+              tool,
+              invocation,
+              response: {
+                callId: req.callId,
+                responseParts: [
+                  {
+                    functionResponse: {
+                      name: req.name,
+                      id: req.callId,
+                      response: { output: toolResult.llmContent },
+                    },
+                  },
+                ],
+                resultDisplay: toolResult.returnDisplay,
+                data: toolResult.data,
+                error: undefined,
+                errorType: undefined,
+              },
+            },
+          ];
+        },
+      );
+
+      await l1Executor3.run({ query: 'Start' }, signal);
+      expect(sawCoordSignalAfterChildError?.aborted).toBe(true);
+    });
+
     it('should support session-mode multi-level delegation and propagate AbortSignal to nested children', async () => {
       vi.useRealTimers();
       vi.spyOn(mockConfig, 'isAgentSessionSubagentEnabled').mockReturnValue(

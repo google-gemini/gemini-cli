@@ -12,6 +12,8 @@ import {
   createScopedWorkspaceContext,
   runWithScopedWorkspaceContext,
   getWorkspaceContextOverride,
+  getWaitingForConfirmationCallback,
+  runWithWaitingForConfirmationCallback,
 } from './scoped-config.js';
 import { Config } from './config.js';
 
@@ -208,5 +210,27 @@ describe('runWithScopedWorkspaceContext', () => {
     runWithScopedWorkspaceContext(scoped, () => {
       expect(getWorkspaceContextOverride()).toBe(scoped);
     });
+  });
+});
+
+describe('runWithWaitingForConfirmationCallback', () => {
+  it('should return undefined outside scope', () => {
+    expect(getWaitingForConfirmationCallback()).toBeUndefined();
+  });
+
+  it('should bind and restore nested callbacks across async execution', async () => {
+    const outer = vi.fn();
+    const inner = vi.fn();
+
+    await runWithWaitingForConfirmationCallback(outer, async () => {
+      expect(getWaitingForConfirmationCallback()).toBe(outer);
+      await runWithWaitingForConfirmationCallback(inner, async () => {
+        await Promise.resolve();
+        expect(getWaitingForConfirmationCallback()).toBe(inner);
+      });
+      expect(getWaitingForConfirmationCallback()).toBe(outer);
+    });
+
+    expect(getWaitingForConfirmationCallback()).toBeUndefined();
   });
 });
