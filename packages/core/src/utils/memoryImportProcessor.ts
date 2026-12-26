@@ -8,6 +8,7 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { isSubpath, resolveToRealPath } from './paths.js';
 import { debugLogger } from './debugLogger.js';
+import { readFileWithEncoding } from './fileUtils.js';
 
 // Simple console logger for import processing
 const logger = {
@@ -275,7 +276,7 @@ export async function processImports(
 
         try {
           await fs.access(fullPath);
-          const importedContent = await fs.readFile(fullPath, 'utf-8');
+          const importedContent = await readFileWithEncoding(fullPath);
 
           // Process the imported file
           await processFlat(
@@ -344,7 +345,7 @@ export async function processImports(
     }
     try {
       await fs.access(fullPath);
-      const fileContent = await fs.readFile(fullPath, 'utf-8');
+      const fileContent = await readFileWithEncoding(fullPath);
       // Mark this file as processed for this import chain
       const newImportState: ImportState = {
         ...importState,
