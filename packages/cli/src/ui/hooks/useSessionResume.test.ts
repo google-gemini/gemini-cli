@@ -729,5 +729,62 @@ describe('useSessionResume', () => {
       // But UI history should have both
       expect(mockHistoryManager.addItem).toHaveBeenCalledTimes(2);
     });
+
+    it('sets hasCompletedInitialResume to true immediately when no resumedSessionData is provided', async () => {
+      const { result } = await renderHook(() =>
+        useSessionResume(getDefaultProps()),
+      );
+
+      expect(result.current.hasCompletedInitialResume).toBe(true);
+    });
+
+    it('keeps hasCompletedInitialResume false until resumeChat finishes', async () => {
+      let resolveResume!: () => void;
+      mockGeminiClient.resumeChat.mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveResume = resolve;
+          }),
+      );
+
+      const conversation: ConversationRecord = {
+        sessionId: 'exact-resume-123',
+        projectHash: 'project-123',
+        startTime: '2025-01-01T00:00:00Z',
+        lastUpdated: '2025-01-01T01:00:00Z',
+        messages: [
+          {
+            id: 'msg-1',
+            timestamp: '2025-01-01T00:01:00Z',
+            content: 'Previous turn',
+            type: 'user',
+          },
+        ] as MessageRecord[],
+      };
+
+      const { result } = await renderHook(() =>
+        useSessionResume({
+          ...getDefaultProps(),
+          resumedSessionData: {
+            conversation,
+            filePath: '/path/to/session.json',
+          },
+        }),
+      );
+
+      await waitFor(() => {
+        expect(mockGeminiClient.resumeChat).toHaveBeenCalledTimes(1);
+      });
+      expect(result.current.hasCompletedInitialResume).toBe(false);
+
+      await act(async () => {
+        resolveResume();
+      });
+
+      await waitFor(() => {
+        expect(result.current.hasCompletedInitialResume).toBe(true);
+      });
+      expect(result.current.isResuming).toBe(false);
+    });
   });
 });
