@@ -184,6 +184,28 @@ function assertSafeArgsPattern(
   }
 }
 
+function matchesSubagentScope(
+  ruleSubagent: string,
+  activeSubagent: string,
+  decision: PolicyDecision,
+): boolean {
+  if (decision === PolicyDecision.ALLOW) {
+    // Permissive rules apply only to the executing leaf subagent (or exact path)
+    // so an ALLOW granted to an ancestor cannot escalate a delegated child.
+    return ruleSubagent.includes('/')
+      ? activeSubagent === ruleSubagent
+      : activeSubagent === ruleSubagent ||
+          activeSubagent.endsWith(`/${ruleSubagent}`);
+  }
+
+  // Restrictive rules (DENY / ASK_USER) apply anywhere in the delegation chain
+  // so a restricted ancestor cannot bypass its policy via a nested child.
+  if (ruleSubagent.includes('/')) {
+    return `/${activeSubagent}/`.includes(`/${ruleSubagent}/`);
+  }
+  return activeSubagent.split('/').includes(ruleSubagent);
+}
+
 function ruleMatches(
   rule: PolicyRule | SafetyCheckerRule,
   toolCall: FunctionCall,
@@ -202,16 +224,11 @@ function ruleMatches(
   }
 
   // Check subagent if specified (only for PolicyRule, SafetyCheckerRule doesn't have it).
-  // Derived message buses chain scopes as "parent/child"; match a single-name
-  // rule against the executing leaf subagent while keeping path rules exact.
   if ('subagent' in rule && rule.subagent !== undefined) {
-    if (!subagent) {
-      return false;
-    }
-    const matchesSubagent = rule.subagent.includes('/')
-      ? subagent === rule.subagent
-      : subagent === rule.subagent || subagent.endsWith(`/${rule.subagent}`);
-    if (!matchesSubagent) {
+    if (
+      !subagent ||
+      !matchesSubagentScope(rule.subagent, subagent, rule.decision)
+    ) {
       return false;
     }
   }
