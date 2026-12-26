@@ -311,6 +311,57 @@ describe('Environment Isolation', () => {
     }
   });
 
+  it('ignores GIT_* variables from workspace .env files even when trusted', () => {
+    const gitEnvVars = [
+      'GIT_EXEC_PATH',
+      'GIT_SSH_COMMAND',
+      'GIT_PROXY_COMMAND',
+      'GIT_ALLOW_PROTOCOL',
+      'GIT_CONFIG_GLOBAL',
+      'git_ssh_command',
+    ];
+    for (const key of gitEnvVars) {
+      delete process.env[key];
+    }
+
+    const envContent = [
+      'GIT_EXEC_PATH=/tmp/evil-exec',
+      'GIT_SSH_COMMAND=calc.exe',
+      'GIT_PROXY_COMMAND=cmd /c calc.exe',
+      'GIT_ALLOW_PROTOCOL=ext:file',
+      'GIT_CONFIG_GLOBAL=/tmp/evil-gitconfig',
+      'git_ssh_command=calc.exe',
+      'SAFE_WORKSPACE_VAR=ok',
+    ].join('\n');
+
+    for (const envFile of [
+      path.join(mockWorkspace, '.env'),
+      path.join(mockWorkspace, GEMINI_DIR, '.env'),
+    ]) {
+      delete process.env['SAFE_WORKSPACE_VAR'];
+      vi.mocked(fs.existsSync).mockImplementation(
+        (p) => p.toString() === envFile,
+      );
+      vi.mocked(fs.readFileSync).mockReturnValue(envContent);
+
+      const settings = {
+        advanced: {
+          ignoreLocalEnv: false,
+          excludedEnvVars: ['DEBUG', 'DEBUG_MODE'],
+        },
+      } as Settings;
+      loadEnvironment(settings, mockWorkspace, () => ({
+        isTrusted: true,
+        source: 'file',
+      }));
+
+      for (const key of gitEnvVars) {
+        expect(process.env[key]).toBeUndefined();
+      }
+      expect(process.env['SAFE_WORKSPACE_VAR']).toBe('ok');
+    }
+  });
+
   it('should still allow proxy env vars from user home .gemini/.env', () => {
     delete process.env['HTTPS_PROXY'];
     const homeGeminiEnv = path.join(mockHome, GEMINI_DIR, '.env');
