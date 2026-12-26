@@ -13,47 +13,15 @@ export function getSafeGitEnv(
 ): Record<string, string | undefined> {
   const devNullPath = process.platform === 'win32' ? 'NUL' : '/dev/null';
 
-  // Strip pre-existing GIT_CONFIG_* and GIT_CONFIG_PARAMETERS variables to prevent environment pollution
+  // Strip all pre-existing GIT_* variables so neither the parent environment
+  // nor a project .env can inject execution-affecting settings such as
+  // GIT_EXEC_PATH, GIT_SSH_COMMAND, GIT_PROXY_COMMAND, or GIT_ALLOW_PROTOCOL
   // (non-empty GIT_CONFIG_GLOBAL is explicitly restored below).
   const cleanedEnv: Record<string, string | undefined> = {};
   for (const [key, value] of Object.entries(baseEnv)) {
-    if (!key.startsWith('GIT_CONFIG_') && key !== 'GIT_CONFIG_PARAMETERS') {
+    if (!key.toUpperCase().startsWith('GIT_')) {
       cleanedEnv[key] = value;
     }
-  }
-
-  let baseSshCommand = cleanedEnv['GIT_SSH_COMMAND'];
-  if (!baseSshCommand && cleanedEnv['GIT_SSH']) {
-    const gitSsh = cleanedEnv['GIT_SSH'];
-    baseSshCommand =
-      gitSsh.includes(' ') && !gitSsh.startsWith('"') && !gitSsh.startsWith("'")
-        ? '"' + gitSsh + '"'
-        : gitSsh;
-  }
-  if (!baseSshCommand) {
-    baseSshCommand = 'ssh';
-  }
-
-  const execMatch = baseSshCommand.match(/^\s*(?:"([^"]+)"|'([^']+)'|(\S+))/);
-  const executable = execMatch
-    ? execMatch[1] || execMatch[2] || execMatch[3] || ''
-    : '';
-  const execName = executable.split(/[/\\]/).pop() || '';
-  const isPlink = /^(?:tortoise(?:git)?)?plink(?:\.exe)?$/i.test(execName);
-  const batchFlag = isPlink ? '-batch' : '-o BatchMode=yes';
-  const hasBatchFlag = isPlink
-    ? /(?:^|\s)-batch(?:\s|$)/.test(baseSshCommand)
-    : /\bbatchmode\s*=\s*yes\b/i.test(baseSshCommand) &&
-      !/\bbatchmode\s*=\s*no\b/i.test(baseSshCommand);
-
-  let gitSshCommand = baseSshCommand;
-  if (!hasBatchFlag && execMatch) {
-    const execLength = execMatch[0].length;
-    gitSshCommand =
-      baseSshCommand.slice(0, execLength) +
-      ' ' +
-      batchFlag +
-      baseSshCommand.slice(execLength);
   }
 
   return {
@@ -61,7 +29,7 @@ export function getSafeGitEnv(
     GIT_TERMINAL_PROMPT: '0',
     GIT_ASKPASS: '',
     SSH_ASKPASS: '',
-    GIT_SSH_COMMAND: gitSshCommand,
+    GIT_SSH_COMMAND: 'ssh -o BatchMode=yes',
     GH_PROMPT_DISABLED: '1',
     GCM_INTERACTIVE: 'never',
     ...(baseEnv['GIT_CONFIG_GLOBAL']
