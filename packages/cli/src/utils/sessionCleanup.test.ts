@@ -489,6 +489,133 @@ describe('Session Cleanup (Refactored)', () => {
       );
     });
 
+    it('should preserve valid resumed session and its artifacts when an empty --resume startup duplicate shares the same shortId', async () => {
+      const now = new Date().toISOString();
+      const resumedId = 'abc12345-1111-2222-3333-444455556666';
+      const validFile = 'session-2026-12-25T10-00-abc12345.jsonl';
+      const orphanFile = 'session-2026-12-25T10-05-abc12345.jsonl';
+      const header = JSON.stringify({
+        sessionId: resumedId,
+        projectHash: 'test-project-hash',
+        startTime: now,
+        lastUpdated: now,
+        kind: 'main',
+      });
+      const msg = JSON.stringify({
+        id: 'm1',
+        type: 'user',
+        timestamp: now,
+        content: 'Important conversation history',
+      });
+
+      await fs.writeFile(path.join(chatsDir, validFile), `${header}\n${msg}\n`);
+      await writeArtifacts(resumedId);
+      await fs.writeFile(path.join(chatsDir, orphanFile), `${header}\n`);
+
+      const config = createMockConfig({ getSessionId: () => 'fresh999-uuid' });
+      const settings: Settings = {
+        general: { sessionRetention: { enabled: true, maxAge: '30d' } },
+      };
+
+      const result = await cleanupExpiredSessions(config, settings);
+
+      expect(result.deleted).toBe(1);
+      expect(existsSync(path.join(chatsDir, orphanFile))).toBe(false);
+      expect(existsSync(path.join(chatsDir, validFile))).toBe(true);
+      expect(existsSync(path.join(logsDir, `session-${resumedId}.jsonl`))).toBe(
+        true,
+      );
+      expect(
+        existsSync(path.join(toolOutputsDir, `session-${resumedId}`)),
+      ).toBe(true);
+      expect(existsSync(path.join(testTempDir, resumedId))).toBe(true);
+      expect(existsSync(path.join(chatsDir, resumedId))).toBe(true);
+    });
+
+    it('should not delete a retained valid session when an expired or corrupted session collides on 8-char shortId', async () => {
+      const now = new Date();
+      const twoWeeksAgo = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000);
+      const oldExpired = 'session-2025-01-10T00-00-deadbeef.json';
+      const newActive = 'session-2026-12-26T10-00-deadbeef.json';
+      const corruptCollide = 'session-2026-12-20T00-00-cafebabe.json';
+      const validCollide = 'session-2026-12-26T10-00-cafebabe.json';
+
+      await writeSessionFile({
+        id: 'deadbeef-old',
+        fileName: oldExpired,
+        lastUpdated: twoWeeksAgo.toISOString(),
+      });
+      await writeArtifacts('deadbeef-old');
+      await writeSessionFile({
+        id: 'deadbeef-new',
+        fileName: newActive,
+        lastUpdated: now.toISOString(),
+      });
+      await writeArtifacts('deadbeef-new');
+      await fs.writeFile(path.join(chatsDir, corruptCollide), 'corrupted-json');
+      await writeSessionFile({
+        id: 'cafebabe-new',
+        fileName: validCollide,
+        lastUpdated: now.toISOString(),
+      });
+      await writeArtifacts('cafebabe-new');
+
+      const config = createMockConfig({ getSessionId: () => 'unrelated-id' });
+      const settings: Settings = {
+        general: { sessionRetention: { enabled: true, maxAge: '10d' } },
+      };
+
+      const result = await cleanupExpiredSessions(config, settings);
+
+      expect(result.deleted).toBe(2);
+      expect(existsSync(path.join(chatsDir, oldExpired))).toBe(false);
+      expect(existsSync(path.join(chatsDir, corruptCollide))).toBe(false);
+      expect(existsSync(path.join(chatsDir, newActive))).toBe(true);
+      expect(existsSync(path.join(chatsDir, validCollide))).toBe(true);
+      expect(existsSync(path.join(logsDir, 'session-deadbeef-old.jsonl'))).toBe(
+        false,
+      );
+      expect(existsSync(path.join(logsDir, 'session-deadbeef-new.jsonl'))).toBe(
+        true,
+      );
+      expect(existsSync(path.join(logsDir, 'session-cafebabe-new.jsonl'))).toBe(
+        true,
+      );
+    });
+
+    it('should preserve flat subagent files while their parent session is retained', async () => {
+      const now = new Date().toISOString();
+      const parentFile = 'session-2026-12-26T10-00-abc12345.json';
+      const subFile = 'session-2026-12-26T10-01-subagent-abc12345.json';
+
+      await writeSessionFile({
+        id: 'abc12345-parent',
+        fileName: parentFile,
+        lastUpdated: now,
+      });
+      await fs.writeFile(
+        path.join(chatsDir, subFile),
+        JSON.stringify({
+          sessionId: 'sub-uuid-1',
+          kind: 'subagent',
+          startTime: now,
+          lastUpdated: now,
+          messages: [{ type: 'user', content: 'subagent task' }],
+        }),
+      );
+
+      const config = createMockConfig({ getSessionId: () => 'other-active' });
+      const settings: Settings = {
+        general: { sessionRetention: { enabled: true, maxAge: '10d' } },
+      };
+
+      const result = await cleanupExpiredSessions(config, settings);
+
+      expect(result.deleted).toBe(0);
+      expect(existsSync(path.join(chatsDir, parentFile))).toBe(true);
+      expect(existsSync(path.join(chatsDir, subFile))).toBe(true);
+    });
+
     it('should delete corrupted session files', async () => {
       // Write a corrupted file (invalid JSON)
       const corruptPath = path.join(chatsDir, 'session-corrupt.json');
