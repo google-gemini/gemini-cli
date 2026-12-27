@@ -365,6 +365,24 @@ export function isKnownSafeCommand(
   ]);
 
   if (safeCommands.has(cmd)) {
+    // `__write` is the virtual command the sandbox uses for writes. Only its
+    // first argument is a path; the rest is the content to write, which is
+    // data rather than command line and may legitimately contain characters
+    // the switch scan below rejects. Check the target, and check it before
+    // that scan, so a payload is never mistaken for an unsafe argument and a
+    // write outside the workspace is never classified as safe.
+    if (cmd === '__write') {
+      const target = args[1];
+      if (
+        !target ||
+        WINDOWS_UNSAFE_SWITCH_TOKEN_REGEX.test(target) ||
+        isPathEscapingWorkspace(target, effectiveWorkspace, effectiveCwd)
+      ) {
+        return false;
+      }
+      return true;
+    }
+
     // Reject unresolved PowerShell/CMD expansions, drive-qualified file variables
     // (e.g. `echo ${D:\outside\secret.txt}`), subexpressions, and operators across
     // all safe commands before any command-specific allow path.
@@ -408,20 +426,6 @@ export function isKnownSafeCommand(
         if (isPathEscapingWorkspace('~', effectiveWorkspace, effectiveCwd)) {
           return false;
         }
-      }
-      return true;
-    }
-
-    // `__write` is the virtual command the sandbox uses for writes. Only its
-    // first argument is a path; the rest is content. Check the target so a
-    // write outside the workspace is never classified as safe.
-    if (cmd === '__write') {
-      const target = args[1];
-      if (
-        !target ||
-        isPathEscapingWorkspace(target, effectiveWorkspace, effectiveCwd)
-      ) {
-        return false;
       }
       return true;
     }
