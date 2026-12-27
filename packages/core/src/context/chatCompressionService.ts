@@ -5,6 +5,7 @@
  */
 
 import type { Content, Part } from '@google/genai';
+import { randomUUID } from 'node:crypto';
 import type { Config } from '../config/config.js';
 import type { GeminiChat } from '../core/geminiChat.js';
 import { type ChatCompressionInfo, CompressionStatus } from '../core/turn.js';
@@ -615,8 +616,9 @@ async function truncateHistoryToBudget(
                 const { outputFile } = await saveTruncatedToolOutput(
                   contentStr,
                   toolName,
-                  config.getNextCompressionTruncationId(),
+                  `${config.getNextCompressionTruncationId()}-${randomUUID()}`,
                   config.storage.getProjectTempDir(),
+                  config.getSessionId(),
                 );
 
                 const truncatedMessage = formatTruncatedToolOutput(

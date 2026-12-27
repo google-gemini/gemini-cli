@@ -206,6 +206,7 @@ describe('ChatCompressionService', () => {
       getMessageBus: vi.fn().mockReturnValue(undefined),
       getHookSystem: () => undefined,
       getNextCompressionTruncationId: vi.fn().mockReturnValue(1),
+      getSessionId: vi.fn().mockReturnValue('test-session-id'),
       getTruncateToolOutputThreshold: vi.fn().mockReturnValue(40000),
       storage: {
         getProjectTempDir: vi.fn().mockReturnValue(testTempDir),
@@ -596,11 +597,83 @@ describe('ChatCompressionService', () => {
         'Output too large.',
       );
 
-      // Verify a file was actually created in the tool_output subdirectory
-      const toolOutputDir = path.join(testTempDir, TOOL_OUTPUTS_DIR);
+      // Verify a file was actually created in this session's tool output directory
+      const toolOutputDir = path.join(
+        testTempDir,
+        TOOL_OUTPUTS_DIR,
+        'session-test-session-id',
+      );
       const files = fs.readdirSync(toolOutputDir);
       expect(files.length).toBeGreaterThan(0);
       expect(files[0]).toMatch(/grep_.*\.txt/);
+    });
+
+    it('writes each compression truncation to a distinct file in the session directory', async () => {
+      vi.mocked(mockConfig.getCompressionThreshold).mockResolvedValue(0.5);
+      vi.mocked(mockChat.getLastPromptTokenCount).mockReturnValue(600000);
+
+      const largeResponse = 'a'.repeat(170000);
+      vi.mocked(mockChat.getHistory).mockReturnValue([
+        { role: 'user', parts: [{ text: 'old msg' }] },
+        { role: 'model', parts: [{ text: 'old resp' }] },
+        { role: 'user', parts: [{ text: 'msg 1' }] },
+        {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                name: 'grep',
+                response: { content: largeResponse },
+              },
+            },
+          ],
+        },
+        { role: 'model', parts: [{ text: 'resp 2' }] },
+        {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                name: 'grep',
+                response: { content: largeResponse },
+              },
+            },
+          ],
+        },
+      ]);
+
+      const saveSpy = vi.spyOn(fileUtils, 'saveTruncatedToolOutput');
+
+      await service.compress(
+        mockChat,
+        mockPromptId,
+        true,
+        mockModel,
+        mockConfig,
+        false,
+      );
+      await service.compress(
+        mockChat,
+        mockPromptId,
+        true,
+        mockModel,
+        mockConfig,
+        false,
+      );
+
+      expect(saveSpy).toHaveBeenCalledTimes(2);
+      const firstCall = saveSpy.mock.calls[0];
+      const secondCall = saveSpy.mock.calls[1];
+      expect(firstCall[4]).toBe('test-session-id');
+      expect(secondCall[4]).toBe('test-session-id');
+      expect(firstCall[2]).not.toBe(secondCall[2]);
+
+      const sessionOutputDir = path.join(
+        testTempDir,
+        TOOL_OUTPUTS_DIR,
+        'session-test-session-id',
+      );
+      expect(fs.readdirSync(sessionOutputDir)).toHaveLength(2);
     });
 
     it('should correctly handle massive single-line strings inside JSON by using multi-line Elephant Line logic', async () => {
