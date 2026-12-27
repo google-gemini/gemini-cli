@@ -520,7 +520,14 @@ describe('loadSettings', () => {
     });
 
     it('should reject non-finite numeric settings in settingsZodSchema', () => {
-      for (const bad of ['Infinity', '-Infinity', Infinity, -Infinity]) {
+      for (const bad of [
+        'Infinity',
+        '-Infinity',
+        Infinity,
+        -Infinity,
+        'NaN',
+        NaN,
+      ]) {
         expect(
           settingsZodSchema.safeParse({
             model: { maxSessionTurns: bad },
