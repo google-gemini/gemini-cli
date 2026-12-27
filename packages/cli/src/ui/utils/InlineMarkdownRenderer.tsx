@@ -7,6 +7,7 @@
 import React from 'react';
 import { Text } from 'ink';
 import { parseMarkdownToANSI } from './markdownParsingUtils.js';
+import { formatRtlText } from './rtlText.js';
 import { stripUnsafeCharacters } from './textUtils.js';
 
 interface RenderInlineProps {
@@ -19,7 +20,7 @@ const RenderInlineInternal: React.FC<RenderInlineProps> = ({
   defaultColor,
 }) => {
   const text = stripUnsafeCharacters(rawText);
-  const ansiText = parseMarkdownToANSI(text, defaultColor);
+  const ansiText = formatRtlText(parseMarkdownToANSI(text, defaultColor));
 
   return <Text>{ansiText}</Text>;
 };
