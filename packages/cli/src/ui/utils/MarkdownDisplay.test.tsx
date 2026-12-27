@@ -37,6 +37,43 @@ describe('<MarkdownDisplay />', () => {
     unmount();
   });
 
+  it('wraps RTL paragraphs in logical order before Ink displays them', async () => {
+    vi.stubEnv('GEMINI_NATIVE_RTL', undefined);
+    try {
+      const { lastFrame, unmount } = await renderWithProviders(
+        <MarkdownDisplay {...baseProps} terminalWidth={3} text="باب تتت" />,
+        { width: 3 },
+      );
+      const frame = lastFrame().trim();
+      unmount();
+      expect(frame).toBe('\uFE8F\uFE8E\uFE91\n\uFE96\uFE98\uFE97');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('wraps numbered RTL items after subtracting indentation and marker width', async () => {
+    vi.stubEnv('GEMINI_NATIVE_RTL', undefined);
+    try {
+      // Two spaces, one padding cell and "12. " leave six cells for text.
+      const { lastFrame, unmount } = await renderWithProviders(
+        <MarkdownDisplay
+          {...baseProps}
+          terminalWidth={13}
+          text="  12. باب تتت"
+        />,
+        { width: 13 },
+      );
+      const frame = lastFrame();
+      unmount();
+      expect(frame.trimEnd()).toBe(
+        '   12. \uFE8F\uFE8E\uFE91\n       \uFE96\uFE98\uFE97',
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   const lineEndings = [
     { name: 'Windows', eol: '\r\n' },
     { name: 'Unix', eol: '\n' },

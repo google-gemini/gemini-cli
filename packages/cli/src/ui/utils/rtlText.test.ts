@@ -4,18 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { formatRtlText } from './rtlText.js';
 
 describe('formatRtlText', () => {
-  const originalEnv = process.env['GEMINI_NATIVE_RTL'];
+  beforeEach(() => {
+    vi.stubEnv('GEMINI_NATIVE_RTL', undefined);
+  });
 
   afterEach(() => {
-    if (originalEnv === undefined) {
-      delete process.env['GEMINI_NATIVE_RTL'];
-    } else {
-      process.env['GEMINI_NATIVE_RTL'] = originalEnv;
-    }
+    vi.unstubAllEnvs();
   });
 
   it('returns pure English/LTR text byte-for-byte unchanged', () => {
@@ -24,7 +22,7 @@ describe('formatRtlText', () => {
   });
 
   it('bypasses shaping and reordering when GEMINI_NATIVE_RTL=1', () => {
-    process.env['GEMINI_NATIVE_RTL'] = '1';
+    vi.stubEnv('GEMINI_NATIVE_RTL', '1');
     const urdu = 'یہ ایک آزمائشی جملہ ہے جو اردو میں لکھا گیا ہے۔';
     expect(formatRtlText(urdu)).toBe(urdu);
   });
@@ -49,6 +47,55 @@ describe('formatRtlText', () => {
     const out = formatRtlText(input);
     expect(out).toContain('12345');
     expect(out).not.toContain('54321');
+  });
+
+  it('keeps styles on the original parts of a filename and command', () => {
+    const input = 'ب \x1b[1mconfig\x1b[22m.json \x1b[32mnpm\x1b[39m install ت';
+    expect(formatRtlText(input)).toBe(
+      '\uFE95 \x1b[1mconfig\x1b[0m.json \x1b[32mnpm\x1b[0m install \uFE8F',
+    );
+  });
+
+  it('keeps Arabic and Persian digits in reading order', () => {
+    expect(formatRtlText('ب ١٢٣ ۴۵۶')).toBe('۴۵۶ ١٢٣ \uFE8F');
+  });
+
+  it('keeps the fatha attached to beh without consuming an extra cell', () => {
+    expect(formatRtlText('بَت', 2)).toBe('\uFE96\uFE91\u064E');
+  });
+
+  it('preserves marks on a lam-alef ligature and multiple marks on one base', () => {
+    expect(formatRtlText('لَا')).toBe('\uFEFB\u064E');
+    expect(formatRtlText('مُحَمَّد')).toBe(
+      '\uFEAA\uFEE4\u064E\u0651\uFEA4\u064E\uFEE3\u064F',
+    );
+  });
+
+  it('keeps the Arabic decimal separator inside the number', () => {
+    expect(formatRtlText('سعر ١٢٫٣٤')).toBe('١٢٫٣٤ \uFEAE\uFECC\uFEB3');
+  });
+
+  it('keeps a Persian non-joiner between the same two letters', () => {
+    expect(formatRtlText('می\u200Cروم')).toBe(
+      '\uFEE1\uFEED\uFEAD\u200C\uFBFD\uFEE3',
+    );
+  });
+
+  it('preserves ISO dates next to Arabic diacritics', () => {
+    expect(formatRtlText('بَت 2026-12-27')).toBe(
+      '2026-12-27 \uFE96\uFE91\u064E',
+    );
+  });
+
+  it('measures terminal cells and preserves whole emoji', () => {
+    expect(formatRtlText('ب 👩‍💻', 4)).toBe('👩‍💻 \uFE8F');
+    expect(formatRtlText('ب 👩‍💻', 3)).toBe('\uFE8F\n👩‍💻');
+    expect(formatRtlText('ب 界', 3)).toBe('\uFE8F\n界');
+  });
+
+  it('breaks long tokens without changing their contents', () => {
+    expect(formatRtlText('ب abcdef', 3)).toBe('\uFE8F\nabc\ndef');
+    expect(formatRtlText('ب npm  run ت', 10)).toBe('npm  run \uFE8F\n\uFE95');
   });
 
   it('preserves ANSI escape sequences intact and properly ordered around RTL text', () => {

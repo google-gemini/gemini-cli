@@ -13,14 +13,19 @@ import { stripUnsafeCharacters } from './textUtils.js';
 interface RenderInlineProps {
   text: string;
   defaultColor?: string;
+  maxWidth?: number;
 }
 
 const RenderInlineInternal: React.FC<RenderInlineProps> = ({
   text: rawText,
   defaultColor,
+  maxWidth,
 }) => {
   const text = stripUnsafeCharacters(rawText);
-  const ansiText = formatRtlText(parseMarkdownToANSI(text, defaultColor));
+  const ansiText = formatRtlText(
+    parseMarkdownToANSI(text, defaultColor),
+    maxWidth,
+  );
 
   return <Text>{ansiText}</Text>;
 };

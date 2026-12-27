@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { getCachedStringWidth } from './textUtils.js';
+
+const graphemeSegmenter = new Intl.Segmenter(undefined, {
+  granularity: 'grapheme',
+});
+
 const RTL_CHAR_RE = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/;
 const ARABIC_CHAR_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/;
 const ANSI_ESCAPE_SRC =
@@ -133,7 +139,7 @@ function findNextNonTransparent(chars: string[], idx: number): number {
 }
 
 function isLtrRunChar(ch: string): boolean {
-  return /[A-Za-z0-9._\-/+:@]/.test(ch);
+  return /[A-Za-z0-9\u0660-\u0669\u066B\u066C\u06F0-\u06F9._\-/+:@]/.test(ch);
 }
 
 function isRtlBaseChar(ch: string): boolean {
@@ -239,91 +245,106 @@ function shapeStyledChars(input: StyledChar[]): StyledChar[] {
   return out;
 }
 
-function wrapStyledLine(chars: StyledChar[], maxWidth: number): StyledChar[][] {
-  if (maxWidth <= 0 || chars.length <= maxWidth) return [chars];
-  // Split into word tokens preserving spaces so logical wrapping keeps words intact
-  const words: StyledChar[][] = [];
-  let cur: StyledChar[] = [];
-  for (const c of chars) {
-    if (c.ch === ' ') {
-      if (cur.length > 0) {
-        words.push(cur);
-        cur = [];
-      }
-    } else {
-      cur.push(c);
-    }
+// Segment the plain text once, retaining the style of each code point.
+function toGraphemes(chars: StyledChar[]): StyledChar[][] {
+  const text = chars.map((c) => c.ch).join('');
+  const groups: StyledChar[][] = [];
+  let offset = 0;
+  for (const { segment } of graphemeSegmenter.segment(text)) {
+    const end = offset + Array.from(segment).length;
+    groups.push(chars.slice(offset, end));
+    offset = end;
   }
-  if (cur.length > 0) words.push(cur);
+  return groups;
+}
 
+function wrapStyledLine(chars: StyledChar[], maxWidth: number): StyledChar[][] {
+  const groups = toGraphemes(chars);
   const lines: StyledChar[][] = [];
-  let line: StyledChar[] = [];
-  for (const word of words) {
-    if (line.length === 0) {
-      line = [...word];
-    } else if (line.length + 1 + word.length <= maxWidth) {
-      line.push({ ch: ' ', style: '' }, ...word);
-    } else {
-      lines.push(line);
-      line = [...word];
+  let start = 0;
+  let width = 0;
+  let lastSpace = -1;
+  let widthThroughSpace = 0;
+
+  for (let i = 0; i < groups.length; i++) {
+    const text = groups[i].map((c) => c.ch).join('');
+    const cells = getCachedStringWidth(text);
+    if (text === ' ') {
+      lastSpace = i;
+      widthThroughSpace = width + cells;
+    }
+    width += cells;
+    // Prefer a word boundary. Only the space used for the break is removed.
+    if (width > maxWidth && lastSpace > start) {
+      lines.push(groups.slice(start, lastSpace).flat());
+      start = lastSpace + 1;
+      width -= widthThroughSpace;
+    }
+    // Hard-wrap long tokens, but never split a single grapheme.
+    if (width > maxWidth && i > start) {
+      lines.push(groups.slice(start, i).flat());
+      start = i;
+      width = cells;
     }
   }
-  if (line.length > 0) lines.push(line);
-  return lines.length > 0 ? lines : [chars];
+  if (start < groups.length) lines.push(groups.slice(start).flat());
+  return lines.length ? lines : [chars];
 }
 
 function reorderStyledRtlLine(chars: StyledChar[], sawAnsi: boolean): string {
-  const shaped = shapeStyledChars(chars);
-  type Run = { text: string; style: string };
-  const runs: Run[] = [];
+  const groups = toGraphemes(shapeStyledChars(chars));
+  const runs: StyledChar[][] = [];
   let i = 0;
-  while (i < shaped.length) {
-    const { ch, style } = shaped[i];
-    if (isLtrRunChar(ch)) {
-      let j = i + 1;
-      while (j < shaped.length && shaped[j].style === style) {
-        if (isLtrRunChar(shaped[j].ch)) {
-          j++;
-        } else if (
-          shaped[j].ch === ' ' &&
-          j + 1 < shaped.length &&
-          shaped[j + 1].style === style &&
-          isLtrRunChar(shaped[j + 1].ch)
-        ) {
-          j++;
-        } else {
-          break;
-        }
+  while (i < groups.length) {
+    const group = groups[i];
+    const { ch, style } = group[0];
+    if (!isLtrRunChar(ch)) {
+      // A trailing ZWNJ belongs between the same two letters after reversal.
+      if (group.length > 1 && group.at(-1)?.ch === '\u200C') {
+        runs.push(group.slice(0, -1), group.slice(-1));
+        i++;
+        continue;
       }
-      runs.push({
-        text: shaped
-          .slice(i, j)
-          .map((c) => c.ch)
-          .join(''),
-        style,
-      });
-      i = j;
-    } else {
-      runs.push({ text: MIRROR_BRACKETS[ch] ?? ch, style });
+      const mirror = MIRROR_BRACKETS[ch];
+      runs.push(mirror ? [{ ch: mirror, style }, ...group.slice(1)] : group);
       i++;
+      continue;
     }
+
+    // Styles belong to characters, not direction runs. Keep spaces inside
+    // Latin commands, but let separate RTL number groups change places.
+    let end = i + 1;
+    while (end < groups.length) {
+      let next = end;
+      while (next < groups.length && groups[next][0].ch === ' ') next++;
+      if (next === groups.length || !isLtrRunChar(groups[next][0].ch)) break;
+      if (
+        next > end &&
+        (isRtlBaseChar(groups[end - 1][0].ch) ||
+          isRtlBaseChar(groups[next][0].ch))
+      ) {
+        break;
+      }
+      end = next + 1;
+    }
+    runs.push(groups.slice(i, end).flat());
+    i = end;
   }
 
-  const visualRuns = runs.reverse();
-  if (!sawAnsi) {
-    return visualRuns.map((r) => r.text).join('');
-  }
+  const visual = runs.reverse().flat();
+  if (!sawAnsi) return visual.map((c) => c.ch).join('');
+
   let out = '';
   let prevStyle = '';
-  for (const r of visualRuns) {
-    if (r.style !== prevStyle) {
-      if (prevStyle !== '') out += '\x1b[0m';
-      if (r.style !== '') out += r.style;
-      prevStyle = r.style;
+  for (const { ch, style } of visual) {
+    if (style !== prevStyle) {
+      if (prevStyle) out += '\x1b[0m';
+      out += style;
+      prevStyle = style;
     }
-    out += r.text;
+    out += ch;
   }
-  if (prevStyle !== '') out += '\x1b[0m';
+  if (prevStyle) out += '\x1b[0m';
   return out;
 }
 

@@ -143,7 +143,11 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
         addContentBlock(
           <Box key={key}>
             <Text wrap="wrap" color={responseColor}>
-              <RenderInline text={line} defaultColor={responseColor} />
+              <RenderInline
+                text={line}
+                defaultColor={responseColor}
+                maxWidth={terminalWidth}
+              />
             </Text>
           </Box>,
         );
@@ -182,7 +186,11 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
         addContentBlock(
           <Box key={key}>
             <Text wrap="wrap" color={responseColor}>
-              <RenderInline text={line} defaultColor={responseColor} />
+              <RenderInline
+                text={line}
+                defaultColor={responseColor}
+                maxWidth={terminalWidth}
+              />
             </Text>
           </Box>,
         );
@@ -248,6 +256,7 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
           itemText={itemText}
           type="ul"
           marker={marker}
+          terminalWidth={terminalWidth}
           leadingWhitespace={leadingWhitespace}
         />,
       );
@@ -261,6 +270,7 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
           itemText={itemText}
           type="ol"
           marker={marker}
+          terminalWidth={terminalWidth}
           leadingWhitespace={leadingWhitespace}
         />,
       );
@@ -276,7 +286,11 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
         addContentBlock(
           <Box key={key}>
             <Text wrap="wrap" color={responseColor}>
-              <RenderInline text={line} defaultColor={responseColor} />
+              <RenderInline
+                text={line}
+                defaultColor={responseColor}
+                maxWidth={terminalWidth}
+              />
             </Text>
           </Box>,
         );
@@ -403,6 +417,7 @@ interface RenderListItemProps {
   itemText: string;
   type: 'ul' | 'ol';
   marker: string;
+  terminalWidth: number;
   leadingWhitespace?: string;
 }
 
@@ -410,25 +425,27 @@ const RenderListItemInternal: React.FC<RenderListItemProps> = ({
   itemText,
   type,
   marker,
+  terminalWidth,
   leadingWhitespace = '',
 }) => {
   const prefix = type === 'ol' ? `${marker}. ` : `${marker} `;
   const prefixWidth = prefix.length;
   // Account for leading whitespace (indentation level) plus the standard prefix padding
-  const indentation = leadingWhitespace.length;
+  const paddingLeft = leadingWhitespace.length + LIST_ITEM_PREFIX_PADDING;
   const listResponseColor = theme.text.response ?? theme.text.primary;
 
   return (
-    <Box
-      paddingLeft={indentation + LIST_ITEM_PREFIX_PADDING}
-      flexDirection="row"
-    >
+    <Box paddingLeft={paddingLeft} flexDirection="row">
       <Box width={prefixWidth} flexShrink={0}>
         <Text color={listResponseColor}>{prefix}</Text>
       </Box>
       <Box flexGrow={LIST_ITEM_TEXT_FLEX_GROW}>
         <Text wrap="wrap" color={listResponseColor}>
-          <RenderInline text={itemText} defaultColor={listResponseColor} />
+          <RenderInline
+            text={itemText}
+            defaultColor={listResponseColor}
+            maxWidth={Math.max(1, terminalWidth - paddingLeft - prefixWidth)}
+          />
         </Text>
       </Box>
     </Box>
