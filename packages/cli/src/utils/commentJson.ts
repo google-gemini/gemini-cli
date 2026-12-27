@@ -21,17 +21,36 @@ function isDangerousKey(key: string): boolean {
 let tempCounter = 0;
 
 function writeAtomicSync(filePath: string, content: string): void {
-  const dir = path.dirname(filePath);
+  // If the settings file is a symlink (e.g. into a dotfiles repo), write
+  // through to its target: renaming the temp file over the link path
+  // would replace the link itself with a regular file.
+  let targetPath = filePath;
+  try {
+    if (fs.lstatSync(filePath).isSymbolicLink()) {
+      try {
+        targetPath = fs.realpathSync(filePath);
+      } catch {
+        // Broken link: resolve the link text so the target is created.
+        targetPath = path.resolve(
+          path.dirname(filePath),
+          fs.readlinkSync(filePath),
+        );
+      }
+    }
+  } catch {
+    // File does not exist yet; write to the given path.
+  }
+  const dir = path.dirname(targetPath);
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
   const tempPath = path.join(
     dir,
-    `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${tempCounter++}.tmp`,
+    `.${path.basename(targetPath)}.${process.pid}.${Date.now()}.${tempCounter++}.tmp`,
   );
   try {
     fs.writeFileSync(tempPath, content, 'utf-8');
-    fs.renameSync(tempPath, filePath);
+    fs.renameSync(tempPath, targetPath);
   } catch {
     try {
       if (fs.existsSync(tempPath)) {
@@ -41,7 +60,7 @@ function writeAtomicSync(filePath: string, content: string): void {
       // ignore
     }
     // Fallback to direct write if rename fails
-    fs.writeFileSync(filePath, content, 'utf-8');
+    fs.writeFileSync(targetPath, content, 'utf-8');
   }
 }
 

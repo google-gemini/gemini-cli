@@ -389,6 +389,22 @@ describe('commentJson', () => {
       expect(updatedContent).toContain('"theme": "dark"');
     });
 
+    it('should write through a symlinked settings file to its target', () => {
+      const targetDir = path.join(tempDir, 'dotfiles');
+      fs.mkdirSync(targetDir);
+      const targetPath = path.join(targetDir, 'settings.json');
+      fs.writeFileSync(targetPath, '{ "theme": "light" }', 'utf-8');
+      fs.symlinkSync(targetPath, testFilePath);
+
+      updateSettingsFilePreservingFormat(testFilePath, { theme: 'dark' });
+
+      // The link itself must survive, and the target receives the update.
+      expect(fs.lstatSync(testFilePath).isSymbolicLink()).toBe(true);
+      expect(fs.readFileSync(targetPath, 'utf-8')).toContain(
+        '"theme": "dark"',
+      );
+    });
+
     it('should handle ENOENT gracefully if file is missing during read', () => {
       const nonExistentPath = path.join(tempDir, 'missing.json');
       updateSettingsFilePreservingFormat(nonExistentPath, {
