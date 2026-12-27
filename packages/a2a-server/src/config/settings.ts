@@ -578,10 +578,10 @@ const booleanPreprocess = z.preprocess((val) => {
 const numberPreprocess = z.preprocess((val) => {
   if (typeof val === 'string' && val.trim() !== '') {
     const num = Number(val);
-    if (!Number.isNaN(num)) return num;
+    if (Number.isFinite(num)) return num;
   }
   return val;
-}, z.number());
+}, z.number().finite());
 
 export const settingsZodSchema = z
   .object({
