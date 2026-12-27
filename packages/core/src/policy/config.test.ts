@@ -16,6 +16,7 @@ import {
   type PolicySettings,
 } from './types.js';
 import { SafeRegExp } from './safe-regex.js';
+import { PolicyEngine } from './policy-engine.js';
 import { isDirectorySecure } from '../utils/security.js';
 import {
   createPolicyEngineConfig,
@@ -226,6 +227,58 @@ describe('createPolicyEngineConfig', () => {
     );
     expect(rule).toBeDefined();
     expect(rule?.priority).toBeCloseTo(4.4, 5); // Command line exclude
+  });
+
+  it('should deny shell commands listed with arguments in tools.exclude', async () => {
+    const config = await createPolicyEngineConfig(
+      { tools: { exclude: ['run_shell_command(touch)'] } },
+      ApprovalMode.DEFAULT,
+      MOCK_DEFAULT_DIR,
+    );
+    const rule = config.rules?.find(
+      (r) =>
+        r.toolName === 'run_shell_command' &&
+        r.decision === PolicyDecision.DENY &&
+        r.argsPattern !== undefined,
+    );
+    expect(rule).toBeDefined();
+    expect(rule?.priority).toBeCloseTo(4.4, 5);
+
+    const engine = new PolicyEngine(config);
+    const denied = await engine.check(
+      { name: 'run_shell_command', args: { command: 'touch canary.txt' } },
+      undefined,
+    );
+    expect(denied.decision).toBe(PolicyDecision.DENY);
+
+    const notDenied = await engine.check(
+      { name: 'run_shell_command', args: { command: 'ls' } },
+      undefined,
+    );
+    expect(notDenied.decision).not.toBe(PolicyDecision.DENY);
+
+    const chained = await engine.check(
+      {
+        name: 'run_shell_command',
+        args: { command: 'ls && touch canary.txt' },
+      },
+      undefined,
+    );
+    expect(chained.decision).toBe(PolicyDecision.DENY);
+  });
+
+  it('should normalize shell tool aliases in tools.exclude', async () => {
+    const config = await createPolicyEngineConfig(
+      { tools: { exclude: ['ShellTool'] } },
+      ApprovalMode.DEFAULT,
+      MOCK_DEFAULT_DIR,
+    );
+    const rule = config.rules?.find(
+      (r) =>
+        r.toolName === 'run_shell_command' &&
+        r.decision === PolicyDecision.DENY,
+    );
+    expect(rule).toBeDefined();
   });
 
   it('should allow tools from allowed MCP servers', async () => {

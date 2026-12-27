@@ -446,19 +446,6 @@ export async function createPolicyEngineConfig(
     }
   }
 
-  // Tools that are explicitly excluded in the settings.
-  // Priority: EXCLUDE_TOOLS_FLAG_PRIORITY (user tier - explicit temporary blocks)
-  if (settings.tools?.exclude) {
-    for (const tool of settings.tools.exclude) {
-      rules.push({
-        toolName: tool,
-        decision: PolicyDecision.DENY,
-        priority: EXCLUDE_TOOLS_FLAG_PRIORITY,
-        source: 'Settings (Tools Excluded)',
-      });
-    }
-  }
-
   const nonPlanModes = [
     ApprovalMode.DEFAULT,
     ApprovalMode.AUTO_EDIT,
@@ -471,6 +458,7 @@ export async function createPolicyEngineConfig(
     source: string,
     modes?: ApprovalMode[],
     addDefaultDenyForTools = false,
+    decision: PolicyDecision = PolicyDecision.ALLOW,
   ) => {
     const toolsWithNarrowing = new Set<string>();
     for (const tool of tools) {
@@ -491,11 +479,22 @@ export async function createPolicyEngineConfig(
             if (pattern) {
               const argsPattern = compileGeneratedPattern(pattern, source);
               if (!argsPattern) {
+                if (decision === PolicyDecision.DENY) {
+                  // Fail closed: deny the whole tool if its command pattern
+                  // cannot be compiled.
+                  rules.push({
+                    toolName,
+                    decision,
+                    priority,
+                    source,
+                    modes,
+                  });
+                }
                 continue;
               }
               rules.push({
                 toolName,
-                decision: PolicyDecision.ALLOW,
+                decision,
                 priority,
                 argsPattern,
                 source,
@@ -508,7 +507,7 @@ export async function createPolicyEngineConfig(
           // as args matching was only supported for shell tools historically.
           rules.push({
             toolName,
-            decision: PolicyDecision.ALLOW,
+            decision,
             priority,
             source,
             modes,
@@ -521,7 +520,7 @@ export async function createPolicyEngineConfig(
           : tool;
         rules.push({
           toolName,
-          decision: PolicyDecision.ALLOW,
+          decision,
           priority,
           source,
           modes,
@@ -541,6 +540,19 @@ export async function createPolicyEngineConfig(
       }
     }
   };
+
+  // Tools that are explicitly excluded in the settings.
+  // Priority: EXCLUDE_TOOLS_FLAG_PRIORITY (user tier - explicit temporary blocks)
+  if (settings.tools?.exclude) {
+    mapToolsToRules(
+      settings.tools.exclude,
+      EXCLUDE_TOOLS_FLAG_PRIORITY,
+      'Settings (Tools Excluded)',
+      undefined,
+      false,
+      PolicyDecision.DENY,
+    );
+  }
 
   // Tools that are explicitly allowed in the settings.
   // Priority: ALLOWED_TOOLS_FLAG_PRIORITY (user tier - explicit temporary allows)
