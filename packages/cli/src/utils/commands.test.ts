@@ -63,6 +63,22 @@ describe('parseSlashCommand', () => {
     expect(result.canonicalPath).toEqual(['commit']);
   });
 
+  it.each([
+    CommandKind.USER_FILE,
+    CommandKind.WORKSPACE_FILE,
+    CommandKind.EXTENSION_FILE,
+  ])('preserves whitespace within arguments for %s commands', (kind) => {
+    const result = parseSlashCommand('  /r   "a  b"\n\tsecond line  ', [
+      { name: 'review', altNames: ['r'], description: 'Review code', kind },
+    ]);
+    expect(result.canonicalPath).toEqual(['review']);
+    expect(result.args).toBe('"a  b"\n\tsecond line');
+  });
+
+  it('returns empty arguments for a file command with only separators', () => {
+    expect(parseSlashCommand('/commit  \t', mockCommands).args).toBe('');
+  });
+
   it('should parse a subcommand', () => {
     const result = parseSlashCommand('/memory list', mockCommands);
     expect(result.commandToExecute?.name).toBe('list');
@@ -113,7 +129,7 @@ describe('parseSlashCommand', () => {
 
   it('should handle extra whitespace', () => {
     const result = parseSlashCommand(
-      '  /memory   list  some data  ',
+      '  /memory   list  some \n\t data  ',
       mockCommands,
     );
     expect(result.commandToExecute?.name).toBe('list');
@@ -166,7 +182,7 @@ describe('parseSlashCommand', () => {
 
     it('should backtrack to parent if subcommand has takesArgs: false and args are provided', () => {
       const result = parseSlashCommand(
-        '/parent notakes some prompt',
+        '/parent notakes   some\nprompt',
         backtrackingCommands,
       );
       expect(result.commandToExecute?.name).toBe('parent');

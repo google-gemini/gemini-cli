@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { type SlashCommand } from '../ui/commands/types.js';
+import { CommandKind, type SlashCommand } from '../ui/commands/types.js';
 
 export type ParsedSlashCommand = {
   commandToExecute: SlashCommand | undefined;
@@ -24,18 +24,16 @@ export const parseSlashCommand = (
   query: string,
   commands: readonly SlashCommand[],
 ): ParsedSlashCommand => {
-  const trimmed = query.trim();
-
-  const parts = trimmed.substring(1).trim().split(/\s+/);
-  const commandPath = parts.filter((p) => p); // The parts of the command, e.g., ['memory', 'add']
+  const input = query.trim().slice(1).trim();
 
   let currentCommands = commands;
   let commandToExecute: SlashCommand | undefined;
-  let pathIndex = 0;
+  let args = input;
+  let parentArgs = '';
   const canonicalPath: string[] = [];
   let parentCommand: SlashCommand | undefined;
 
-  for (const part of commandPath) {
+  for (const [part] of input.matchAll(/\S+/g)) {
     // TODO: For better performance and architectural clarity, this two-pass
     // search could be replaced. A more optimal approach would be to
     // pre-compute a single lookup map in `CommandService.ts` that resolves
@@ -56,7 +54,8 @@ export const parseSlashCommand = (
       parentCommand = commandToExecute;
       commandToExecute = foundCommand;
       canonicalPath.push(foundCommand.name);
-      pathIndex++;
+      parentArgs = args;
+      args = args.slice(part.length).trimStart();
       if (foundCommand.subCommands) {
         currentCommands = foundCommand.subCommands;
       } else {
@@ -67,8 +66,6 @@ export const parseSlashCommand = (
     }
   }
 
-  const args = parts.slice(pathIndex).join(' ');
-
   // Backtrack if the matched (sub)command doesn't take arguments but some were provided,
   // AND the parent command is capable of handling them.
   if (
@@ -78,11 +75,18 @@ export const parseSlashCommand = (
     parentCommand &&
     parentCommand.action
   ) {
-    return {
-      commandToExecute: parentCommand,
-      args: parts.slice(pathIndex - 1).join(' '),
-      canonicalPath: canonicalPath.slice(0, -1),
-    };
+    commandToExecute = parentCommand;
+    args = parentArgs;
+    canonicalPath.pop();
+  }
+
+  // File commands interpolate {{args}} verbatim, including indentation.
+  if (
+    commandToExecute?.kind !== CommandKind.USER_FILE &&
+    commandToExecute?.kind !== CommandKind.WORKSPACE_FILE &&
+    commandToExecute?.kind !== CommandKind.EXTENSION_FILE
+  ) {
+    args = args.replace(/\s+/g, ' ');
   }
 
   return { commandToExecute, args, canonicalPath };

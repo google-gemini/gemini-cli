@@ -7,7 +7,8 @@
 import { describe, it, expect, beforeEach, vi, type Mock } from 'vitest';
 import { ConfirmationRequiredError, ShellProcessor } from './shellProcessor.js';
 import { createMockCommandContext } from '../../test-utils/mockCommandContext.js';
-import type { CommandContext } from '../../ui/commands/types.js';
+import { CommandKind, type CommandContext } from '../../ui/commands/types.js';
+import { parseSlashCommand } from '../../utils/commands.js';
 import type { Config } from '@google/gemini-cli-core';
 import {
   ApprovalMode,
@@ -117,6 +118,25 @@ describe('ShellProcessor', () => {
       allAllowed: true,
       disallowedCommands: [],
     });
+  });
+
+  it('preserves multiline custom command arguments in raw {{args}}', async () => {
+    const code = 'def total(a, b):\n    result = a + b\n    return result';
+    const raw = '/review-code ' + code;
+    const { args } = parseSlashCommand(raw, [
+      {
+        name: 'review-code',
+        description: 'Review code',
+        kind: CommandKind.USER_FILE,
+      },
+    ]);
+    context.invocation = { raw, name: 'review-code', args };
+
+    const prompt = await new ShellProcessor('review-code').process(
+      createPromptPipelineContent('Review:\n{{args}}'),
+      context,
+    );
+    expect(prompt).toEqual([{ text: 'Review:\n' + code }]);
   });
 
   it('should throw an error if config is missing', async () => {
