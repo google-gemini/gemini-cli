@@ -39,7 +39,16 @@ const DEFAULT_CHARS_PER_TOKEN = 4;
  */
 function estimateTextTokens(text: string, charsPerToken: number): number {
   if (text.length > MAX_CHARS_FOR_FULL_HEURISTIC) {
-    return text.length / charsPerToken;
+    let nonAsciiCount = 0;
+    for (let i = 0; i < text.length; i++) {
+      if (text.charCodeAt(i) > 127) {
+        nonAsciiCount++;
+      }
+    }
+    return (
+      (text.length - nonAsciiCount) / charsPerToken +
+      nonAsciiCount * NON_ASCII_TOKENS_PER_CHAR
+    );
   }
 
   let tokens = 0;

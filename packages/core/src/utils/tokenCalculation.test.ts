@@ -188,6 +188,19 @@ describe('tokenCalculation', () => {
       expect(estimateTokenCountSync(parts)).toBe(50000);
     });
 
+    it('should keep non-ASCII weighting for text above the full-heuristic threshold', () => {
+      expect(estimateTokenCountSync([{ text: '你'.repeat(100001) }])).toBe(
+        150001,
+      );
+      expect(estimateTokenCountSync([{ text: '你'.repeat(100000) }])).toBe(
+        150000,
+      );
+
+      expect(estimateTokenCountSync([{ text: 'abc你'.repeat(25001) }])).toBe(
+        56252,
+      );
+    });
+
     it('should estimate functionResponse without full stringification', () => {
       const toolResult = 'result'.repeat(1000); // 6000 chars
       const parts: Part[] = [
