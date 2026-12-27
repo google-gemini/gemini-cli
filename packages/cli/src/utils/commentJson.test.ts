@@ -394,7 +394,19 @@ describe('commentJson', () => {
       fs.mkdirSync(targetDir);
       const targetPath = path.join(targetDir, 'settings.json');
       fs.writeFileSync(targetPath, '{ "theme": "light" }', 'utf-8');
-      fs.symlinkSync(targetPath, testFilePath);
+      try {
+        fs.symlinkSync(targetPath, testFilePath);
+      } catch (err) {
+        if (
+          process.platform === 'win32' &&
+          err instanceof Error &&
+          'code' in err &&
+          err.code === 'EPERM'
+        ) {
+          return;
+        }
+        throw err;
+      }
 
       updateSettingsFilePreservingFormat(testFilePath, { theme: 'dark' });
 

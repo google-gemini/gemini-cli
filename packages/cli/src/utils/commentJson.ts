@@ -26,14 +26,19 @@ function writeAtomicSync(filePath: string, content: string): void {
   // would replace the link itself with a regular file.
   let targetPath = filePath;
   try {
-    if (fs.lstatSync(filePath).isSymbolicLink()) {
+    const visited = new Set<string>();
+    while (!visited.has(targetPath)) {
+      visited.add(targetPath);
+      if (!fs.lstatSync(targetPath).isSymbolicLink()) {
+        break;
+      }
       try {
-        targetPath = fs.realpathSync(filePath);
+        targetPath = fs.realpathSync(targetPath);
       } catch {
         // Broken link: resolve the link text so the target is created.
         targetPath = path.resolve(
-          path.dirname(filePath),
-          fs.readlinkSync(filePath),
+          path.dirname(targetPath),
+          fs.readlinkSync(targetPath),
         );
       }
     }
