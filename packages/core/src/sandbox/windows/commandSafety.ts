@@ -412,6 +412,20 @@ export function isKnownSafeCommand(
       return true;
     }
 
+    // `__write` is the virtual command the sandbox uses for writes. Only its
+    // first argument is a path; the rest is content. Check the target so a
+    // write outside the workspace is never classified as safe.
+    if (cmd === '__write') {
+      const target = args[1];
+      if (
+        !target ||
+        isPathEscapingWorkspace(target, effectiveWorkspace, effectiveCwd)
+      ) {
+        return false;
+      }
+      return true;
+    }
+
     const fileReadingCommands = new Set([
       'dir',
       'type',
