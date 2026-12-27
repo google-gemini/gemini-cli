@@ -488,6 +488,22 @@ function isSafeToCallWithExec(
   ]);
 
   if (safeCommands.has(cmd)) {
+    // `__write` is the virtual command the sandbox uses for writes. Only its
+    // first argument is a path; the rest is the content to write, which may
+    // legitimately look like a path (or contain one). Check the target, not
+    // the payload, so a write outside the workspace is never classified as
+    // safe.
+    if (cmd === '__write') {
+      const target = args[1];
+      if (
+        !target ||
+        isPathEscapingWorkspace(target, effectiveWorkspace, effectiveCwd)
+      ) {
+        return false;
+      }
+      return true;
+    }
+
     if (cmd === 'cd') {
       let hasPath = false;
       for (let i = 1; i < args.length; i++) {
