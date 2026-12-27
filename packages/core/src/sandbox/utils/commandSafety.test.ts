@@ -318,6 +318,45 @@ describe('commandSafety', () => {
       ).toBe(false);
     });
 
+    it('should check the __write target and not its payload', () => {
+      // The target is inside the workspace: safe, even though the content
+      // looks like a path outside it.
+      expect(
+        isKnownSafeCommand(
+          ['__write', path.join(workspaceDir, 'out.txt'), '/etc/passwd'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(
+          ['__write', 'out.txt', '../outside/outside.txt'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(true);
+    });
+
+    it('should reject __write when the target is outside the workspace', () => {
+      expect(
+        isKnownSafeCommand(
+          ['__write', path.join(outsideDir, 'pwned.txt'), 'content'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(
+        isKnownSafeCommand(
+          ['__write', '../outside/pwned.txt', 'content'],
+          workspaceDir,
+          workspaceDir,
+        ),
+      ).toBe(false);
+      expect(isKnownSafeCommand(['__write'], workspaceDir, workspaceDir)).toBe(
+        false,
+      );
+    });
+
     it('should reject safe commands accessing a symlink pointing outside workspace', () => {
       const symlinkPath = path.join(workspaceDir, 'my_link');
       if (!fs.existsSync(symlinkPath)) {
