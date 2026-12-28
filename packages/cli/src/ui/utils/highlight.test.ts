@@ -72,11 +72,31 @@ describe('parseInputForHighlighting', () => {
     ]);
   });
 
-  it('should handle adjacent highlights at start', () => {
-    const text = '/run@file.js';
+  it('should highlight command followed by punctuation and @file at start', () => {
+    const text = '/run:@file.js';
     expect(parseInputForHighlighting(text, 0)).toEqual([
       { text: '/run', type: 'command' },
+      { text: ':', type: 'default' },
       { text: '@file.js', type: 'file' },
+    ]);
+  });
+
+  it('should not highlight shell prompts or emails as @file references (#26730)', () => {
+    expect(
+      parseInputForHighlighting('[alice@prodbox ~]$ systemctl status', 0),
+    ).toEqual([
+      { text: '[alice@prodbox ~]$ systemctl status', type: 'default' },
+    ]);
+    expect(parseInputForHighlighting('Contact alice@example.com', 0)).toEqual([
+      { text: 'Contact alice@example.com', type: 'default' },
+    ]);
+  });
+
+  it('should highlight @file preceded by punctuation such as : or (', () => {
+    expect(parseInputForHighlighting('analyze(@file.py)', 0)).toEqual([
+      { text: 'analyze(', type: 'default' },
+      { text: '@file.py', type: 'file' },
+      { text: ')', type: 'default' },
     ]);
   });
 

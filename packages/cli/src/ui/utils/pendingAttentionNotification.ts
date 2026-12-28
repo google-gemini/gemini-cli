@@ -89,7 +89,11 @@ export function getPendingAttentionNotification(
   }
 
   if (permissionConfirmationRequest) {
-    const filesKey = permissionConfirmationRequest.files.join('|');
+    const filesKey = [
+      ...permissionConfirmationRequest.files,
+      ...(permissionConfirmationRequest.sensitiveFiles?.map((f) => f.path) ??
+        []),
+    ].join('|');
     return {
       key: `filesystem_permission_confirmation:${filesKey}`,
       event: {

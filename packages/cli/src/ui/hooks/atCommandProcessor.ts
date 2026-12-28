@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type * as fs from 'node:fs';
+import * as fsPromises from 'node:fs/promises';
 import * as path from 'node:path';
 import type { PartListUnion, PartUnion } from '@google/genai';
 import type { AnyToolInvocation, Config } from '@google/gemini-cli-core';
@@ -24,7 +26,9 @@ import { Buffer } from 'node:buffer';
 import type {
   HistoryItemToolGroup,
   IndividualToolCallDisplay,
+  SensitiveFileMatch,
 } from '../types.js';
+export type { SensitiveFileMatch };
 import type { UseHistoryManagerReturn } from './useHistoryManager.js';
 
 const REF_CONTENT_HEADER = `\n${REFERENCE_CONTENT_START}`;
@@ -51,6 +55,14 @@ export function unescapeLiteralAt(text: string): string {
 }
 
 /**
+ * Lookbehind + '@' prefix that prevents matching escaped '\@' sequences as well
+ * as mid-word '@' symbols in shell prompts (`user@host`) and email addresses
+ * (`alice@example.com`), while still matching '@' at start-of-string, after
+ * whitespace, or after punctuation (e.g. `check:@file.py`, `(@file.py)`).
+ */
+export const AT_COMMAND_PREFIX_REGEX_SOURCE = '(?<![\\\\\\w])@';
+
+/**
  * Regex source for the path/command part of an @ reference.
  * It uses strict ASCII whitespace delimiters to allow Unicode characters like NNBSP in filenames.
  *
@@ -65,6 +77,137 @@ export function unescapeLiteralAt(text: string): string {
 export const AT_COMMAND_PATH_REGEX_SOURCE =
   '(?:(?:"[^"\\n\\r]*")|(?:\\\\.|[^ \\t\\n\\r,;!?()\\[\\]{}."\'`]|\\.(?!$|[ \\t\\n\\r]))+)';
 
+const SENSITIVE_DIRECTORIES = new Set([
+  '.ssh',
+  '.gnupg',
+  '.aws',
+  '.kube',
+  '.azure',
+  '.gcloud',
+]);
+
+const SENSITIVE_EXACT_FILENAMES = new Set([
+  '.netrc',
+  '_netrc',
+  '.npmrc',
+  '.pypirc',
+  '.pgpass',
+  '.my.cnf',
+  '.htpasswd',
+  'credentials',
+  'credentials.json',
+  'application_default_credentials.json',
+  'service-account.json',
+]);
+
+const SAFE_ENV_FILENAMES = new Set([
+  '.env.example',
+  '.env.sample',
+  '.env.template',
+  '.env.dist',
+]);
+
+const SENSITIVE_FILE_EXTENSIONS = new Set([
+  '.pem',
+  '.key',
+  '.p12',
+  '.pfx',
+  '.jks',
+  '.kdbx',
+  '.pkcs12',
+  '.ppk',
+]);
+
+const PRIVATE_SSH_KEY_NAME_REGEX = /^id_(rsa|ed25519|ecdsa|dsa)([._-].*)?$/;
+
+function getSensitivePathReason(filePath: string): string | null {
+  const normalized = filePath.replace(/\\/g, '/');
+  const segments = normalized
+    .split('/')
+    .filter(Boolean)
+    .map((s) => s.toLowerCase());
+  if (segments.length === 0) {
+    return null;
+  }
+
+  const dirSegments = segments.slice(0, -1);
+  for (let i = 0; i < dirSegments.length; i++) {
+    const seg = dirSegments[i];
+    if (SENSITIVE_DIRECTORIES.has(seg)) {
+      return `in ${seg} directory`;
+    }
+    if (seg === '.config' && dirSegments[i + 1] === 'gcloud') {
+      return 'in .config/gcloud directory';
+    }
+  }
+
+  const basename = segments[segments.length - 1];
+  if (dirSegments.includes('.docker') && basename === 'config.json') {
+    return 'in .docker directory';
+  }
+  if (SENSITIVE_EXACT_FILENAMES.has(basename)) {
+    return `sensitive filename (${basename})`;
+  }
+  if (
+    basename === '.env' ||
+    (basename.startsWith('.env.') && !SAFE_ENV_FILENAMES.has(basename))
+  ) {
+    return `sensitive filename (${basename})`;
+  }
+  if (PRIVATE_SSH_KEY_NAME_REGEX.test(basename) && !basename.endsWith('.pub')) {
+    return `private key filename (${basename})`;
+  }
+  const ext = path.extname(basename);
+  if (ext && SENSITIVE_FILE_EXTENSIONS.has(ext)) {
+    return `sensitive file extension (${ext})`;
+  }
+
+  return null;
+}
+
+/**
+ * Checks whether a file path or its POSIX permissions indicate a sensitive file
+ * (such as SSH private keys, credential files, or owner-only 0600/0400 files).
+ * Returns a human-readable reason string if sensitive, or null otherwise.
+ */
+export async function getSensitiveFileReason(
+  canonicalPath: string,
+  stats?: { isFile(): boolean; mode?: number },
+  originalPath?: string,
+): Promise<string | null> {
+  const reasons: string[] = [];
+
+  const pathReason =
+    getSensitivePathReason(canonicalPath) ??
+    (originalPath && originalPath !== canonicalPath
+      ? getSensitivePathReason(originalPath)
+      : null);
+  if (pathReason) {
+    reasons.push(pathReason);
+  }
+
+  if (process.platform !== 'win32') {
+    let fileStats = stats;
+    if (!fileStats || typeof fileStats.mode !== 'number') {
+      try {
+        fileStats = await fsPromises.stat(canonicalPath);
+      } catch {
+        fileStats = undefined;
+      }
+    }
+    if (fileStats && fileStats.isFile() && typeof fileStats.mode === 'number') {
+      const perms = fileStats.mode & 0o777;
+      if ((perms & 0o077) === 0) {
+        reasons.push(
+          `restrictive permissions (${perms.toString(8).padStart(4, '0')})`,
+        );
+      }
+    }
+  }
+
+  return reasons.length > 0 ? reasons.join(', ') : null;
+}
+
 interface HandleAtCommandParams {
   query: string;
   config: Config;
@@ -73,6 +216,7 @@ interface HandleAtCommandParams {
   messageId: number;
   signal: AbortSignal;
   escapePastedAtSymbols?: boolean;
+  approvedSensitiveFiles?: ReadonlySet<string>;
 }
 
 interface HandleAtCommandResult {
@@ -98,7 +242,7 @@ function parseAllAtCommands(
 
   // Create a new RegExp instance for each call to avoid shared state/lastIndex issues.
   const atCommandRegex = new RegExp(
-    `(?<!\\\\)@${AT_COMMAND_PATH_REGEX_SOURCE}`,
+    `${AT_COMMAND_PREFIX_REGEX_SOURCE}${AT_COMMAND_PATH_REGEX_SOURCE}`,
     'g',
   );
 
@@ -220,6 +364,105 @@ export async function checkPermissions(
   return permissionsRequired;
 }
 
+/**
+ * Checks if the query directly references any existing regular files that appear
+ * sensitive (e.g., owner-only 0600/0400 permissions or files in `.ssh`, `.aws`,
+ * `.gnupg`, `.pem`/`.key` files) and require explicit user confirmation before
+ * uploading their contents to the model.
+ */
+export async function checkSensitiveFiles(
+  query: string,
+  config: Config,
+): Promise<SensitiveFileMatch[]> {
+  const commandParts = parseAllAtCommands(query);
+  const { fileParts } = categorizeAtCommands(commandParts, config);
+  const fileDiscovery = config.getFileService?.();
+  const respectFileIgnore = config.getFileFilteringOptions?.();
+  const workspaceDirs = config.getWorkspaceContext?.().getDirectories() ?? [
+    config.getTargetDir(),
+  ];
+
+  const seenPaths = new Set<string>();
+  const sensitiveMatches: SensitiveFileMatch[] = [];
+
+  for (const part of fileParts) {
+    const pathName = part.content.substring(1);
+    if (!pathName) continue;
+
+    const basePathName = stripLineNumberSuffix(pathName) ?? pathName;
+
+    if (fileDiscovery && respectFileIgnore) {
+      const gitIgnored =
+        respectFileIgnore.respectGitIgnore &&
+        (fileDiscovery.shouldIgnoreFile(pathName, {
+          respectGitIgnore: true,
+          respectGeminiIgnore: false,
+        }) ||
+          (basePathName !== pathName &&
+            fileDiscovery.shouldIgnoreFile(basePathName, {
+              respectGitIgnore: true,
+              respectGeminiIgnore: false,
+            })));
+      const geminiIgnored =
+        respectFileIgnore.respectGeminiIgnore &&
+        (fileDiscovery.shouldIgnoreFile(pathName, {
+          respectGitIgnore: false,
+          respectGeminiIgnore: true,
+        }) ||
+          (basePathName !== pathName &&
+            fileDiscovery.shouldIgnoreFile(basePathName, {
+              respectGitIgnore: false,
+              respectGeminiIgnore: true,
+            })));
+      if (gitIgnored || geminiIgnored) {
+        continue;
+      }
+    }
+
+    const candidates = path.isAbsolute(pathName)
+      ? [pathName, ...(basePathName !== pathName ? [basePathName] : [])]
+      : workspaceDirs.flatMap((dir) => [
+          path.resolve(dir, pathName),
+          ...(basePathName !== pathName
+            ? [path.resolve(dir, basePathName)]
+            : []),
+        ]);
+
+    for (const candidatePath of candidates) {
+      let stats: fs.Stats;
+      try {
+        stats = await fsPromises.stat(candidatePath);
+      } catch {
+        continue;
+      }
+      if (!stats.isFile()) {
+        continue;
+      }
+      let canonicalPath: string;
+      try {
+        canonicalPath = resolveToRealPath(candidatePath);
+      } catch {
+        canonicalPath = candidatePath;
+      }
+      if (seenPaths.has(canonicalPath)) {
+        break;
+      }
+      const reason = await getSensitiveFileReason(
+        canonicalPath,
+        stats,
+        candidatePath,
+      );
+      if (reason) {
+        seenPaths.add(canonicalPath);
+        sensitiveMatches.push({ path: canonicalPath, reason });
+      }
+      break;
+    }
+  }
+
+  return sensitiveMatches;
+}
+
 interface ResolvedFile {
   part: AtCommandPart;
   pathSpec: string;
@@ -241,6 +484,7 @@ async function resolveFilePaths(
   config: Config,
   onDebugMessage: (message: string) => void,
   signal: AbortSignal,
+  approvedSensitiveFiles?: ReadonlySet<string>,
 ): Promise<{ resolvedFiles: ResolvedFile[]; ignoredFiles: IgnoredFile[] }> {
   const fileDiscovery = config.getFileService();
   const respectFileIgnore = config.getFileFilteringOptions();
@@ -301,6 +545,29 @@ async function resolveFilePaths(
     if (result.status === 'resolved') {
       const { absolutePath, relativePath, stats } = result.resolved;
       const isDirectory = stats.isDirectory();
+      if (!isDirectory) {
+        let canonicalPath: string;
+        try {
+          canonicalPath = resolveToRealPath(absolutePath);
+        } catch {
+          canonicalPath = absolutePath;
+        }
+        const sensitiveReason = await getSensitiveFileReason(
+          canonicalPath,
+          stats,
+          absolutePath,
+        );
+        if (
+          sensitiveReason &&
+          !approvedSensitiveFiles?.has(canonicalPath) &&
+          !approvedSensitiveFiles?.has(absolutePath)
+        ) {
+          onDebugMessage(
+            `Path ${pathName} (${canonicalPath}) was skipped because it is sensitive (${sensitiveReason}) and was not approved for reading.`,
+          );
+          continue;
+        }
+      }
       const normalizedRelativePath = relativePath || '.';
       resolvedFiles.push({
         part,
@@ -339,6 +606,7 @@ async function resolveFilePaths(
           `Path ${pathName} not found directly, attempting glob search.`,
         );
 
+        let matchedViaGlob = false;
         for (const dir of config.getWorkspaceContext().getDirectories()) {
           try {
             const globResult = await globTool.buildAndExecute(
@@ -354,26 +622,48 @@ async function resolveFilePaths(
               !globResult.llmContent.startsWith('No files found') &&
               !globResult.llmContent.startsWith('Error:')
             ) {
-              const lines = globResult.llmContent.split('\n');
-              if (lines.length > 1 && lines[1]) {
-                const rawMatch = lines[1].trim();
-                let firstMatchAbsolute: string;
-                try {
-                  firstMatchAbsolute = resolveToRealPath(rawMatch);
-                } catch {
-                  firstMatchAbsolute = rawMatch;
+              const candidateLines = globResult.llmContent
+                .split('\n')
+                .slice(1)
+                .map((line) => line.trim())
+                .filter(Boolean);
+              if (candidateLines.length > 0) {
+                for (const rawMatch of candidateLines) {
+                  let candidateAbsolute: string;
+                  try {
+                    candidateAbsolute = resolveToRealPath(rawMatch);
+                  } catch {
+                    candidateAbsolute = rawMatch;
+                  }
+                  const sensitiveReason = await getSensitiveFileReason(
+                    candidateAbsolute,
+                    undefined,
+                    rawMatch,
+                  );
+                  if (sensitiveReason) {
+                    onDebugMessage(
+                      `Glob search skipped sensitive file ${candidateAbsolute} (${sensitiveReason}) for ${pathName}.`,
+                    );
+                    continue;
+                  }
+                  const pathSpec = path.relative(dir, candidateAbsolute);
+                  resolvedFiles.push({
+                    part,
+                    pathSpec,
+                    displayLabel: path.isAbsolute(pathName)
+                      ? pathSpec
+                      : pathName,
+                    absolutePath: candidateAbsolute,
+                  });
+                  onDebugMessage(
+                    `Glob search for ${pathName} found ${candidateAbsolute}, using relative path: ${pathSpec}`,
+                  );
+                  matchedViaGlob = true;
+                  break;
                 }
-                const pathSpec = path.relative(dir, firstMatchAbsolute);
-                resolvedFiles.push({
-                  part,
-                  pathSpec,
-                  displayLabel: path.isAbsolute(pathName) ? pathSpec : pathName,
-                  absolutePath: firstMatchAbsolute,
-                });
-                onDebugMessage(
-                  `Glob search for ${pathName} found ${firstMatchAbsolute}, using relative path: ${pathSpec}`,
-                );
-                break;
+                if (matchedViaGlob) {
+                  break;
+                }
               } else {
                 onDebugMessage(
                   `Glob search for '**/*${basePathName}*' did not return a usable path. Path ${pathName} will be skipped.`,
@@ -706,6 +996,7 @@ export async function handleAtCommand({
   messageId: userMessageTimestamp,
   signal,
   escapePastedAtSymbols = false,
+  approvedSensitiveFiles,
 }: HandleAtCommandParams): Promise<HandleAtCommandResult> {
   const commandParts = parseAllAtCommands(query, escapePastedAtSymbols);
 
@@ -719,6 +1010,7 @@ export async function handleAtCommand({
     config,
     onDebugMessage,
     signal,
+    approvedSensitiveFiles,
   );
 
   reportIgnoredFiles(ignoredFiles, onDebugMessage);
@@ -731,7 +1023,13 @@ export async function handleAtCommand({
     onDebugMessage(
       'No valid file paths, resources, or agents found in @ commands.',
     );
-    return { processedQuery: [{ text: query }] };
+    return {
+      processedQuery: [
+        {
+          text: escapePastedAtSymbols ? unescapeLiteralAt(query) : query,
+        },
+      ],
+    };
   }
 
   const initialQueryText = constructInitialQuery(commandParts, resolvedFiles);

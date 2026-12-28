@@ -16,6 +16,7 @@ import {
 } from 'vitest';
 import { act } from 'react';
 import { renderHookWithProviders } from '../../test-utils/render.js';
+import { createMockSettings } from '../../test-utils/settings.js';
 import { waitFor } from '../../test-utils/async.js';
 import { useGeminiStream } from './useGeminiStream.js';
 import { useKeypress } from './useKeypress.js';
@@ -4076,6 +4077,62 @@ describe('useGeminiStream', () => {
       expect.any(String), // Argument 3: The prompt_id string
       undefined,
       rawQuery,
+    );
+  });
+
+  it('should unescape pasted \\@ symbols for normal queries without invoking handleAtCommand (#26730)', async () => {
+    const actualAtCommandProcessor = await vi.importActual<
+      typeof atCommandProcessor
+    >('./atCommandProcessor.js');
+    vi.spyOn(atCommandProcessor, 'unescapeLiteralAt').mockImplementation(
+      actualAtCommandProcessor.unescapeLiteralAt,
+    );
+    const pastedEscapedQuery = '[alice\\@prodbox ~]$ cat \\@.ssh/prodbox';
+    const expectedUnescaped = '[alice@prodbox ~]$ cat @.ssh/prodbox';
+    const userMessageTimestamp = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(userMessageTimestamp);
+
+    const defaultSettings = createMockSettings();
+    const { result } = await renderHookWithProviders(() =>
+      useGeminiStream(
+        mockConfig.getGeminiClient(),
+        [],
+        mockAddItem,
+        mockConfig,
+        defaultSettings,
+        mockOnDebugMessage,
+        mockHandleSlashCommand,
+        false,
+        vi.fn(),
+        vi.fn(),
+        vi.fn(),
+        false,
+        vi.fn(),
+        vi.fn(),
+        vi.fn(),
+        80,
+        24,
+      ),
+    );
+
+    await act(async () => {
+      await result.current.submitQuery(pastedEscapedQuery);
+    });
+
+    expect(handleAtCommandSpy).not.toHaveBeenCalled();
+    expect(mockAddItem).toHaveBeenCalledWith(
+      {
+        type: MessageType.USER,
+        text: expectedUnescaped,
+      },
+      userMessageTimestamp,
+    );
+    expect(mockSendMessageStream).toHaveBeenCalledWith(
+      expectedUnescaped,
+      expect.any(AbortSignal),
+      expect.any(String),
+      undefined,
+      pastedEscapedQuery,
     );
   });
 

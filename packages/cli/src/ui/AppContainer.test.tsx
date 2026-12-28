@@ -4199,6 +4199,54 @@ describe('AppContainer State Management', () => {
         unmount();
       },
     );
+
+    it.each([true, false])(
+      'prompts and passes approvedSensitiveFiles when checkSensitiveFiles returns matches and allowed is %s (#26730)',
+      async (allowed) => {
+        const { checkPermissions, checkSensitiveFiles } = await import(
+          './hooks/atCommandProcessor.js'
+        );
+        vi.mocked(checkPermissions).mockResolvedValue([]);
+        vi.mocked(checkSensitiveFiles).mockResolvedValue([
+          {
+            path: '/workspace/.ssh/prodbox',
+            reason: 'in .ssh directory, restrictive permissions (0600)',
+          },
+        ]);
+        const { submitQuery } = mockedUseGeminiStream();
+
+        const { unmount } = await act(async () => renderAppContainer());
+
+        await act(async () =>
+          capturedUIActions.handleFinalSubmit('read @.ssh/prodbox'),
+        );
+
+        expect(capturedUIState.permissionConfirmationRequest).not.toBeNull();
+        expect(
+          capturedUIState.permissionConfirmationRequest?.sensitiveFiles,
+        ).toEqual([
+          {
+            path: '/workspace/.ssh/prodbox',
+            reason: 'in .ssh directory, restrictive permissions (0600)',
+          },
+        ]);
+
+        await act(async () =>
+          capturedUIState.permissionConfirmationRequest?.onComplete({
+            allowed,
+          }),
+        );
+
+        expect(submitQuery).toHaveBeenCalledWith('read @.ssh/prodbox', {
+          isContinuation: false,
+          approvedSensitiveFiles: allowed
+            ? new Set(['/workspace/.ssh/prodbox'])
+            : undefined,
+        });
+        expect(capturedUIState.permissionConfirmationRequest).toBeNull();
+        unmount();
+      },
+    );
   });
 
   describe('Plan Mode Availability', () => {

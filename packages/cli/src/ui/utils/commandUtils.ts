@@ -10,23 +10,24 @@ import type { SlashCommand } from '../commands/types.js';
 import fs from 'node:fs';
 import type { Writable } from 'node:stream';
 import type { Settings } from '../../config/settingsSchema.js';
-import { AT_COMMAND_PATH_REGEX_SOURCE } from '../hooks/atCommandProcessor.js';
+import {
+  AT_COMMAND_PATH_REGEX_SOURCE,
+  AT_COMMAND_PREFIX_REGEX_SOURCE,
+} from '../hooks/atCommandProcessor.js';
 
 // Pre-compiled regex for detecting @<path> patterns consistent with parseAllAtCommands.
-// Uses the same AT_COMMAND_PATH_REGEX_SOURCE so that isAtCommand is true whenever
-// parseAllAtCommands would find at least one atPath part.
+// Uses the same AT_COMMAND_PREFIX_REGEX_SOURCE and AT_COMMAND_PATH_REGEX_SOURCE so that
+// isAtCommand is true whenever parseAllAtCommands would find at least one atPath part.
 const AT_COMMAND_DETECT_REGEX = new RegExp(
-  `(?<!\\\\)@${AT_COMMAND_PATH_REGEX_SOURCE}`,
+  `${AT_COMMAND_PREFIX_REGEX_SOURCE}${AT_COMMAND_PATH_REGEX_SOURCE}`,
 );
 
 /**
  * Checks if a query string potentially represents an '@' command.
  * Returns true if the query contains any '@<path>' pattern that would be
- * recognised by the @ command processor, regardless of what character
- * precedes the '@' sign. This ensures that prompts written in an external
- * editor (where '@' may follow punctuation like ':' or '(') are correctly
- * identified and their referenced files pre-loaded before the query is sent
- * to the model.
+ * recognised by the @ command processor (at start of string, after whitespace,
+ * or after punctuation such as ':' or '(' in external editor prompts), while
+ * ignoring escaped '\@' and mid-word '@' patterns like `user@host` or emails.
  *
  * @param query The input query string.
  * @returns True if the query looks like an '@' command, false otherwise.

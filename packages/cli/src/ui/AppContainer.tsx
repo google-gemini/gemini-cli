@@ -41,7 +41,10 @@ import {
   StreamingState,
   type HistoryItemInfo,
 } from './types.js';
-import { checkPermissions } from './hooks/atCommandProcessor.js';
+import {
+  checkPermissions,
+  checkSensitiveFiles,
+} from './hooks/atCommandProcessor.js';
 import { ToolActionsProvider } from './contexts/ToolActionsContext.js';
 import { MouseProvider } from './contexts/MouseContext.js';
 import { ScrollProvider } from './contexts/ScrollProvider.js';
@@ -1682,10 +1685,16 @@ Logging in with Google... Restarting Gemini CLI to continue.
         (!isCompressing && isIdle && isMcpOrConfigReady)
       ) {
         if (!isSlash) {
-          const permissions = await checkPermissions(submittedValue, config);
-          if (permissions.length > 0) {
+          const [rawPermissions, rawSensitiveFiles] = await Promise.all([
+            checkPermissions(submittedValue, config),
+            checkSensitiveFiles(submittedValue, config),
+          ]);
+          const permissions = rawPermissions ?? [];
+          const sensitiveFiles = rawSensitiveFiles ?? [];
+          if (permissions.length > 0 || sensitiveFiles.length > 0) {
             setPermissionConfirmationRequest({
               files: permissions,
+              ...(sensitiveFiles.length > 0 ? { sensitiveFiles } : {}),
               onComplete: (result) => {
                 setPermissionConfirmationRequest(null);
                 if (result.allowed) {
@@ -1693,7 +1702,16 @@ Logging in with Google... Restarting Gemini CLI to continue.
                     config.getWorkspaceContext().addReadOnlyPath(p),
                   );
                 }
-                void submitQuery(submittedValue);
+                if (sensitiveFiles.length > 0) {
+                  void submitQuery(submittedValue, {
+                    isContinuation: false,
+                    approvedSensitiveFiles: result.allowed
+                      ? new Set(sensitiveFiles.map((f) => f.path))
+                      : undefined,
+                  });
+                } else {
+                  void submitQuery(submittedValue);
+                }
               },
             });
             addInput(submittedValue);

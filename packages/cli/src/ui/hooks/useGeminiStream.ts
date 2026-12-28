@@ -90,7 +90,7 @@ import {
 } from '../types.js';
 import { isAtCommand, isSlashCommand } from '../utils/commandUtils.js';
 import { useExecutionLifecycle } from './useExecutionLifecycle.js';
-import { handleAtCommand } from './atCommandProcessor.js';
+import { handleAtCommand, unescapeLiteralAt } from './atCommandProcessor.js';
 import { findLastSafeSplitPoint } from '../utils/markdownUtilities.js';
 import { getInlineThinkingMode } from '../utils/inlineThinkingMode.js';
 import { useStateAndRef } from './useStateAndRef.js';
@@ -1104,6 +1104,7 @@ export const useGeminiStream = (
       userMessageTimestamp: number,
       abortSignal: AbortSignal,
       prompt_id: string,
+      approvedSensitiveFiles?: ReadonlySet<string>,
     ): Promise<{
       queryToSend: PartListUnion | null;
       shouldProceed: boolean;
@@ -1177,11 +1178,20 @@ export const useGeminiStream = (
           return { queryToSend: null, shouldProceed: false };
         }
 
+        const escapePastedAtSymbols = settings.merged.ui?.escapePastedAtSymbols;
+        const unescapeQueryIfNeeded = (text: string): string =>
+          escapePastedAtSymbols && text.includes('\\@')
+            ? (unescapeLiteralAt(text) ?? text)
+            : text;
+
         // Handle @-commands (which might involve tool calls)
         if (isAtCommand(trimmedQuery)) {
           // Add user's turn before @ command processing for correct UI ordering.
           addItem(
-            { type: MessageType.USER, text: trimmedQuery },
+            {
+              type: MessageType.USER,
+              text: unescapeQueryIfNeeded(trimmedQuery),
+            },
             userMessageTimestamp,
           );
 
@@ -1192,7 +1202,8 @@ export const useGeminiStream = (
             onDebugMessage,
             messageId: userMessageTimestamp,
             signal: abortSignal,
-            escapePastedAtSymbols: settings.merged.ui?.escapePastedAtSymbols,
+            escapePastedAtSymbols,
+            approvedSensitiveFiles,
           });
           if (atCommandResult.error) {
             onDebugMessage(atCommandResult.error);
@@ -1201,11 +1212,12 @@ export const useGeminiStream = (
           localQueryToSendToGemini = atCommandResult.processedQuery;
         } else {
           // Normal query for Gemini
+          const normalizedQuery = unescapeQueryIfNeeded(trimmedQuery);
           addItem(
-            { type: MessageType.USER, text: trimmedQuery },
+            { type: MessageType.USER, text: normalizedQuery },
             userMessageTimestamp,
           );
-          localQueryToSendToGemini = trimmedQuery;
+          localQueryToSendToGemini = normalizedQuery;
         }
       } else {
         // It's a function response (PartListUnion that isn't a string)
@@ -1852,7 +1864,10 @@ export const useGeminiStream = (
   const submitQuery = useCallback(
     async (
       query: PartListUnion,
-      options?: { isContinuation: boolean },
+      options?: {
+        isContinuation: boolean;
+        approvedSensitiveFiles?: ReadonlySet<string>;
+      },
       prompt_id?: string,
     ) =>
       runInDevTraceSpan(
@@ -1904,6 +1919,7 @@ export const useGeminiStream = (
               userMessageTimestamp,
               abortSignal,
               prompt_id!,
+              options?.approvedSensitiveFiles,
             );
 
             if (

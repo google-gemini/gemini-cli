@@ -170,16 +170,31 @@ describe('commandUtils', () => {
       expect(isAtCommand('   @file')).toBe(true);
     });
 
-    it('should return true when @ is preceded by non-whitespace (external editor scenario)', () => {
+    it('should return true when @ is preceded by punctuation (external editor scenario)', () => {
       // When a user composes a prompt in an external editor, @-references may
       // appear after punctuation characters such as ':' or '(' without a space.
       // The processor must still recognise these as @-commands so that the
       // referenced files are pre-loaded before the query is sent to the model.
       expect(isAtCommand('check:@file.py')).toBe(true);
       expect(isAtCommand('analyze(@file.py)')).toBe(true);
-      expect(isAtCommand('hello@file')).toBe(true);
-      expect(isAtCommand('text@path/to/file')).toBe(true);
-      expect(isAtCommand('user@host')).toBe(true);
+      expect(isAtCommand('[@file.py]')).toBe(true);
+      expect(isAtCommand('"@file.py"')).toBe(true);
+    });
+
+    it('should return false for shell prompts, emails, and mid-word @ patterns (#26730)', () => {
+      expect(isAtCommand('user@host')).toBe(false);
+      expect(isAtCommand('[alice@prodbox ~]$ systemctl status nginx')).toBe(
+        false,
+      );
+      expect(isAtCommand('ssh alice@prodbox')).toBe(false);
+      expect(isAtCommand("alice@prodbox's password: Permission denied")).toBe(
+        false,
+      );
+      expect(isAtCommand('alice@prodbox:22 connection refused')).toBe(false);
+      expect(isAtCommand('alice@example.com')).toBe(false);
+      expect(isAtCommand('git@github.com:org/repo.git')).toBe(false);
+      expect(isAtCommand('hello@file')).toBe(false);
+      expect(isAtCommand('text@path/to/file')).toBe(false);
     });
 
     it('should return false when query does not contain any @<path> pattern', () => {

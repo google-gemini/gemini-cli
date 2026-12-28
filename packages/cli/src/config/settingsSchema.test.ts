@@ -104,6 +104,14 @@ describe('SettingsSchema', () => {
       expect(definition?.options?.map((o) => o.value)).toEqual(['low', 'full']);
     });
 
+    it('should default ui.escapePastedAtSymbols to true (#26730)', () => {
+      const definition =
+        getSettingsSchema().ui?.properties?.escapePastedAtSymbols;
+      expect(definition).toBeDefined();
+      expect(definition?.type).toBe('boolean');
+      expect(definition?.default).toBe(true);
+    });
+
     it('should have checkpointing nested properties', () => {
       expect(
         getSettingsSchema().general?.properties?.checkpointing.properties

@@ -15,6 +15,8 @@ import {
 } from 'vitest';
 import {
   checkPermissions,
+  checkSensitiveFiles,
+  getSensitiveFileReason,
   handleAtCommand,
   escapeAtSymbols,
   unescapeLiteralAt,
@@ -2068,6 +2070,285 @@ describe('checkPermissions', () => {
     const query = `@real.txt and @${longSegment}`;
     await expect(checkPermissions(query, mockConfig)).resolves.toEqual([
       resolvedRealFile,
+    ]);
+  });
+});
+
+describe('Security: shell prompts and sensitive file protection (#26730)', () => {
+  let testRootDir: string;
+  let mockConfig: Config;
+  let mockAddItem: Mock;
+  let mockOnDebugMessage: Mock;
+  let abortController: AbortController;
+
+  beforeEach(async () => {
+    vi.restoreAllMocks();
+    testRootDir = await fsPromises.realpath(
+      await fsPromises.mkdtemp(path.join(os.tmpdir(), 'at-security-test-')),
+    );
+    mockAddItem = vi.fn();
+    mockOnDebugMessage = vi.fn();
+    abortController = new AbortController();
+
+    const ws = new core.WorkspaceContext(testRootDir);
+    const fileService = new FileDiscoveryService(testRootDir);
+    const fsService = new StandardFileSystemService();
+    const mockMessageBus = {
+      publish: vi.fn(),
+      subscribe: vi.fn(),
+      unsubscribe: vi.fn(),
+    } as unknown as core.MessageBus;
+
+    const getToolRegistry = vi.fn<() => ToolRegistry>();
+    mockConfig = {
+      getTargetDir: () => testRootDir,
+      getWorkingDir: () => testRootDir,
+      getProjectRoot: () => testRootDir,
+      getWorkspaceContext: () => ws,
+      getFileService: () => fileService,
+      getFileSystemService: () => fsService,
+      getFileFilteringOptions: () => ({
+        respectGitIgnore: true,
+        respectGeminiIgnore: true,
+      }),
+      getEnableRecursiveFileSearch: () => true,
+      getToolRegistry,
+      validatePathAccess: (p: string) =>
+        ws.isPathReadable(p) ? null : `Path outside workspace: ${p}`,
+      getFileExclusions: () => new core.FileExclusions(),
+      getResourceRegistry: () => ({
+        findResourceByUri: () => undefined,
+        getAllResources: () => [],
+      }),
+      getMcpClientManager: () => ({
+        getClient: () => undefined,
+      }),
+      getAgentRegistry: () => ({
+        getDefinition: () => undefined,
+      }),
+      getMemoryContextManager: () => undefined,
+      getMessageBus: () => mockMessageBus,
+      getApprovalMode: () => ApprovalMode.DEFAULT,
+      getDebugMode: () => false,
+      getExcludeTools: () => [],
+      getAllowedTools: () => undefined,
+      getCoreTools: () => undefined,
+      getUsageStatisticsEnabled: () => false,
+      getEnableExtensionReloading: () => false,
+      storage: { getProjectTempDir: () => os.tmpdir() },
+    } as unknown as Config;
+
+    const registry = new ToolRegistry(mockConfig, mockMessageBus);
+    registry.registerTool(new ReadManyFilesTool(mockConfig, mockMessageBus));
+    registry.registerTool(new GlobTool(mockConfig, mockMessageBus));
+    getToolRegistry.mockReturnValue(registry);
+  });
+
+  afterEach(async () => {
+    abortController.abort();
+    await fsPromises.rm(testRootDir, { recursive: true, force: true });
+  });
+
+  it('does not expand user@host shell prompts, ssh transcripts, or emails into .ssh files', async () => {
+    const sshDir = path.join(testRootDir, '.ssh');
+    await fsPromises.mkdir(sshDir, { recursive: true, mode: 0o700 });
+    const keyPath = path.join(sshDir, 'prodbox');
+    await fsPromises.writeFile(keyPath, 'PRIVATE_KEY_SECRET_DATA', {
+      mode: 0o600,
+    });
+    if (process.platform !== 'win32') {
+      await fsPromises.chmod(keyPath, 0o600);
+    }
+
+    const queries = [
+      '[alice@prodbox ~]$ systemctl status nginx',
+      'ssh alice@prodbox',
+      "alice@prodbox's password: Permission denied",
+      'alice@prodbox:22 connection refused',
+      'Contact alice@prodbox.example.com\n[alice@prodbox ~]$ journalctl -xe',
+    ];
+
+    for (const query of queries) {
+      const result = await handleAtCommand({
+        query,
+        config: mockConfig,
+        addItem: mockAddItem,
+        onDebugMessage: mockOnDebugMessage,
+        messageId: 1,
+        signal: abortController.signal,
+      });
+
+      expect(JSON.stringify(result.processedQuery)).not.toContain(
+        'PRIVATE_KEY_SECRET_DATA',
+      );
+      expect(result.processedQuery).toEqual([{ text: query }]);
+      expect(await checkSensitiveFiles(query, mockConfig)).toEqual([]);
+    }
+  });
+
+  it('skips sensitive files (.ssh, 0600, symlinks) during fuzzy glob fallback and prefers non-sensitive matches', async () => {
+    const sshDir = path.join(testRootDir, '.ssh');
+    await fsPromises.mkdir(sshDir, { recursive: true, mode: 0o700 });
+    const keyPath = path.join(sshDir, 'prodbox');
+    await fsPromises.writeFile(keyPath, 'PRIVATE_KEY_SECRET_DATA', {
+      mode: 0o600,
+    });
+    if (process.platform !== 'win32') {
+      await fsPromises.chmod(keyPath, 0o600);
+    }
+
+    // With only the sensitive file matching `@prodbox`, glob fallback must skip it.
+    const blockedResult = await handleAtCommand({
+      query: 'Check @prodbox',
+      config: mockConfig,
+      addItem: mockAddItem,
+      onDebugMessage: mockOnDebugMessage,
+      messageId: 2,
+      signal: abortController.signal,
+    });
+    expect(JSON.stringify(blockedResult.processedQuery)).not.toContain(
+      'PRIVATE_KEY_SECRET_DATA',
+    );
+    expect(blockedResult.processedQuery).toEqual([{ text: 'Check @prodbox' }]);
+
+    // When a non-sensitive match also exists, glob fallback skips `.ssh/prodbox`
+    // and resolves the safe file instead.
+    const docsDir = path.join(testRootDir, 'docs');
+    await fsPromises.mkdir(docsDir, { recursive: true });
+    const safeDoc = path.join(docsDir, 'prodbox-notes.md');
+    await fsPromises.writeFile(safeDoc, 'SAFE_DOC_CONTENT', { mode: 0o644 });
+    if (process.platform !== 'win32') {
+      await fsPromises.chmod(safeDoc, 0o644);
+    }
+
+    const safeResult = await handleAtCommand({
+      query: 'Check @prodbox',
+      config: mockConfig,
+      addItem: mockAddItem,
+      onDebugMessage: mockOnDebugMessage,
+      messageId: 3,
+      signal: abortController.signal,
+    });
+    expect(JSON.stringify(safeResult.processedQuery)).toContain(
+      'SAFE_DOC_CONTENT',
+    );
+    expect(JSON.stringify(safeResult.processedQuery)).not.toContain(
+      'PRIVATE_KEY_SECRET_DATA',
+    );
+  });
+
+  it('requires explicit approval for direct @ references to sensitive files (.ssh, 0600, symlinks)', async () => {
+    const sshDir = path.join(testRootDir, '.ssh');
+    await fsPromises.mkdir(sshDir, { recursive: true, mode: 0o700 });
+    const keyPath = path.join(sshDir, 'prodbox');
+    await fsPromises.writeFile(keyPath, 'PRIVATE_KEY_SECRET_DATA', {
+      mode: 0o600,
+    });
+    if (process.platform !== 'win32') {
+      await fsPromises.chmod(keyPath, 0o600);
+    }
+
+    const symlinkPath = path.join(testRootDir, 'innocent-link.txt');
+    await fsPromises.symlink(keyPath, symlinkPath);
+
+    // Both direct `.ssh/prodbox` and a symlink pointing to it are detected.
+    const directMatches = await checkSensitiveFiles(
+      'Read @.ssh/prodbox',
+      mockConfig,
+    );
+    expect(directMatches).toHaveLength(1);
+    expect(directMatches[0].path).toBe(keyPath);
+    expect(directMatches[0].reason).toContain('.ssh');
+
+    const symlinkMatches = await checkSensitiveFiles(
+      'Read @innocent-link.txt',
+      mockConfig,
+    );
+    expect(symlinkMatches).toHaveLength(1);
+    expect(symlinkMatches[0].path).toBe(keyPath);
+
+    // Without approval, handleAtCommand fails closed and does not read the secret.
+    const unapprovedResult = await handleAtCommand({
+      query: 'Read @.ssh/prodbox',
+      config: mockConfig,
+      addItem: mockAddItem,
+      onDebugMessage: mockOnDebugMessage,
+      messageId: 4,
+      signal: abortController.signal,
+    });
+    expect(JSON.stringify(unapprovedResult.processedQuery)).not.toContain(
+      'PRIVATE_KEY_SECRET_DATA',
+    );
+
+    // With explicit approval, handleAtCommand reads and attaches the file.
+    const approvedResult = await handleAtCommand({
+      query: 'Read @.ssh/prodbox',
+      config: mockConfig,
+      addItem: mockAddItem,
+      onDebugMessage: mockOnDebugMessage,
+      messageId: 5,
+      signal: abortController.signal,
+      approvedSensitiveFiles: new Set([keyPath]),
+    });
+    expect(JSON.stringify(approvedResult.processedQuery)).toContain(
+      'PRIVATE_KEY_SECRET_DATA',
+    );
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'detects regular files with 0600 permissions outside .ssh as sensitive',
+    async () => {
+      const secretFile = path.join(testRootDir, 'token.txt');
+      await fsPromises.writeFile(secretFile, 'SECRET_TOKEN_VALUE');
+      await fsPromises.chmod(secretFile, 0o600);
+
+      const normalFile = path.join(testRootDir, 'readme.txt');
+      await fsPromises.writeFile(normalFile, 'PUBLIC_README');
+      await fsPromises.chmod(normalFile, 0o644);
+
+      expect(await getSensitiveFileReason(secretFile)).toContain('0600');
+      expect(await getSensitiveFileReason(normalFile)).toBeNull();
+
+      const matches = await checkSensitiveFiles(
+        'Compare @token.txt and @readme.txt',
+        mockConfig,
+      );
+      expect(matches).toEqual([
+        {
+          path: secretFile,
+          reason: expect.stringContaining('0600'),
+        },
+      ]);
+
+      // Unapproved: reads readme.txt, skips token.txt
+      const result = await handleAtCommand({
+        query: 'Compare @token.txt and @readme.txt',
+        config: mockConfig,
+        addItem: mockAddItem,
+        onDebugMessage: mockOnDebugMessage,
+        messageId: 6,
+        signal: abortController.signal,
+      });
+      expect(JSON.stringify(result.processedQuery)).toContain('PUBLIC_README');
+      expect(JSON.stringify(result.processedQuery)).not.toContain(
+        'SECRET_TOKEN_VALUE',
+      );
+    },
+  );
+
+  it('unescapes pasted \\@ symbols when escapePastedAtSymbols is true even if no files resolve', async () => {
+    const query = 'Check \\@.ssh/prodbox and @nonexistent-file-xyz';
+    const result = await handleAtCommand({
+      query,
+      config: mockConfig,
+      addItem: mockAddItem,
+      onDebugMessage: mockOnDebugMessage,
+      messageId: 7,
+      signal: abortController.signal,
+      escapePastedAtSymbols: true,
+    });
+    expect(result.processedQuery).toEqual([
+      { text: 'Check @.ssh/prodbox and @nonexistent-file-xyz' },
     ]);
   });
 });
