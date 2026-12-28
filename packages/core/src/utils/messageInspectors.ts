@@ -19,6 +19,6 @@ export function isFunctionCall(content: Content): boolean {
     content.role === 'model' &&
     !!content.parts &&
     content.parts.length > 0 &&
-    content.parts.every((part) => !!part.functionCall)
+    content.parts.some((part) => !!part.functionCall)
   );
 }
