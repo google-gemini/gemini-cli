@@ -108,7 +108,8 @@ export class GitIgnoreParser implements GitIgnoreFilter {
         const content = fs.readFileSync(gitignorePath, 'utf-8');
         result = false;
         for (const line of content.split(/\r\n|\n|\r/)) {
-          const trimmed = line.trim();
+          // Leading whitespace is part of the pattern. Only trailing spaces are insignificant.
+          const trimmed = line.trimEnd();
           if (trimmed.startsWith('!') && trimmed.slice(1).trim() !== '') {
             result = true;
             break;
@@ -127,8 +128,7 @@ export class GitIgnoreParser implements GitIgnoreFilter {
       hasNestedNegation,
     );
     return expandedPatterns
-      .map((p) => p.trimStart())
-      .filter((p) => p !== '' && !p.startsWith('#'))
+      .filter((p) => p.trim() !== '' && !p.startsWith('#'))
       .map((p) => {
         const isNegative = p.startsWith('!');
         if (isNegative) {

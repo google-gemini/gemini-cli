@@ -136,9 +136,10 @@ export function expandWildcardDirectoryPatterns(
     : rawPatterns;
 
   for (const p of allPatternSources) {
-    const trimmed = p.trim();
+    // Keep leading whitespace: git treats it as part of the pattern.
+    const trimmed = p.trimEnd();
     if (trimmed.startsWith('!')) {
-      const neg = trimmed.slice(1).trim();
+      const neg = trimmed.slice(1).trimEnd();
       if (neg !== '') {
         negations.add(neg);
       }
@@ -148,7 +149,7 @@ export function expandWildcardDirectoryPatterns(
   const expanded: string[] = [];
   for (const p of rawPatterns) {
     expanded.push(p);
-    const trimmed = p.trim();
+    const trimmed = p.trimEnd();
 
     if (trimmed.startsWith('!') || trimmed.startsWith('#')) {
       continue;
