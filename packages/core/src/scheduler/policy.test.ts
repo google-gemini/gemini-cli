@@ -40,6 +40,7 @@ import { DiscoveredMCPTool } from '../tools/mcp-tool.js';
 import { Scheduler } from './scheduler.js';
 import { ToolErrorType } from '../tools/tool-error.js';
 import type { ToolRegistry } from '../tools/tool-registry.js';
+import { coreEvents } from '../utils/events.js';
 
 describe('policy.ts', () => {
   describe('checkPolicy', () => {
@@ -419,6 +420,133 @@ describe('policy.ts', () => {
           type: MessageBusType.UPDATE_POLICY,
           toolName: 'run_shell_command',
           commandPrefix: ['ls'],
+        }),
+      );
+    });
+
+    it('should restrict ProceedAlwaysAndSave to session-only when options.persist is false', async () => {
+      const mockConfig = {
+        getApprovalMode: vi.fn().mockReturnValue(ApprovalMode.DEFAULT),
+        isTrustedFolder: vi.fn().mockReturnValue(true),
+        getWorkspacePoliciesDir: vi
+          .fn()
+          .mockReturnValue('/ws/.gemini/policies'),
+        setApprovalMode: vi.fn(),
+        getSessionId: vi.fn().mockReturnValue('test-session-id'),
+      } as unknown as Mocked<Config>;
+      (mockConfig as unknown as { config: Config }).config =
+        mockConfig as Config;
+      const mockMessageBus = {
+        publish: vi.fn(),
+      } as unknown as Mocked<MessageBus>;
+      const emitFeedback = vi.spyOn(coreEvents, 'emitFeedback');
+      const tool = { name: 'run_shell_command' } as AnyDeclarativeTool;
+      const invocation = {
+        getPolicyUpdateOptions: vi.fn().mockReturnValue({
+          commandPrefix: ['FOO=1 tools/autotest.py'],
+          persist: false,
+        }),
+      } as unknown as AnyToolInvocation;
+
+      try {
+        await updatePolicy(
+          tool,
+          ToolConfirmationOutcome.ProceedAlwaysAndSave,
+          undefined,
+          mockConfig,
+          mockMessageBus,
+          invocation,
+        );
+      } finally {
+        emitFeedback.mockRestore();
+      }
+
+      expect(mockMessageBus.publish).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: MessageBusType.UPDATE_POLICY,
+          toolName: 'run_shell_command',
+          commandPrefix: ['FOO=1 tools/autotest.py'],
+          persist: false,
+          persistScope: undefined,
+        }),
+      );
+    });
+
+    it('should emit info feedback when ProceedAlwaysAndSave is downgraded to session-only', async () => {
+      const mockConfig = {
+        getApprovalMode: vi.fn().mockReturnValue(ApprovalMode.DEFAULT),
+        isTrustedFolder: vi.fn().mockReturnValue(false),
+        getWorkspacePoliciesDir: vi.fn().mockReturnValue(undefined),
+        setApprovalMode: vi.fn(),
+        getSessionId: vi.fn().mockReturnValue('test-session-id'),
+      } as unknown as Mocked<Config>;
+      (mockConfig as unknown as { config: Config }).config =
+        mockConfig as Config;
+      const mockMessageBus = {
+        publish: vi.fn(),
+      } as unknown as Mocked<MessageBus>;
+      const emitFeedback = vi.spyOn(coreEvents, 'emitFeedback');
+      const tool = { name: 'run_shell_command' } as AnyDeclarativeTool;
+      const invocation = {
+        getPolicyUpdateOptions: vi.fn().mockReturnValue({
+          commandPrefix: ['FOO=1 tools/autotest.py'],
+          persist: false,
+        }),
+      } as unknown as AnyToolInvocation;
+
+      try {
+        await updatePolicy(
+          tool,
+          ToolConfirmationOutcome.ProceedAlwaysAndSave,
+          undefined,
+          mockConfig,
+          mockMessageBus,
+          invocation,
+        );
+        expect(emitFeedback).toHaveBeenCalledWith(
+          'info',
+          expect.stringContaining('allowed for this session only'),
+        );
+      } finally {
+        emitFeedback.mockRestore();
+      }
+    });
+
+    it('should not upgrade ProceedAlways to persist when options.persist is true', async () => {
+      const mockConfig = {
+        getApprovalMode: vi.fn().mockReturnValue(ApprovalMode.DEFAULT),
+        setApprovalMode: vi.fn(),
+        getSessionId: vi.fn().mockReturnValue('test-session-id'),
+      } as unknown as Mocked<Config>;
+      (mockConfig as unknown as { config: Config }).config =
+        mockConfig as Config;
+      const mockMessageBus = {
+        publish: vi.fn(),
+      } as unknown as Mocked<MessageBus>;
+      const tool = { name: 'run_shell_command' } as AnyDeclarativeTool;
+      const invocation = {
+        getPolicyUpdateOptions: vi.fn().mockReturnValue({
+          commandPrefix: ['tools/autotest.py'],
+          persist: true,
+        }),
+      } as unknown as AnyToolInvocation;
+
+      await updatePolicy(
+        tool,
+        ToolConfirmationOutcome.ProceedAlways,
+        undefined,
+        mockConfig,
+        mockMessageBus,
+        invocation,
+      );
+
+      expect(mockMessageBus.publish).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: MessageBusType.UPDATE_POLICY,
+          toolName: 'run_shell_command',
+          commandPrefix: ['tools/autotest.py'],
+          persist: false,
+          persistScope: undefined,
         }),
       );
     });

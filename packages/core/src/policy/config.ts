@@ -18,6 +18,7 @@ import {
   type PolicySettings,
   type SafetyCheckerRule,
   ALWAYS_ALLOW_PRIORITY_OFFSET,
+  DYNAMIC_CONFIRMED_RULE_SOURCE,
 } from './types.js';
 import type { PolicyEngine } from './policy-engine.js';
 import { loadPoliciesFromToml, type PolicyFileError } from './toml-loader.js';
@@ -754,46 +755,70 @@ export function createPolicyUpdater(
     async (message: UpdatePolicy) => {
       const toolName = message.toolName;
 
-      if (message.commandPrefix) {
-        // Convert commandPrefix(es) to argsPatterns for in-memory rules
-        const patterns = buildArgsPatterns(undefined, message.commandPrefix);
+      let persistCommandPrefix = message.commandPrefix;
+
+      if (message.commandPrefix !== undefined && message.commandPrefix !== '') {
+        const rawPrefixes = Array.isArray(message.commandPrefix)
+          ? message.commandPrefix
+          : [message.commandPrefix];
+        if (rawPrefixes.length === 0) {
+          debugLogger.warn(
+            `Attempted to update policy for tool '${toolName}' with an empty commandPrefix list. Skipping.`,
+          );
+          return;
+        }
+
         const tier =
           message.persistScope === 'user'
             ? USER_POLICY_TIER
             : WORKSPACE_POLICY_TIER;
         const priority = tier + getAlwaysAllowPriorityFraction() / 1000;
+        const validPrefixes: string[] = [];
 
-        if (TOOLS_REQUIRING_NARROWING.has(toolName) && !message.commandPrefix) {
-          debugLogger.warn(
-            `Attempted to update policy for sensitive tool '${toolName}' without a commandPrefix. Skipping.`,
-          );
+        for (const rawPrefix of rawPrefixes) {
+          if (!rawPrefix) {
+            continue;
+          }
+          const [pattern] = buildArgsPatterns(undefined, rawPrefix);
+          if (!pattern) {
+            continue;
+          }
+          // Validate with compileArgsPattern so generated patterns enforce the
+          // same length and compiled-size limits as TOML policy loading.
+          const compiled = compileArgsPattern(pattern);
+          if (!compiled.ok) {
+            const detail =
+              compiled.reason === 'invalid'
+                ? compiled.error
+                : compiled.reason === 'too_large'
+                  ? `compiled pattern size ${compiled.programSize} exceeds the maximum allowed size`
+                  : 'generated pattern exceeds the maximum allowed length';
+            coreEvents.emitFeedback(
+              'error',
+              `Could not add command prefix policy for tool ${toolName}: ${detail}.`,
+            );
+            continue;
+          }
+          validPrefixes.push(rawPrefix);
+          policyEngine.addRule({
+            toolName,
+            decision: PolicyDecision.ALLOW,
+            priority,
+            argsPattern: compiled.regex,
+            mcpName: message.mcpName,
+            modes: message.modes,
+            source: DYNAMIC_CONFIRMED_RULE_SOURCE,
+            allowRedirection: message.allowRedirection,
+            allowCommandSubstitution: message.allowCommandSubstitution,
+          });
+        }
+
+        if (validPrefixes.length === 0) {
           return;
         }
-
-        for (const pattern of patterns) {
-          if (pattern) {
-            // Patterns from buildArgsPatterns are escaped literals, so they
-            // are expected to compile.
-            const argsPattern = compileGeneratedPattern(
-              pattern,
-              `tool ${toolName}`,
-            );
-            if (!argsPattern) {
-              continue;
-            }
-            policyEngine.addRule({
-              toolName,
-              decision: PolicyDecision.ALLOW,
-              priority,
-              argsPattern,
-              mcpName: message.mcpName,
-              modes: message.modes,
-              source: 'Dynamic (Confirmed)',
-              allowRedirection: message.allowRedirection,
-              allowCommandSubstitution: message.allowCommandSubstitution,
-            });
-          }
-        }
+        persistCommandPrefix = Array.isArray(message.commandPrefix)
+          ? validPrefixes
+          : validPrefixes[0];
       } else {
         const compiled = message.argsPattern
           ? compileArgsPattern(message.argsPattern)
@@ -828,7 +853,7 @@ export function createPolicyUpdater(
           argsPattern,
           mcpName: message.mcpName,
           modes: message.modes,
-          source: 'Dynamic (Confirmed)',
+          source: DYNAMIC_CONFIRMED_RULE_SOURCE,
           allowRedirection: message.allowRedirection,
           allowCommandSubstitution: message.allowCommandSubstitution,
         });
@@ -899,7 +924,7 @@ export function createPolicyUpdater(
             const existingRule = findMatchingRule(existingData.rule, {
               toolName: normalizedToolName,
               mcpName: message.mcpName,
-              commandPrefix: message.commandPrefix,
+              commandPrefix: persistCommandPrefix,
               argsPattern: message.argsPattern,
             });
 
@@ -916,7 +941,10 @@ export function createPolicyUpdater(
               }
             } else {
               existingData.rule.push(
-                createTomlRule(normalizedToolName, message),
+                createTomlRule(normalizedToolName, {
+                  ...message,
+                  commandPrefix: persistCommandPrefix,
+                }),
               );
             }
 

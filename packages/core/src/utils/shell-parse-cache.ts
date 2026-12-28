@@ -11,6 +11,18 @@ export interface ParsedCommandDetail {
   text: string;
   startIndex: number;
   args?: string[];
+  /**
+   * Exact leading source slice of the command invocation through the command
+   * name token (preserving quotes, inline variable assignments, leading
+   * redirections, and PowerShell invocation operators). Omitted when identical
+   * to `name`.
+   */
+  prefix?: string;
+  /**
+   * True when the command invocation includes one or more inline variable
+   * assignments before the command name.
+   */
+  hasEnvAssignment?: boolean;
 }
 
 export interface CommandParseResult {
@@ -18,6 +30,11 @@ export interface CommandParseResult {
   hasError: boolean;
   hasRedirection?: boolean;
   hasCommandSubstitution?: boolean;
+  /**
+   * True when a redirection node captured additional trailing argument tokens
+   * beyond its redirection target (for example, `cmd>out.txt arg`).
+   */
+  hasRedirectedTrailingArgs?: boolean;
 }
 
 /**

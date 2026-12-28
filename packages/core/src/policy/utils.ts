@@ -115,11 +115,43 @@ export function isSafeRegExp(pattern: string): boolean {
 const JS_WHITESPACE = String.raw`\s\x0b\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}`;
 
 /**
- * What may follow a command prefix: whitespace, the closing quote of the JSON
- * string, or an escaped quote (\"). A bare backslash is not accepted, because
- * that would let "git\status" match the prefix "git".
+ * What may follow a command prefix in a JSON-stringified `command` argument:
+ * whitespace, a JSON-escaped tab (`\t`), or the closing quote of the JSON
+ * string. A bare backslash is not accepted, because that would let `git\status`
+ * match the prefix `git`, and an escaped quote (`\"`) is omitted here because
+ * an immediately adjacent quote continues the same shell word (for example,
+ * `git"status"`).
  */
-export const COMMAND_PREFIX_BOUNDARY = `(?:[${JS_WHITESPACE}"]|\\\\")`;
+export const COMMAND_PREFIX_BOUNDARY = `(?:[${JS_WHITESPACE}"]|\\\\t)`;
+
+/**
+ * Boundary used when a command prefix already ends with an unescaped ASCII
+ * space or tab (for example, `echo `), allowing a quoted next argument such as
+ * `echo "foo"` to match.
+ */
+const COMMAND_PREFIX_TRAILING_BLANK_BOUNDARY = `(?:[${JS_WHITESPACE}"]|\\\\t|\\\\")`;
+
+function endsWithUnescapedAsciiBlank(prefix: string): boolean {
+  if (prefix.length === 0) {
+    return false;
+  }
+  const last = prefix[prefix.length - 1];
+  if (last !== ' ' && last !== '\t') {
+    return false;
+  }
+  let backslashes = 0;
+  for (let i = prefix.length - 2; i >= 0 && prefix[i] === '\\'; i -= 1) {
+    backslashes += 1;
+  }
+  if (backslashes % 2 === 1) {
+    return false;
+  }
+  let backticks = 0;
+  for (let i = prefix.length - 2; i >= 0 && prefix[i] === '`'; i -= 1) {
+    backticks += 1;
+  }
+  return backticks % 2 === 0;
+}
 
 /**
  * Builds a list of args patterns for policy matching.
@@ -154,12 +186,14 @@ export function buildArgsPatterns(
       // Escape the exact JSON literal segment we expect to see
       const matchSegment = escapeRegex(`"command":${openQuotePrefix}`);
 
-      // The prefix must be followed by whitespace, ["], or the specific
-      // sequence [\"] (for escaped quotes in JSON). We do NOT allow generic
-      // [\\], which would match "git\status" -> "gitstatus".
+      // Require a token boundary after the prefix. Only allow a JSON-escaped
+      // quote (\") when the prefix already ends with an unescaped ASCII blank.
       // Anchor the pattern to the top-level marker that stableStringify()
       // adds, so only the top-level `command` argument can match.
-      return `\\x00${matchSegment}${COMMAND_PREFIX_BOUNDARY}`;
+      const boundary = endsWithUnescapedAsciiBlank(prefix)
+        ? COMMAND_PREFIX_TRAILING_BLANK_BOUNDARY
+        : COMMAND_PREFIX_BOUNDARY;
+      return `\\x00${matchSegment}${boundary}`;
     });
   }
 

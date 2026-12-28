@@ -398,6 +398,12 @@ export const ALWAYS_ALLOW_PRIORITY_OFFSET =
   ALWAYS_ALLOW_PRIORITY_FRACTION / 1000;
 
 /**
+ * Source label assigned to in-memory rules created from interactive user
+ * confirmations ("Allow for this session" / "Allow for all future sessions").
+ */
+export const DYNAMIC_CONFIRMED_RULE_SOURCE = 'Dynamic (Confirmed)';
+
+/**
  * Priority for the YOLO "allow all" rule.
  * Matches the raw priority used in yolo.toml.
  */

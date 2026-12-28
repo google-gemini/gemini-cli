@@ -44,9 +44,11 @@ import {
 } from './shell-parse-cache.js';
 import {
   getCommandName,
+  getCommandPrefixes,
   getCommandRootAsync,
   getCommandRoots,
   getCommandRootsAsync,
+  hasLeadingEnvAssignment,
   hasRedirection,
   hasRedirectionAsync,
   initializeShellParsers,
@@ -682,6 +684,160 @@ describe('CommandParseCache and async PowerShell parsing (#30249)', () => {
       );
       expect(mockSpawn).not.toHaveBeenCalled();
       expect(mockSpawnSync).not.toHaveBeenCalled();
+    });
+
+    it('slices PowerShell command prefixes from originalCommand using prefixEndIndex and reuses the cache', async () => {
+      const cases = [
+        {
+          cmd: '& "C:\\Program Files\\App\\tool.exe" foo',
+          name: 'C:\\Program Files\\App\\tool.exe',
+          startIndex: 0,
+          prefixEndIndex: '& "C:\\Program Files\\App\\tool.exe"'.length,
+          expectedPrefix: '& "C:\\Program Files\\App\\tool.exe"',
+        },
+        {
+          cmd: "& '.\\tools\\my script.ps1' foo",
+          name: '.\\tools\\my script.ps1',
+          startIndex: 0,
+          prefixEndIndex: "& '.\\tools\\my script.ps1'".length,
+          expectedPrefix: "& '.\\tools\\my script.ps1'",
+        },
+        {
+          cmd: '& .\\tools\\autotest.py foo',
+          name: '.\\tools\\autotest.py',
+          startIndex: 0,
+          prefixEndIndex: '& .\\tools\\autotest.py'.length,
+          expectedPrefix: '& .\\tools\\autotest.py',
+        },
+        {
+          cmd: '. .\\tools\\script.ps1 foo',
+          name: '.\\tools\\script.ps1',
+          startIndex: 0,
+          prefixEndIndex: '. .\\tools\\script.ps1'.length,
+          expectedPrefix: '. .\\tools\\script.ps1',
+        },
+        {
+          cmd: '.\\tools\\my`  foo',
+          name: '.\\tools\\my ',
+          startIndex: 0,
+          prefixEndIndex: '.\\tools\\my` '.length,
+          expectedPrefix: '.\\tools\\my` ',
+        },
+        {
+          // Simulate lossy OEM stdout for `name`; prefix must come from originalCommand.
+          cmd: '& “.\\tools\\日本語 script.ps1” foo',
+          name: '.\\tools\\??? script.ps1',
+          startIndex: 0,
+          prefixEndIndex: '& “.\\tools\\日本語 script.ps1”'.length,
+          expectedPrefix: '& “.\\tools\\日本語 script.ps1”',
+        },
+      ];
+
+      for (const testCase of cases) {
+        mockSpawn.mockReset();
+        mockSpawnSync.mockReset();
+        mockSpawn.mockImplementationOnce(() =>
+          createFakeChildProcess({
+            stdout: JSON.stringify({
+              success: true,
+              commands: [
+                {
+                  name: testCase.name,
+                  text: testCase.cmd,
+                  startIndex: testCase.startIndex,
+                  prefixEndIndex: testCase.prefixEndIndex,
+                  args: ['foo'],
+                },
+              ],
+              hasRedirection: false,
+              hasCommandSubstitution: false,
+            }),
+          }),
+        );
+
+        await runWithCommandParseCache(async () => {
+          const parsed = await parseCommandDetailsAsync(testCase.cmd);
+          expect(parsed?.hasError).toBe(false);
+          expect(getCommandPrefixes(testCase.cmd)).toEqual([
+            testCase.expectedPrefix,
+          ]);
+          expect(hasLeadingEnvAssignment(testCase.cmd)).toBe(false);
+        });
+
+        expect(mockSpawn).toHaveBeenCalledTimes(1);
+        expect(mockSpawnSync).not.toHaveBeenCalled();
+      }
+    });
+
+    it('falls back to name when PowerShell prefixEndIndex is out of bounds or non-integer', async () => {
+      const cmd = '& .\\tools\\autotest.py foo';
+      for (const invalidEnd of [-1, 0, cmd.length + 1, 5.5, '10', null]) {
+        mockSpawn.mockImplementationOnce(() =>
+          createFakeChildProcess({
+            stdout: JSON.stringify({
+              success: true,
+              commands: [
+                {
+                  name: '.\\tools\\autotest.py',
+                  text: cmd,
+                  startIndex: 0,
+                  prefixEndIndex: invalidEnd,
+                  args: ['foo'],
+                },
+              ],
+            }),
+          }),
+        );
+
+        await runWithCommandParseCache(async () => {
+          const parsed = await parseCommandDetailsAsync(cmd);
+          expect(parsed?.details[0]?.prefix).toBeUndefined();
+          expect(getCommandPrefixes(cmd)).toEqual(['.\\tools\\autotest.py']);
+        });
+      }
+    });
+
+    it('marks unquoted U+FEFF in PowerShell commands as a parse error while allowing quoted U+FEFF', async () => {
+      const mockSuccess = (cmd: string, name: string) => {
+        mockSpawn.mockImplementationOnce(() =>
+          createFakeChildProcess({
+            stdout: JSON.stringify({
+              success: true,
+              commands: [
+                {
+                  name,
+                  text: cmd,
+                  startIndex: 0,
+                  prefixEndIndex: name.length,
+                  args: [],
+                },
+              ],
+            }),
+          }),
+        );
+      };
+
+      const unquotedCommands = [
+        '.\\tools\\run\uFEFF2.ps1',
+        '.\\tools\\run.ps1\uFEFF',
+        'echo `"; .\\tools\\run\uFEFF2.ps1; echo `"',
+        "echo don't; .\\tools\\run\uFEFF2.ps1; echo don't",
+        "# '\n.\\tools\\run\uFEFF2.ps1\n# '",
+        'echo --% "; .\\tools\\run\uFEFF2.ps1"',
+      ];
+      for (const cmd of unquotedCommands) {
+        mockSuccess(cmd, cmd);
+        const parsed = await parseCommandDetailsAsync(cmd);
+        expect(
+          parsed?.hasError,
+          `Expected hasError=true for: ${JSON.stringify(cmd)}`,
+        ).toBe(true);
+      }
+
+      const quotedCmd = 'echo "\uFEFF"';
+      mockSuccess(quotedCmd, 'echo');
+      const quotedParsed = await parseCommandDetailsAsync(quotedCmd);
+      expect(quotedParsed?.hasError).toBe(false);
     });
   });
 });

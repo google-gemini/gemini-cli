@@ -156,6 +156,11 @@ export interface PolicyUpdateOptions {
   toolName?: string;
   allowRedirection?: boolean;
   allowCommandSubstitution?: boolean;
+  /**
+   * When set to `false`, restricts a `ProceedAlwaysAndSave` update to the
+   * current session instead of writing it to disk.
+   */
+  persist?: boolean;
 }
 
 /**
@@ -256,8 +261,10 @@ export abstract class BaseToolInvocation<
         void this.messageBus.publish({
           type: MessageBusType.UPDATE_POLICY,
           toolName: this._toolName,
-          persist: outcome === ToolConfirmationOutcome.ProceedAlwaysAndSave,
           ...options,
+          persist:
+            outcome === ToolConfirmationOutcome.ProceedAlwaysAndSave &&
+            options?.persist !== false,
         });
       }
     }
