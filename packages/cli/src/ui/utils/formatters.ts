@@ -10,14 +10,19 @@ import {
 } from '@google/gemini-cli-core';
 
 export const formatBytes = (bytes: number): string => {
-  const gb = bytes / (1024 * 1024 * 1024);
-  if (bytes < 1024 * 1024) {
-    return `${(bytes / 1024).toFixed(1)} KB`;
+  // Choose the unit from the value after rounding to that unit's display
+  // precision. Selecting the unit from the raw byte count lets values just
+  // below a boundary round up to "1024.0 KB" or "1024.0 MB".
+  const kb = (bytes / 1024).toFixed(1);
+  if (Number(kb) < 1024) {
+    return `${kb} KB`;
   }
-  if (bytes < 1024 * 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  const mb = (bytes / (1024 * 1024)).toFixed(1);
+  if (Number(mb) < 1024) {
+    return `${mb} MB`;
   }
-  return `${gb.toFixed(2)} GB`;
+  const gb = (bytes / (1024 * 1024 * 1024)).toFixed(2);
+  return `${gb} GB`;
 };
 
 /**
