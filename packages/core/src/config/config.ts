@@ -946,6 +946,7 @@ export class Config implements McpContext, AgentLoopContext {
   readonly fakeResponsesNonStrict?: string;
   readonly recordResponses?: string;
   private readonly disableYoloMode: boolean;
+  private readonly launchApprovalMode: ApprovalMode;
   private readonly disableAlwaysAllow: boolean;
   private readonly rawOutput: boolean;
   private readonly acceptRawOutputRisk: boolean;
@@ -1351,6 +1352,7 @@ export class Config implements McpContext, AgentLoopContext {
       params.approvalMode ??
       params.policyEngineConfig?.approvalMode ??
       ApprovalMode.DEFAULT;
+    this.launchApprovalMode = engineApprovalMode;
     this.policyEngine = new PolicyEngine(
       {
         ...params.policyEngineConfig,
@@ -2795,6 +2797,14 @@ export class Config implements McpContext, AgentLoopContext {
     return this.policyEngine.getApprovalMode();
   }
 
+  /**
+   * Returns the approval mode the session was initially launched with.
+   * This serves as the privilege ceiling for automated mode transitions.
+   */
+  getLaunchApprovalMode(): ApprovalMode {
+    return this.launchApprovalMode;
+  }
+
   isPlanMode(): boolean {
     return this.getApprovalMode() === ApprovalMode.PLAN;
   }
@@ -2843,6 +2853,10 @@ export class Config implements McpContext, AgentLoopContext {
       throw new Error(
         'Cannot enable privileged approval modes in an untrusted folder.',
       );
+    }
+
+    if (mode === ApprovalMode.YOLO && this.disableYoloMode) {
+      throw new Error('Cannot enable YOLO mode because YOLO mode is disabled.');
     }
 
     const currentMode = this.getApprovalMode();
