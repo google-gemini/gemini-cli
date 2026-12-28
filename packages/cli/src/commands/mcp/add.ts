@@ -112,7 +112,11 @@ async function addMcpServer(
         args: args?.map(String),
         env: env?.reduce(
           (acc, curr) => {
-            const [key, value] = curr.split('=');
+            // Keep the full value: "VAR=a=b" is the key "VAR" and the value
+            // "a=b" (for example base64 padding or a query string), not the
+            // truncated value "a".
+            const [key, ...valueParts] = curr.split('=');
+            const value = valueParts.join('=');
             if (key && value) {
               acc[key] = value;
             }
