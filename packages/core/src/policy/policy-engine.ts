@@ -575,6 +575,12 @@ export class PolicyEngine {
           );
           return { decision: PolicyDecision.DENY, rule };
         }
+        if (ruleDecision === PolicyDecision.ASK_USER) {
+          debugLogger.debug(
+            `[PolicyEngine.check] Parsing failed for ASK_USER rule, preserving ASK_USER: ${command}`,
+          );
+          return { decision: PolicyDecision.ASK_USER, rule };
+        }
         // Allow if no argument restrictions apply
         return {
           decision: PolicyDecision.ALLOW,
