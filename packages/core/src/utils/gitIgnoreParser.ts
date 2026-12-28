@@ -13,6 +13,7 @@ const ignore = ((ignorePkg as unknown as { default?: () => Ignore }).default ??
 import {
   getNormalizedRelativePath,
   expandWildcardDirectoryPatterns,
+  trimUnescapedTrailingWhitespace,
 } from './ignorePathUtils.js';
 import { isWithinRoot } from './fileUtils.js';
 
@@ -108,8 +109,8 @@ export class GitIgnoreParser implements GitIgnoreFilter {
         const content = fs.readFileSync(gitignorePath, 'utf-8');
         result = false;
         for (const line of content.split(/\r\n|\n|\r/)) {
-          // Leading whitespace is part of the pattern. Only trailing spaces are insignificant.
-          const trimmed = line.trimEnd();
+          // Leading whitespace is part of the pattern. Only unescaped trailing spaces are insignificant.
+          const trimmed = trimUnescapedTrailingWhitespace(line);
           if (trimmed.startsWith('!') && trimmed.slice(1).trim() !== '') {
             result = true;
             break;

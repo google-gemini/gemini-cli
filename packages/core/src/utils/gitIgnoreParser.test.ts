@@ -279,4 +279,32 @@ describe('GitIgnoreParser', () => {
       expect(parser.isIgnored('bar ', false)).toBe(false);
     });
   });
+
+  it('should preserve escaped trailing spaces while stripping unescaped trailing spaces', async () => {
+    const {
+      expandWildcardDirectoryPatterns,
+      trimUnescapedTrailingWhitespace,
+    } = await import('./ignorePathUtils.js');
+
+    expect(trimUnescapedTrailingWhitespace('foo   ')).toBe('foo');
+    expect(trimUnescapedTrailingWhitespace('foo\\ ')).toBe('foo\\ ');
+    expect(trimUnescapedTrailingWhitespace('foo\\   ')).toBe('foo\\ ');
+    expect(trimUnescapedTrailingWhitespace('foo\\\\ ')).toBe('foo\\\\');
+    expect(trimUnescapedTrailingWhitespace('foo\\\\\\ ')).toBe('foo\\\\\\ ');
+    expect(trimUnescapedTrailingWhitespace('!\\ ')).toBe('!\\ ');
+    expect(trimUnescapedTrailingWhitespace('   ')).toBe('');
+
+    // Negation with escaped trailing space should prevent dir/** expansion.
+    const expanded = expandWildcardDirectoryPatterns([
+      'dir/**',
+      '!dir/keep\\ ',
+    ]);
+    expect(expanded).not.toContain('/dir/');
+
+    // Unescaped trailing space after dir/** still expands; escaped trailing space does not.
+    expect(expandWildcardDirectoryPatterns(['dir/**   '])).toContain('/dir/');
+    expect(expandWildcardDirectoryPatterns(['dir/**\\ '])).not.toContain(
+      '/dir/',
+    );
+  });
 });
