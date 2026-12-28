@@ -66,6 +66,11 @@ const GAP = String.raw`[ \t\r:,[\]]*`;
 // contains a quote itself, because its end is ambiguous.
 const QUOTED_PATH = String.raw`(?:(?<!')'([/~][^'\n]*)'|"([/~][^"\n]*)"|‘([/~][^’\n]*)’)(?![\p{L}\p{N}$\\])`;
 
+// Some messages name a source and a destination, for example `'/a' -> '/b'` in
+// Node.js and Python, or `'/a' to '/b'` and `'/b' => '/a'` in GNU tools. Either
+// one can be the denied path, so both are extracted.
+const QUOTED_PATHS = String.raw`${QUOTED_PATH}(?: (?:->|=>|to|from) ${QUOTED_PATH})?`;
+
 // Text up to the next `: `. A space before `/` or `~` starts another path.
 const PATH_TEXT = String.raw`(?:(?!:\s|[ \t][/~])[^\n])*`;
 
@@ -86,16 +91,16 @@ const UNQUOTED_END = String.raw`(?=$|[\s"'’)\]:,;])(?![ \t]+[^\s/~]+/)`;
 
 /** Formats in which tools name the path they were denied. */
 const DENIED_PATH_FORMATS = [
-  // format: /path: operation not permitted
-  String.raw`(?:${QUOTED_PATH}|${PATH_AFTER_COLON}|${PATH_IN_TEXT})${GAP}${DENIAL}`,
-  // format: operation not permitted, open '/path' or Permission denied: '/path'
-  String.raw`${DENIAL}[^'"‘\n]{0,80}${QUOTED_PATH}`,
+  // format: /path: operation not permitted or '/path' to '/path': permission denied
+  String.raw`(?:${QUOTED_PATHS}|${PATH_AFTER_COLON}|${PATH_IN_TEXT})${GAP}${DENIAL}`,
+  // format: operation not permitted, open '/path' or Permission denied: '/path' -> '/path'
+  String.raw`${DENIAL}[^'"‘\n]{0,80}${QUOTED_PATHS}`,
   // format: operation not permitted, open /path
   String.raw`${DENIAL}${GAP}\w+${GAP}([/~](?:[${PATH_CHARS}/:~]*[${PATH_CHARS}/~])?)${UNQUOTED_END}`,
   // format: npm error path /path or npm ERR! path /path
   String.raw`npm[\s!]*[a-z]*err[a-z!]*[\s!]+path[\s!]*([/~][^\n]*?)[ \t\r]*$`,
   // format: FileNotFoundError: [Errno 2] No such file or directory: '/path' (sometimes returned in sandbox denials if directory is hidden)
-  String.raw`filenotfounderror[^'"‘\n]{0,80}${QUOTED_PATH}`,
+  String.raw`filenotfounderror[^'"‘\n]{0,80}${QUOTED_PATHS}`,
 ].map((format) => new RegExp(format, 'gimu'));
 
 // Any absolute path with at least two segments.
@@ -168,9 +173,10 @@ export function parsePosixSandboxDenials(
   const filePaths = new Set<string>();
   const addPaths = (format: RegExp) => {
     for (const match of fullText.matchAll(format)) {
-      const path = match.slice(1).find((group) => group !== undefined);
-      const sanitized = path && sanitizeExtractedPath(path);
-      if (sanitized) filePaths.add(sanitized);
+      for (const path of match.slice(1)) {
+        const sanitized = path && sanitizeExtractedPath(path);
+        if (sanitized) filePaths.add(sanitized);
+      }
     }
   };
 

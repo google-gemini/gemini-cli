@@ -244,6 +244,39 @@ PermissionError: [Errno 13] Permission denied: '/etc/test_sandbox_denial'`;
 
   it.each([
     [
+      'a Node.js error',
+      "Error: EPERM: operation not permitted, copyfile '/work/a.txt' -> '/Users/u/My Files/b.txt'",
+      ['/work/a.txt', '/Users/u/My Files/b.txt'],
+    ],
+    [
+      'a Node.js error on a read-only file system',
+      "Error: EROFS: read-only file system, rename '/work/a.txt' -> '/home/u/b.txt'",
+      ['/work/a.txt', '/home/u/b.txt'],
+    ],
+    [
+      'a Python error',
+      "PermissionError: [Errno 13] Permission denied: '/work/a.txt' -> '/home/u/b.txt'",
+      ['/work/a.txt', '/home/u/b.txt'],
+    ],
+    [
+      'a GNU mv error',
+      "mv: cannot move '/home/u/a.txt' to '/work/b.txt': Permission denied",
+      ['/home/u/a.txt', '/work/b.txt'],
+    ],
+    [
+      'a GNU ln error',
+      "ln: failed to create hard link '/home/u/b.txt' => '/work/a.txt': Permission denied",
+      ['/home/u/b.txt', '/work/a.txt'],
+    ],
+  ])('should extract both paths of %s', (_description, output, expected) => {
+    const parsed = parsePosixSandboxDenials({
+      output,
+    } as unknown as ShellExecutionResult);
+    expect(parsed?.filePaths).toEqual(expected);
+  });
+
+  it.each([
+    [
       'a quote inside a quoted path',
       "Error: EACCES: permission denied, open '/home/u/it's here/new.txt'",
     ],
