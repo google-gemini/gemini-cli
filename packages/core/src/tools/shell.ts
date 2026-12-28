@@ -48,6 +48,8 @@ import {
   hasRedirectionAsync,
   isDefaultHasRedirection,
   detectCommandSubstitution,
+  detectCommandSubstitutionAsync,
+  isBashParserLoaded,
   normalizeCommand,
   escapeShellArg,
   isInteractiveGeminiCommand,
@@ -784,8 +786,15 @@ export class ShellToolInvocation extends BaseToolInvocation<
       };
     }
 
+    // Wait for the Bash parser only while it's loading (for example, right
+    // after startup), so a loaded parser doesn't delay the command. The
+    // PowerShell check doesn't use the Bash parser, so it never waits.
+    const hasCommandSubstitution =
+      getShellConfiguration().shell !== 'bash' || isBashParserLoaded()
+        ? detectCommandSubstitution(strippedCommand)
+        : await detectCommandSubstitutionAsync(strippedCommand);
     if (
-      detectCommandSubstitution(strippedCommand) &&
+      hasCommandSubstitution &&
       !(await this.isCommandSubstitutionAllowed(options))
     ) {
       return {
