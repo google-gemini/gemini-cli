@@ -417,6 +417,50 @@ describe('commentJson', () => {
       );
     });
 
+    it('should resolve a dangling relative link inside a symlinked folder', () => {
+      // ~/.gemini -> dotfiles/gemini, and the settings link inside it
+      // points at ../shared/settings.json (missing). The .. must resolve
+      // from the real folder, so the file lands in dotfiles/shared/.
+      const realDir = path.join(tempDir, 'dotfiles', 'gemini');
+      fs.mkdirSync(realDir, { recursive: true });
+      const linkDir = path.join(tempDir, '.gemini');
+      const danglingTarget = path.join(
+        tempDir,
+        'dotfiles',
+        'shared',
+        'settings.json',
+      );
+      try {
+        fs.symlinkSync(
+          path.join('..', 'shared', 'settings.json'),
+          path.join(realDir, 'settings.json'),
+        );
+        fs.symlinkSync(realDir, linkDir, 'junction');
+      } catch (err) {
+        if (
+          process.platform === 'win32' &&
+          err instanceof Error &&
+          'code' in err &&
+          err.code === 'EPERM'
+        ) {
+          return;
+        }
+        throw err;
+      }
+
+      updateSettingsFilePreservingFormat(path.join(linkDir, 'settings.json'), {
+        theme: 'dark',
+      });
+
+      expect(fs.existsSync(danglingTarget)).toBe(true);
+      expect(fs.readFileSync(danglingTarget, 'utf-8')).toContain(
+        '"theme": "dark"',
+      );
+      expect(
+        fs.existsSync(path.join(tempDir, 'shared', 'settings.json')),
+      ).toBe(false);
+    });
+
     it('should handle ENOENT gracefully if file is missing during read', () => {
       const nonExistentPath = path.join(tempDir, 'missing.json');
       updateSettingsFilePreservingFormat(nonExistentPath, {

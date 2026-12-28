@@ -36,10 +36,16 @@ function writeAtomicSync(filePath: string, content: string): void {
         targetPath = fs.realpathSync(targetPath);
       } catch {
         // Broken link: resolve the link text so the target is created.
-        targetPath = path.resolve(
-          path.dirname(targetPath),
-          fs.readlinkSync(targetPath),
-        );
+        // Resolve the containing folder first: if it is itself a symlink,
+        // a relative link text (e.g. ../shared/settings.json) is relative
+        // to the real folder, not to the folder's link path.
+        let dirPath = path.dirname(targetPath);
+        try {
+          dirPath = fs.realpathSync(dirPath);
+        } catch {
+          // Folder does not exist yet; resolve against the link path.
+        }
+        targetPath = path.resolve(dirPath, fs.readlinkSync(targetPath));
       }
     }
   } catch {
