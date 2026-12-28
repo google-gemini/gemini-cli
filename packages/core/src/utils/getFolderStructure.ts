@@ -117,11 +117,11 @@ async function readFullStructure(
           error.code === 'ENOENT' ||
           error.code === 'EPERM')
       ) {
-        if (currentPath === rootPath && error.code === 'ENOENT') {
+        if (folderInfo === rootNode) {
           debugLogger.warn(
             `Warning: Could not read directory ${currentPath}: ${error.message}`,
           );
-          return null; // Root directory itself not found
+          return null; // Root directory itself cannot be read
         }
         if (error.code === 'ENOENT') {
           // Transient directories (e.g. lock directories like projects.json.lock)

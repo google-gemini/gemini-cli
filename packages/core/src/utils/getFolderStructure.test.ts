@@ -14,6 +14,22 @@ import { GEMINI_DIR } from './paths.js';
 import { debugLogger } from './debugLogger.js';
 import { GEMINI_IGNORE_FILE_NAME } from 'src/config/constants.js';
 
+const { mockReaddir } = vi.hoisted(() => ({
+  mockReaddir: vi.fn(),
+}));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  mockReaddir.mockImplementation(
+    (...args: Parameters<typeof actual.readdir>) => actual.readdir(...args),
+  );
+  return {
+    ...actual,
+    default: actual,
+    readdir: mockReaddir,
+  };
+});
+
 describe('getFolderStructure', () => {
   let testRootDir: string;
 
@@ -386,5 +402,24 @@ ${testRootDir}${path.sep}
         warnSpy.mockRestore();
       }
     });
+
+    it.each(['EACCES', 'EPERM'] as const)(
+      'should return an error message when the root directory fails with %s',
+      async (code) => {
+        const warnSpy = vi
+          .spyOn(debugLogger, 'warn')
+          .mockImplementation(() => {});
+        mockReaddir.mockRejectedValueOnce(
+          Object.assign(new Error(`${code}: permission denied`), { code }),
+        );
+        try {
+          const structure = await getFolderStructure(testRootDir);
+          expect(structure).toContain('Error: Could not read directory');
+          expect(warnSpy).toHaveBeenCalledTimes(1);
+        } finally {
+          warnSpy.mockRestore();
+        }
+      },
+    );
   });
 });
