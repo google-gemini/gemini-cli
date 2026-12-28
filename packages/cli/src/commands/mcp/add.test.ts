@@ -107,6 +107,35 @@ describe('mcp add command', () => {
     );
   });
 
+  it('should reject a non-URL value for the http and sse transports', async () => {
+    const mockProcessExit = vi
+      .spyOn(process, 'exit')
+      .mockImplementation((() => {
+        throw new Error('process.exit called');
+      }) as (code?: number | string | null) => never);
+
+    await expect(
+      parser.parseAsync('add --transport http -s user my-server not-a-url'),
+    ).rejects.toThrow('process.exit called');
+
+    expect(debugLoggerErrorSpy).toHaveBeenCalledWith(
+      'Error: --transport http requires an http(s) URL, got "not-a-url".',
+    );
+    expect(mockProcessExit).toHaveBeenCalledWith(1);
+    expect(mockSetValue).not.toHaveBeenCalled();
+
+    await expect(
+      parser.parseAsync(
+        'add --transport sse -s user my-server ftp://example.com',
+      ),
+    ).rejects.toThrow('process.exit called');
+
+    expect(debugLoggerErrorSpy).toHaveBeenCalledWith(
+      'Error: --transport sse requires an http(s) URL, got "ftp://example.com".',
+    );
+    expect(mockSetValue).not.toHaveBeenCalled();
+  });
+
   it('should add an sse server to user settings', async () => {
     await parser.parseAsync(
       'add --transport sse --scope user -H "X-API-Key: your-key" sse-server https://example.com/sse-endpoint',

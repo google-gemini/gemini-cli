@@ -68,6 +68,25 @@ async function addMcpServer(
 
   let newServer: Partial<MCPServerConfig> = {};
 
+  // For the URL transports the second positional is a URL, not a command.
+  // Reject anything that is not an absolute http(s) URL before it is written
+  // to settings.json, so a typo cannot persist a server that can never connect.
+  if (transport === 'sse' || transport === 'http') {
+    const urlProtocol = (() => {
+      try {
+        return new URL(commandOrUrl).protocol;
+      } catch {
+        return undefined;
+      }
+    })();
+    if (urlProtocol !== 'http:' && urlProtocol !== 'https:') {
+      debugLogger.error(
+        `Error: --transport ${transport} requires an http(s) URL, got "${commandOrUrl}".`,
+      );
+      process.exit(1);
+    }
+  }
+
   const headers = header?.reduce(
     (acc, curr) => {
       const [key, ...valueParts] = curr.split(':');
