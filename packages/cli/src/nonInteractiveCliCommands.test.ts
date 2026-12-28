@@ -8,6 +8,7 @@ import { vi, describe, it, expect, beforeEach } from 'vitest';
 import { FatalInputError } from '@google/gemini-cli-core';
 import { handleSlashCommand } from './nonInteractiveCliCommands.js';
 import { CommandService } from './services/CommandService.js';
+import { SkillCommandLoader } from './services/SkillCommandLoader.js';
 import { CommandKind, type SlashCommand } from './ui/commands/types.js';
 import type { Config } from '@google/gemini-cli-core';
 import type { LoadedSettings } from './config/settings.js';
@@ -134,6 +135,46 @@ describe('handleSlashCommand (non-interactive)', () => {
       mockSettings,
     );
     expect(result).toBe('Use the skill my-skill. fix the flaky test');
+  });
+
+  describe('with the real SkillCommandLoader', () => {
+    async function loadRealSkillCommands() {
+      const skillConfig = {
+        isSkillsSupportEnabled: () => true,
+        getSkillManager: () => ({
+          isAdminEnabled: () => true,
+          getDisplayableSkills: () => [
+            { name: 'my-skill', description: 'My skill' },
+          ],
+        }),
+      } as unknown as Config;
+      const commands = await new SkillCommandLoader(skillConfig).loadCommands(
+        new AbortController().signal,
+      );
+      mockCommands(commands);
+    }
+
+    it('sends the skill name once when no arguments are given', async () => {
+      await loadRealSkillCommands();
+      const result = await handleSlashCommand(
+        '/my-skill',
+        abortController,
+        mockConfig,
+        mockSettings,
+      );
+      expect(result).toBe('Use the skill my-skill');
+    });
+
+    it('prefixes the skill name when arguments are given', async () => {
+      await loadRealSkillCommands();
+      const result = await handleSlashCommand(
+        '/my-skill fix the flaky test',
+        abortController,
+        mockConfig,
+        mockSettings,
+      );
+      expect(result).toBe('Use the skill my-skill. fix the flaky test');
+    });
   });
 
   it('throws for a tool action without a postSubmitPrompt', async () => {
