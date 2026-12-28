@@ -4,13 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fsPromises from 'node:fs/promises';
 import * as os from 'node:os';
 import { getFolderStructure } from './getFolderStructure.js';
 import { FileDiscoveryService } from '../services/fileDiscoveryService.js';
 import * as path from 'node:path';
 import { GEMINI_DIR } from './paths.js';
+import { debugLogger } from './debugLogger.js';
 import { GEMINI_IGNORE_FILE_NAME } from 'src/config/constants.js';
 
 describe('getFolderStructure', () => {
@@ -338,6 +339,52 @@ ${testRootDir}${path.sep}
       expect(structure).toContain('ignored.txt');
       // node_modules is still ignored by default
       expect(structure).toContain(`node_modules${path.sep}...`);
+    });
+  });
+
+  describe('transient directory errors', () => {
+    it('should suppress ENOENT warnings when a subdirectory disappears between enumeration and descent', async () => {
+      await createTestFile('hello.txt');
+      const lockDir = path.join(testRootDir, GEMINI_DIR, 'projects.json.lock');
+      await fsPromises.mkdir(lockDir, { recursive: true });
+
+      const warnSpy = vi
+        .spyOn(debugLogger, 'warn')
+        .mockImplementation(() => {});
+      const realFs = await import('node:fs');
+      const fileService = {
+        shouldIgnoreFile: () => false,
+        shouldIgnoreDirectory: (dirPath: string) => {
+          if (dirPath === lockDir) {
+            realFs.rmSync(lockDir, { recursive: true, force: true });
+          }
+          return false;
+        },
+      } as unknown as FileDiscoveryService;
+
+      try {
+        const structure = await getFolderStructure(testRootDir, {
+          fileService,
+        });
+        expect(structure).toContain('hello.txt');
+        expect(warnSpy).not.toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('should still warn when the root directory itself does not exist', async () => {
+      const missingRoot = path.join(testRootDir, 'does-not-exist');
+      const warnSpy = vi
+        .spyOn(debugLogger, 'warn')
+        .mockImplementation(() => {});
+      try {
+        const structure = await getFolderStructure(missingRoot);
+        expect(structure).toContain('Error: Could not read directory');
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        warnSpy.mockRestore();
+      }
     });
   });
 });

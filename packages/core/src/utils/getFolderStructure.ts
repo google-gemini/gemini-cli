@@ -117,13 +117,21 @@ async function readFullStructure(
           error.code === 'ENOENT' ||
           error.code === 'EPERM')
       ) {
+        if (currentPath === rootPath && error.code === 'ENOENT') {
+          debugLogger.warn(
+            `Warning: Could not read directory ${currentPath}: ${error.message}`,
+          );
+          return null; // Root directory itself not found
+        }
+        if (error.code === 'ENOENT') {
+          // Transient directories (e.g. lock directories like projects.json.lock)
+          // can disappear between enumeration and descent; skip quietly.
+          continue;
+        }
         debugLogger.warn(
           `Warning: Could not read directory ${currentPath}: ${error.message}`,
         );
-        if (currentPath === rootPath && error.code === 'ENOENT') {
-          return null; // Root directory itself not found
-        }
-        // For other EACCES/ENOENT/EPERM on subdirectories, just skip them.
+        // For EACCES/EPERM on subdirectories, warn and skip them.
         continue;
       }
       throw error;
