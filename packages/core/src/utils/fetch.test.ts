@@ -38,6 +38,9 @@ const {
   isPrivateIp,
   isPrivateIpAsync,
   isAddressPrivate,
+  isEnterprisePrivateAddress,
+  isLoopbackHost,
+  sanitizeHostname,
   fetchWithTimeout,
   setGlobalProxy,
   createSafeProxyAgent,
@@ -456,6 +459,49 @@ describe('fetch utils', () => {
       } finally {
         mockHolder.buildConnector = original;
       }
+    });
+  });
+
+  describe('sanitizeHostname and FQDN/case normalization', () => {
+    it('strips IPv6 brackets, trailing FQDN dots, and lowercases hostnames', () => {
+      expect(sanitizeHostname('[::1]')).toBe('::1');
+      expect(sanitizeHostname('[FE80::1]')).toBe('fe80::1');
+      expect(sanitizeHostname('LOCALHOST.')).toBe('localhost');
+      expect(sanitizeHostname('Metadata.Google.Internal.')).toBe(
+        'metadata.google.internal',
+      );
+      expect(sanitizeHostname('sub.localhost..')).toBe('sub.localhost');
+    });
+
+    it('blocks internal and loopback hostnames with trailing dots or uppercase', () => {
+      expect(isAddressPrivate('localhost.')).toBe(true);
+      expect(isAddressPrivate('LOCALHOST')).toBe(true);
+      expect(isAddressPrivate('sub.localhost.')).toBe(true);
+      expect(isAddressPrivate('printer.local.')).toBe(true);
+      expect(isAddressPrivate('metadata.google.internal.')).toBe(true);
+      expect(isAddressPrivate('METADATA.GOOGLE.INTERNAL')).toBe(true);
+      expect(isLoopbackHost('localhost.')).toBe(true);
+      expect(isLoopbackHost('LOCALHOST')).toBe(true);
+      expect(isEnterprisePrivateAddress('metadata.google.internal.')).toBe(
+        true,
+      );
+      expect(isEnterprisePrivateAddress('printer.local.')).toBe(true);
+      expect(isEnterprisePrivateAddress('localhost.')).toBe(false);
+    });
+
+    it('blocks FQDN trailing-dot internal URLs in isPrivateIpAsync without DNS lookup', async () => {
+      await expect(
+        isPrivateIpAsync(
+          'http://metadata.google.internal./computeMetadata/v1/',
+        ),
+      ).resolves.toBe(true);
+      await expect(isPrivateIpAsync('http://localhost./api')).resolves.toBe(
+        true,
+      );
+      await expect(
+        isPrivateIpAsync('http://service.local./status'),
+      ).resolves.toBe(true);
+      expect(dnsPromises.lookup).not.toHaveBeenCalled();
     });
   });
 });
