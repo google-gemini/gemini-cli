@@ -261,21 +261,21 @@ export function updateGlobalFetchTimeouts(
 }
 
 /**
- * Sanitizes a hostname by stripping IPv6 brackets, trailing FQDN dots,
- * and normalizing case to lowercase for consistent security checks.
+ * Sanitizes a hostname by stripping trailing FQDN dots, removing IPv6
+ * brackets, and normalizing case to lowercase for consistent security checks.
  */
 export function sanitizeHostname(hostname: string): string {
-  const unbracketed =
-    hostname.startsWith('[') && hostname.endsWith(']')
-      ? hostname.slice(1, -1)
-      : hostname;
-  let end = unbracketed.length;
-  while (end > 0 && unbracketed.charCodeAt(end - 1) === 46 /* '.' */) {
+  let end = hostname.length;
+  while (end > 0 && hostname.charCodeAt(end - 1) === 46 /* '.' */) {
     end--;
   }
-  const stripped =
-    end === unbracketed.length ? unbracketed : unbracketed.slice(0, end);
-  return stripped.toLowerCase();
+  const strippedDots =
+    end === hostname.length ? hostname : hostname.slice(0, end);
+  const unbracketed =
+    strippedDots.startsWith('[') && strippedDots.endsWith(']')
+      ? strippedDots.slice(1, -1)
+      : strippedDots;
+  return unbracketed.toLowerCase();
 }
 
 /**

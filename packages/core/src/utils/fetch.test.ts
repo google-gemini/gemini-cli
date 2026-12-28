@@ -463,9 +463,12 @@ describe('fetch utils', () => {
   });
 
   describe('sanitizeHostname and FQDN/case normalization', () => {
-    it('strips IPv6 brackets, trailing FQDN dots, and lowercases hostnames', () => {
+    it('strips trailing FQDN dots, IPv6 brackets, and lowercases hostnames', () => {
       expect(sanitizeHostname('[::1]')).toBe('::1');
+      expect(sanitizeHostname('[::1].')).toBe('::1');
+      expect(sanitizeHostname('[::1]..')).toBe('::1');
       expect(sanitizeHostname('[FE80::1]')).toBe('fe80::1');
+      expect(sanitizeHostname('[FE80::1].')).toBe('fe80::1');
       expect(sanitizeHostname('LOCALHOST.')).toBe('localhost');
       expect(sanitizeHostname('Metadata.Google.Internal.')).toBe(
         'metadata.google.internal',
@@ -473,23 +476,32 @@ describe('fetch utils', () => {
       expect(sanitizeHostname('sub.localhost..')).toBe('sub.localhost');
     });
 
-    it('blocks internal and loopback hostnames with trailing dots or uppercase', () => {
+    it('blocks internal, loopback, and bracketed IPv6 hostnames with trailing dots or uppercase', () => {
       expect(isAddressPrivate('localhost.')).toBe(true);
       expect(isAddressPrivate('LOCALHOST')).toBe(true);
       expect(isAddressPrivate('sub.localhost.')).toBe(true);
       expect(isAddressPrivate('printer.local.')).toBe(true);
       expect(isAddressPrivate('metadata.google.internal.')).toBe(true);
       expect(isAddressPrivate('METADATA.GOOGLE.INTERNAL')).toBe(true);
+      expect(isAddressPrivate('[::1].')).toBe(true);
+      expect(isAddressPrivate('[FE80::1].')).toBe(true);
+      expect(isAddressPrivate('[fc00::1].')).toBe(true);
       expect(isLoopbackHost('localhost.')).toBe(true);
       expect(isLoopbackHost('LOCALHOST')).toBe(true);
+      expect(isLoopbackHost('[::1].')).toBe(true);
       expect(isEnterprisePrivateAddress('metadata.google.internal.')).toBe(
         true,
       );
       expect(isEnterprisePrivateAddress('printer.local.')).toBe(true);
+      expect(isEnterprisePrivateAddress('[FC00::1].')).toBe(true);
       expect(isEnterprisePrivateAddress('localhost.')).toBe(false);
     });
 
-    it('blocks FQDN trailing-dot internal URLs in isPrivateIpAsync without DNS lookup', async () => {
+    it('blocks bracketed IPv6 URLs with ports and FQDN trailing-dot internal URLs without DNS lookup', async () => {
+      await expect(isPrivateIp('http://[::1]:8080/api')).resolves.toBe(true);
+      await expect(isPrivateIp('http://[fe80::1]:3000/status')).resolves.toBe(
+        true,
+      );
       await expect(
         isPrivateIpAsync(
           'http://metadata.google.internal./computeMetadata/v1/',
@@ -500,6 +512,12 @@ describe('fetch utils', () => {
       );
       await expect(
         isPrivateIpAsync('http://service.local./status'),
+      ).resolves.toBe(true);
+      await expect(isPrivateIpAsync('http://[::1]:8080/api')).resolves.toBe(
+        true,
+      );
+      await expect(
+        isPrivateIpAsync('http://[fe80::1]:3000/status'),
       ).resolves.toBe(true);
       expect(dnsPromises.lookup).not.toHaveBeenCalled();
     });
