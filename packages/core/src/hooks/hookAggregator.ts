@@ -242,9 +242,12 @@ export class HookAggregator {
    *
    * Tool Selection Strategy:
    * - If any hook specifies NONE mode, no tools are available (most restrictive wins)
-   * - If multiple hooks specify allowedFunctionNames, take their intersection so one
-   *   hook cannot widen restrictions imposed by another
-   * - If the intersection of explicitly provided allowedFunctionNames is empty, fall
+   * - If multiple hooks specify non-empty allowedFunctionNames, take their
+   *   intersection so one hook cannot widen restrictions imposed by another
+   * - An empty allowedFunctionNames list without NONE mode is treated as no
+   *   function-name restriction for backward compatibility (use mode: 'NONE'
+   *   to disable all tools directly)
+   * - If the intersection of non-empty allowedFunctionNames lists is empty, fall
    *   back to NONE mode with an empty allowlist
    * - Otherwise use ANY mode if any hook specifies ANY, else AUTO mode
    * - Function names are sorted for deterministic caching
@@ -271,8 +274,12 @@ export class HookAggregator {
         hasAnyMode = true;
       }
 
-      // Intersect explicitly provided allowlists so a later hook cannot widen restrictions
-      if (toolConfig.allowedFunctionNames !== undefined) {
+      // Intersect non-empty allowlists so a later hook cannot widen restrictions,
+      // while treating [] without NONE mode as no explicit function-name filter.
+      if (
+        toolConfig.allowedFunctionNames &&
+        toolConfig.allowedFunctionNames.length > 0
+      ) {
         const currentSet = new Set(toolConfig.allowedFunctionNames);
         if (allowedFunctionNames === undefined) {
           allowedFunctionNames = currentSet;

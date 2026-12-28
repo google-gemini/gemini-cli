@@ -367,6 +367,95 @@ describe('HookAggregator', () => {
       expect(toolConfig?.mode).toBe('NONE');
       expect(toolConfig?.allowedFunctionNames).toEqual([]);
     });
+
+    it('should preserve AUTO mode when a single hook returns an empty allowlist', () => {
+      const results: HookExecutionResult[] = [
+        {
+          hookConfig: {
+            type: HookType.Command,
+            command: 'test-command',
+            timeout: 30000,
+          },
+          eventName: HookEventName.BeforeToolSelection,
+          success: true,
+          output: {
+            hookSpecificOutput: {
+              hookEventName: 'BeforeToolSelection',
+              toolConfig: {
+                mode: 'AUTO',
+                allowedFunctionNames: [],
+              },
+            },
+          } as BeforeToolSelectionOutput,
+          duration: 100,
+        },
+      ];
+
+      const aggregated = aggregator.aggregateResults(
+        results,
+        HookEventName.BeforeToolSelection,
+      );
+
+      expect(aggregated.success).toBe(true);
+      const output = aggregated.finalOutput as BeforeToolSelectionOutput;
+      const toolConfig = output.hookSpecificOutput?.toolConfig;
+      expect(toolConfig?.mode).toBe('AUTO');
+      expect(toolConfig?.allowedFunctionNames).toEqual([]);
+    });
+
+    it('should ignore empty allowlist without NONE mode when intersecting with a non-empty list', () => {
+      const results: HookExecutionResult[] = [
+        {
+          hookConfig: {
+            type: HookType.Command,
+            command: 'test-command',
+            timeout: 30000,
+          },
+          eventName: HookEventName.BeforeToolSelection,
+          success: true,
+          output: {
+            hookSpecificOutput: {
+              hookEventName: 'BeforeToolSelection',
+              toolConfig: {
+                mode: 'AUTO',
+                allowedFunctionNames: [],
+              },
+            },
+          } as BeforeToolSelectionOutput,
+          duration: 100,
+        },
+        {
+          hookConfig: {
+            type: HookType.Command,
+            command: 'test-command',
+            timeout: 30000,
+          },
+          eventName: HookEventName.BeforeToolSelection,
+          success: true,
+          output: {
+            hookSpecificOutput: {
+              hookEventName: 'BeforeToolSelection',
+              toolConfig: {
+                mode: 'ANY',
+                allowedFunctionNames: ['read_file'],
+              },
+            },
+          } as BeforeToolSelectionOutput,
+          duration: 150,
+        },
+      ];
+
+      const aggregated = aggregator.aggregateResults(
+        results,
+        HookEventName.BeforeToolSelection,
+      );
+
+      expect(aggregated.success).toBe(true);
+      const output = aggregated.finalOutput as BeforeToolSelectionOutput;
+      const toolConfig = output.hookSpecificOutput?.toolConfig;
+      expect(toolConfig?.mode).toBe('ANY');
+      expect(toolConfig?.allowedFunctionNames).toEqual(['read_file']);
+    });
   });
 
   describe('BeforeModel/AfterModel merge strategy', () => {

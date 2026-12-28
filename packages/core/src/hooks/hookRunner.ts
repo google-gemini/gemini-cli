@@ -42,6 +42,20 @@ const EXIT_CODE_SUCCESS = 0;
 const EXIT_CODE_NON_BLOCKING_ERROR = 1;
 
 /**
+ * Events whose blocking/stop decisions (decision: 'block' | 'deny' or continue: false)
+ * are enforced by the runtime. Short-circuiting on other events (such as
+ * BeforeToolSelection) would skip downstream hooks without blocking execution.
+ */
+const BLOCKING_HOOK_EVENTS = new Set<HookEventName>([
+  HookEventName.BeforeTool,
+  HookEventName.AfterTool,
+  HookEventName.BeforeAgent,
+  HookEventName.AfterAgent,
+  HookEventName.BeforeModel,
+  HookEventName.AfterModel,
+]);
+
+/**
  * Hook runner that executes command hooks
  */
 export class HookRunner {
@@ -154,7 +168,9 @@ export class HookRunner {
       results.push(result);
 
       // Stop sequential dispatch immediately once a hook blocks or requests stop
+      // on events whose blocking/stop decisions are enforced by the runtime.
       if (
+        BLOCKING_HOOK_EVENTS.has(eventName) &&
         result.output &&
         (result.output.decision === 'block' ||
           result.output.decision === 'deny' ||
