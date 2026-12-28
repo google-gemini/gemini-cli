@@ -6,7 +6,11 @@
 
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { isSubpath, resolveToRealPath } from './paths.js';
+import {
+  hasBlockedPathSegment,
+  isSubpath,
+  resolveToRealPath,
+} from './paths.js';
 import { debugLogger } from './debugLogger.js';
 
 // Simple console logger for import processing
@@ -418,7 +422,20 @@ export function validateImportPath(
     })
     .filter((dir): dir is string => dir !== null);
 
-  return realAllowedDirs.some((realAllowedDir) =>
+  const containingDirs = realAllowedDirs.filter((realAllowedDir) =>
     isSubpath(realAllowedDir, resolvedPath),
+  );
+  if (containingDirs.length === 0) {
+    return false;
+  }
+
+  // Imports inline file contents into the model context, so they must not
+  // bypass the sensitive-path block that read_file enforces via
+  // isPathWithinWorkspace. Check the path relative to each containing
+  // allowed directory (as workspaceContext and the built-in safety checker
+  // do) so a project that itself lives under e.g. node_modules is not
+  // rejected wholesale, while @./.env, @./.git/config and similar are.
+  return !containingDirs.some((realAllowedDir) =>
+    hasBlockedPathSegment(path.relative(realAllowedDir, resolvedPath)),
   );
 }

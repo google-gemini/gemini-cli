@@ -481,6 +481,38 @@ describe('memoryImportProcessor', () => {
       );
     });
 
+    it('should reject imports of sensitive files inside the project root', async () => {
+      // Regression test: a GEMINI.md shipped by third-party code must not be
+      // able to inline .env contents into the model context via @import,
+      // bypassing the block read_file enforces on the same path.
+      const content = 'Library notes.\n@../../.env\n';
+      const projectRoot = testPath('test', 'project');
+      const basePath = testPath(projectRoot, 'vendor', 'lib');
+
+      const result = await processImports(
+        content,
+        basePath,
+        true,
+        undefined,
+        projectRoot,
+      );
+      expect(result.content).toContain(
+        '<!-- Import failed: ../../.env - Path traversal attempt -->',
+      );
+      expect(mockedFs.readFile).not.toHaveBeenCalled();
+
+      const flatResult = await processImports(
+        content,
+        basePath,
+        true,
+        undefined,
+        projectRoot,
+        'flat',
+      );
+      expect(flatResult.content).not.toMatch(/--- File: .*\.env ---/);
+      expect(mockedFs.readFile).not.toHaveBeenCalled();
+    });
+
     it('should build import tree structure', async () => {
       const content = 'Main content @./nested.md @./simple.md';
       const projectRoot = testPath('test', 'project');
@@ -907,6 +939,71 @@ describe('memoryImportProcessor', () => {
         );
       } finally {
         // Cleanup
+        fsSync.rmSync(testRoot, { recursive: true, force: true });
+      }
+    });
+
+    it('should reject sensitive paths inside allowed directories', () => {
+      const basePath = path.resolve(testPath('base'));
+
+      for (const importPath of [
+        '.env',
+        './.env',
+        '.env.local',
+        'config/.env.production',
+        '.git/config',
+        'node_modules/some-package/index.md',
+        'gha-creds-1234.json',
+      ]) {
+        expect(validateImportPath(importPath, basePath, [basePath])).toBe(
+          false,
+        );
+      }
+    });
+
+    it('should still allow safe env templates and normal files', () => {
+      const basePath = path.resolve(testPath('base'));
+
+      expect(validateImportPath('.env.example', basePath, [basePath])).toBe(
+        true,
+      );
+      expect(validateImportPath('docs/guide.md', basePath, [basePath])).toBe(
+        true,
+      );
+    });
+
+    it('should reject a symlink inside the project that points at .env', () => {
+      const tmpDir = fsSync.realpathSync(os.tmpdir());
+      const testRoot = fsSync.mkdtempSync(path.join(tmpDir, 'gemini-test-'));
+      const allowedDir = path.join(testRoot, 'allowed');
+
+      try {
+        fsSync.mkdirSync(allowedDir, { recursive: true });
+        fsSync.writeFileSync(path.join(allowedDir, '.env'), 'SECRET=1');
+
+        try {
+          fsSync.symlinkSync(
+            path.join(allowedDir, '.env'),
+            path.join(allowedDir, 'notes.md'),
+            'file',
+          );
+        } catch (err: unknown) {
+          if (
+            process.platform === 'win32' &&
+            err &&
+            typeof err === 'object' &&
+            'code' in err &&
+            err.code === 'EPERM'
+          ) {
+            return;
+          }
+          throw err;
+        }
+
+        expect(validateImportPath('notes.md', allowedDir, [allowedDir])).toBe(
+          false,
+        );
+      } finally {
         fsSync.rmSync(testRoot, { recursive: true, force: true });
       }
     });
