@@ -489,10 +489,17 @@ export class CodeAssistServer implements ContentGenerator {
     });
 
     return (async function* (server: CodeAssistServer): AsyncGenerator<T> {
+      const input =
+        res.data instanceof Readable ? res.data : Readable.from(res.data);
       const rl = readline.createInterface({
-        input: Readable.from(res.data),
+        input,
         crlfDelay: Infinity, // Recognizes '\r\n' and '\n' as line breaks
       });
+
+      const ignorePostExitError = () => {
+        // Absorb late stream errors (e.g. node-fetch emitting AbortError on
+        // response.body) emitted after the consumer has already exited.
+      };
 
       let bufferedLines: string[] = [];
 
@@ -520,17 +527,23 @@ export class CodeAssistServer implements ContentGenerator {
         yield parsed;
       }
 
-      for await (const line of rl) {
-        if (line.startsWith('data: ')) {
-          bufferedLines.push(line.slice(6).trim());
-        } else if (line === '') {
-          yield* flushBuffer();
+      try {
+        for await (const line of rl) {
+          if (line.startsWith('data: ')) {
+            bufferedLines.push(line.slice(6).trim());
+          } else if (line === '') {
+            yield* flushBuffer();
+          }
+          // Ignore other lines like comments or id fields
         }
-        // Ignore other lines like comments or id fields
-      }
 
-      // Flush any remaining buffered event if the stream ended without a trailing blank line.
-      yield* flushBuffer();
+        // Flush any remaining buffered event if the stream ended without a trailing blank line.
+        yield* flushBuffer();
+      } finally {
+        input.on('error', ignorePostExitError);
+        rl.on('error', ignorePostExitError);
+        rl.close();
+      }
     })(this);
   }
 

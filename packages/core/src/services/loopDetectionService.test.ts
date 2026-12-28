@@ -807,6 +807,103 @@ describe('LoopDetectionService', () => {
       }
       expect(loggers.logLoopDetected).not.toHaveBeenCalled();
     });
+
+    it('should not detect a loop for long Unicode dividers inside multi-line chunks (e.g. GSD summary banners)', () => {
+      service.reset('');
+      const summaryChunk = [
+        'Check Login: Try to log in.',
+        '',
+        '━'.repeat(66),
+        ' GSD ► VERIFICATION COMPLETE',
+        '━'.repeat(66),
+        '',
+        'Next recommended action: Run /gsd to continue.',
+      ].join('\n');
+
+      const result = service.addAndCheck(createContentEvent(summaryChunk));
+      expect(result.count).toBe(0);
+      expect(loggers.logLoopDetected).not.toHaveBeenCalled();
+    });
+
+    it('should not detect a loop for indented or CRLF ASCII/Unicode dividers inside multi-line chunks', () => {
+      service.reset('');
+      const multiDividerChunk = [
+        'Summary header',
+        '  ' + '='.repeat(70),
+        '\t' + '_'.repeat(70),
+        ' ' + '─'.repeat(70) + ' ',
+        '═'.repeat(70),
+        'Summary footer',
+      ].join('\r\n');
+
+      const result = service.addAndCheck(createContentEvent(multiDividerChunk));
+      expect(result.count).toBe(0);
+      expect(loggers.logLoopDetected).not.toHaveBeenCalled();
+    });
+
+    it('should not detect a loop when a long divider line is split across consecutive stream chunks', () => {
+      service.reset('');
+      const chunk1 = 'Check Login: Try to log in.\n' + '━'.repeat(35);
+      const chunk2 = '━'.repeat(35) + '\n GSD ► VERIFICATION COMPLETE\n';
+
+      expect(service.addAndCheck(createContentEvent(chunk1)).count).toBe(0);
+      expect(service.addAndCheck(createContentEvent(chunk2)).count).toBe(0);
+      expect(loggers.logLoopDetected).not.toHaveBeenCalled();
+    });
+
+    it('should not detect a loop for inline divider headers, spaced rules, progress bars, or wide padded boxes', () => {
+      const cases = [
+        'GSD ► PHASE COMPLETE ' + '━'.repeat(65) + '\nDone.\n',
+        'Summary:\n' + '- '.repeat(40) + '\nDone.\n',
+        'Context: [' + '█'.repeat(65) + '] 100%\n',
+        '┌' +
+          '─'.repeat(75) +
+          '┐\n│ OK' +
+          ' '.repeat(72) +
+          '│\n└' +
+          '─'.repeat(75) +
+          '┘\n',
+      ];
+
+      for (const content of cases) {
+        service.reset('');
+        const result = service.addAndCheck(createContentEvent(content));
+        expect(result.count).toBe(0);
+      }
+      expect(loggers.logLoopDetected).not.toHaveBeenCalled();
+    });
+
+    it('should still detect a loop for repeating uppercase/numeric text (no accidental ASCII range in divider regex)', () => {
+      service.reset('');
+      // Characters in ASCII 43..95 ('+' through '_') must not be treated as dividers
+      const repeatedChunk =
+        'STATUS_ERROR_500_RETRY_FAILED_CHECK_LOGS_NOW_AGAIN'.slice(
+          0,
+          CONTENT_CHUNK_SIZE,
+        );
+      let result = { count: 0 };
+      for (let i = 0; i < CONTENT_LOOP_THRESHOLD; i++) {
+        result = service.addAndCheck(createContentEvent(repeatedChunk));
+      }
+      expect(result.count).toBe(1);
+      expect(loggers.logLoopDetected).toHaveBeenCalledTimes(1);
+    });
+
+    it('should still detect a real repeating prose loop even when separated by divider lines', () => {
+      service.reset('');
+      const repeatedBlock =
+        '━'.repeat(66) +
+        '\n' +
+        createRepetitiveContent(1, CONTENT_CHUNK_SIZE) +
+        '\n';
+
+      let result = { count: 0 };
+      for (let i = 0; i < CONTENT_LOOP_THRESHOLD; i++) {
+        result = service.addAndCheck(createContentEvent(repeatedBlock));
+      }
+      expect(result.count).toBe(1);
+      expect(loggers.logLoopDetected).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('Strike Management', () => {
@@ -843,6 +940,49 @@ describe('LoopDetectionService', () => {
       // If the model sends a NEW event, it should not immediately trigger.
       const newEvent = createContentEvent('Recovery text');
       expect(service.addAndCheck(newEvent).count).toBe(0);
+    });
+
+    it('should not immediately re-trigger Strike 2 on clean content after clearDetection following a content loop', () => {
+      service.reset('');
+      const repeatedContent = createRepetitiveContent(1, CONTENT_CHUNK_SIZE);
+
+      let strike1 = { count: 0 };
+      for (let i = 0; i < CONTENT_LOOP_THRESHOLD; i++) {
+        strike1 = service.addAndCheck(createContentEvent(repeatedContent));
+      }
+      expect(strike1.count).toBe(1);
+
+      // Caller clears detection to start a recovery turn (_recoverFromLoop)
+      service.clearDetection();
+
+      // Model responds with completely normal, non-repetitive prose
+      const recoveryResult = service.addAndCheck(
+        createContentEvent(
+          'Understood! Here is a concise summary of the verification results.',
+        ),
+      );
+      expect(recoveryResult.count).toBe(0);
+    });
+
+    it('should still trigger Strike 2 if content actually loops again after clearDetection', () => {
+      service.reset('');
+      const repeatedContent = createRepetitiveContent(1, CONTENT_CHUNK_SIZE);
+
+      let strike1 = { count: 0 };
+      for (let i = 0; i < CONTENT_LOOP_THRESHOLD; i++) {
+        strike1 = service.addAndCheck(createContentEvent(repeatedContent));
+      }
+      expect(strike1.count).toBe(1);
+
+      service.clearDetection();
+
+      // Model starts repeating a different sentence again in the recovery turn
+      const secondLoopContent = createRepetitiveContent(2, CONTENT_CHUNK_SIZE);
+      let strike2 = { count: 0 };
+      for (let i = 0; i < CONTENT_LOOP_THRESHOLD; i++) {
+        strike2 = service.addAndCheck(createContentEvent(secondLoopContent));
+      }
+      expect(strike2.count).toBe(2);
     });
   });
 
