@@ -736,6 +736,44 @@ describe('CodeAssistServer', () => {
     }).rejects.toThrow('Mid-stream network reset');
   });
 
+  it('should destroy the underlying stream when the consumer exits early without aborting', async () => {
+    const { server, mockRequest } = createTestServer();
+    const { PassThrough } = await import('node:stream');
+    const mockBody = new PassThrough();
+
+    mockBody.write(
+      'data: ' +
+        JSON.stringify({
+          response: {
+            candidates: [{ content: { parts: [{ text: 'chunk1' }] } }],
+          },
+        }) +
+        '\n\n',
+    );
+    mockBody.write(
+      'data: ' +
+        JSON.stringify({
+          response: {
+            candidates: [{ content: { parts: [{ text: 'chunk2' }] } }],
+          },
+        }) +
+        '\n\n',
+    );
+
+    mockRequest.mockResolvedValue({ data: mockBody });
+
+    const stream = await server.requestStreamingPost(
+      'streamGenerateContent',
+      {},
+    );
+
+    for await (const _chunk of stream) {
+      break;
+    }
+
+    expect(mockBody.destroyed).toBe(true);
+  });
+
   it('should call the onboardUser endpoint', async () => {
     const { server } = createTestServer();
 

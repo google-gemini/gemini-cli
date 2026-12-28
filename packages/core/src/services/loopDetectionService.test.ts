@@ -855,6 +855,8 @@ describe('LoopDetectionService', () => {
       const cases = [
         'GSD ► PHASE COMPLETE ' + '━'.repeat(65) + '\nDone.\n',
         'Summary:\n' + '- '.repeat(40) + '\nDone.\n',
+        'Summary:\n' + Array(40).fill('*').join(' ') + '\nDone.\n',
+        'Summary:\n' + Array(40).fill('-').join(' ') + '\nDone.\n',
         'Context: [' + '█'.repeat(65) + '] 100%\n',
         '┌' +
           '─'.repeat(75) +
@@ -870,6 +872,20 @@ describe('LoopDetectionService', () => {
         const result = service.addAndCheck(createContentEvent(content));
         expect(result.count).toBe(0);
       }
+      expect(loggers.logLoopDetected).not.toHaveBeenCalled();
+    });
+
+    it('should strip standard 3-char spaced Markdown horizontal rules without trailing whitespace', () => {
+      service.reset('');
+      const repeatedRules = 'Intro\n* * *\n- - -\n_ _ _\n';
+      let result = { count: 0 };
+      for (let i = 0; i < CONTENT_LOOP_THRESHOLD + 5; i++) {
+        result = service.addAndCheck(createContentEvent('* * *\n- - -\n_ _ _'));
+        expect(result.count).toBe(0);
+      }
+      expect(service.addAndCheck(createContentEvent(repeatedRules)).count).toBe(
+        0,
+      );
       expect(loggers.logLoopDetected).not.toHaveBeenCalled();
     });
 

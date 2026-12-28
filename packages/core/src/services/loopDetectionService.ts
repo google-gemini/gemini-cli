@@ -396,8 +396,7 @@ export class LoopDetectionService {
     // without resetting tracking, so visual banners do not false-positive while
     // genuine repeating prose loops around them are still caught.
     const sanitizedContent = content
-      .replace(/(?:[-+_=*\u2500-\u259F][ \t]+){3,}[-+_=*\u2500-\u259F]?/g, '')
-      .replace(/[-+_=*\u2500-\u259F]{3,}/g, '')
+      .replace(/(?:[-+_=*\u2500-\u259F][ \t]*){3,}/g, '')
       .replace(/[ \t]{2,}/g, ' ');
     this.streamContentHistory += sanitizedContent;
 

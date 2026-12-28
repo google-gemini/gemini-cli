@@ -543,6 +543,7 @@ export class CodeAssistServer implements ContentGenerator {
         input.on('error', ignorePostExitError);
         rl.on('error', ignorePostExitError);
         rl.close();
+        input.destroy();
       }
     })(this);
   }
