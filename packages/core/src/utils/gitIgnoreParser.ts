@@ -153,7 +153,14 @@ export class GitIgnoreParser implements GitIgnoreFilter {
           // - If `a/b/.gitignore` defines `c` then it needs to be changed to `/a/b/**/c`
           // - If `a/b/.gitignore` defines `c/d` then it needs to be changed to `/a/b/c/d`
 
-          if (!isAnchoredInFile && !p.includes('/')) {
+          // A trailing slash only marks a directory pattern; it does not anchor
+          // the pattern. Git anchors a pattern only when a slash is at the
+          // beginning or in the middle, so `node_modules/` in a nested
+          // .gitignore still matches at any depth below that directory.
+          const patternWithoutTrailingSlash = p.endsWith('/')
+            ? p.slice(0, -1)
+            : p;
+          if (!isAnchoredInFile && !patternWithoutTrailingSlash.includes('/')) {
             // If no slash and not anchored in file, it matches files in any
             // subdirectory.
             newPattern = path.posix.join('**', p);
