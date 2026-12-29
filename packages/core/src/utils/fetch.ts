@@ -491,7 +491,10 @@ export function createSafeProxyAgent(
   )?.trim();
   let proxyHostname: string | undefined;
   try {
-    proxyHostname = sanitizeHostname(new URL(trimmedProxy).hostname);
+    const urlString = trimmedProxy.includes('://')
+      ? trimmedProxy
+      : `http://${trimmedProxy}`;
+    proxyHostname = sanitizeHostname(new URL(urlString).hostname);
   } catch {
     proxyHostname = undefined;
   }
