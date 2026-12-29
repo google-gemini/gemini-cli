@@ -156,6 +156,18 @@ describe('normalizeUrl', () => {
 });
 
 describe('parsePrompt', () => {
+  interface ValidUrlsTestCase {
+    name: string;
+    prompt: string;
+    expectedUrls: string[];
+  }
+
+  interface UrlErrorTestCase {
+    name: string;
+    prompt: string;
+    expectedError: string;
+  }
+
   it('should extract valid URLs separated by whitespace', () => {
     const prompt = 'Go to https://example.com and http://google.com';
     const { validUrls, errors } = parsePrompt(prompt);
@@ -166,14 +178,176 @@ describe('parsePrompt', () => {
     expect(validUrls[1]).toBe('http://google.com/');
   });
 
-  it('should accept URLs with trailing punctuation', () => {
+  it('should strip trailing punctuation from URLs', () => {
     const prompt = 'Check https://example.com.';
     const { validUrls, errors } = parsePrompt(prompt);
 
     expect(errors).toHaveLength(0);
     expect(validUrls).toHaveLength(1);
-    expect(validUrls[0]).toBe('https://example.com./');
+    expect(validUrls[0]).toBe('https://example.com/');
   });
+
+  it.each<ValidUrlsTestCase>([
+    {
+      name: 'comma-separated list',
+      prompt:
+        'Check https://example.com/, https://example.com/what-we-bake/, https://example.com/how-we-bake/, and https://example.com/order-and-find-us/ and verify that all headings render properly.',
+      expectedUrls: [
+        'https://example.com/',
+        'https://example.com/what-we-bake/',
+        'https://example.com/how-we-bake/',
+        'https://example.com/order-and-find-us/',
+      ],
+    },
+    {
+      name: 'comma after a path',
+      prompt:
+        'Check https://example.com/a/, https://example.com/b/ and https://example.com/c/',
+      expectedUrls: [
+        'https://example.com/a/',
+        'https://example.com/b/',
+        'https://example.com/c/',
+      ],
+    },
+    {
+      name: 'comma after a host',
+      prompt: 'See https://example.com,',
+      expectedUrls: ['https://example.com/'],
+    },
+    {
+      name: 'semicolon after a host',
+      prompt: 'See https://example.com;',
+      expectedUrls: ['https://example.com/'],
+    },
+    {
+      name: 'colon after a path',
+      prompt: 'See https://example.com/docs:',
+      expectedUrls: ['https://example.com/docs'],
+    },
+    {
+      name: 'unmatched parenthesis',
+      prompt: 'See https://en.wikipedia.org/wiki/Coffee)',
+      expectedUrls: ['https://en.wikipedia.org/wiki/Coffee'],
+    },
+    {
+      name: 'period after balanced parentheses',
+      prompt: 'See https://en.wikipedia.org/wiki/Foo_(bar).',
+      expectedUrls: ['https://en.wikipedia.org/wiki/Foo_(bar)'],
+    },
+    {
+      name: 'extra ) after balanced parentheses',
+      prompt: 'See https://example.com/(a)).',
+      expectedUrls: ['https://example.com/(a)'],
+    },
+    {
+      name: 'comma after parentheses in a query',
+      prompt: 'See https://example.com/a?q=(b),',
+      expectedUrls: ['https://example.com/a?q=(b)'],
+    },
+    {
+      name: 'unmatched ) after an exclamation mark',
+      prompt: 'See https://example.com/a!).',
+      expectedUrls: ['https://example.com/a!'],
+    },
+    {
+      name: 'unmatched brackets of different types',
+      prompt: 'See https://example.com/a)].',
+      expectedUrls: ['https://example.com/a'],
+    },
+    {
+      name: 'extra ] after balanced brackets',
+      prompt: 'See https://example.com/[x]].',
+      expectedUrls: ['https://example.com/[x]'],
+    },
+    {
+      name: 'extra } after balanced braces',
+      prompt: 'See https://example.com/{a}}',
+      expectedUrls: ['https://example.com/%7Ba%7D'],
+    },
+    {
+      name: 'comma after a port',
+      prompt: 'See https://example.com:8080,',
+      expectedUrls: ['https://example.com:8080/'],
+    },
+    {
+      name: 'comma after an IPv6 host',
+      prompt: 'See http://[::1],',
+      expectedUrls: ['http://[::1]/'],
+    },
+    {
+      name: 'comma after a list in a query',
+      prompt: 'See https://example.com/?tags=a,b,',
+      expectedUrls: ['https://example.com/?tags=a,b'],
+    },
+  ])(
+    'should trim trailing punctuation from URLs ($name)',
+    ({ prompt, expectedUrls }) => {
+      expect(parsePrompt(prompt)).toEqual({
+        validUrls: expectedUrls,
+        errors: [],
+      });
+    },
+  );
+
+  it.each<ValidUrlsTestCase>([
+    {
+      name: 'unmatched closing brackets',
+      prompt: 'https://example.com/' + ')'.repeat(100_000),
+      expectedUrls: ['https://example.com/'],
+    },
+    {
+      name: 'period after balanced brackets',
+      prompt:
+        'https://example.com/' + '('.repeat(50_000) + ')'.repeat(50_000) + '.',
+      expectedUrls: [
+        'https://example.com/' + '('.repeat(50_000) + ')'.repeat(50_000),
+      ],
+    },
+    {
+      name: 'mixed sentence punctuation',
+      prompt: 'https://example.com/' + '.,;:'.repeat(25_000),
+      expectedUrls: ['https://example.com/'],
+    },
+  ])(
+    'should trim trailing punctuation from long tokens ($name)',
+    ({ prompt, expectedUrls }) => {
+      expect(parsePrompt(prompt)).toEqual({
+        validUrls: expectedUrls,
+        errors: [],
+      });
+    },
+  );
+
+  it.each<ValidUrlsTestCase>([
+    {
+      name: 'balanced parentheses',
+      prompt: 'See https://en.wikipedia.org/wiki/Foo_(bar)',
+      expectedUrls: ['https://en.wikipedia.org/wiki/Foo_(bar)'],
+    },
+    {
+      name: 'balanced pair after an unmatched )',
+      prompt: 'See https://example.com/a)(b)',
+      expectedUrls: ['https://example.com/a)(b)'],
+    },
+    {
+      name: 'question mark',
+      prompt: 'See https://example.com/?',
+      expectedUrls: ['https://example.com/?'],
+    },
+    {
+      name: 'exclamation mark',
+      prompt: 'See https://example.com/!',
+      expectedUrls: ['https://example.com/!'],
+    },
+  ])(
+    'should keep trailing characters that belong to the URL ($name)',
+    ({ prompt, expectedUrls }) => {
+      expect(parsePrompt(prompt)).toEqual({
+        validUrls: expectedUrls,
+        errors: [],
+      });
+    },
+  );
 
   it.each([
     {
@@ -209,6 +383,53 @@ describe('parsePrompt', () => {
     });
   });
 
+  it.each<UrlErrorTestCase>([
+    {
+      name: 'wrapped URL before a period',
+      prompt: 'Read (https://example.com).',
+      expectedError: 'Malformed URL detected: "(https://example.com).".',
+    },
+    {
+      name: 'URL in double quotes',
+      prompt: 'Read "https://example.com"',
+      expectedError: 'Malformed URL detected: ""https://example.com"".',
+    },
+    {
+      name: 'URL in backticks',
+      prompt: 'Read `https://example.com`',
+      expectedError: 'Malformed URL detected: "`https://example.com`".',
+    },
+    {
+      name: 'URL in angle brackets',
+      prompt: 'Read <https://example.com>',
+      expectedError: 'Malformed URL detected: "<https://example.com>".',
+    },
+    {
+      name: 'Markdown link',
+      prompt: 'Read [docs](https://example.com)',
+      expectedError: 'Malformed URL detected: "[docs](https://example.com)".',
+    },
+    {
+      name: 'unsupported protocol before a comma',
+      prompt: 'Read ftp://example.com/file.txt,',
+      expectedError:
+        'Unsupported protocol in URL: "ftp://example.com/file.txt,". Only http and https are supported.',
+    },
+    {
+      name: 'missing host before a comma',
+      prompt: 'Read http://,',
+      expectedError: 'Malformed URL detected: "http://,".',
+    },
+  ])(
+    'should show the original token in errors ($name)',
+    ({ prompt, expectedError }) => {
+      expect(parsePrompt(prompt)).toEqual({
+        validUrls: [],
+        errors: [expectedError],
+      });
+    },
+  );
+
   it('should handle prompts with no URLs', () => {
     const prompt = 'hello world';
     const { validUrls, errors } = parsePrompt(prompt);
@@ -222,7 +443,7 @@ describe('parsePrompt', () => {
     const { validUrls, errors } = parsePrompt(prompt);
 
     expect(validUrls).toHaveLength(1);
-    expect(validUrls[0]).toBe('https://google.com,/');
+    expect(validUrls[0]).toBe('https://google.com/');
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain('ftp://bad.com');
   });
@@ -474,6 +695,26 @@ describe('WebFetchTool', () => {
       expect(result.llmContent).toContain('[Blocked Host] http://localhost');
     });
 
+    it('should skip local URLs followed by punctuation', async () => {
+      vi.spyOn(fetchUtils, 'isPrivateIp').mockResolvedValue(false);
+
+      const tool = new WebFetchTool(mockConfig, bus);
+      const params = {
+        prompt: 'fetch http://localhost, and http://127.0.0.1,',
+      };
+      const invocation = tool.build(params);
+      const result = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(result.error?.message).toContain(
+        'All requested URLs were skipped: [Blocked Host] http://localhost/, [Blocked Host] http://127.0.0.1/',
+      );
+      expect(JSON.stringify(result)).not.toContain('localhost,');
+      expect(fetchUtils.fetchWithTimeout).not.toHaveBeenCalled();
+      expect(mockGenerateContent).not.toHaveBeenCalled();
+    });
+
     it('should fallback to all public URLs if primary fails', async () => {
       vi.spyOn(fetchUtils, 'isPrivateIp').mockResolvedValue(false);
 
@@ -689,6 +930,31 @@ describe('WebFetchTool', () => {
         title: 'Confirm Web Fetch',
         prompt: 'fetch https://example.com',
         urls: ['https://example.com/'],
+        onConfirm: expect.any(Function),
+      });
+    });
+
+    it('should list comma-separated URLs without trailing punctuation', async () => {
+      const tool = new WebFetchTool(mockConfig, bus);
+      const params = {
+        prompt:
+          'Check https://example.com/, https://example.com/what-we-bake/, https://example.com/how-we-bake/, and https://example.com/order-and-find-us/ and verify that all headings render properly.',
+      };
+      const invocation = tool.build(params);
+      const confirmationDetails = await invocation.shouldConfirmExecute(
+        new AbortController().signal,
+      );
+
+      expect(confirmationDetails).toEqual({
+        type: 'info',
+        title: 'Confirm Web Fetch',
+        prompt: params.prompt,
+        urls: [
+          'https://example.com/',
+          'https://example.com/what-we-bake/',
+          'https://example.com/how-we-bake/',
+          'https://example.com/order-and-find-us/',
+        ],
         onConfirm: expect.any(Function),
       });
     });
