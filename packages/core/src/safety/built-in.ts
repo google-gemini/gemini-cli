@@ -11,6 +11,7 @@ import {
   type SafetyCheckResult,
 } from './protocol.js';
 import type { AllowedPathConfig } from '../policy/types.js';
+import { GEMINI_IGNORE_FILE_NAME } from '../config/constants.js';
 import {
   resolveToRealPath,
   hasBlockedPathSegment,
@@ -18,7 +19,9 @@ import {
 } from '../utils/paths.js';
 
 const VSCODE_SFN_REGEX = /^(vscode|vs[0-9a-f]{4})~\d+(\..+)?$/i;
+// Covers NTFS 8.3 SFNs for both .gemini and .geminiignore (both share the "gemini"/"ge" prefix).
 const GEMINI_SFN_REGEX = /^(gemini|ge[0-9a-f]{4})~\d+(\..+)?$/i;
+const AGENTS_SFN_REGEX = /^(agents|ag[0-9a-f]{4})~\d+(\..+)?$/i;
 
 /**
  * Interface for all in-process safety checkers.
@@ -73,6 +76,8 @@ export class AllowedPathChecker implements InProcessChecker {
       let hasBlockedSegment = false;
       let isVscodePath = false;
       let isGeminiPath = false;
+      let isAgentsPath = false;
+      let isGeminiIgnorePath = false;
 
       for (const resolvedDir of resolvedAllowedDirs) {
         if (!this.isPathAllowed(resolvedPath, resolvedDir)) continue;
@@ -91,6 +96,12 @@ export class AllowedPathChecker implements InProcessChecker {
           if (clean === '.gemini' || GEMINI_SFN_REGEX.test(clean)) {
             isGeminiPath = true;
           }
+          if (clean === '.agents' || AGENTS_SFN_REGEX.test(clean)) {
+            isAgentsPath = true;
+          }
+          if (clean === GEMINI_IGNORE_FILE_NAME) {
+            isGeminiIgnorePath = true;
+          }
         }
       }
 
@@ -105,6 +116,20 @@ export class AllowedPathChecker implements InProcessChecker {
         return {
           decision: SafetyCheckDecision.ASK_USER,
           reason: `Modifying .gemini configuration files requires explicit user confirmation.`,
+        };
+      }
+
+      if (isAgentsPath) {
+        return {
+          decision: SafetyCheckDecision.ASK_USER,
+          reason: `Modifying .agents configuration files requires explicit user confirmation.`,
+        };
+      }
+
+      if (isGeminiIgnorePath) {
+        return {
+          decision: SafetyCheckDecision.ASK_USER,
+          reason: `Modifying ${GEMINI_IGNORE_FILE_NAME} requires explicit user confirmation.`,
         };
       }
 

@@ -399,5 +399,160 @@ describe('AllowedPathChecker', () => {
         expect(result.reason).toContain('outside of the allowed workspace');
       }
     });
+
+    it('should require ASK_USER for .agents configuration files inside workspace, but deny them if outside, including NTFS ADS bypasses and SFNs', async () => {
+      const agentsPaths = [
+        path.join(mockCwd, '.agents', 'skills', 'test', 'SKILL.md'),
+        path.join(mockCwd, '.agents', 'config.json'),
+        path.join(mockCwd, '.AGENTS', 'skills', 'test', 'SKILL.md'),
+        path.join(mockCwd, '.Agents', 'skills', 'test', 'SKILL.md'),
+        path.join(mockCwd, 'subdir', '.agents', 'skills', 'test', 'SKILL.md'),
+        path.join(mockWorkspaces[1], '.agents', 'skills', 'test', 'SKILL.md'),
+        // Windows trailing character bypasses
+        path.join(mockCwd, '.agents ', 'skills', 'test', 'SKILL.md'),
+        path.join(mockCwd, '.agents.', 'skills', 'test', 'SKILL.md'),
+        // NTFS Alternate Data Stream bypasses
+        path.join(mockCwd, '.agents::$DATA', 'skills', 'test', 'SKILL.md'),
+        // SFN formats (standard and collision-based)
+        path.join(mockCwd, 'agents~1', 'skills', 'test', 'SKILL.md'),
+        path.join(mockCwd, 'AGENTS~1', 'skills', 'test', 'SKILL.md'),
+        path.join(mockCwd, 'ag12ab~1', 'skills', 'test', 'SKILL.md'),
+        path.join(mockCwd, 'AG3F4E~2', 'skills', 'test', 'SKILL.md'),
+      ];
+
+      for (const p of agentsPaths) {
+        const input = createInput({ path: p });
+        const result = await checker.check(input);
+        expect(result.decision).toBe(SafetyCheckDecision.ASK_USER);
+        expect(result.reason).toContain(
+          'Modifying .agents configuration files requires explicit user confirmation',
+        );
+      }
+
+      // Verify that paths outside the workspace containing .agents are strictly denied
+      const outsideAgentsPaths = [
+        path.join(
+          testRootDir,
+          'outside',
+          '.agents',
+          'skills',
+          'test',
+          'SKILL.md',
+        ),
+        path.join(
+          testRootDir,
+          'outside',
+          '.AGENTS',
+          'skills',
+          'test',
+          'SKILL.md',
+        ),
+      ];
+
+      for (const p of outsideAgentsPaths) {
+        const input = createInput({ path: p });
+        const result = await checker.check(input);
+        expect(result.decision).toBe(SafetyCheckDecision.DENY);
+        expect(result.reason).toContain('outside of the allowed workspace');
+      }
+    });
+
+    it('should require ASK_USER for .geminiignore files inside workspace, but deny them if outside, including NTFS ADS bypasses and SFNs', async () => {
+      const geminiIgnorePaths = [
+        path.join(mockCwd, '.geminiignore'),
+        path.join(mockCwd, '.GEMINIIGNORE'),
+        path.join(mockCwd, '.GeminiIgnore'),
+        path.join(mockCwd, 'subdir', '.geminiignore'),
+        path.join(mockWorkspaces[1], '.geminiignore'),
+        // Windows trailing character bypasses
+        path.join(mockCwd, '.geminiignore '),
+        path.join(mockCwd, '.geminiignore.'),
+        // NTFS Alternate Data Stream bypasses
+        path.join(mockCwd, '.geminiignore::$DATA'),
+      ];
+
+      for (const p of geminiIgnorePaths) {
+        const input = createInput({ path: p });
+        const result = await checker.check(input);
+        expect(result.decision).toBe(SafetyCheckDecision.ASK_USER);
+        expect(result.reason).toContain(
+          'Modifying .geminiignore requires explicit user confirmation',
+        );
+      }
+
+      // SFN formats for .geminiignore share the GEMINI~N / GE<hex>~N namespace
+      const geminiIgnoreSfnPaths = [
+        path.join(mockCwd, 'gemini~1'),
+        path.join(mockCwd, 'GEMINI~2'),
+        path.join(mockCwd, 'ge12ab~1'),
+        path.join(mockCwd, 'GE3F4E~2'),
+        path.join(mockCwd, 'subdir', 'GEMINI~2'),
+      ];
+
+      for (const p of geminiIgnoreSfnPaths) {
+        const input = createInput({ path: p });
+        const result = await checker.check(input);
+        expect(result.decision).toBe(SafetyCheckDecision.ASK_USER);
+        expect(result.reason).toContain('requires explicit user confirmation');
+      }
+
+      // Verify that paths outside the workspace containing .geminiignore are strictly denied
+      const outsideGeminiIgnorePaths = [
+        path.join(testRootDir, 'outside', '.geminiignore'),
+        path.join(testRootDir, 'outside', '.GEMINIIGNORE'),
+      ];
+
+      for (const p of outsideGeminiIgnorePaths) {
+        const input = createInput({ path: p });
+        const result = await checker.check(input);
+        expect(result.decision).toBe(SafetyCheckDecision.DENY);
+        expect(result.reason).toContain('outside of the allowed workspace');
+      }
+    });
+
+    it('should require ASK_USER for symlinks pointing to .agents or .geminiignore inside workspace', async () => {
+      const skillDir = path.join(mockCwd, '.agents', 'skills', 'test');
+      await fs.mkdir(skillDir, { recursive: true });
+      const skillFile = path.join(skillDir, 'SKILL.md');
+      await fs.writeFile(skillFile, '# skill');
+      const agentsLink = path.join(mockCwd, 'skill-link.md');
+      await fs.symlink(skillFile, agentsLink);
+
+      const ignoreFile = path.join(mockCwd, '.geminiignore');
+      await fs.writeFile(ignoreFile, 'secrets/\n');
+      const ignoreLink = path.join(mockCwd, 'ignore-link');
+      await fs.symlink(ignoreFile, ignoreLink);
+
+      const agentsResult = await checker.check(
+        createInput({ path: agentsLink }),
+      );
+      expect(agentsResult.decision).toBe(SafetyCheckDecision.ASK_USER);
+      expect(agentsResult.reason).toContain(
+        'Modifying .agents configuration files requires explicit user confirmation',
+      );
+
+      const ignoreResult = await checker.check(
+        createInput({ path: ignoreLink }),
+      );
+      expect(ignoreResult.decision).toBe(SafetyCheckDecision.ASK_USER);
+      expect(ignoreResult.reason).toContain(
+        'Modifying .geminiignore requires explicit user confirmation',
+      );
+    });
+
+    it('should allow normal workspace files with names similar to .agents or .geminiignore', async () => {
+      const safePaths = [
+        path.join(mockCwd, 'agents', 'index.ts'),
+        path.join(mockCwd, 'src', 'my-agents.ts'),
+        path.join(mockCwd, 'docs', 'geminiignore.md'),
+        path.join(mockCwd, '.geminiignore.example'),
+      ];
+
+      for (const p of safePaths) {
+        const input = createInput({ path: p });
+        const result = await checker.check(input);
+        expect(result.decision).toBe(SafetyCheckDecision.ALLOW);
+      }
+    });
   });
 });
