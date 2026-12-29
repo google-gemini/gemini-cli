@@ -16,6 +16,7 @@ import {
   stripShellWrapper,
 } from '../../utils/shell-utils.js';
 import {
+  hasBlockedPathSegment,
   isSubpath,
   isTrustedSystemPath,
   resolveToRealPath,
@@ -205,14 +206,42 @@ function resolvePathFollowingSymlinks(arg: string, cwd: string): string | null {
   return curr;
 }
 
+function hasBlockedRelativeSegment(
+  workspaceRoot: string,
+  resolvedPath: string,
+): boolean {
+  const pathModule = getPlatformPath();
+  let root = pathModule.resolve(workspaceRoot);
+  let target = pathModule.resolve(resolvedPath);
+  if (
+    process.platform === 'win32' &&
+    (root.includes('~') || target.includes('~'))
+  ) {
+    try {
+      root = resolveToRealPath(root);
+      target = resolveToRealPath(target);
+    } catch {
+      // Keep resolved lexical paths if realpath resolution fails
+    }
+  }
+  if (process.platform === 'darwin') {
+    root = root.toLowerCase();
+    target = target.toLowerCase();
+  }
+  return hasBlockedPathSegment(pathModule.relative(root, target));
+}
+
 /**
- * Checks whether an argument provided to a file-reading command points outside the workspace
- * or resolves via symbolic link to a target outside the workspace.
+ * Checks whether an argument points outside the workspace or resolves via
+ * symbolic link to a target outside the workspace. When `checkBlockedSegments`
+ * is true, also rejects paths targeting blocked sensitive segments (such as
+ * .env, .git, node_modules, or gha-creds-*.json) relative to the workspace.
  */
 function isPathEscapingWorkspace(
   arg: string,
   workspaceRoot: string,
   cwd: string,
+  checkBlockedSegments = false,
 ): boolean {
   if (!arg || typeof arg !== 'string') return false;
 
@@ -236,20 +265,32 @@ function isPathEscapingWorkspace(
   }
 
   if (isSubpath(workspaceRoot, resolved)) {
-    return false;
+    return checkBlockedSegments
+      ? hasBlockedRelativeSegment(workspaceRoot, resolved)
+      : false;
   }
 
   // Handle cases where workspaceRoot itself has a symlink ancestor (e.g. /var -> /private/var on macOS)
   try {
     const realWorkspace = fs.realpathSync(workspaceRoot);
     if (realWorkspace !== workspaceRoot && isSubpath(realWorkspace, resolved)) {
-      return false;
+      return checkBlockedSegments
+        ? hasBlockedRelativeSegment(realWorkspace, resolved)
+        : false;
     }
   } catch {
     // workspaceRoot does not exist on disk; rely on lexical workspaceRoot check above.
   }
 
   return true;
+}
+
+function isPathOutsideOrBlocked(
+  arg: string,
+  workspaceRoot: string,
+  cwd: string,
+): boolean {
+  return isPathEscapingWorkspace(arg, workspaceRoot, cwd, true);
 }
 
 /**
@@ -364,6 +405,95 @@ const RG_VALUE_SHORT_FLAGS = new Set([
   'E',
   'r',
 ]);
+const GREP_NON_FILE_VALUE_LONG_FLAGS = new Set([
+  '--regexp',
+  '--exclude',
+  '--exclude-dir',
+  '--include',
+  '--max-count',
+  '--after-context',
+  '--before-context',
+  '--context',
+  '--devices',
+  '--directories',
+  '--label',
+  '--binary-files',
+]);
+const RG_NON_FILE_VALUE_LONG_FLAGS = new Set([
+  '--regexp',
+  '--glob',
+  '--iglob',
+  '--type',
+  '--type-not',
+  '--type-add',
+  '--type-clear',
+  '--max-count',
+  '--max-depth',
+  '--max-columns',
+  '--max-filesize',
+  '--after-context',
+  '--before-context',
+  '--context',
+  '--context-separator',
+  '--field-context-separator',
+  '--field-match-separator',
+  '--replace',
+  '--encoding',
+  '--color',
+  '--colors',
+  '--engine',
+  '--sort',
+  '--sortr',
+  '--threads',
+  '--dfa-size-limit',
+  '--regex-size-limit',
+  '--path-separator',
+]);
+const FIND_FILE_PREDICATES = new Set([
+  '-newer',
+  '-anewer',
+  '-cnewer',
+  '-samefile',
+]);
+const GIT_NON_PATH_VALUE_FLAGS = new Set([
+  '-S',
+  '-G',
+  '--grep',
+  '--author',
+  '--committer',
+  '--since',
+  '--after',
+  '--until',
+  '--before',
+  '--max-count',
+  '-n',
+  '--skip',
+  '--glob',
+  '--exclude',
+  '--decorate-refs',
+  '--decorate-refs-exclude',
+]);
+
+/**
+ * Inspects a clustered short option (e.g. `-e`, `-ie`, `-e.env`, `-g`) for
+ * value-taking short flags, returning the first matching value flag and whether
+ * it consumes the following argv entry.
+ */
+function inspectClusteredShortValueFlag(
+  arg: string,
+  valueShortFlags: ReadonlySet<string>,
+): { flag: string; consumedNext: boolean } | null {
+  if (!arg.startsWith('-') || arg.startsWith('--') || arg.length <= 1) {
+    return null;
+  }
+  for (let j = 1; j < arg.length; j++) {
+    const ch = arg[j];
+    if (valueShortFlags.has(ch)) {
+      return { flag: ch, consumedNext: j === arg.length - 1 };
+    }
+  }
+  return null;
+}
 
 /**
  * Extracts a pattern-file path from a short-option cluster containing `-f`
@@ -451,7 +581,8 @@ function isSafeToCallWithExec(
 
   if (
     effectiveCwd !== effectiveWorkspace &&
-    !isSubpath(effectiveWorkspace, effectiveCwd)
+    (!isSubpath(effectiveWorkspace, effectiveCwd) ||
+      hasBlockedRelativeSegment(effectiveWorkspace, effectiveCwd))
   ) {
     return false;
   }
@@ -496,12 +627,12 @@ function isSafeToCallWithExec(
           continue;
         }
         hasPath = true;
-        if (isPathEscapingWorkspace(arg, effectiveWorkspace, effectiveCwd)) {
+        if (isPathOutsideOrBlocked(arg, effectiveWorkspace, effectiveCwd)) {
           return false;
         }
       }
       if (!hasPath) {
-        if (isPathEscapingWorkspace('~', effectiveWorkspace, effectiveCwd)) {
+        if (isPathOutsideOrBlocked('~', effectiveWorkspace, effectiveCwd)) {
           return false;
         }
       }
@@ -565,7 +696,7 @@ function isSafeToCallWithExec(
             }
           }
         }
-        if (isPathEscapingWorkspace(arg, effectiveWorkspace, effectiveCwd)) {
+        if (isPathOutsideOrBlocked(arg, effectiveWorkspace, effectiveCwd)) {
           return false;
         }
       }
@@ -574,6 +705,7 @@ function isSafeToCallWithExec(
 
     if (cmd === 'grep') {
       let passedDoubleDash = false;
+      let hasExplicitPattern = false;
       for (let i = 1; i < args.length; i++) {
         const arg = args[i];
         if (!passedDoubleDash) {
@@ -592,12 +724,25 @@ function isSafeToCallWithExec(
             return false;
           }
           if (arg === '--file' || arg.startsWith('--file=')) {
+            hasExplicitPattern = true;
             const fileArg = arg.startsWith('--file=')
               ? arg.slice(7)
               : args[++i];
             if (
               !fileArg ||
-              isPathEscapingWorkspace(fileArg, effectiveWorkspace, effectiveCwd)
+              isPathOutsideOrBlocked(fileArg, effectiveWorkspace, effectiveCwd)
+            ) {
+              return false;
+            }
+            continue;
+          }
+          if (arg === '--exclude-from' || arg.startsWith('--exclude-from=')) {
+            const fileArg = arg.startsWith('--exclude-from=')
+              ? arg.slice('--exclude-from='.length)
+              : args[++i];
+            if (
+              !fileArg ||
+              isPathOutsideOrBlocked(fileArg, effectiveWorkspace, effectiveCwd)
             ) {
               return false;
             }
@@ -609,12 +754,13 @@ function isSafeToCallWithExec(
             GREP_VALUE_SHORT_FLAGS,
           );
           if (shortFileMatch.matched) {
+            hasExplicitPattern = true;
             if (shortFileMatch.consumedNext) {
               i++;
             }
             if (
               !shortFileMatch.fileArg ||
-              isPathEscapingWorkspace(
+              isPathOutsideOrBlocked(
                 shortFileMatch.fileArg,
                 effectiveWorkspace,
                 effectiveCwd,
@@ -626,6 +772,9 @@ function isSafeToCallWithExec(
           }
           if (arg.startsWith('-')) {
             if (arg.includes('=')) {
+              if (arg.startsWith('--regexp=')) {
+                hasExplicitPattern = true;
+              }
               const val = arg.slice(arg.indexOf('=') + 1);
               if (
                 isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd)
@@ -635,19 +784,67 @@ function isSafeToCallWithExec(
               continue;
             }
 
+            let existingHyphenEntry = false;
             try {
               const stat = fs.lstatSync(path.resolve(effectiveCwd, arg), {
                 throwIfNoEntry: false,
               });
-              if (!stat) {
+              existingHyphenEntry = Boolean(stat);
+            } catch {
+              existingHyphenEntry = false;
+            }
+
+            if (!existingHyphenEntry) {
+              if (GREP_NON_FILE_VALUE_LONG_FLAGS.has(arg)) {
+                if (arg === '--regexp') {
+                  hasExplicitPattern = true;
+                }
+                const val = args[++i];
+                if (
+                  val &&
+                  isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd)
+                ) {
+                  return false;
+                }
                 continue;
               }
-            } catch {
+
+              const shortValMatch = inspectClusteredShortValueFlag(
+                arg,
+                GREP_VALUE_SHORT_FLAGS,
+              );
+              if (shortValMatch) {
+                if (shortValMatch.flag === 'e') {
+                  hasExplicitPattern = true;
+                }
+                if (shortValMatch.consumedNext) {
+                  const val = args[++i];
+                  if (
+                    val &&
+                    isPathEscapingWorkspace(
+                      val,
+                      effectiveWorkspace,
+                      effectiveCwd,
+                    )
+                  ) {
+                    return false;
+                  }
+                }
+                continue;
+              }
+
               continue;
             }
           }
         }
-        if (isPathEscapingWorkspace(arg, effectiveWorkspace, effectiveCwd)) {
+        if (!hasExplicitPattern) {
+          hasExplicitPattern = true;
+          if (isPathEscapingWorkspace(arg, effectiveWorkspace, effectiveCwd)) {
+            return false;
+          }
+          continue;
+        }
+        if (isPathOutsideOrBlocked(arg, effectiveWorkspace, effectiveCwd)) {
           return false;
         }
       }
@@ -696,6 +893,8 @@ function isSafeToCallWithExec(
     }
     let passedDoubleDash = false;
     let seenNonOption = false;
+    let inExpression = false;
+    let nextArgIsFilePredicate = false;
     for (let i = 1; i < args.length; i++) {
       const arg = args[i];
       if (!passedDoubleDash) {
@@ -706,8 +905,15 @@ function isSafeToCallWithExec(
         if (/^-[HLPEXdsx]*L/.test(arg)) {
           return false;
         }
+        if (arg === '!' || arg === '(' || arg === ')' || arg === ',') {
+          inExpression = true;
+          nextArgIsFilePredicate = false;
+          continue;
+        }
         if (arg.startsWith('-')) {
           if (arg.includes('=')) {
+            inExpression = true;
+            nextArgIsFilePredicate = false;
             const val = arg.slice(arg.indexOf('=') + 1);
             if (
               isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd)
@@ -718,23 +924,60 @@ function isSafeToCallWithExec(
           }
           // BSD/macOS find accepts leading `-f <path>`, `-f<path>`, and
           // clustered options like `-Hf<path>` / `-Lf<path>` before paths.
-          if (!seenNonOption && /^-[HLPEXdsx]*f/.test(arg)) {
+          if (!seenNonOption && !inExpression && /^-[HLPEXdsx]*f/.test(arg)) {
             const fIdx = arg.indexOf('f');
             const pathArg =
               fIdx < arg.length - 1 ? arg.slice(fIdx + 1) : args[++i];
             if (
               !pathArg ||
-              isPathEscapingWorkspace(pathArg, effectiveWorkspace, effectiveCwd)
+              isPathOutsideOrBlocked(pathArg, effectiveWorkspace, effectiveCwd)
             ) {
               return false;
             }
             continue;
           }
+          if (!seenNonOption && !inExpression && /^-[HLPEXdsx]+$/.test(arg)) {
+            continue;
+          }
+          inExpression = true;
+          nextArgIsFilePredicate = FIND_FILE_PREDICATES.has(arg);
           continue;
         }
+      } else if (seenNonOption) {
+        if (arg === '!' || arg === '(' || arg === ')' || arg === ',') {
+          inExpression = true;
+          nextArgIsFilePredicate = false;
+          continue;
+        }
+        if (arg.startsWith('-')) {
+          inExpression = true;
+          if (arg.includes('=')) {
+            nextArgIsFilePredicate = false;
+            const val = arg.slice(arg.indexOf('=') + 1);
+            if (
+              isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd)
+            ) {
+              return false;
+            }
+            continue;
+          }
+          nextArgIsFilePredicate = FIND_FILE_PREDICATES.has(arg);
+          continue;
+        }
+      } else if (!inExpression && (arg === '!' || arg === '(')) {
+        inExpression = true;
+        nextArgIsFilePredicate = false;
+        continue;
       }
       seenNonOption = true;
-      if (isPathEscapingWorkspace(arg, effectiveWorkspace, effectiveCwd)) {
+      if (!inExpression || nextArgIsFilePredicate) {
+        nextArgIsFilePredicate = false;
+        if (isPathOutsideOrBlocked(arg, effectiveWorkspace, effectiveCwd)) {
+          return false;
+        }
+      } else if (
+        isPathEscapingWorkspace(arg, effectiveWorkspace, effectiveCwd)
+      ) {
         return false;
       }
     }
@@ -763,6 +1006,7 @@ function isSafeToCallWithExec(
     }
 
     let passedDoubleDash = false;
+    let hasExplicitPattern = false;
     for (let i = 1; i < args.length; i++) {
       const arg = args[i];
       if (!passedDoubleDash) {
@@ -771,10 +1015,23 @@ function isSafeToCallWithExec(
           continue;
         }
         if (arg === '--file' || arg.startsWith('--file=')) {
+          hasExplicitPattern = true;
           const fileArg = arg.startsWith('--file=') ? arg.slice(7) : args[++i];
           if (
             !fileArg ||
-            isPathEscapingWorkspace(fileArg, effectiveWorkspace, effectiveCwd)
+            isPathOutsideOrBlocked(fileArg, effectiveWorkspace, effectiveCwd)
+          ) {
+            return false;
+          }
+          continue;
+        }
+        if (arg === '--ignore-file' || arg.startsWith('--ignore-file=')) {
+          const fileArg = arg.startsWith('--ignore-file=')
+            ? arg.slice('--ignore-file='.length)
+            : args[++i];
+          if (
+            !fileArg ||
+            isPathOutsideOrBlocked(fileArg, effectiveWorkspace, effectiveCwd)
           ) {
             return false;
           }
@@ -786,12 +1043,13 @@ function isSafeToCallWithExec(
           RG_VALUE_SHORT_FLAGS,
         );
         if (shortFileMatch.matched) {
+          hasExplicitPattern = true;
           if (shortFileMatch.consumedNext) {
             i++;
           }
           if (
             !shortFileMatch.fileArg ||
-            isPathEscapingWorkspace(
+            isPathOutsideOrBlocked(
               shortFileMatch.fileArg,
               effectiveWorkspace,
               effectiveCwd,
@@ -802,7 +1060,14 @@ function isSafeToCallWithExec(
           continue;
         }
         if (arg.startsWith('-')) {
+          if (arg === '--files') {
+            hasExplicitPattern = true;
+            continue;
+          }
           if (arg.includes('=')) {
+            if (arg.startsWith('--regexp=')) {
+              hasExplicitPattern = true;
+            }
             const val = arg.slice(arg.indexOf('=') + 1);
             if (
               isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd)
@@ -812,19 +1077,63 @@ function isSafeToCallWithExec(
             continue;
           }
 
+          let existingHyphenEntry = false;
           try {
             const stat = fs.lstatSync(path.resolve(effectiveCwd, arg), {
               throwIfNoEntry: false,
             });
-            if (!stat) {
+            existingHyphenEntry = Boolean(stat);
+          } catch {
+            existingHyphenEntry = false;
+          }
+
+          if (!existingHyphenEntry) {
+            if (RG_NON_FILE_VALUE_LONG_FLAGS.has(arg)) {
+              if (arg === '--regexp') {
+                hasExplicitPattern = true;
+              }
+              const val = args[++i];
+              if (
+                val &&
+                isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd)
+              ) {
+                return false;
+              }
               continue;
             }
-          } catch {
+
+            const shortValMatch = inspectClusteredShortValueFlag(
+              arg,
+              RG_VALUE_SHORT_FLAGS,
+            );
+            if (shortValMatch) {
+              if (shortValMatch.flag === 'e') {
+                hasExplicitPattern = true;
+              }
+              if (shortValMatch.consumedNext) {
+                const val = args[++i];
+                if (
+                  val &&
+                  isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd)
+                ) {
+                  return false;
+                }
+              }
+              continue;
+            }
+
             continue;
           }
         }
       }
-      if (isPathEscapingWorkspace(arg, effectiveWorkspace, effectiveCwd)) {
+      if (!hasExplicitPattern) {
+        hasExplicitPattern = true;
+        if (isPathEscapingWorkspace(arg, effectiveWorkspace, effectiveCwd)) {
+          return false;
+        }
+        continue;
+      }
+      if (isPathOutsideOrBlocked(arg, effectiveWorkspace, effectiveCwd)) {
         return false;
       }
     }
@@ -836,6 +1145,12 @@ function isSafeToCallWithExec(
     return isSafeGitCommand(args, {
       isPathEscaping: (arg, currentCwd) =>
         isPathEscapingWorkspace(
+          arg,
+          effectiveWorkspace,
+          currentCwd ?? effectiveCwd,
+        ),
+      isPathBlocked: (arg, currentCwd) =>
+        isPathOutsideOrBlocked(
           arg,
           effectiveWorkspace,
           currentCwd ?? effectiveCwd,
@@ -859,9 +1174,7 @@ function isSafeToCallWithExec(
     // Special-case sed -n {N|M,N}p
     if (args.length <= 4 && args[1] === '-n' && isValidSedNArg(args[2])) {
       if (args[3]) {
-        if (
-          isPathEscapingWorkspace(args[3], effectiveWorkspace, effectiveCwd)
-        ) {
+        if (isPathOutsideOrBlocked(args[3], effectiveWorkspace, effectiveCwd)) {
           return false;
         }
       }
@@ -906,6 +1219,7 @@ export function isGitCommand(cmd: string): boolean {
 
 export interface SafeGitCommandOptions {
   isPathEscaping: (arg: string, currentCwd?: string) => boolean;
+  isPathBlocked?: (arg: string, currentCwd?: string) => boolean;
   resolveNextCwd?: (dirArg: string, currentCwd?: string) => string;
   initialCwd?: string;
 }
@@ -933,21 +1247,36 @@ function parseGitInvocation(
   options?: SafeGitCommandOptions,
 ): ParsedGitInvocation {
   const isPathEscaping = options?.isPathEscaping;
+  const isPathBlocked = options?.isPathBlocked;
   const resolveNextCwd = options?.resolveNextCwd;
   let hasUnsafeGlobalOption = false;
   let hasPathEscape = false;
   let runningCwd = options?.initialCwd;
-  const deferredGlobalPaths: string[] = [];
+  const deferredGitDirPaths: string[] = [];
+  const deferredWorkTreePaths: string[] = [];
 
   const finalize = (
     idx: number,
     subcommand: ReadOnlyGitSubcommand | null,
   ): ParsedGitInvocation => {
     if (isPathEscaping) {
-      for (const pathArg of deferredGlobalPaths) {
+      // --git-dir is expected to point to a repo's .git directory inside the workspace,
+      // so validate workspace containment without rejecting the .git segment itself.
+      for (const pathArg of deferredGitDirPaths) {
         if (isPathEscaping(pathArg, runningCwd)) {
           hasPathEscape = true;
           break;
+        }
+      }
+      if (!hasPathEscape) {
+        for (const pathArg of deferredWorkTreePaths) {
+          if (
+            isPathEscaping(pathArg, runningCwd) ||
+            isPathBlocked?.(pathArg, runningCwd)
+          ) {
+            hasPathEscape = true;
+            break;
+          }
         }
       }
     }
@@ -991,7 +1320,10 @@ function parseGitInvocation(
       if (!dirArg) {
         hasPathEscape = true;
       } else if (isPathEscaping) {
-        if (isPathEscaping(dirArg, runningCwd)) {
+        if (
+          isPathEscaping(dirArg, runningCwd) ||
+          isPathBlocked?.(dirArg, runningCwd)
+        ) {
           hasPathEscape = true;
         } else if (resolveNextCwd) {
           runningCwd = resolveNextCwd(dirArg, runningCwd);
@@ -1006,12 +1338,15 @@ function parseGitInvocation(
       arg === '--work-tree' ||
       arg.startsWith('--work-tree=')
     ) {
+      const isGitDir = arg === '--git-dir' || arg.startsWith('--git-dir=');
       const eqIdx = arg.indexOf('=');
       const pathArg = eqIdx !== -1 ? arg.slice(eqIdx + 1) : args[++idx];
       if (!pathArg) {
         hasPathEscape = true;
+      } else if (isGitDir) {
+        deferredGitDirPaths.push(pathArg);
       } else {
-        deferredGlobalPaths.push(pathArg);
+        deferredWorkTreePaths.push(pathArg);
       }
       continue;
     }
@@ -1048,8 +1383,11 @@ function parseGitInvocation(
 function gitSubcommandPathsEscapeWorkspace(
   subcommandArgs: readonly string[],
   isPathEscaping: (arg: string, currentCwd?: string) => boolean,
+  isPathBlocked: ((arg: string, currentCwd?: string) => boolean) | undefined,
   finalCwd: string | undefined,
 ): boolean {
+  const isFileDisallowed = (arg: string) =>
+    isPathEscaping(arg, finalCwd) || Boolean(isPathBlocked?.(arg, finalCwd));
   let passedDoubleDash = false;
   for (let i = 0; i < subcommandArgs.length; i++) {
     const arg = subcommandArgs[i];
@@ -1060,20 +1398,27 @@ function gitSubcommandPathsEscapeWorkspace(
       }
       if (arg === '-O' || arg === '--orderfile') {
         const orderFile = subcommandArgs[++i];
-        if (!orderFile || isPathEscaping(orderFile, finalCwd)) {
+        if (!orderFile || isFileDisallowed(orderFile)) {
           return true;
         }
         continue;
       }
       if (arg.startsWith('-O') && arg.length > 2) {
-        if (isPathEscaping(arg.slice(2), finalCwd)) {
+        if (isFileDisallowed(arg.slice(2))) {
           return true;
         }
         continue;
       }
       if (arg.startsWith('--orderfile=')) {
         const orderFile = arg.slice('--orderfile='.length);
-        if (!orderFile || isPathEscaping(orderFile, finalCwd)) {
+        if (!orderFile || isFileDisallowed(orderFile)) {
+          return true;
+        }
+        continue;
+      }
+      if (GIT_NON_PATH_VALUE_FLAGS.has(arg)) {
+        const val = subcommandArgs[++i];
+        if (val && isPathEscaping(val, finalCwd)) {
           return true;
         }
         continue;
@@ -1082,7 +1427,7 @@ function gitSubcommandPathsEscapeWorkspace(
         continue;
       }
     }
-    if (isPathEscaping(arg, finalCwd)) {
+    if (isFileDisallowed(arg)) {
       return true;
     }
   }
@@ -1115,6 +1460,7 @@ export function isSafeGitCommand(
       !gitSubcommandPathsEscapeWorkspace(
         subcommandArgs,
         options.isPathEscaping,
+        options.isPathBlocked,
         finalCwd,
       )
     );
@@ -1263,7 +1609,7 @@ function isBase64CommandSafe(
   let passedDoubleDash = false;
   const isAllowedInputOperand = (val: string): boolean =>
     val === '-' ||
-    !isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd);
+    !isPathOutsideOrBlocked(val, effectiveWorkspace, effectiveCwd);
 
   for (let i = 1; i < args.length; i++) {
     const arg = args[i];

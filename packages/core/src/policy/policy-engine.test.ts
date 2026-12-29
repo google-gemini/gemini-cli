@@ -4,8 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect, beforeEach, beforeAll, vi } from 'vitest';
+import {
+  describe,
+  it,
+  expect,
+  beforeEach,
+  afterEach,
+  beforeAll,
+  vi,
+} from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { PolicyEngine } from './policy-engine.js';
+import { createPolicyEngineConfig } from './config.js';
+import { Storage } from '../config/storage.js';
 import {
   PolicyDecision,
   type PolicyRule,
@@ -4659,6 +4672,182 @@ describe('PolicyEngine', () => {
       expect(() => policyEngine.addChecker(checker)).toThrow(expectedMessage);
       expect(policyEngine.getRules()).toHaveLength(0);
       expect(policyEngine.getCheckers()).toHaveLength(0);
+    });
+  });
+
+  describe('Built-in sandbox-default Deny gha-creds and blocked path safety', () => {
+    let userPoliciesSpy: ReturnType<typeof vi.spyOn>;
+    let systemPoliciesSpy: ReturnType<typeof vi.spyOn>;
+    let tempWorkspace: string;
+
+    beforeEach(() => {
+      tempWorkspace = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'gemini-policy-gha-creds-'),
+      );
+      userPoliciesSpy = vi
+        .spyOn(Storage, 'getUserPoliciesDir')
+        .mockReturnValue(path.resolve('/non/existent/user/policies'));
+      systemPoliciesSpy = vi
+        .spyOn(Storage, 'getSystemPoliciesDir')
+        .mockReturnValue(path.resolve('/non/existent/system/policies'));
+    });
+
+    afterEach(() => {
+      userPoliciesSpy.mockRestore();
+      systemPoliciesSpy.mockRestore();
+      fs.rmSync(tempWorkspace, { recursive: true, force: true });
+    });
+
+    it('should load Deny gha-creds from default policies and deny shell reads', async () => {
+      const config = await createPolicyEngineConfig({}, ApprovalMode.DEFAULT);
+      const engine = new PolicyEngine({
+        ...config,
+        sandboxManager: new NoopSandboxManager({ workspace: tempWorkspace }),
+      });
+
+      const shellResult = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: 'cat gha-creds-abc.json' },
+        },
+        undefined,
+      );
+      expect(shellResult.decision).toBe(PolicyDecision.DENY);
+      expect(shellResult.rule?.denyMessage).toBe(
+        'Access to GitHub Actions credentials file is denied.',
+      );
+
+      const upperResult = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: 'cat GHA-CREDS-12345.JSON' },
+        },
+        undefined,
+      );
+      expect(upperResult.decision).toBe(PolicyDecision.DENY);
+    });
+
+    it('should deny gha-creds-*.json across read_file, write_file, and YOLO mode', async () => {
+      const defaultConfig = await createPolicyEngineConfig(
+        {},
+        ApprovalMode.DEFAULT,
+      );
+      const defaultEngine = new PolicyEngine({
+        ...defaultConfig,
+        sandboxManager: new NoopSandboxManager({ workspace: tempWorkspace }),
+      });
+
+      const readCreds = await defaultEngine.check(
+        {
+          name: 'read_file',
+          args: { file_path: 'subdir/gha-creds-12345.json' },
+        },
+        undefined,
+      );
+      expect(readCreds.decision).toBe(PolicyDecision.DENY);
+
+      const autoEditConfig = await createPolicyEngineConfig(
+        {},
+        ApprovalMode.AUTO_EDIT,
+      );
+      const autoEditEngine = new PolicyEngine({
+        ...autoEditConfig,
+        sandboxManager: new NoopSandboxManager({ workspace: tempWorkspace }),
+      });
+      const writeCreds = await autoEditEngine.check(
+        {
+          name: 'write_file',
+          args: { file_path: 'gha-creds-12345.json', content: '{}' },
+        },
+        undefined,
+      );
+      expect(writeCreds.decision).toBe(PolicyDecision.DENY);
+
+      // Positive controls: normal files and non-matching gha-creds.json remain allowed
+      const readPkg = await defaultEngine.check(
+        { name: 'read_file', args: { file_path: 'package.json' } },
+        undefined,
+      );
+      expect(readPkg.decision).toBe(PolicyDecision.ALLOW);
+
+      const readNonMatching = await defaultEngine.check(
+        { name: 'read_file', args: { file_path: 'gha-creds.json' } },
+        undefined,
+      );
+      expect(readNonMatching.decision).toBe(PolicyDecision.ALLOW);
+
+      // YOLO mode still enforces Deny gha-creds (priority 1.999 > YOLO allow 1.998)
+      const yoloConfig = await createPolicyEngineConfig({}, ApprovalMode.YOLO);
+      const yoloEngine = new PolicyEngine({
+        ...yoloConfig,
+        sandboxManager: new NoopSandboxManager({ workspace: tempWorkspace }),
+      });
+
+      const yoloShellCreds = await yoloEngine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: 'cat gha-creds-999.json' },
+        },
+        undefined,
+      );
+      expect(yoloShellCreds.decision).toBe(PolicyDecision.DENY);
+
+      const yoloSafe = await yoloEngine.check(
+        { name: 'run_shell_command', args: { command: 'echo ok' } },
+        undefined,
+      );
+      expect(yoloSafe.decision).toBe(PolicyDecision.ALLOW);
+    });
+
+    it('should not auto-approve shell reads of blocked sensitive files like .env', async () => {
+      const config = await createPolicyEngineConfig({}, ApprovalMode.DEFAULT);
+      const engine = new PolicyEngine({
+        ...config,
+        sandboxManager: new NoopSandboxManager({ workspace: tempWorkspace }),
+      });
+      const readCmd = process.platform === 'win32' ? 'type' : 'cat';
+
+      const envResult = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: `${readCmd} .env` },
+        },
+        undefined,
+      );
+      expect(envResult.decision).toBe(PolicyDecision.ASK_USER);
+
+      const envLocalResult = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: `${readCmd} .env.local` },
+        },
+        undefined,
+      );
+      expect(envLocalResult.decision).toBe(PolicyDecision.ASK_USER);
+
+      // Safe template remains auto-approved
+      const envExampleResult = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: `${readCmd} .env.example` },
+        },
+        undefined,
+      );
+      expect(envExampleResult.decision).toBe(PolicyDecision.ALLOW);
+
+      // Legitimate search referencing blocked directory/filename as non-file operand remains allowed
+      const searchCmd =
+        process.platform === 'win32'
+          ? 'Select-String .env src\\config.ts'
+          : 'grep -rn --exclude-dir=node_modules TODO src';
+      const searchResult = await engine.check(
+        {
+          name: 'run_shell_command',
+          args: { command: searchCmd },
+        },
+        undefined,
+      );
+      expect(searchResult.decision).toBe(PolicyDecision.ALLOW);
     });
   });
 });

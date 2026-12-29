@@ -767,6 +767,37 @@ name = "allowed-path"
         ),
       ).toBe(true);
     });
+
+    it('should load Deny gha-creds rule from built-in sandbox-default.toml without errors', async () => {
+      const result = await loadPoliciesFromToml(
+        [path.join(__dirname, 'policies')],
+        (_dir) => 1,
+      );
+
+      expect(result.errors).toEqual([]);
+      const denyGhaCredsRule = result.rules.find(
+        (rule) =>
+          rule.source === 'Default: sandbox-default.toml' &&
+          rule.decision === PolicyDecision.DENY,
+      );
+      expect(denyGhaCredsRule).toBeDefined();
+      expect(denyGhaCredsRule?.toolName).toBe('*');
+      expect(denyGhaCredsRule?.priority).toBeCloseTo(1.999, 5);
+      expect(denyGhaCredsRule?.argsPattern).toBeInstanceOf(SafeRegExp);
+      expect(
+        denyGhaCredsRule?.argsPattern?.test(
+          '{"command":"cat gha-creds-12345.json"}',
+        ),
+      ).toBe(true);
+      expect(
+        denyGhaCredsRule?.argsPattern?.test(
+          '{"command":"cat GHA-CREDS-12345.JSON"}',
+        ),
+      ).toBe(true);
+      expect(
+        denyGhaCredsRule?.argsPattern?.test('{"file_path":"package.json"}'),
+      ).toBe(false);
+    });
   });
 
   describe('Negative Tests', () => {

@@ -709,4 +709,139 @@ describe('Windows commandSafety', () => {
       },
     );
   });
+
+  describe('blocked sensitive path segments (win32 semantics)', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('should reject blocked sensitive path segments and allow safe templates', () => {
+      vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+      const ws = 'C:\\workspace';
+
+      const blockedCommands: string[][] = [
+        ['Get-Content', 'gha-creds-12345.json'],
+        ['Get-Content', '-Path', 'subdir\\GHA-CREDS-abc.JSON', '-Raw'],
+        ['type', '.env'],
+        ['Get-Content', '.env.local'],
+        ['Get-Content', 'ENV~1'],
+        ['Get-Content', 'gha-cr~1.json'],
+        ['Select-String', 'SECRET', '.env'],
+        ['dir', '.git'],
+        ['Get-ChildItem', 'node_modules'],
+        ['cd', '.git'],
+      ];
+
+      for (const cmd of blockedCommands) {
+        expect(
+          isKnownSafeCommand(cmd, ws, ws),
+          `Expected false for: ${cmd.join(' ')}`,
+        ).toBe(false);
+      }
+
+      // Blocked cwd inside workspace must fail closed
+      expect(isKnownSafeCommand(['dir'], 'C:\\workspace\\.git', ws)).toBe(
+        false,
+      );
+
+      // Safe templates and regular workspace files remain allowed
+      expect(isKnownSafeCommand(['Get-Content', '.env.example'], ws, ws)).toBe(
+        true,
+      );
+      expect(isKnownSafeCommand(['type', '.env.template'], ws, ws)).toBe(true);
+      expect(isKnownSafeCommand(['type', 'gha-creds.json'], ws, ws)).toBe(true);
+
+      // Workspace nested under an ancestor named node_modules must not false-positive
+      const nestedWs = 'C:\\node_modules\\workspace';
+      expect(
+        isKnownSafeCommand(['type', 'README.md'], nestedWs, nestedWs),
+      ).toBe(true);
+      expect(isKnownSafeCommand(['type', '.env'], nestedWs, nestedWs)).toBe(
+        false,
+      );
+    });
+
+    it('should allow legitimate Windows search and filter commands while blocking sensitive file operands', () => {
+      vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+      const ws = 'C:\\workspace';
+
+      const allowedCommands: string[][] = [
+        ['Select-String', '.env', 'src\\config.ts'],
+        ['Select-String', 'node_modules', 'package.json'],
+        ['Select-String', '-Path', 'src\\config.ts', '-Pattern', '.env'],
+        ['Select-String', '-Pattern', '.env', '-Path', 'src\\config.ts'],
+        ['Select-String', '-Path:src\\config.ts', '-Pattern:.env'],
+        ['findstr', '.env', 'README.md'],
+        ['findstr', 'node_modules', 'package.json'],
+        ['findstr', '/C:.env', 'README.md'],
+        ['Get-ChildItem', '-Exclude', 'node_modules'],
+        ['Get-ChildItem', '-Exclude:node_modules'],
+        ['dir', '-Exclude', 'node_modules'],
+        ['git', '--git-dir=.git', 'status'],
+        ['git', 'log', '-S', '.env'],
+        ['git', 'log', '-S', 'node_modules'],
+      ];
+
+      for (const cmd of allowedCommands) {
+        expect(
+          isKnownSafeCommand(cmd, ws, ws),
+          `Expected true for: ${cmd.join(' ')}`,
+        ).toBe(true);
+      }
+
+      const blockedControls: string[][] = [
+        ['Select-String', '-Path', '.env', '-Pattern', 'SECRET'],
+        ['Select-String', '-Path:.env', '-Pattern:SECRET'],
+        ['Select-String', 'SECRET', '.env'],
+        ['findstr', 'SECRET', '.env'],
+        ['findstr', '/C:SECRET', '.env'],
+        ['findstr', '/G:.env', 'README.md'],
+        ['findstr', '/G:patterns.txt', '.env'],
+        ['Get-ChildItem', '-Exclude', 'node_modules', '-Path', '.git'],
+        ['git', '-C', '.git', 'status'],
+        ['git', 'diff', '.env'],
+        ['git', 'diff', '-M', '.env'],
+        ['git', '--git-dir=..\\outside\\.git', 'status'],
+      ];
+
+      for (const cmd of blockedControls) {
+        expect(
+          isKnownSafeCommand(cmd, ws, ws),
+          `Expected false for: ${cmd.join(' ')}`,
+        ).toBe(false);
+      }
+    });
+
+    it('should normalize Windows 8.3 SFN workspace ancestors without false positives', () => {
+      vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+      const longWs = 'C:\\Users\\LongUser\\node_modules\\ws';
+      const sfnReadme = 'C:\\Users\\LONGUS~1\\node_modules\\ws\\README.md';
+      const sfnEnv = 'C:\\Users\\LONGUS~1\\node_modules\\ws\\.env';
+
+      vi.spyOn(fs.realpathSync, 'native').mockImplementation((p) => {
+        const s = String(p);
+        if (s.endsWith(sfnReadme)) {
+          return `${longWs}\\README.md`;
+        }
+        if (s.endsWith(sfnEnv)) {
+          return `${longWs}\\.env`;
+        }
+        if (s.endsWith(longWs)) {
+          return longWs;
+        }
+        const err = new Error('ENOENT') as NodeJS.ErrnoException;
+        err.code = 'ENOENT';
+        throw err;
+      });
+
+      expect(isKnownSafeCommand(['type', sfnReadme], longWs, longWs)).toBe(
+        true,
+      );
+      expect(isKnownSafeCommand(['type', sfnEnv], longWs, longWs)).toBe(false);
+      expect(isKnownSafeCommand(['type', 'ENV~1'], longWs, longWs)).toBe(false);
+      expect(
+        isKnownSafeCommand(['Get-Content', 'gha-cr~1.json'], longWs, longWs),
+      ).toBe(false);
+    });
+  });
 });

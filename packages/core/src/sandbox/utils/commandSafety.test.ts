@@ -1815,4 +1815,258 @@ describe('commandSafety', () => {
       ).toBe(true);
     });
   });
+
+  describe('blocked sensitive path segments in isKnownSafeCommand', () => {
+    const tempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'gemini-cli-test-blocked-'),
+    );
+    const workspaceDir = path.join(tempDir, 'workspace');
+
+    beforeEach(() => {
+      fs.mkdirSync(workspaceDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(workspaceDir, 'in_workspace.txt'),
+        'in workspace',
+      );
+    });
+
+    afterAll(() => {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    });
+
+    it('should reject blocked sensitive path segments in file-reading commands and cwd', () => {
+      const blockedCommands: string[][] = [
+        ['cat', 'gha-creds-12345.json'],
+        ['cat', 'subdir/GHA-CREDS-abc.JSON'],
+        ['cat', '.env'],
+        ['cat', '.env.local'],
+        ['head', '-n', '10', 'config/.env.production'],
+        ['tail', '.git/config'],
+        ['cat', 'node_modules/pkg/index.js'],
+        ['grep', 'SECRET', '.env'],
+        ['sed', '-n', '1,5p', 'gha-creds-abc.json'],
+        ['base64', '.env'],
+        ['find', '.git'],
+        ['ls', '.git'],
+        ['cd', '.git'],
+      ];
+
+      for (const cmd of blockedCommands) {
+        expect(
+          isKnownSafeCommand(cmd, workspaceDir, workspaceDir),
+          `Expected false for: ${cmd.join(' ')}`,
+        ).toBe(false);
+      }
+
+      // Blocked cwd (e.g. .git) must not auto-approve even commands without path args
+      expect(
+        isKnownSafeCommand(
+          ['ls', '-la'],
+          path.join(workspaceDir, '.git'),
+          workspaceDir,
+        ),
+      ).toBe(false);
+
+      // Symlink pointing to a blocked sensitive file inside workspace
+      const credsFile = path.join(workspaceDir, 'gha-creds-sym.json');
+      const envFile = path.join(workspaceDir, '.env');
+      const symlinkToCreds = path.join(workspaceDir, 'safe_alias.txt');
+      const symlinkToEnv = path.join(workspaceDir, 'env_alias.txt');
+      fs.writeFileSync(credsFile, '{"secret":true}');
+      fs.writeFileSync(envFile, 'SECRET=1');
+      try {
+        fs.rmSync(symlinkToCreds, { force: true });
+        fs.rmSync(symlinkToEnv, { force: true });
+        fs.symlinkSync(credsFile, symlinkToCreds);
+        fs.symlinkSync(envFile, symlinkToEnv);
+        expect(
+          isKnownSafeCommand(
+            ['cat', 'safe_alias.txt'],
+            workspaceDir,
+            workspaceDir,
+          ),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(
+            ['cat', 'env_alias.txt'],
+            workspaceDir,
+            workspaceDir,
+          ),
+        ).toBe(false);
+      } finally {
+        fs.rmSync(symlinkToCreds, { force: true });
+        fs.rmSync(symlinkToEnv, { force: true });
+        fs.rmSync(credsFile, { force: true });
+        fs.rmSync(envFile, { force: true });
+      }
+
+      // Safe templates and normal files remain allowed
+      for (const safeFile of [
+        '.env.example',
+        '.env.sample',
+        '.env.template',
+        '.env.dist',
+        'gha-creds.json',
+        'in_workspace.txt',
+      ]) {
+        expect(
+          isKnownSafeCommand(['cat', safeFile], workspaceDir, workspaceDir),
+          `Expected true for: cat ${safeFile}`,
+        ).toBe(true);
+      }
+
+      // Workspace nested under an ancestor directory named node_modules must not false-positive
+      const nestedWorkspace = path.join(tempDir, 'node_modules', 'project');
+      fs.mkdirSync(nestedWorkspace, { recursive: true });
+      expect(
+        isKnownSafeCommand(
+          ['cat', 'README.md'],
+          nestedWorkspace,
+          nestedWorkspace,
+        ),
+      ).toBe(true);
+      expect(
+        isKnownSafeCommand(['cat', '.env'], nestedWorkspace, nestedWorkspace),
+      ).toBe(false);
+    });
+
+    it('should allow legitimate search and filter commands referencing blocked names as non-file operands', () => {
+      const allowedCommands: string[][] = [
+        ['grep', '-rn', '--exclude-dir=node_modules', 'TODO', 'src'],
+        ['grep', '-rn', '--exclude-dir', 'node_modules', 'TODO', 'src'],
+        ['grep', '-rn', '--exclude-dir=.git', 'TODO', 'src'],
+        ['grep', '-rn', '--exclude=.env', 'TODO', 'src'],
+        ['grep', '.env', 'src/config.ts'],
+        ['grep', '-e', '.env', 'src/config.ts'],
+        ['grep', '-e.env', 'src/config.ts'],
+        ['grep', '-ie', '.env', 'src/config.ts'],
+        ['grep', '--regexp=.env', 'src/config.ts'],
+        ['grep', '--regexp', '.env', 'src/config.ts'],
+        ['grep', 'node_modules', 'package.json'],
+        ['grep', '.git', '.gitignore'],
+        [
+          'find',
+          '.',
+          '-name',
+          'node_modules',
+          '-prune',
+          '-o',
+          '-name',
+          '*.ts',
+          '-print',
+        ],
+        ['find', '.', '-not', '-path', '*/node_modules/*', '-name', '*.ts'],
+        ['find', '.', '-name', '.env'],
+        ['find', '--', '.', '-name', 'node_modules', '-prune'],
+        ['git', '--git-dir=.git', 'status'],
+        ['git', '--git-dir', '.git', 'status'],
+        ['git', 'log', '-S', '.env'],
+        ['git', 'log', '-S', 'node_modules'],
+        ['git', 'log', '-G', '.env'],
+        ['git', 'log', '--grep', '.env'],
+      ];
+
+      for (const cmd of allowedCommands) {
+        expect(
+          isKnownSafeCommand(cmd, workspaceDir, workspaceDir),
+          `Expected true for: ${cmd.join(' ')}`,
+        ).toBe(true);
+      }
+
+      const blockedControls: string[][] = [
+        ['grep', 'SECRET', '.env'],
+        ['grep', '-e', 'SECRET', '.env'],
+        ['grep', '-e', '.env', '.env'],
+        ['grep', '-e', 'SECRET', '--color', '.env'],
+        ['grep', '-f', '.env', 'src/config.ts'],
+        ['grep', '--file=.env', 'src/config.ts'],
+        ['grep', '--exclude-from=.env', 'TODO', 'src'],
+        ['find', '.git'],
+        ['find', '--', '.git', '-name', '*.ts'],
+        ['find', '-f', '.git'],
+        ['find', '.', '-newer', '.env'],
+        ['git', '--git-dir=../outside/.git', 'status'],
+        ['git', '-C', '.git', 'status'],
+        ['git', '--work-tree=.git', 'status'],
+        ['git', 'diff', '.env'],
+        ['git', 'diff', '--', '.env'],
+        ['git', 'diff', '-M', '.env'],
+        ['git', 'diff', '-O', '.env'],
+      ];
+
+      for (const cmd of blockedControls) {
+        expect(
+          isKnownSafeCommand(cmd, workspaceDir, workspaceDir),
+          `Expected false for: ${cmd.join(' ')}`,
+        ).toBe(false);
+      }
+
+      // ripgrep (trusted executable path)
+      mockTrustedCommandRealpath(() => '/usr/bin/rg');
+      vi.mocked(paths.isTrustedSystemPath).mockReturnValue(true);
+
+      const allowedRgCommands: string[][] = [
+        ['/usr/bin/rg', '.env', 'src'],
+        ['/usr/bin/rg', 'node_modules', 'src'],
+        ['/usr/bin/rg', '--glob=!**/node_modules/**', 'foo', 'src'],
+        ['/usr/bin/rg', '-g', '!**/.git/**', 'foo', 'src'],
+        ['/usr/bin/rg', '--regexp=.env', 'src'],
+        ['/usr/bin/rg', '--regexp', '.env', 'src'],
+        ['/usr/bin/rg', '-e', '.env', 'src'],
+      ];
+
+      for (const cmd of allowedRgCommands) {
+        expect(
+          isKnownSafeCommand(cmd, workspaceDir, workspaceDir),
+          `Expected true for: ${cmd.join(' ')}`,
+        ).toBe(true);
+      }
+
+      const blockedRgControls: string[][] = [
+        ['/usr/bin/rg', 'SECRET', '.env'],
+        ['/usr/bin/rg', '-e', 'SECRET', '.env'],
+        ['/usr/bin/rg', '-f', '.env', 'src'],
+        ['/usr/bin/rg', '--file=.env', 'src'],
+        ['/usr/bin/rg', '--ignore-file=.env', 'foo', 'src'],
+        ['/usr/bin/rg', '--files', '.git'],
+        ['/usr/bin/rg', 'foo', '.git'],
+      ];
+
+      for (const cmd of blockedRgControls) {
+        expect(
+          isKnownSafeCommand(cmd, workspaceDir, workspaceDir),
+          `Expected false for: ${cmd.join(' ')}`,
+        ).toBe(false);
+      }
+    });
+
+    it('should handle macOS (darwin) mixed-case ancestor node_modules and sensitive filenames', () => {
+      const platformSpy = vi
+        .spyOn(process, 'platform', 'get')
+        .mockReturnValue('darwin');
+      try {
+        const mixedWorkspace = '/Users/Dev/Node_Modules/Project';
+        const lowerCwd = '/Users/dev/node_modules/project';
+
+        expect(
+          isKnownSafeCommand(['cat', 'README.md'], lowerCwd, mixedWorkspace),
+        ).toBe(true);
+        expect(
+          isKnownSafeCommand(['cat', '.ENV'], lowerCwd, mixedWorkspace),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(['cat', '.ENV.EXAMPLE'], lowerCwd, mixedWorkspace),
+        ).toBe(true);
+        expect(
+          isKnownSafeCommand(
+            ['cat', 'GHA-CREDS-123.JSON'],
+            lowerCwd,
+            mixedWorkspace,
+          ),
+        ).toBe(false);
+      } finally {
+        platformSpy.mockRestore();
+      }
+    });
+  });
 });

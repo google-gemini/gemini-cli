@@ -13,7 +13,11 @@ import {
   isDefaultSplitCommands,
   stripShellWrapper,
 } from '../../utils/shell-utils.js';
-import { isSubpath, resolveToRealPath } from '../../utils/paths.js';
+import {
+  hasBlockedPathSegment,
+  isSubpath,
+  resolveToRealPath,
+} from '../../utils/paths.js';
 import {
   isDangerousGitCommand,
   isGitCommand,
@@ -238,6 +242,7 @@ function isPathEscapingWorkspace(
   arg: string,
   workspaceRoot: string,
   cwd: string,
+  checkBlockedSegments = false,
 ): boolean {
   if (!arg || typeof arg !== 'string') return false;
 
@@ -275,19 +280,51 @@ function isPathEscapingWorkspace(
   }
 
   if (isSubpath(workspaceRoot, resolved)) {
-    return false;
+    return checkBlockedSegments
+      ? hasBlockedRelativeSegmentWin32(workspaceRoot, resolved)
+      : false;
   }
 
   try {
     const realWorkspace = fs.realpathSync(workspaceRoot);
     if (realWorkspace !== workspaceRoot && isSubpath(realWorkspace, resolved)) {
-      return false;
+      return checkBlockedSegments
+        ? hasBlockedRelativeSegmentWin32(realWorkspace, resolved)
+        : false;
     }
   } catch {
     // workspaceRoot does not exist on disk; rely on lexical workspaceRoot check above.
   }
 
   return true;
+}
+
+function isPathOutsideOrBlockedWin32(
+  arg: string,
+  workspaceRoot: string,
+  cwd: string,
+): boolean {
+  return isPathEscapingWorkspace(arg, workspaceRoot, cwd, true);
+}
+
+function hasBlockedRelativeSegmentWin32(
+  workspaceRoot: string,
+  resolvedPath: string,
+): boolean {
+  let root = path.win32.resolve(workspaceRoot);
+  let target = path.win32.resolve(resolvedPath);
+  if (
+    process.platform === 'win32' &&
+    (root.includes('~') || target.includes('~'))
+  ) {
+    try {
+      root = resolveToRealPath(root);
+      target = resolveToRealPath(target);
+    } catch {
+      // Keep resolved lexical paths if realpath resolution fails
+    }
+  }
+  return hasBlockedPathSegment(path.win32.relative(root, target));
 }
 
 /**
@@ -332,7 +369,8 @@ export function isKnownSafeCommand(
 
   if (
     effectiveCwd !== effectiveWorkspace &&
-    !isSubpath(effectiveWorkspace, effectiveCwd)
+    (!isSubpath(effectiveWorkspace, effectiveCwd) ||
+      hasBlockedRelativeSegmentWin32(effectiveWorkspace, effectiveCwd))
   ) {
     return false;
   }
@@ -392,7 +430,7 @@ export function isKnownSafeCommand(
             hasPath = true;
             const val = arg.slice(sepIdx + 1);
             if (
-              isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd)
+              isPathOutsideOrBlockedWin32(val, effectiveWorkspace, effectiveCwd)
             ) {
               return false;
             }
@@ -400,12 +438,16 @@ export function isKnownSafeCommand(
           continue;
         }
         hasPath = true;
-        if (isPathEscapingWorkspace(arg, effectiveWorkspace, effectiveCwd)) {
+        if (
+          isPathOutsideOrBlockedWin32(arg, effectiveWorkspace, effectiveCwd)
+        ) {
           return false;
         }
       }
       if (!hasPath) {
-        if (isPathEscapingWorkspace('~', effectiveWorkspace, effectiveCwd)) {
+        if (
+          isPathOutsideOrBlockedWin32('~', effectiveWorkspace, effectiveCwd)
+        ) {
           return false;
         }
       }
@@ -435,8 +477,37 @@ export function isKnownSafeCommand(
       'sort',
     ]);
 
+    const psNonPathValueSwitches = new Set([
+      '-exclude',
+      '-include',
+      '-filter',
+      '-pattern',
+      '-encoding',
+      '-delimiter',
+      '-totalcount',
+      '-head',
+      '-first',
+      '-tail',
+      '-last',
+      '-readcount',
+      '-depth',
+      '-attributes',
+      '-context',
+      '-culture',
+    ]);
+    const psPathValueSwitches = new Set(['-path', '-literalpath', '-pspath']);
+    const psCommandsWithNamedSwitches = new Set([
+      'get-childitem',
+      'dir',
+      'get-content',
+      'select-string',
+    ]);
+
     if (fileReadingCommands.has(cmd)) {
       const acceptsSlashSwitch = cmdSlashSwitchCommands.has(cmd);
+      const takesPositionalPattern =
+        cmd === 'select-string' || cmd === 'findstr';
+      let hasExplicitPattern = false;
       let passedDoubleDash = false;
       for (let i = 1; i < args.length; i++) {
         const arg = args[i];
@@ -477,10 +548,10 @@ export function isKnownSafeCommand(
                 : eqIdx !== -1
                   ? eqIdx
                   : colonIdx;
+            const switchPrefix = (
+              sepIdx !== -1 ? arg.slice(0, sepIdx) : arg
+            ).toLowerCase();
             if (cmd === 'findstr') {
-              const switchPrefix = (
-                sepIdx !== -1 ? arg.slice(0, sepIdx) : arg
-              ).toLowerCase();
               if (
                 switchPrefix !== '/off' &&
                 switchPrefix !== '-off' &&
@@ -490,17 +561,44 @@ export function isKnownSafeCommand(
               ) {
                 return false;
               }
+              if (
+                switchPrefix === '/c' ||
+                switchPrefix === '-c' ||
+                switchPrefix === '/g' ||
+                switchPrefix === '-g'
+              ) {
+                hasExplicitPattern = true;
+              }
             }
             if (sepIdx !== -1) {
               const val = arg.slice(sepIdx + 1);
+              if (switchPrefix === '-pattern') {
+                hasExplicitPattern = true;
+              }
+              const isNonPathSwitchVal =
+                (cmd === 'findstr' &&
+                  (switchPrefix === '/c' || switchPrefix === '-c')) ||
+                (psCommandsWithNamedSwitches.has(cmd) &&
+                  psNonPathValueSwitches.has(switchPrefix));
               if (
-                isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd)
+                isNonPathSwitchVal
+                  ? isPathEscapingWorkspace(
+                      val,
+                      effectiveWorkspace,
+                      effectiveCwd,
+                    )
+                  : isPathOutsideOrBlockedWin32(
+                      val,
+                      effectiveWorkspace,
+                      effectiveCwd,
+                    )
               ) {
                 return false;
               }
               continue;
             }
 
+            let existingHyphenEntry = false;
             if (arg.startsWith('-')) {
               try {
                 const stat = fs.lstatSync(
@@ -509,18 +607,61 @@ export function isKnownSafeCommand(
                     throwIfNoEntry: false,
                   },
                 );
-                if (!stat) {
+                existingHyphenEntry = Boolean(stat);
+              } catch {
+                existingHyphenEntry = false;
+              }
+            }
+
+            if (!existingHyphenEntry) {
+              if (psCommandsWithNamedSwitches.has(cmd)) {
+                if (psPathValueSwitches.has(switchPrefix)) {
+                  const pathVal = args[++i];
+                  if (
+                    !pathVal ||
+                    isPathOutsideOrBlockedWin32(
+                      pathVal,
+                      effectiveWorkspace,
+                      effectiveCwd,
+                    )
+                  ) {
+                    return false;
+                  }
                   continue;
                 }
-              } catch {
-                continue;
+                if (psNonPathValueSwitches.has(switchPrefix)) {
+                  if (switchPrefix === '-pattern') {
+                    hasExplicitPattern = true;
+                  }
+                  if (i + 1 < args.length) {
+                    const val = args[++i];
+                    if (
+                      isPathEscapingWorkspace(
+                        val,
+                        effectiveWorkspace,
+                        effectiveCwd,
+                      )
+                    ) {
+                      return false;
+                    }
+                  }
+                  continue;
+                }
               }
-            } else {
               continue;
             }
           }
         }
-        if (isPathEscapingWorkspace(arg, effectiveWorkspace, effectiveCwd)) {
+        if (takesPositionalPattern && !hasExplicitPattern) {
+          hasExplicitPattern = true;
+          if (isPathEscapingWorkspace(arg, effectiveWorkspace, effectiveCwd)) {
+            return false;
+          }
+          continue;
+        }
+        if (
+          isPathOutsideOrBlockedWin32(arg, effectiveWorkspace, effectiveCwd)
+        ) {
           return false;
         }
       }
@@ -535,6 +676,12 @@ export function isKnownSafeCommand(
     return isSafeGitCommand(args, {
       isPathEscaping: (arg, currentCwd) =>
         isPathEscapingWorkspace(
+          arg,
+          effectiveWorkspace,
+          currentCwd ?? effectiveCwd,
+        ),
+      isPathBlocked: (arg, currentCwd) =>
+        isPathOutsideOrBlockedWin32(
           arg,
           effectiveWorkspace,
           currentCwd ?? effectiveCwd,
