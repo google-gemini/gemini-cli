@@ -219,7 +219,16 @@ vi.mock('./useExecutionLifecycle.js', () => ({
   }),
 }));
 
-vi.mock('./atCommandProcessor.js');
+vi.mock('./atCommandProcessor.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('./atCommandProcessor.js')>();
+  return {
+    ...actual,
+    handleAtCommand: vi.fn(),
+    checkPermissions: vi.fn().mockResolvedValue([]),
+    checkSensitiveFiles: vi.fn().mockResolvedValue([]),
+  };
+});
 
 vi.mock('../utils/markdownUtilities.js', () => ({
   findLastSafeSplitPoint: vi.fn((s: string) => s.length),
@@ -4081,12 +4090,6 @@ describe('useGeminiStream', () => {
   });
 
   it('should unescape pasted \\@ symbols for normal queries without invoking handleAtCommand (#26730)', async () => {
-    const actualAtCommandProcessor = await vi.importActual<
-      typeof atCommandProcessor
-    >('./atCommandProcessor.js');
-    vi.spyOn(atCommandProcessor, 'unescapeLiteralAt').mockImplementation(
-      actualAtCommandProcessor.unescapeLiteralAt,
-    );
     const pastedEscapedQuery = '[alice\\@prodbox ~]$ cat \\@.ssh/prodbox';
     const expectedUnescaped = '[alice@prodbox ~]$ cat @.ssh/prodbox';
     const userMessageTimestamp = Date.now();

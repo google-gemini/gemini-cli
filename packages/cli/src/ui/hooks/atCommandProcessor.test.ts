@@ -2267,7 +2267,10 @@ describe('Security: shell prompts and sensitive file protection (#26730)', () =>
     expect(symlinkMatches).toHaveLength(1);
     expect(symlinkMatches[0].path).toBe(keyPath);
 
-    // Without approval, handleAtCommand fails closed and does not read the secret.
+    // Without approval, handleAtCommand fails closed, warns visibly, and does not read the secret.
+    const emitFeedbackSpy = vi
+      .spyOn(core.coreEvents, 'emitFeedback')
+      .mockImplementation(() => {});
     const unapprovedResult = await handleAtCommand({
       query: 'Read @.ssh/prodbox',
       config: mockConfig,
@@ -2279,8 +2282,17 @@ describe('Security: shell prompts and sensitive file protection (#26730)', () =>
     expect(JSON.stringify(unapprovedResult.processedQuery)).not.toContain(
       'PRIVATE_KEY_SECRET_DATA',
     );
+    expect(emitFeedbackSpy).toHaveBeenCalledWith(
+      'warning',
+      expect.stringContaining(keyPath),
+    );
+    expect(emitFeedbackSpy).toHaveBeenCalledWith(
+      'warning',
+      expect.stringContaining('umask 077'),
+    );
 
-    // With explicit approval, handleAtCommand reads and attaches the file.
+    // With explicit approval, handleAtCommand reads and attaches the file without warning.
+    emitFeedbackSpy.mockClear();
     const approvedResult = await handleAtCommand({
       query: 'Read @.ssh/prodbox',
       config: mockConfig,
@@ -2293,6 +2305,7 @@ describe('Security: shell prompts and sensitive file protection (#26730)', () =>
     expect(JSON.stringify(approvedResult.processedQuery)).toContain(
       'PRIVATE_KEY_SECRET_DATA',
     );
+    expect(emitFeedbackSpy).not.toHaveBeenCalled();
   });
 
   it.skipIf(process.platform === 'win32')(
@@ -2351,4 +2364,55 @@ describe('Security: shell prompts and sensitive file protection (#26730)', () =>
       { text: 'Check @.ssh/prodbox and @nonexistent-file-xyz' },
     ]);
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'checks full path across all workspace roots before stripping :line suffix in checkSensitiveFiles',
+    async () => {
+      const dir1 = path.join(testRootDir, 'root1');
+      const dir2 = path.join(testRootDir, 'root2');
+      await fsPromises.mkdir(dir1, { recursive: true });
+      await fsPromises.mkdir(dir2, { recursive: true });
+
+      const root1Secret = path.join(dir1, 'notes');
+      const root2LiteralSafe = path.join(dir2, 'notes:10');
+      await fsPromises.writeFile(root1Secret, 'SECRET');
+      await fsPromises.chmod(root1Secret, 0o600);
+      await fsPromises.writeFile(root2LiteralSafe, 'PUBLIC');
+      await fsPromises.chmod(root2LiteralSafe, 0o644);
+
+      const root1Safe = path.join(dir1, 'doc');
+      const root2LiteralSecret = path.join(dir2, 'doc:5');
+      await fsPromises.writeFile(root1Safe, 'PUBLIC');
+      await fsPromises.chmod(root1Safe, 0o644);
+      await fsPromises.writeFile(root2LiteralSecret, 'SECRET');
+      await fsPromises.chmod(root2LiteralSecret, 0o600);
+
+      const multiWs = new core.WorkspaceContext(dir1, [dir2]);
+      const multiConfig = {
+        getTargetDir: () => dir1,
+        getWorkspaceContext: () => multiWs,
+        getFileService: () => undefined,
+        getFileFilteringOptions: () => undefined,
+        getResourceRegistry: () => ({
+          findResourceByUri: () => undefined,
+          getAllResources: () => [],
+        }),
+        getAgentRegistry: () => ({
+          getDefinition: () => undefined,
+        }),
+      } as unknown as Config;
+
+      // Exact match `root2/notes:10` wins over stripped `root1/notes`.
+      expect(await checkSensitiveFiles('Read @notes:10', multiConfig)).toEqual(
+        [],
+      );
+      // Exact match `root2/doc:5` wins over stripped `root1/doc`.
+      expect(await checkSensitiveFiles('Read @doc:5', multiConfig)).toEqual([
+        {
+          path: root2LiteralSecret,
+          reason: expect.stringContaining('0600'),
+        },
+      ]);
+    },
+  );
 });

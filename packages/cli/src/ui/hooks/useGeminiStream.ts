@@ -1181,7 +1181,7 @@ export const useGeminiStream = (
         const escapePastedAtSymbols = settings.merged.ui?.escapePastedAtSymbols;
         const unescapeQueryIfNeeded = (text: string): string =>
           escapePastedAtSymbols && text.includes('\\@')
-            ? (unescapeLiteralAt(text) ?? text)
+            ? unescapeLiteralAt(text)
             : text;
 
         // Handle @-commands (which might involve tool calls)

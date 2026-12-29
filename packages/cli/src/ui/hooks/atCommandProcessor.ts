@@ -10,6 +10,7 @@ import * as path from 'node:path';
 import type { PartListUnion, PartUnion } from '@google/genai';
 import type { AnyToolInvocation, Config } from '@google/gemini-cli-core';
 import {
+  coreEvents,
   debugLogger,
   getErrorMessage,
   unescapePath,
@@ -421,12 +422,12 @@ export async function checkSensitiveFiles(
 
     const candidates = path.isAbsolute(pathName)
       ? [pathName, ...(basePathName !== pathName ? [basePathName] : [])]
-      : workspaceDirs.flatMap((dir) => [
-          path.resolve(dir, pathName),
+      : [
+          ...workspaceDirs.map((dir) => path.resolve(dir, pathName)),
           ...(basePathName !== pathName
-            ? [path.resolve(dir, basePathName)]
+            ? workspaceDirs.map((dir) => path.resolve(dir, basePathName))
             : []),
-        ]);
+        ];
 
     for (const candidatePath of candidates) {
       let stats: fs.Stats;
@@ -471,6 +472,12 @@ interface ResolvedFile {
   isDirectory?: boolean;
 }
 
+interface SkippedSensitiveFile {
+  path: string;
+  canonicalPath: string;
+  reason: string;
+}
+
 interface IgnoredFile {
   path: string;
   reason: 'git' | 'gemini' | 'both';
@@ -485,7 +492,11 @@ async function resolveFilePaths(
   onDebugMessage: (message: string) => void,
   signal: AbortSignal,
   approvedSensitiveFiles?: ReadonlySet<string>,
-): Promise<{ resolvedFiles: ResolvedFile[]; ignoredFiles: IgnoredFile[] }> {
+): Promise<{
+  resolvedFiles: ResolvedFile[];
+  ignoredFiles: IgnoredFile[];
+  skippedSensitiveFiles: SkippedSensitiveFile[];
+}> {
   const fileDiscovery = config.getFileService();
   const respectFileIgnore = config.getFileFilteringOptions();
   const toolRegistry = config.getToolRegistry();
@@ -493,6 +504,7 @@ async function resolveFilePaths(
 
   const resolvedFiles: ResolvedFile[] = [];
   const ignoredFiles: IgnoredFile[] = [];
+  const skippedSensitiveFiles: SkippedSensitiveFile[] = [];
 
   for (const part of fileParts) {
     const originalAtPath = part.content;
@@ -562,9 +574,11 @@ async function resolveFilePaths(
           !approvedSensitiveFiles?.has(canonicalPath) &&
           !approvedSensitiveFiles?.has(absolutePath)
         ) {
-          onDebugMessage(
-            `Path ${pathName} (${canonicalPath}) was skipped because it is sensitive (${sensitiveReason}) and was not approved for reading.`,
-          );
+          skippedSensitiveFiles.push({
+            path: pathName,
+            canonicalPath,
+            reason: sensitiveReason,
+          });
           continue;
         }
       }
@@ -690,7 +704,7 @@ async function resolveFilePaths(
     }
   }
 
-  return { resolvedFiles, ignoredFiles };
+  return { resolvedFiles, ignoredFiles, skippedSensitiveFiles };
 }
 
 /**
@@ -978,6 +992,36 @@ function reportIgnoredFiles(
 }
 
 /**
+ * Surfaces a visible warning (in interactive UI history and on stderr in
+ * non-interactive mode) when direct @ references to sensitive files are skipped
+ * without explicit approval.
+ */
+function reportSkippedSensitiveFiles(
+  skippedFiles: SkippedSensitiveFile[],
+  onDebugMessage: (message: string) => void,
+): void {
+  if (skippedFiles.length === 0) {
+    return;
+  }
+
+  const details = skippedFiles
+    .map((file) => {
+      const label =
+        file.path === file.canonicalPath
+          ? file.canonicalPath
+          : `${file.path} (${file.canonicalPath})`;
+      return `- ${label}: ${file.reason}`;
+    })
+    .join('\n');
+  const message =
+    `Skipped ${skippedFiles.length} sensitive @-referenced file${skippedFiles.length === 1 ? '' : 's'} without reading (explicit confirmation required):\n${details}\n` +
+    'Re-run interactively to approve access (files with owner-only permissions such as 0600, including on umask 077 systems, also require interactive confirmation).';
+  debugLogger.warn(message);
+  onDebugMessage(message);
+  coreEvents.emitFeedback('warning', message);
+}
+
+/**
  * Processes user input containing one or more '@<path>' commands.
  * - Workspace file paths are read via the 'read_many_files' tool.
  * - Workspace directory paths are resolved to relative paths in the query without eagerly reading their contents.
@@ -1005,15 +1049,17 @@ export async function handleAtCommand({
     config,
   );
 
-  const { resolvedFiles, ignoredFiles } = await resolveFilePaths(
-    fileParts,
-    config,
-    onDebugMessage,
-    signal,
-    approvedSensitiveFiles,
-  );
+  const { resolvedFiles, ignoredFiles, skippedSensitiveFiles } =
+    await resolveFilePaths(
+      fileParts,
+      config,
+      onDebugMessage,
+      signal,
+      approvedSensitiveFiles,
+    );
 
   reportIgnoredFiles(ignoredFiles, onDebugMessage);
+  reportSkippedSensitiveFiles(skippedSensitiveFiles, onDebugMessage);
 
   if (
     resolvedFiles.length === 0 &&

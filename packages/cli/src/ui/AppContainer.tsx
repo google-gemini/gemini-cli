@@ -1568,6 +1568,53 @@ Logging in with Google... Restarting Gemini CLI to continue.
     [pendingHistoryItems],
   );
 
+  const submitWithPermissionCheck = useCallback(
+    async (submittedValue: string) => {
+      const [permissions, sensitiveFiles] = await Promise.all([
+        checkPermissions(submittedValue, config),
+        checkSensitiveFiles(submittedValue, config),
+      ]);
+      if (permissions.length > 0 || sensitiveFiles.length > 0) {
+        setPermissionConfirmationRequest({
+          files: permissions,
+          ...(sensitiveFiles.length > 0 ? { sensitiveFiles } : {}),
+          onComplete: (result) => {
+            setPermissionConfirmationRequest(null);
+            if (result.allowed) {
+              permissions.forEach((p) =>
+                config.getWorkspaceContext().addReadOnlyPath(p),
+              );
+            }
+            if (sensitiveFiles.length > 0) {
+              void submitQuery(submittedValue, {
+                isContinuation: false,
+                approvedSensitiveFiles: result.allowed
+                  ? new Set(sensitiveFiles.map((f) => f.path))
+                  : undefined,
+              });
+            } else {
+              void submitQuery(submittedValue);
+            }
+          },
+        });
+        return;
+      }
+      void submitQuery(submittedValue);
+    },
+    [config, submitQuery],
+  );
+
+  const submitQueuedQuery = useCallback(
+    (queuedValue: string) => {
+      if (isSlashCommand(queuedValue.trim()) || shellModeActive) {
+        void submitQuery(queuedValue);
+        return;
+      }
+      void submitWithPermissionCheck(queuedValue);
+    },
+    [shellModeActive, submitQuery, submitWithPermissionCheck],
+  );
+
   const {
     messageQueue,
     addMessage,
@@ -1577,7 +1624,7 @@ Logging in with Google... Restarting Gemini CLI to continue.
   } = useMessageQueue({
     isConfigInitialized,
     streamingState,
-    submitQuery,
+    submitQuery: submitQueuedQuery,
     isMcpReady,
     isCompressing,
     shellModeActive,
@@ -1684,41 +1731,11 @@ Logging in with Google... Restarting Gemini CLI to continue.
         (isSlash && isConfigInitialized) ||
         (!isCompressing && isIdle && isMcpOrConfigReady)
       ) {
-        if (!isSlash) {
-          const [rawPermissions, rawSensitiveFiles] = await Promise.all([
-            checkPermissions(submittedValue, config),
-            checkSensitiveFiles(submittedValue, config),
-          ]);
-          const permissions = rawPermissions ?? [];
-          const sensitiveFiles = rawSensitiveFiles ?? [];
-          if (permissions.length > 0 || sensitiveFiles.length > 0) {
-            setPermissionConfirmationRequest({
-              files: permissions,
-              ...(sensitiveFiles.length > 0 ? { sensitiveFiles } : {}),
-              onComplete: (result) => {
-                setPermissionConfirmationRequest(null);
-                if (result.allowed) {
-                  permissions.forEach((p) =>
-                    config.getWorkspaceContext().addReadOnlyPath(p),
-                  );
-                }
-                if (sensitiveFiles.length > 0) {
-                  void submitQuery(submittedValue, {
-                    isContinuation: false,
-                    approvedSensitiveFiles: result.allowed
-                      ? new Set(sensitiveFiles.map((f) => f.path))
-                      : undefined,
-                  });
-                } else {
-                  void submitQuery(submittedValue);
-                }
-              },
-            });
-            addInput(submittedValue);
-            return;
-          }
+        if (!isSlash && !shellModeActive) {
+          await submitWithPermissionCheck(submittedValue);
+        } else {
+          void submitQuery(submittedValue);
         }
-        void submitQuery(submittedValue);
       } else {
         // Check messageQueue.length === 0 to only notify on the first queued item
         if (
@@ -1742,6 +1759,8 @@ Logging in with Google... Restarting Gemini CLI to continue.
       addMessage,
       addInput,
       submitQuery,
+      submitWithPermissionCheck,
+      shellModeActive,
       handleSlashCommand,
       slashCommands,
       isMcpReady,

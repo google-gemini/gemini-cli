@@ -547,6 +547,29 @@ your prompt to Gemini. These commands include git-aware filtering.
     - **Git-aware filtering:** By default, git-ignored files (like
       `node_modules/`, `dist/`, `.env`, `.git/`) are excluded. This behavior can
       be changed via the `context.fileFiltering` settings.
+    - **Pasted text and shell prompts:** `ui.escapePastedAtSymbols` defaults to
+      `true`, escaping `@` symbols in pasted text so pasted logs or shell
+      prompts do not trigger unintended `@path` expansion (escaping is skipped
+      while shell mode is active). When `ui.escapePastedAtSymbols` is enabled,
+      `\@` sequences (including manually typed ones such as regexes or Perl
+      `\@arr`) are also unescaped back to `@` on submit; set
+      `"ui": { "escapePastedAtSymbols": false }` in `settings.json` to opt out.
+      Mid-word `@` tokens (such as `user@host` shell prompts or email addresses)
+      are ignored, while start-of-string, whitespace, and punctuation prefixes
+      (such as `check:@file.py`) remain supported.
+    - **Sensitive file protection:** Direct `@` references to sensitive paths or
+      extensions (such as `.ssh`, `.gnupg`, `.aws`, `.kube`, `.azure`,
+      `.gcloud`, `.docker/config.json`, private SSH keys, `.env` files other
+      than `.example`/`.sample`/`.template`/`.dist`, and `.pem`/`.key` files),
+      symlinks resolving to them, and regular files with restrictive owner-only
+      POSIX permissions (such as `0600` or `0400`) require explicit confirmation
+      (defaulting to `No`) before being read and sent to the model. Sensitive
+      files are skipped automatically during fuzzy glob fallback. Because
+      owner-only permissions are checked, regular files on `umask 077` systems
+      (typically `0600`/`0700`) also require interactive confirmation. In
+      non-interactive mode (for example, `gemini -p`), unapproved sensitive `@`
+      references are skipped with a warning printed to `stderr` rather than
+      uploaded automatically.
     - **File types:** The command is intended for text-based files. While it
       might attempt to read any file, binary files or very large files might be
       skipped or truncated by the underlying `read_many_files` tool to ensure
