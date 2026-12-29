@@ -695,6 +695,38 @@ describe('memoryImportProcessor', () => {
       expect(result.content).toContain('A @./b.md');
       expect(result.content).toContain('B content');
     });
+
+    it('should keep imports in the order they appear in flat output', async () => {
+      const content = 'Main\n@./a.md\n@./b.md\n@./c.md';
+      const projectRoot = testPath('test', 'project');
+      const basePath = testPath(projectRoot, 'src');
+      const fileContents: Record<string, string> = {
+        'a.md': 'A content @./nested.md',
+        'nested.md': 'Nested content',
+        'b.md': 'B content',
+        'c.md': 'C content',
+      };
+
+      mockedFs.access.mockResolvedValue(undefined);
+      mockedFs.readFile.mockImplementation(async (filePath) =>
+        Promise.resolve(fileContents[path.basename(String(filePath))]),
+      );
+
+      const result = await processImports(
+        content,
+        basePath,
+        true,
+        undefined,
+        projectRoot,
+        'flat',
+      );
+
+      // The first file block is the root content; imports follow it.
+      const importOrder = [...result.content.matchAll(/--- File: (.+?) ---/g)]
+        .slice(1)
+        .map((match) => path.basename(match[1]));
+      expect(importOrder).toEqual(['a.md', 'nested.md', 'b.md', 'c.md']);
+    });
   });
 
   describe('validateImportPath', () => {

@@ -246,10 +246,8 @@ export async function processImports(
       const codeRegions = findCodeRegions(fileContent);
       const imports = findImports(fileContent);
 
-      // Process imports in reverse order to handle indices correctly
-      for (let i = imports.length - 1; i >= 0; i--) {
-        const { start, path: importPath } = imports[i];
-
+      // Process imports in the order they appear in the file
+      for (const { start, path: importPath } of imports) {
         // Skip if inside a code region
         if (
           codeRegions.some(
