@@ -204,48 +204,23 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
     } else if (headerMatch) {
       const level = headerMatch[1].length;
       const headerText = headerMatch[2];
-      let headerNode: React.ReactNode = null;
-      switch (level) {
-        case 1:
-          headerNode = (
-            <Text bold color={theme.text.link}>
-              <RenderInline text={headerText} defaultColor={theme.text.link} />
-            </Text>
-          );
-          break;
-        case 2:
-          headerNode = (
-            <Text bold color={theme.text.link}>
-              <RenderInline text={headerText} defaultColor={theme.text.link} />
-            </Text>
-          );
-          break;
-        case 3:
-          headerNode = (
-            <Text bold color={responseColor}>
-              <RenderInline text={headerText} defaultColor={responseColor} />
-            </Text>
-          );
-          break;
-        case 4:
-          headerNode = (
-            <Text italic color={theme.text.secondary}>
-              <RenderInline
-                text={headerText}
-                defaultColor={theme.text.secondary}
-              />
-            </Text>
-          );
-          break;
-        default:
-          headerNode = (
-            <Text color={responseColor}>
-              <RenderInline text={headerText} defaultColor={responseColor} />
-            </Text>
-          );
-          break;
-      }
-      if (headerNode) addContentBlock(<Box key={key}>{headerNode}</Box>);
+      const headerColor =
+        level <= 2
+          ? theme.text.link
+          : level === 4
+            ? theme.text.secondary
+            : responseColor;
+      addContentBlock(
+        <Box key={key}>
+          <Text bold={level <= 3} italic={level === 4} color={headerColor}>
+            <RenderInline
+              text={headerText}
+              defaultColor={headerColor}
+              maxWidth={terminalWidth}
+            />
+          </Text>
+        </Box>,
+      );
     } else if (ulMatch) {
       const leadingWhitespace = ulMatch[1];
       const marker = ulMatch[2];

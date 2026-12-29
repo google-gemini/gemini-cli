@@ -1,6 +1,6 @@
 /**
  * @license
- * Copyright 2025 Google LLC
+ * Copyright 2026 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -10,12 +10,27 @@ const graphemeSegmenter = new Intl.Segmenter(undefined, {
   granularity: 'grapheme',
 });
 
-const RTL_CHAR_RE = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/;
+// UAX #9 strong RTL classes (AL and R), excluding AN/EN digits, NSM marks, and CS punctuation.
+const STRONG_AL_RE =
+  /[\u0608\u060B\u060D\u061B\u061D-\u064A\u066D-\u066F\u0671-\u06D5\u06E5\u06E6\u06EE\u06EF\u06FA-\u070D\u0710\u0712-\u072F\u074D-\u07A5\u07B1\u0860-\u086A\u0870-\u088E\u08A0-\u08C9\uFB50-\uFD3D\uFD50-\uFDFC\uFE70-\uFEFC]/;
+const STRONG_R_RE =
+  /[\u05BE\u05C0\u05C3\u05C6\u05D0-\u05EA\u05EF-\u05F4\u07C0-\u07EA\u07F4\u07F5\u07FA\u07FE-\u0815\u081A\u0824\u0828\u0830-\u083E\u0840-\u0858\u085E\uFB1D\uFB1F-\uFB28\uFB2A-\uFB4F]/;
+const STRONG_RTL_RE = new RegExp(
+  `${STRONG_AL_RE.source}|${STRONG_R_RE.source}`,
+);
+const STRONG_LTR_RE = /\p{L}/u;
 const ARABIC_CHAR_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/;
+const AN_RE = /[\u0660-\u0669\u066B\u066C]/;
+const EN_RE = /[0-9\u06F0-\u06F9]/;
+const ES_RE = /[+\-\u2212]/;
+const ET_RE = /[#$%\u00A2-\u00A5\u00B0\u00B1\u0609\u060A\u066A\u20AC]/;
+const CS_RE = /[.,:/\u00A0\u060C]/;
+const WS_RE = /[ \t\u2000-\u200A]/;
+
 const ANSI_ESCAPE_SRC =
   '\\x1b(?:\\][^\\x07\\x1b]*(?:\\x07|\\x1b\\\\)|\\[[0-9;?]*[ -/]*[@-~])';
 // eslint-disable-next-line no-control-regex
-const SGR_CODE_RE = /^\x1b\[[0-9;]*m$/;
+const SGR_CODE_RE = /^\x1b\[([0-9;]*)m$/;
 
 type Forms = readonly [
   isolated: string,
@@ -26,7 +41,6 @@ type Forms = readonly [
 
 // Arabic Presentation Forms-B/A: [isolated, initial, medial, final]
 const ARABIC_FORMS: Record<number, Forms> = {
-  // Standard Arabic
   0x0621: ['\uFE80', '\uFE80', '\uFE80', '\uFE80'],
   0x0622: ['\uFE81', '\uFE81', '\uFE82', '\uFE82'],
   0x0623: ['\uFE83', '\uFE83', '\uFE84', '\uFE84'],
@@ -64,19 +78,19 @@ const ARABIC_FORMS: Record<number, Forms> = {
   0x0649: ['\uFEEF', '\uFEEF', '\uFEF0', '\uFEF0'],
   0x064a: ['\uFEF1', '\uFEF3', '\uFEF4', '\uFEF2'],
   // Urdu / Persian / Kurdish / Pashto extensions
-  0x0679: ['\uFB66', '\uFB68', '\uFB69', '\uFB67'], // ٹ
-  0x067e: ['\uFB56', '\uFB58', '\uFB59', '\uFB57'], // پ
-  0x0686: ['\uFB7A', '\uFB7C', '\uFB7D', '\uFB7B'], // چ
-  0x0688: ['\uFB88', '\uFB88', '\uFB89', '\uFB89'], // ڈ
-  0x0691: ['\uFB8C', '\uFB8C', '\uFB8D', '\uFB8D'], // ڑ
-  0x0698: ['\uFB8A', '\uFB8A', '\uFB8B', '\uFB8B'], // ژ
-  0x06a9: ['\uFB8E', '\uFB90', '\uFB91', '\uFB8F'], // ک
-  0x06af: ['\uFB92', '\uFB94', '\uFB95', '\uFB93'], // گ
-  0x06ba: ['\uFB9E', '\uFB9E', '\uFB9F', '\uFB9F'], // ں
-  0x06be: ['\uFBAA', '\uFBAC', '\uFBAD', '\uFBAB'], // ھ
-  0x06c1: ['\uFBA6', '\uFBA8', '\uFBA9', '\uFBA7'], // ہ
-  0x06cc: ['\uFBFC', '\uFBFE', '\uFBFF', '\uFBFD'], // ی
-  0x06d2: ['\uFBAE', '\uFBAE', '\uFBAF', '\uFBAF'], // ے
+  0x0679: ['\uFB66', '\uFB68', '\uFB69', '\uFB67'],
+  0x067e: ['\uFB56', '\uFB58', '\uFB59', '\uFB57'],
+  0x0686: ['\uFB7A', '\uFB7C', '\uFB7D', '\uFB7B'],
+  0x0688: ['\uFB88', '\uFB88', '\uFB89', '\uFB89'],
+  0x0691: ['\uFB8C', '\uFB8C', '\uFB8D', '\uFB8D'],
+  0x0698: ['\uFB8A', '\uFB8A', '\uFB8B', '\uFB8B'],
+  0x06a9: ['\uFB8E', '\uFB90', '\uFB91', '\uFB8F'],
+  0x06af: ['\uFB92', '\uFB94', '\uFB95', '\uFB93'],
+  0x06ba: ['\uFB9E', '\uFB9E', '\uFB9F', '\uFB9F'],
+  0x06be: ['\uFBAA', '\uFBAC', '\uFBAD', '\uFBAB'],
+  0x06c1: ['\uFBA6', '\uFBA8', '\uFBA9', '\uFBA7'],
+  0x06cc: ['\uFBFC', '\uFBFE', '\uFBFF', '\uFBFD'],
+  0x06d2: ['\uFBAE', '\uFBAE', '\uFBAF', '\uFBAF'],
 };
 
 const RIGHT_JOIN_ONLY = new Set<number>([
@@ -91,6 +105,8 @@ const LAM_ALEF: Record<number, readonly [isolated: string, final: string]> = {
   0x0627: ['\uFEFB', '\uFEFC'],
 };
 
+const TRANSPARENT_MARK_RE =
+  /[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06DC\u06DF-\u06E4\u06E7\u06E8\u06EA-\u06ED]/;
 const MIRROR_BRACKETS: Record<string, string> = {
   '(': ')',
   ')': '(',
@@ -99,72 +115,116 @@ const MIRROR_BRACKETS: Record<string, string> = {
   '{': '}',
   '}': '{',
 };
+const OPEN_BRACKETS = new Set(['(', '[', '{']);
+const MAX_BRACKET_STACK = 63;
+const SGR_RESET_SLOT: Record<number, number> = {
+  22: 0,
+  23: 1,
+  24: 2,
+  27: 3,
+  29: 4,
+  39: 5,
+  49: 6,
+};
+const SGR_SET_SLOT: Record<number, number> = {
+  1: 0,
+  2: 0,
+  3: 1,
+  4: 2,
+  7: 3,
+  9: 4,
+};
 
-function isTransparentMark(cp: number): boolean {
-  return (
-    (cp >= 0x0610 && cp <= 0x061a) ||
-    (cp >= 0x064b && cp <= 0x065f) ||
-    cp === 0x0670 ||
-    (cp >= 0x06d6 && cp <= 0x06dc) ||
-    (cp >= 0x06df && cp <= 0x06e4) ||
-    (cp >= 0x06e7 && cp <= 0x06e8) ||
-    (cp >= 0x06ea && cp <= 0x06ed)
-  );
-}
-
-function canJoinPrev(cp: number): boolean {
-  if (cp === 0x200d) return true;
-  return cp in ARABIC_FORMS && !RIGHT_JOIN_ONLY.has(cp) && cp !== 0x0621;
-}
-
-function canJoinNext(cp: number): boolean {
-  if (cp === 0x200d) return true;
-  return cp in ARABIC_FORMS && cp !== 0x0621;
-}
-
-function findPrevNonTransparent(chars: string[], idx: number): number {
-  for (let i = idx - 1; i >= 0; i--) {
-    const cp = chars[i].codePointAt(0)!;
-    if (!isTransparentMark(cp)) return cp;
-  }
-  return -1;
-}
-
-function findNextNonTransparent(chars: string[], idx: number): number {
-  for (let i = idx + 1; i < chars.length; i++) {
-    const cp = chars[i].codePointAt(0)!;
-    if (!isTransparentMark(cp)) return cp;
-  }
-  return -1;
-}
-
-function isLtrRunChar(ch: string): boolean {
-  return /[A-Za-z0-9\u0660-\u0669\u066B\u066C\u06F0-\u06F9._\-/+:@]/.test(ch);
-}
-
-function isRtlBaseChar(ch: string): boolean {
-  return RTL_CHAR_RE.test(ch);
-}
-
-function applySgrUpdate(activeStyle: string, sgr: string): string {
-  if (
-    sgr === '\x1b[0m' ||
-    sgr === '\x1b[m' ||
-    sgr === '\x1b[39m' ||
-    sgr === '\x1b[49m' ||
-    sgr === '\x1b[22m' ||
-    sgr === '\x1b[23m' ||
-    sgr === '\x1b[24m' ||
-    sgr === '\x1b[29m'
-  ) {
-    return '';
-  }
-  return activeStyle + sgr;
-}
-
+type BidiClass =
+  | 'L'
+  | 'R'
+  | 'AL'
+  | 'EN'
+  | 'ES'
+  | 'ET'
+  | 'AN'
+  | 'CS'
+  | 'WS'
+  | 'ON';
+type StrongDir = 'L' | 'R';
 interface StyledChar {
   ch: string;
   style: string;
+}
+
+function canJoinPrev(cp: number): boolean {
+  return (
+    cp === 0x200d ||
+    cp === 0x0640 ||
+    (cp in ARABIC_FORMS && !RIGHT_JOIN_ONLY.has(cp) && cp !== 0x0621)
+  );
+}
+
+function canJoinNext(cp: number): boolean {
+  return (
+    cp === 0x200d || cp === 0x0640 || (cp in ARABIC_FORMS && cp !== 0x0621)
+  );
+}
+
+function findAdjacentNonTransparent(
+  chars: string[],
+  idx: number,
+  step: -1 | 1,
+): number {
+  for (let i = idx + step; i >= 0 && i < chars.length; i += step) {
+    if (!TRANSPARENT_MARK_RE.test(chars[i])) return chars[i].codePointAt(0)!;
+  }
+  return -1;
+}
+
+function classifyBidiChar(ch: string): BidiClass {
+  if (STRONG_AL_RE.test(ch)) return 'AL';
+  if (STRONG_R_RE.test(ch)) return 'R';
+  if (STRONG_LTR_RE.test(ch)) return 'L';
+  if (EN_RE.test(ch)) return 'EN';
+  if (AN_RE.test(ch)) return 'AN';
+  if (ES_RE.test(ch)) return 'ES';
+  if (ET_RE.test(ch)) return 'ET';
+  if (CS_RE.test(ch)) return 'CS';
+  if (WS_RE.test(ch)) return 'WS';
+  return 'ON';
+}
+
+// UAX #9 P2/P3: paragraph base direction comes from the first strong character.
+function detectParagraphLevel(chars: StyledChar[]): 0 | 1 {
+  for (const { ch } of chars) {
+    if (STRONG_RTL_RE.test(ch)) return 1;
+    if (STRONG_LTR_RE.test(ch)) return 0;
+  }
+  return 0;
+}
+
+function applySgrUpdate(slots: string[], paramsStr: string): string {
+  const rawParams = paramsStr === '' ? ['0'] : paramsStr.split(';');
+  for (let i = 0; i < rawParams.length; i++) {
+    const code = Number.parseInt(rawParams[i] || '0', 10);
+    if (code === 0) {
+      slots.fill('');
+    } else if (code in SGR_RESET_SLOT) {
+      slots[SGR_RESET_SLOT[code]] = '';
+    } else if (code in SGR_SET_SLOT) {
+      slots[SGR_SET_SLOT[code]] = `\x1b[${code}m`;
+    } else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) {
+      slots[5] = `\x1b[${code}m`;
+    } else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) {
+      slots[6] = `\x1b[${code}m`;
+    } else if (code === 38 || code === 48) {
+      const mode = rawParams[i + 1];
+      let sliceEnd = -1;
+      if (mode === '5' && i + 2 < rawParams.length) sliceEnd = i + 3;
+      else if (mode === '2' && i + 4 < rawParams.length) sliceEnd = i + 5;
+      if (sliceEnd === -1) break;
+      slots[code === 38 ? 5 : 6] =
+        `\x1b[${rawParams.slice(i, sliceEnd).join(';')}m`;
+      i = sliceEnd - 1;
+    }
+  }
+  return slots.join('');
 }
 
 function parseStyledChars(line: string): {
@@ -173,6 +233,7 @@ function parseStyledChars(line: string): {
 } {
   const re = new RegExp(ANSI_ESCAPE_SRC, 'g');
   const chars: StyledChar[] = [];
+  const sgrSlots = ['', '', '', '', '', '', ''];
   let activeStyle = '';
   let sawAnsi = false;
   let lastIdx = 0;
@@ -183,12 +244,12 @@ function parseStyledChars(line: string): {
         chars.push({ ch, style: activeStyle });
       }
     }
-    const seq = m[0];
-    if (SGR_CODE_RE.test(seq)) {
+    const sgrMatch = SGR_CODE_RE.exec(m[0]);
+    if (sgrMatch) {
       sawAnsi = true;
-      activeStyle = applySgrUpdate(activeStyle, seq);
+      activeStyle = applySgrUpdate(sgrSlots, sgrMatch[1]);
     }
-    lastIdx = m.index + seq.length;
+    lastIdx = m.index + m[0].length;
   }
   if (lastIdx < line.length) {
     for (const ch of Array.from(line.slice(lastIdx))) {
@@ -199,28 +260,24 @@ function parseStyledChars(line: string): {
 }
 
 function shapeStyledChars(input: StyledChar[]): StyledChar[] {
-  const raw = input.map((c) => c.ch);
-  if (!ARABIC_CHAR_RE.test(raw.join(''))) return input;
+  if (!input.some((c) => ARABIC_CHAR_RE.test(c.ch))) return input;
 
+  const raw = input.map((c) => c.ch);
   const out: StyledChar[] = [];
   for (let i = 0; i < input.length; i++) {
     const cp = raw[i].codePointAt(0)!;
     if (cp === 0x0644) {
       let j = i + 1;
-      while (j < input.length && isTransparentMark(raw[j].codePointAt(0)!)) {
-        j++;
-      }
-      if (j < input.length) {
-        const nextCp = raw[j].codePointAt(0)!;
-        const lig = LAM_ALEF[nextCp];
-        if (lig) {
-          const prevCp = findPrevNonTransparent(raw, i);
-          const joined = prevCp !== -1 && canJoinPrev(prevCp);
-          out.push({ ch: joined ? lig[1] : lig[0], style: input[i].style });
-          for (let k = i + 1; k < j; k++) out.push(input[k]);
-          i = j;
-          continue;
-        }
+      while (j < input.length && TRANSPARENT_MARK_RE.test(raw[j])) j++;
+      const lig =
+        j < input.length ? LAM_ALEF[raw[j].codePointAt(0)!] : undefined;
+      if (lig) {
+        const prevCp = findAdjacentNonTransparent(raw, i, -1);
+        const joined = prevCp !== -1 && canJoinPrev(prevCp);
+        out.push({ ch: joined ? lig[1] : lig[0], style: input[i].style });
+        for (let k = i + 1; k < j; k++) out.push(input[k]);
+        i = j;
+        continue;
       }
     }
     const forms = ARABIC_FORMS[cp];
@@ -228,110 +285,264 @@ function shapeStyledChars(input: StyledChar[]): StyledChar[] {
       out.push(input[i]);
       continue;
     }
-    const prevCp = findPrevNonTransparent(raw, i);
-    const nextCp = findNextNonTransparent(raw, i);
+    const prevCp = findAdjacentNonTransparent(raw, i, -1);
+    const nextCp = findAdjacentNonTransparent(raw, i, 1);
     const joinPrev = prevCp !== -1 && canJoinPrev(prevCp);
     const joinNext =
       !RIGHT_JOIN_ONLY.has(cp) &&
       cp !== 0x0621 &&
       nextCp !== -1 &&
       canJoinNext(nextCp);
-    let shapedCh = forms[0];
-    if (joinPrev && joinNext) shapedCh = forms[2];
-    else if (joinNext) shapedCh = forms[1];
-    else if (joinPrev) shapedCh = forms[3];
-    out.push({ ch: shapedCh, style: input[i].style });
+    const formIdx = joinPrev && joinNext ? 2 : joinNext ? 1 : joinPrev ? 3 : 0;
+    out.push({ ch: forms[formIdx], style: input[i].style });
   }
   return out;
 }
 
-// Segment the plain text once, retaining the style of each code point.
-function toGraphemes(chars: StyledChar[]): StyledChar[][] {
+function toBidiUnits(chars: StyledChar[]): StyledChar[][] {
   const text = chars.map((c) => c.ch).join('');
-  const groups: StyledChar[][] = [];
+  const units: StyledChar[][] = [];
   let offset = 0;
   for (const { segment } of graphemeSegmenter.segment(text)) {
     const end = offset + Array.from(segment).length;
-    groups.push(chars.slice(offset, end));
+    const group = chars.slice(offset, end);
+    // A trailing ZWNJ belongs between the same two letters after reversal.
+    if (group.length > 1 && group.at(-1)?.ch === '\u200C') {
+      units.push(group.slice(0, -1), group.slice(-1));
+    } else {
+      units.push(group);
+    }
     offset = end;
   }
-  return groups;
+  return units;
 }
 
-function wrapStyledLine(chars: StyledChar[], maxWidth: number): StyledChar[][] {
-  const groups = toGraphemes(chars);
-  const lines: StyledChar[][] = [];
+function wrapBidiUnits(
+  units: StyledChar[][],
+  levels: number[],
+  maxWidth: number,
+): Array<{ units: StyledChar[][]; levels: number[] }> {
+  const lines: Array<{ units: StyledChar[][]; levels: number[] }> = [];
   let start = 0;
   let width = 0;
   let lastSpace = -1;
   let widthThroughSpace = 0;
 
-  for (let i = 0; i < groups.length; i++) {
-    const text = groups[i].map((c) => c.ch).join('');
+  for (let i = 0; i < units.length; i++) {
+    const text = units[i].map((c) => c.ch).join('');
     const cells = getCachedStringWidth(text);
     if (text === ' ') {
       lastSpace = i;
       widthThroughSpace = width + cells;
     }
     width += cells;
-    // Prefer a word boundary. Only the space used for the break is removed.
     if (width > maxWidth && lastSpace > start) {
-      lines.push(groups.slice(start, lastSpace).flat());
+      lines.push({
+        units: units.slice(start, lastSpace),
+        levels: levels.slice(start, lastSpace),
+      });
       start = lastSpace + 1;
       width -= widthThroughSpace;
     }
-    // Hard-wrap long tokens, but never split a single grapheme.
     if (width > maxWidth && i > start) {
-      lines.push(groups.slice(start, i).flat());
+      lines.push({
+        units: units.slice(start, i),
+        levels: levels.slice(start, i),
+      });
       start = i;
       width = cells;
     }
   }
-  if (start < groups.length) lines.push(groups.slice(start).flat());
-  return lines.length ? lines : [chars];
+  if (start < units.length) {
+    lines.push({ units: units.slice(start), levels: levels.slice(start) });
+  }
+  return lines.length ? lines : [{ units, levels }];
 }
 
-function reorderStyledRtlLine(chars: StyledChar[], sawAnsi: boolean): string {
-  const groups = toGraphemes(shapeStyledChars(chars));
-  const runs: StyledChar[][] = [];
-  let i = 0;
-  while (i < groups.length) {
-    const group = groups[i];
-    const { ch, style } = group[0];
-    if (!isLtrRunChar(ch)) {
-      // A trailing ZWNJ belongs between the same two letters after reversal.
-      if (group.length > 1 && group.at(-1)?.ch === '\u200C') {
-        runs.push(group.slice(0, -1), group.slice(-1));
+function toNeutralStrong(cls: BidiClass): StrongDir | null {
+  if (cls === 'L') return 'L';
+  return cls === 'R' || cls === 'EN' || cls === 'AN' ? 'R' : null;
+}
+
+// UAX #9 weak/neutral/bracket/level resolution (no explicit overrides, as
+// stripUnsafeCharacters removes explicit BiDi controls upstream).
+function resolveBidiLevels(units: StyledChar[][], baseLevel: 0 | 1): number[] {
+  const n = units.length;
+  const embedDir: StrongDir = baseLevel === 1 ? 'R' : 'L';
+  const types: BidiClass[] = units.map((u) => classifyBidiChar(u[0].ch));
+
+  // Intentionally apply W4/W5 before W2 (UAX #9 HL4 CLI convention) so ISO dates
+  // (2026-12-27), currency ($100), and percentages (50%) stay intact after Arabic AL.
+  for (let i = 1; i < n - 1; i++) {
+    if (types[i] === 'ES' && types[i - 1] === 'EN' && types[i + 1] === 'EN') {
+      types[i] = 'EN';
+    } else if (types[i] === 'CS') {
+      if (types[i - 1] === 'EN' && types[i + 1] === 'EN') types[i] = 'EN';
+      else if (types[i - 1] === 'AN' && types[i + 1] === 'AN') types[i] = 'AN';
+    }
+  }
+  for (let i = 0; i < n; i++) {
+    if (types[i] !== 'ET') continue;
+    let end = i + 1;
+    while (end < n && types[end] === 'ET') end++;
+    if ((i > 0 && types[i - 1] === 'EN') || (end < n && types[end] === 'EN')) {
+      for (let k = i; k < end; k++) types[k] = 'EN';
+    }
+    i = end - 1;
+  }
+
+  // W2 + W3: EN after AL becomes AN; AL becomes R.
+  let prevStrong: 'L' | 'R' | 'AL' = embedDir;
+  for (let i = 0; i < n; i++) {
+    const t = types[i];
+    if (t === 'L' || t === 'R' || t === 'AL') {
+      prevStrong = t;
+      if (t === 'AL') types[i] = 'R';
+    } else if (t === 'EN' && prevStrong === 'AL') {
+      types[i] = 'AN';
+    }
+  }
+
+  // W6 + W7: remaining separators/terminators become ON; EN after L becomes L.
+  let prevDir: StrongDir = embedDir;
+  for (let i = 0; i < n; i++) {
+    const t = types[i];
+    if (t === 'ES' || t === 'ET' || t === 'CS') types[i] = 'ON';
+    else if (t === 'L' || t === 'R') prevDir = t;
+    else if (t === 'EN' && prevDir === 'L') types[i] = 'L';
+  }
+
+  // N0 (BD16): resolve paired brackets ( ), [ ], { }.
+  const stack: Array<{ idx: number; ch: string }> = [];
+  const pairs: Array<[number, number]> = [];
+  for (let i = 0; i < n; i++) {
+    const ch = units[i][0].ch;
+    if (OPEN_BRACKETS.has(ch)) {
+      if (stack.length >= MAX_BRACKET_STACK) {
+        pairs.length = 0;
+        break;
+      }
+      stack.push({ idx: i, ch });
+    } else if (ch in MIRROR_BRACKETS) {
+      const expectedOpen = MIRROR_BRACKETS[ch];
+      for (let s = stack.length - 1; s >= 0; s--) {
+        if (stack[s].ch === expectedOpen) {
+          pairs.push([stack[s].idx, i]);
+          stack.length = s;
+          break;
+        }
+      }
+    }
+  }
+  pairs.sort((a, b) => a[0] - b[0]);
+
+  for (const [openIdx, closeIdx] of pairs) {
+    let foundEmbed = false;
+    let foundOpposite = false;
+    for (let k = openIdx + 1; k < closeIdx; k++) {
+      const s = toNeutralStrong(types[k]);
+      if (s === embedDir) {
+        foundEmbed = true;
+        break;
+      }
+      if (s !== null) foundOpposite = true;
+    }
+    if (foundEmbed) {
+      types[openIdx] = embedDir;
+      types[closeIdx] = embedDir;
+    } else if (foundOpposite) {
+      let contextDir: StrongDir = embedDir;
+      for (let k = openIdx - 1; k >= 0; k--) {
+        const s = toNeutralStrong(types[k]);
+        if (s !== null) {
+          contextDir = s;
+          break;
+        }
+      }
+      types[openIdx] = contextDir;
+      types[closeIdx] = contextDir;
+    }
+  }
+
+  // N1 + N2 (with sos = eos = embedDir since explicit embeddings are absent).
+  for (let i = 0; i < n; i++) {
+    if (types[i] !== 'WS' && types[i] !== 'ON') continue;
+    let end = i + 1;
+    while (end < n && (types[end] === 'WS' || types[end] === 'ON')) end++;
+    const before =
+      i > 0 ? (toNeutralStrong(types[i - 1]) ?? embedDir) : embedDir;
+    const after =
+      end < n ? (toNeutralStrong(types[end]) ?? embedDir) : embedDir;
+    const resolved: StrongDir = before === after ? before : embedDir;
+    for (let k = i; k < end; k++) types[k] = resolved;
+    i = end - 1;
+  }
+
+  // I1 + I2: assign implicit levels (0..2).
+  return types.map((t) =>
+    baseLevel === 0
+      ? t === 'R'
+        ? 1
+        : t === 'AN' || t === 'EN'
+          ? 2
+          : 0
+      : t === 'L' || t === 'AN' || t === 'EN'
+        ? 2
+        : 1,
+  );
+}
+
+function reorderBidiLine(
+  units: StyledChar[][],
+  levels: number[],
+  baseLevel: 0 | 1,
+  sawAnsi: boolean,
+): string {
+  // L1 (rules 1 & 4): reset tabs (S), whitespace preceding tabs, and trailing
+  // whitespace at the end of each wrapped line to baseLevel.
+  for (let i = 0; i < units.length; i++) {
+    if (units[i][0].ch === '\t') {
+      levels[i] = baseLevel;
+      for (let k = i - 1; k >= 0 && WS_RE.test(units[k][0].ch); k--) {
+        levels[k] = baseLevel;
+      }
+    }
+  }
+  for (let i = units.length - 1; i >= 0 && WS_RE.test(units[i][0].ch); i--) {
+    levels[i] = baseLevel;
+  }
+
+  // L2: reverse contiguous sequences from highest level (2) down to 1.
+  for (let targetLevel = 2; targetLevel >= 1; targetLevel--) {
+    for (let i = 0; i < units.length; ) {
+      if (levels[i] < targetLevel) {
         i++;
         continue;
       }
-      const mirror = MIRROR_BRACKETS[ch];
-      runs.push(mirror ? [{ ch: mirror, style }, ...group.slice(1)] : group);
-      i++;
-      continue;
-    }
-
-    // Styles belong to characters, not direction runs. Keep spaces inside
-    // Latin commands, but let separate RTL number groups change places.
-    let end = i + 1;
-    while (end < groups.length) {
-      let next = end;
-      while (next < groups.length && groups[next][0].ch === ' ') next++;
-      if (next === groups.length || !isLtrRunChar(groups[next][0].ch)) break;
-      if (
-        next > end &&
-        (isRtlBaseChar(groups[end - 1][0].ch) ||
-          isRtlBaseChar(groups[next][0].ch))
-      ) {
-        break;
+      let end = i + 1;
+      while (end < units.length && levels[end] >= targetLevel) end++;
+      for (let l = i, r = end - 1; l < r; l++, r--) {
+        [units[l], units[r]] = [units[r], units[l]];
+        [levels[l], levels[r]] = [levels[r], levels[l]];
       }
-      end = next + 1;
+      i = end;
     }
-    runs.push(groups.slice(i, end).flat());
-    i = end;
   }
 
-  const visual = runs.reverse().flat();
+  // L4: mirror paired brackets at odd (RTL) resolved levels only.
+  for (let i = 0; i < units.length; i++) {
+    if (levels[i] % 2 === 1) {
+      const mirror = MIRROR_BRACKETS[units[i][0].ch];
+      if (mirror) {
+        units[i] = [
+          { ch: mirror, style: units[i][0].style },
+          ...units[i].slice(1),
+        ];
+      }
+    }
+  }
+
+  const visual = units.flat();
   if (!sawAnsi) return visual.map((c) => c.ch).join('');
 
   let out = '';
@@ -348,28 +559,69 @@ function reorderStyledRtlLine(chars: StyledChar[], sawAnsi: boolean): string {
   return out;
 }
 
+const NATIVE_TERM_PROGRAMS = new Set(['apple_terminal', 'iterm.app', 'mintty']);
+const NON_NATIVE_TERM_PROGRAMS = new Set(['vscode', 'ghostty', 'wezterm']);
+
 /**
- * Shapes Perso-Arabic text and reorders RTL lines for terminals without native BiDi.
- * - Fast-path: returns input untouched if it contains no RTL characters.
- * - Respects GEMINI_NATIVE_RTL=1 as an opt-out bypass.
- * - Preserves SGR color codes (including chalk's \x1b[39m resets) and shapes across mid-word SGR splits.
- * - When maxWidth is provided, wraps logical text first before shaping/reordering each line.
+ * Returns true when the terminal natively performs BiDi reordering and Arabic
+ * shaping (preventing double reversal). Honors GEMINI_NATIVE_RTL=1/0 overrides.
+ */
+export function hasNativeRtlSupport(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const override = env['GEMINI_NATIVE_RTL'];
+  if (override === '1') return true;
+  if (override === '0') return false;
+  if (env['TMUX'] || env['STY']) return false;
+
+  // Explicit TERM_PROGRAM takes precedence over inherited parent-shell vars.
+  const termProgram = env['TERM_PROGRAM']?.toLowerCase() ?? '';
+  if (NATIVE_TERM_PROGRAMS.has(termProgram)) return true;
+  if (NON_NATIVE_TERM_PROGRAMS.has(termProgram)) return false;
+  if (
+    env['WT_SESSION'] ||
+    env['ALACRITTY_WINDOW_ID'] ||
+    env['KITTY_WINDOW_ID']
+  ) {
+    return false;
+  }
+
+  const vteVersion = Number.parseInt(env['VTE_VERSION'] ?? '', 10);
+  return (
+    (!Number.isNaN(vteVersion) && vteVersion >= 5800) ||
+    Boolean(
+      env['KONSOLE_VERSION'] ||
+        env['MLTERM'] ||
+        env['TERM']?.toLowerCase().startsWith('mlterm'),
+    )
+  );
+}
+
+/**
+ * Shapes Perso-Arabic text and reorders BiDi lines for terminals without native BiDi.
+ * Uses UAX #9 P2/P3 paragraph base direction before wrapping so LTR lines with
+ * embedded RTL text preserve LTR clause order.
  */
 export function formatRtlText(input: string, maxWidth?: number): string {
-  if (!input || process.env['GEMINI_NATIVE_RTL'] === '1') {
-    return input;
-  }
-  if (!RTL_CHAR_RE.test(input)) {
+  if (!input || hasNativeRtlSupport() || !STRONG_RTL_RE.test(input)) {
     return input;
   }
   return input
     .split('\n')
     .flatMap((line) => {
-      if (!isRtlBaseChar(line)) return [line];
+      if (!STRONG_RTL_RE.test(line)) return [line];
       const { chars, sawAnsi } = parseStyledChars(line);
+      const baseLevel = detectParagraphLevel(chars);
+      // UAX #9 §3.4: resolve paragraph-level BiDi levels before line wrapping.
+      const units = toBidiUnits(shapeStyledChars(chars));
+      const levels = resolveBidiLevels(units, baseLevel);
       const wrapped =
-        maxWidth && maxWidth > 0 ? wrapStyledLine(chars, maxWidth) : [chars];
-      return wrapped.map((wLine) => reorderStyledRtlLine(wLine, sawAnsi));
+        maxWidth && maxWidth > 0
+          ? wrapBidiUnits(units, levels, maxWidth)
+          : [{ units, levels }];
+      return wrapped.map((wLine) =>
+        reorderBidiLine(wLine.units, wLine.levels, baseLevel, sawAnsi),
+      );
     })
     .join('\n');
 }

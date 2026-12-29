@@ -38,7 +38,7 @@ describe('<MarkdownDisplay />', () => {
   });
 
   it('wraps RTL paragraphs in logical order before Ink displays them', async () => {
-    vi.stubEnv('GEMINI_NATIVE_RTL', undefined);
+    vi.stubEnv('GEMINI_NATIVE_RTL', '0');
     try {
       const { lastFrame, unmount } = await renderWithProviders(
         <MarkdownDisplay {...baseProps} terminalWidth={3} text="باب تتت" />,
@@ -53,7 +53,7 @@ describe('<MarkdownDisplay />', () => {
   });
 
   it('wraps numbered RTL items after subtracting indentation and marker width', async () => {
-    vi.stubEnv('GEMINI_NATIVE_RTL', undefined);
+    vi.stubEnv('GEMINI_NATIVE_RTL', '0');
     try {
       // Two spaces, one padding cell and "12. " leave six cells for text.
       const { lastFrame, unmount } = await renderWithProviders(
@@ -69,6 +69,42 @@ describe('<MarkdownDisplay />', () => {
       expect(frame.trimEnd()).toBe(
         '   12. \uFE8F\uFE8E\uFE91\n       \uFE96\uFE98\uFE97',
       );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('keeps LTR clause order for English Markdown lines quoting Hebrew text', async () => {
+    vi.stubEnv('GEMINI_NATIVE_RTL', '0');
+    try {
+      const { lastFrame, unmount } = await renderWithProviders(
+        <MarkdownDisplay
+          {...baseProps}
+          terminalWidth={80}
+          text='Added the label "שלום" to `header.tsx`, then ran the tests.'
+        />,
+        { width: 80 },
+      );
+      const frame = lastFrame().trim();
+      unmount();
+      expect(frame).toBe(
+        'Added the label "םולש" to header.tsx, then ran the tests.',
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('wraps RTL Markdown headers in logical order', async () => {
+    vi.stubEnv('GEMINI_NATIVE_RTL', '0');
+    try {
+      const { lastFrame, unmount } = await renderWithProviders(
+        <MarkdownDisplay {...baseProps} terminalWidth={3} text="# باب تتت" />,
+        { width: 3 },
+      );
+      const frame = lastFrame().trim();
+      unmount();
+      expect(frame).toBe('\uFE8F\uFE8E\uFE91\n\uFE96\uFE98\uFE97');
     } finally {
       vi.unstubAllEnvs();
     }
