@@ -180,6 +180,7 @@ export class Scheduler {
 
   private isProcessing = false;
   private isCancelling = false;
+  private batchAbortController?: AbortController;
   private readonly requestQueue: SchedulerQueueItem[] = [];
 
   constructor(options: SchedulerOptions) {
@@ -352,6 +353,9 @@ export class Scheduler {
 
     // Clear queue
     this.state.cancelAllQueued('Operation cancelled by user');
+
+    // Abort after state cleanup so active and queued calls are finalized first.
+    this.batchAbortController?.abort();
   }
 
   get completedCalls(): CompletedToolCall[] {
@@ -375,6 +379,15 @@ export class Scheduler {
     this.isProcessing = true;
     this.isCancelling = false;
     this.state.clearBatch();
+    // Forward via AbortController to avoid AbortSignal.any (Node >= 20.3).
+    const batchController = new AbortController();
+    const onCallerAbort = () => batchController.abort(signal.reason);
+    if (signal.aborted) {
+      batchController.abort(signal.reason);
+    } else {
+      signal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+    this.batchAbortController = batchController;
     const currentApprovalMode = this.config.getApprovalMode();
 
     // Sort requests to ensure Topic changes happen before actions in the same batch.
@@ -417,9 +430,13 @@ export class Scheduler {
       });
 
       this.state.enqueue(newCalls);
-      await this._processQueue(signal);
+      await this._processQueue(batchController.signal);
       return this.state.completedBatch;
     } finally {
+      signal.removeEventListener('abort', onCallerAbort);
+      if (this.batchAbortController === batchController) {
+        this.batchAbortController = undefined;
+      }
       this.isProcessing = false;
       this.state.clearBatch();
       this._processNextInRequestQueue();

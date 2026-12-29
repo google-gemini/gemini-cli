@@ -657,6 +657,234 @@ describe('Scheduler (Orchestrator)', () => {
       // 4. ASSERT: The second batch's promise should be rejected
       await expect(promise2).rejects.toThrow('Operation cancelled by user');
     });
+
+    it('cancelAll() should abort the AbortSignal of an executing tool without aborting the caller signal', async () => {
+      let receivedSignal: AbortSignal | undefined;
+      let abortListenerFired = false;
+
+      mockExecutor.execute.mockImplementation(
+        async ({ signal: execSignal }) => {
+          receivedSignal = execSignal;
+          execSignal.addEventListener(
+            'abort',
+            () => {
+              abortListenerFired = true;
+            },
+            { once: true },
+          );
+          scheduler.cancelAll();
+          return {
+            status: CoreToolCallStatus.Success,
+            response: {
+              callId: 'call-1',
+              responseParts: [],
+              resultDisplay: undefined,
+              error: undefined,
+              errorType: undefined,
+            },
+          } as unknown as SuccessfulToolCall;
+        },
+      );
+
+      await scheduler.schedule(req1, signal);
+
+      expect(receivedSignal).toBeDefined();
+      expect(receivedSignal?.aborted).toBe(true);
+      expect(abortListenerFired).toBe(true);
+      expect(signal.aborted).toBe(false);
+      expect(mockStateManager.updateStatus).toHaveBeenCalledWith(
+        'call-1',
+        CoreToolCallStatus.Cancelled,
+        'Operation cancelled by user',
+      );
+      expect(mockStateManager.finalizeCall).toHaveBeenCalledWith('call-1');
+    });
+
+    it('should forward caller abort and reason to the executing tool signal', async () => {
+      const reason = new Error('caller aborted');
+      let receivedSignal: AbortSignal | undefined;
+
+      mockExecutor.execute.mockImplementation(
+        async ({ signal: execSignal }) => {
+          receivedSignal = execSignal;
+          abortController.abort(reason);
+          return {
+            status: CoreToolCallStatus.Cancelled,
+            response: {
+              callId: 'call-1',
+              responseParts: [],
+              resultDisplay: undefined,
+              error: undefined,
+              errorType: undefined,
+            },
+          } as unknown as CancelledToolCall;
+        },
+      );
+
+      await scheduler.schedule(req1, signal);
+
+      expect(receivedSignal?.aborted).toBe(true);
+      expect(receivedSignal?.reason).toBe(reason);
+    });
+
+    it('should provide a fresh non-aborted signal to a subsequent batch after cancelAll()', async () => {
+      const seenSignals: AbortSignal[] = [];
+
+      mockExecutor.execute
+        .mockImplementationOnce(async ({ signal: execSignal }) => {
+          seenSignals.push(execSignal);
+          scheduler.cancelAll();
+          return {
+            status: CoreToolCallStatus.Cancelled,
+            response: {
+              callId: 'call-1',
+              responseParts: [],
+              resultDisplay: undefined,
+              error: undefined,
+              errorType: undefined,
+            },
+          } as unknown as CancelledToolCall;
+        })
+        .mockImplementationOnce(async ({ signal: execSignal }) => {
+          seenSignals.push(execSignal);
+          return {
+            status: CoreToolCallStatus.Success,
+            response: {
+              callId: 'call-2',
+              responseParts: [],
+              resultDisplay: undefined,
+              error: undefined,
+              errorType: undefined,
+            },
+          } as unknown as SuccessfulToolCall;
+        });
+
+      await scheduler.schedule(req1, signal);
+      await scheduler.schedule(req2, signal);
+
+      expect(seenSignals).toHaveLength(2);
+      expect(seenSignals[0]?.aborted).toBe(true);
+      expect(seenSignals[1]?.aborted).toBe(false);
+      expect(mockStateManager.updateStatus).toHaveBeenCalledWith(
+        'call-2',
+        CoreToolCallStatus.Success,
+        expect.anything(),
+      );
+    });
+
+    it('cancelAll() should finalize active calls and clear queues before aborting the signal', async () => {
+      const order: string[] = [];
+      let receivedSignal: AbortSignal | undefined;
+      const origUpdateStatus = vi
+        .mocked(mockStateManager.updateStatus)
+        .getMockImplementation();
+      const origFinalizeCall = vi
+        .mocked(mockStateManager.finalizeCall)
+        .getMockImplementation();
+      const origCancelAllQueued = vi
+        .mocked(mockStateManager.cancelAllQueued)
+        .getMockImplementation();
+
+      vi.mocked(mockStateManager.updateStatus).mockImplementation(
+        (...args: Parameters<SchedulerStateManager['updateStatus']>) => {
+          const [callId, status] = args;
+          if ((status as CoreToolCallStatus) === CoreToolCallStatus.Cancelled) {
+            order.push(`cancel:${callId}`);
+          }
+          return (
+            origUpdateStatus as
+              | ((
+                  ...inner: Parameters<SchedulerStateManager['updateStatus']>
+                ) => void)
+              | undefined
+          )?.(...args);
+        },
+      );
+      vi.mocked(mockStateManager.finalizeCall).mockImplementation((callId) => {
+        order.push(`finalize:${callId}`);
+        origFinalizeCall?.(callId);
+      });
+      vi.mocked(mockStateManager.cancelAllQueued).mockImplementation(
+        (reason) => {
+          order.push('cancelAllQueued');
+          origCancelAllQueued?.(reason);
+        },
+      );
+
+      mockExecutor.execute.mockImplementation(
+        async ({ signal: execSignal }) => {
+          receivedSignal = execSignal;
+          execSignal.addEventListener(
+            'abort',
+            () => {
+              order.push('abort');
+            },
+            { once: true },
+          );
+          scheduler.cancelAll();
+          return {
+            status: CoreToolCallStatus.Success,
+            response: {
+              callId: 'call-1',
+              responseParts: [],
+              resultDisplay: undefined,
+              error: undefined,
+              errorType: undefined,
+            },
+          } as unknown as SuccessfulToolCall;
+        },
+      );
+
+      await scheduler.schedule(req1, signal);
+
+      expect(receivedSignal?.aborted).toBe(true);
+      expect(order).toEqual([
+        'cancel:call-1',
+        'finalize:call-1',
+        'cancelAllQueued',
+        'abort',
+      ]);
+    });
+
+    it('cancelAll() should abort the AbortSignal passed to resolveConfirmation', async () => {
+      vi.mocked(checkPolicy).mockResolvedValue({
+        decision: PolicyDecision.ASK_USER,
+        rule: undefined,
+      });
+      let confirmationSignal: AbortSignal | undefined;
+      vi.mocked(resolveConfirmation).mockImplementation(
+        async (_toolCall, confirmSignal) => {
+          confirmationSignal = confirmSignal;
+          scheduler.cancelAll();
+          return { outcome: ToolConfirmationOutcome.Cancel };
+        },
+      );
+
+      await scheduler.schedule(req1, signal);
+
+      expect(confirmationSignal).toBeDefined();
+      expect(confirmationSignal?.aborted).toBe(true);
+      expect(signal.aborted).toBe(false);
+    });
+
+    it('should remove caller abort listener after batch completes', async () => {
+      const removeSpy = vi.spyOn(signal, 'removeEventListener');
+
+      mockExecutor.execute.mockResolvedValue({
+        status: CoreToolCallStatus.Success,
+        response: {
+          callId: 'call-1',
+          responseParts: [],
+          resultDisplay: undefined,
+          error: undefined,
+          errorType: undefined,
+        },
+      } as unknown as SuccessfulToolCall);
+
+      await scheduler.schedule(req1, signal);
+
+      expect(removeSpy).toHaveBeenCalledWith('abort', expect.any(Function));
+    });
   });
 
   describe('Phase 3: Policy & Confirmation Loop', () => {
@@ -970,7 +1198,7 @@ describe('Scheduler (Orchestrator)', () => {
 
       expect(resolveConfirmation).toHaveBeenCalledWith(
         expect.anything(), // toolCall
-        signal,
+        expect.any(AbortSignal),
         expect.objectContaining({
           config: mockConfig,
           messageBus: expect.anything(),
