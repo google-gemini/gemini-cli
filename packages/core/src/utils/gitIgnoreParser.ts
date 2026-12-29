@@ -62,7 +62,9 @@ export class GitIgnoreParser implements GitIgnoreFilter {
   private loadPatternsForFile(patternsFilePath: string): string[] {
     let content: string;
     try {
-      content = fs.readFileSync(patternsFilePath, 'utf-8');
+      content = fs
+        .readFileSync(patternsFilePath, 'utf-8')
+        .replace(/^\uFEFF/, '');
     } catch {
       return [];
     }
@@ -106,7 +108,9 @@ export class GitIgnoreParser implements GitIgnoreFilter {
         return false;
       }
       try {
-        const content = fs.readFileSync(gitignorePath, 'utf-8');
+        const content = fs
+          .readFileSync(gitignorePath, 'utf-8')
+          .replace(/^\uFEFF/, '');
         result = false;
         for (const line of content.split(/\r\n|\n|\r/)) {
           // Leading whitespace is part of the pattern. Only unescaped trailing spaces are insignificant.
