@@ -40,7 +40,8 @@ export function serializeHistoryToMarkdown(
             }
             return '';
           })
-          .join('') || '';
+          .filter((part) => part !== '')
+          .join('\n\n') || '';
       const roleIcon = item.role === 'user' ? '🧑‍💻' : '✨';
       return `## ${(item.role || 'model').toUpperCase()} ${roleIcon}\n\n${text}`;
     })
