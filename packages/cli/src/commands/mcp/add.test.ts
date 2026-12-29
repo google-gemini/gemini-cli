@@ -136,6 +136,19 @@ describe('mcp add command', () => {
     expect(mockSetValue).not.toHaveBeenCalled();
   });
 
+  it('should accept a URL with environment variable placeholders', async () => {
+    await parser.parseAsync(
+      'add --transport http -s user placeholder-server http://${HOST}:${PORT}/mcp',
+    );
+
+    expect(mockSetValue).toHaveBeenCalledWith(SettingScope.User, 'mcpServers', {
+      'placeholder-server': expect.objectContaining({
+        url: 'http://${HOST}:${PORT}/mcp',
+        type: 'http',
+      }),
+    });
+  });
+
   it('should add an sse server to user settings', async () => {
     await parser.parseAsync(
       'add --transport sse --scope user -H "X-API-Key: your-key" sse-server https://example.com/sse-endpoint',

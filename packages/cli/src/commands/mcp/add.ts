@@ -71,15 +71,11 @@ async function addMcpServer(
   // For the URL transports the second positional is a URL, not a command.
   // Reject anything that is not an absolute http(s) URL before it is written
   // to settings.json, so a typo cannot persist a server that can never connect.
+  // ${VAR} placeholders stay valid: resolveEnvVarsInObject substitutes them when the
+  // server starts, and the URL constructor rejects them, so this is a shape check.
   if (transport === 'sse' || transport === 'http') {
-    const urlProtocol = (() => {
-      try {
-        return new URL(commandOrUrl).protocol;
-      } catch {
-        return undefined;
-      }
-    })();
-    if (urlProtocol !== 'http:' && urlProtocol !== 'https:') {
+    const absoluteHttpUrl = /^https?:\/\/\S+$/i;
+    if (!absoluteHttpUrl.test(commandOrUrl)) {
       debugLogger.error(
         `Error: --transport ${transport} requires an http(s) URL, got "${commandOrUrl}".`,
       );
