@@ -282,11 +282,10 @@ Ask the user for specific feedback on how to improve the plan.`,
    */
   private getAllowApprovalMode(): ApprovalMode {
     if (!this.config.isInteractive()) {
-      const launchMode =
-        this.config.getLaunchApprovalMode?.() ?? ApprovalMode.DEFAULT;
+      const launchMode = this.config.getLaunchApprovalMode();
       if (
         launchMode === ApprovalMode.YOLO &&
-        this.config.isYoloModeDisabled?.()
+        this.config.isYoloModeDisabled()
       ) {
         return ApprovalMode.DEFAULT;
       }
