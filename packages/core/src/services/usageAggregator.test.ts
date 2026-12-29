@@ -90,6 +90,127 @@ describe('usageAggregator', () => {
   });
 
   describe('aggregateUsageFromRecordings', () => {
+    it('counts legacy .json recordings the same way as .jsonl', async () => {
+      const legacy = {
+        sessionId: 'sess-legacy',
+        projectHash: 'hash',
+        startTime: '2026-11-01T10:00:00.000Z',
+        lastUpdated: '2026-11-01T10:05:00.000Z',
+        kind: 'main',
+        messages: [
+          {
+            id: 'msg-legacy-1',
+            type: 'gemini',
+            timestamp: '2026-11-01T10:01:00.000Z',
+            content: 'Hello',
+            tokens: { input: 30, output: 12, cached: 0, total: 42 },
+            model: 'gemini-2.5-pro',
+          },
+        ],
+      };
+      await fs.writeFile(
+        path.join(tempDir, 'session-legacy.json'),
+        JSON.stringify(legacy, null, 2),
+      );
+
+      const result = await aggregateUsageFromRecordings(tempDir);
+      expect(result.totalWindowTokens).toBe(42);
+      expect(result.totalWindowTurns).toBe(1);
+      expect(result.totalWindowSessions).toBe(1);
+      const day = result.dailyUsage.get('2026-11-01');
+      expect(day?.inputTokens).toBe(30);
+      expect(day?.outputTokens).toBe(12);
+    });
+
+    it('counts a session present as both .json and .jsonl only once', async () => {
+      const message = {
+        id: 'msg-shared',
+        type: 'gemini',
+        timestamp: '2026-11-01T10:01:00.000Z',
+        tokens: { input: 100, output: 50, cached: 20, total: 150 },
+        model: 'gemini-2.5-pro',
+      };
+      await fs.writeFile(
+        path.join(tempDir, 'session-both.json'),
+        JSON.stringify({
+          sessionId: 'sess-both',
+          projectHash: 'hash',
+          startTime: '2026-11-01T10:00:00.000Z',
+          lastUpdated: '2026-11-01T10:05:00.000Z',
+          messages: [message],
+        }),
+      );
+      await fs.writeFile(
+        path.join(tempDir, 'session-both.jsonl'),
+        [
+          JSON.stringify({ sessionId: 'sess-both', projectHash: 'hash' }),
+          JSON.stringify(message),
+        ].join('\n') + '\n',
+      );
+
+      const result = await aggregateUsageFromRecordings(tempDir);
+      expect(result.totalWindowTokens).toBe(150);
+      expect(result.totalWindowTurns).toBe(1);
+    });
+
+    it('unions distinct message ids across .json and .jsonl of one session', async () => {
+      await fs.writeFile(
+        path.join(tempDir, 'session-union.json'),
+        JSON.stringify({
+          sessionId: 'sess-union',
+          projectHash: 'hash',
+          startTime: '2026-11-01T10:00:00.000Z',
+          lastUpdated: '2026-11-01T10:05:00.000Z',
+          messages: [
+            {
+              id: 'msg-old',
+              type: 'gemini',
+              timestamp: '2026-11-01T10:01:00.000Z',
+              tokens: { input: 10, output: 5, cached: 0, total: 15 },
+            },
+          ],
+        }),
+      );
+      await fs.writeFile(
+        path.join(tempDir, 'session-union.jsonl'),
+        [
+          JSON.stringify({ sessionId: 'sess-union', projectHash: 'hash' }),
+          JSON.stringify({
+            id: 'msg-new',
+            type: 'gemini',
+            timestamp: '2026-11-01T11:00:00.000Z',
+            tokens: { input: 20, output: 10, cached: 0, total: 30 },
+          }),
+        ].join('\n') + '\n',
+      );
+
+      const result = await aggregateUsageFromRecordings(tempDir);
+      expect(result.totalWindowTokens).toBe(45);
+      expect(result.totalWindowTurns).toBe(2);
+    });
+
+    it('skips corrupt legacy .json files without aborting', async () => {
+      await fs.writeFile(
+        path.join(tempDir, 'session-corrupt.json'),
+        '{ not json at all',
+      );
+      await fs.writeFile(
+        path.join(tempDir, 'session-good.jsonl'),
+        [
+          JSON.stringify({ sessionId: 'sess-good', projectHash: 'hash' }),
+          JSON.stringify({
+            id: 'msg-good',
+            type: 'gemini',
+            timestamp: '2026-11-01T10:01:00.000Z',
+            tokens: { input: 7, output: 3, cached: 0, total: 10 },
+          }),
+        ].join('\n') + '\n',
+      );
+
+      const result = await aggregateUsageFromRecordings(tempDir);
+      expect(result.totalWindowTokens).toBe(10);
+    });
+
     it('returns an empty dataset when directory is missing or has no .jsonl files', async () => {
       const existsSyncSpy = vi.spyOn(fsSync, 'existsSync');
 
