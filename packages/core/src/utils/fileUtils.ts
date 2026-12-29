@@ -670,6 +670,15 @@ export async function processSingleFileContent(
         const lines = content.split(/\r?\n/);
         const originalLineCount = lines.length;
 
+        if (startLine !== undefined && startLine > originalLineCount) {
+          return {
+            llmContent: `start_line ${startLine} is past the end of ${relativePathForDisplay}, which has ${originalLineCount} lines.`,
+            returnDisplay: `start_line ${startLine} is past the end of ${relativePathForDisplay} (${originalLineCount} lines)`,
+            isTruncated: false,
+            originalLineCount,
+          };
+        }
+
         let sliceStart = 0;
         let sliceEnd = originalLineCount;
 
