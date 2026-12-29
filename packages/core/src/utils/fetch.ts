@@ -495,6 +495,7 @@ export function createSafeProxyAgent(
     noProxy,
     headersTimeout: defaultHeadersTimeout,
     bodyTimeout: defaultBodyTimeout,
+    connect: { lookup: safeLookup },
   });
 }
 
