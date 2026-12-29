@@ -412,6 +412,54 @@ describe('EditTool', () => {
       expect(result.newContent).toBe(newString);
     });
 
+    it.each([
+      ['>=', '<='],
+      ['<=', '>='],
+      ['<', '<='],
+      ['==', '!='],
+      ['!==', '==='],
+    ])(
+      'rejects a fuzzy match when the file uses %s but old_string uses %s',
+      async (actual, requested) => {
+        const block = (op: string) =>
+          `if (balance ${op} limit) {\n  return true;\n}`;
+        const content = block(actual);
+        const result = await calculateReplacement(mockConfig, {
+          params: {
+            file_path: 'check.js',
+            instruction: 'adjust the balance check',
+            old_string: block(requested),
+            new_string: block('>'),
+          },
+          currentContent: content,
+          abortSignal,
+        });
+
+        expect(result.occurrences).toBe(0);
+        expect(result.newContent).toBe(content);
+      },
+    );
+
+    it('keeps fuzzy matches with the requested comparison and skips opposing ones', async () => {
+      const other = 'if (balance >= limit) return true;';
+      const content = [other, 'if (balance <= limit) return true;'].join('\n');
+      const result = await calculateReplacement(mockConfig, {
+        params: {
+          file_path: 'check.js',
+          instruction: 'make the comparison strict',
+          old_string: 'if (balanc <= limit) return true;',
+          new_string: 'if (balance < limit) return true;',
+        },
+        currentContent: content,
+        abortSignal,
+      });
+
+      expect(result.occurrences).toBe(1);
+      expect(result.newContent).toBe(
+        [other, 'if (balance < limit) return true;'].join('\n'),
+      );
+    });
+
     it('should NOT perform a fuzzy replacement when similarity is below threshold', async () => {
       const content =
         'const myConfig = {\n  enableFeature: true,\n  retries: 3\n};';
