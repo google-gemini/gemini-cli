@@ -2344,6 +2344,49 @@ describe('setApprovalMode with folder trust', () => {
     );
   });
 
+  it('should throw when constructing Config with YOLO or AUTO_EDIT in an untrusted folder', () => {
+    vi.stubEnv('GEMINI_CLI_TRUST_WORKSPACE', 'false');
+    try {
+      expect(
+        () =>
+          new Config({
+            ...baseParams,
+            folderTrust: true,
+            trustedFolder: false,
+            approvalMode: ApprovalMode.YOLO,
+          }),
+      ).toThrow(
+        'Cannot enable privileged approval modes in an untrusted folder.',
+      );
+
+      expect(
+        () =>
+          new Config({
+            ...baseParams,
+            folderTrust: true,
+            trustedFolder: false,
+            approvalMode: ApprovalMode.AUTO_EDIT,
+          }),
+      ).toThrow(
+        'Cannot enable privileged approval modes in an untrusted folder.',
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('should throw when constructing Config with YOLO mode when disableYoloMode is true', () => {
+    expect(
+      () =>
+        new Config({
+          ...baseParams,
+          trustedFolder: true,
+          disableYoloMode: true,
+          approvalMode: ApprovalMode.YOLO,
+        }),
+    ).toThrow(/YOLO mode is disabled/i);
+  });
+
   it('should preserve launchApprovalMode across approval mode transitions', () => {
     const config = new Config({
       ...baseParams,
