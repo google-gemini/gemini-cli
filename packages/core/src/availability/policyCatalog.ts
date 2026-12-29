@@ -14,8 +14,8 @@ import {
   DEFAULT_GEMINI_FLASH_LITE_MODEL,
   DEFAULT_GEMINI_FLASH_MODEL,
   DEFAULT_GEMINI_MODEL,
+  GEMINI_MODEL_ALIAS_PRO,
   PREVIEW_GEMINI_FLASH_MODEL,
-  PREVIEW_GEMINI_MODEL,
   resolveModel,
 } from '../config/models.js';
 import type { UserTierId } from '../code_assist/types.js';
@@ -78,7 +78,7 @@ export function getModelPolicyChain(
 
   if (options.previewEnabled) {
     const proModel = resolveModel(
-      PREVIEW_GEMINI_MODEL,
+      GEMINI_MODEL_ALIAS_PRO,
       options.useGemini31,
       options.useCustomToolModel,
       true,

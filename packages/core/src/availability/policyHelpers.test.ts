@@ -226,6 +226,17 @@ describe('policyHelpers', () => {
         useLatestFlash: true,
       },
       { name: 'Explicit Gemini 3', model: 'gemini-3-pro-preview' },
+      {
+        name: 'Explicit Gemini 3 (3.1 Enabled)',
+        model: 'gemini-3-pro-preview',
+        useGemini31: true,
+      },
+      {
+        name: 'Explicit Gemini 3 (3.1 + Custom Tools)',
+        model: 'gemini-3-pro-preview',
+        useGemini31: true,
+        authType: AuthType.USE_GEMINI,
+      },
       { name: 'Custom Model', model: 'my-custom-model' },
       {
         name: 'Wrap Around',
@@ -272,6 +283,24 @@ describe('policyHelpers', () => {
         });
       },
     );
+
+    it('keeps explicit gemini-3-pro-preview as a single-model chain when 3.1 is enabled', () => {
+      for (const dynamic of [false, true]) {
+        const config = createMockConfig({
+          getExperimentalDynamicModelConfiguration: () => dynamic,
+          getModel: () => 'gemini-3-pro-preview',
+          getGemini31LaunchedSync: () => true,
+          getHasAccessToPreviewModel: () => true,
+          getReleaseChannel: () => 'preview',
+          modelConfigService: new ModelConfigService(DEFAULT_MODEL_CONFIGS),
+        });
+
+        const chain = resolvePolicyChain(config, 'gemini-3-pro-preview');
+        expect(chain.map((policy) => policy.model)).toEqual([
+          'gemini-3-pro-preview',
+        ]);
+      }
+    });
   });
 
   describe('buildFallbackPolicyContext', () => {

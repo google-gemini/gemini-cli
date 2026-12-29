@@ -518,6 +518,61 @@ describe('resolveModel', () => {
       expect(model).toBe(PREVIEW_GEMINI_3_1_CUSTOM_TOOLS_MODEL);
     });
 
+    it('should preserve explicit gemini-3-pro-preview when useGemini3_1 is true (legacy)', () => {
+      expect(resolveModel(PREVIEW_GEMINI_MODEL, true)).toBe(
+        PREVIEW_GEMINI_MODEL,
+      );
+      expect(resolveModel(PREVIEW_GEMINI_MODEL, true, true)).toBe(
+        PREVIEW_GEMINI_MODEL,
+      );
+    });
+
+    it('should preserve explicit gemini-3-pro-preview when useGemini3_1 is true (dynamic)', () => {
+      const mockDynamicConfig = {
+        getExperimentalDynamicModelConfiguration: () => true,
+        modelConfigService,
+      } as unknown as Config;
+
+      expect(
+        resolveModel(
+          PREVIEW_GEMINI_MODEL,
+          true,
+          false,
+          true,
+          mockDynamicConfig,
+        ),
+      ).toBe(PREVIEW_GEMINI_MODEL);
+      expect(
+        resolveModel(PREVIEW_GEMINI_MODEL, true, true, true, mockDynamicConfig),
+      ).toBe(PREVIEW_GEMINI_MODEL);
+    });
+
+    it('should still upgrade pro and auto aliases when useGemini3_1 is true (dynamic)', () => {
+      const mockDynamicConfig = {
+        getExperimentalDynamicModelConfiguration: () => true,
+        modelConfigService,
+      } as unknown as Config;
+
+      expect(
+        resolveModel(
+          GEMINI_MODEL_ALIAS_PRO,
+          true,
+          false,
+          true,
+          mockDynamicConfig,
+        ),
+      ).toBe(PREVIEW_GEMINI_3_1_MODEL);
+      expect(
+        resolveModel(
+          GEMINI_MODEL_ALIAS_AUTO,
+          true,
+          true,
+          true,
+          mockDynamicConfig,
+        ),
+      ).toBe(PREVIEW_GEMINI_3_1_CUSTOM_TOOLS_MODEL);
+    });
+
     it('should return the Default Pro model when auto-gemini-2.5 is requested', () => {
       const model = resolveModel(DEFAULT_GEMINI_MODEL_AUTO);
       expect(model).toBe(DEFAULT_GEMINI_MODEL);
@@ -564,6 +619,26 @@ describe('resolveModel', () => {
       expect(resolveModel(PREVIEW_GEMINI_MODEL, false, false, false)).toBe(
         DEFAULT_GEMINI_MODEL,
       );
+      expect(resolveModel(PREVIEW_GEMINI_MODEL, true, false, false)).toBe(
+        DEFAULT_GEMINI_MODEL,
+      );
+    });
+
+    it('should return default model when access to preview is false and preview model is requested (dynamic)', () => {
+      const mockDynamicConfig = {
+        getExperimentalDynamicModelConfiguration: () => true,
+        modelConfigService,
+      } as unknown as Config;
+
+      expect(
+        resolveModel(
+          PREVIEW_GEMINI_MODEL,
+          true,
+          false,
+          false,
+          mockDynamicConfig,
+        ),
+      ).toBe(DEFAULT_GEMINI_MODEL);
     });
 
     it('should return default flash model when access to preview is false and preview flash model is requested', () => {
