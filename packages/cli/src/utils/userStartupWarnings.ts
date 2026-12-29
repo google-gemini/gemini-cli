@@ -133,10 +133,9 @@ export async function getUserStartupWarnings(
   );
   const warnings = results.filter((w): w is StartupWarning => w !== null);
 
-  if (
-    options?.isInteractive !== false &&
-    settings.ui?.showCompatibilityWarnings !== false
-  ) {
+  const isInteractive = options?.isInteractive ?? true;
+
+  if (isInteractive && settings.ui?.showCompatibilityWarnings !== false) {
     warnings.push(
       ...getCompatibilityWarnings({
         isAlternateBuffer: options?.isAlternateBuffer,
