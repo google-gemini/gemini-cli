@@ -22,6 +22,7 @@ import {
   clearEmittedPolicyWarnings,
   getPolicyDirectories,
 } from './config.js';
+import { PolicyEngine } from './policy-engine.js';
 import { Storage } from '../config/storage.js';
 import * as tomlLoader from './toml-loader.js';
 import { coreEvents } from '../utils/events.js';
@@ -75,8 +76,11 @@ describe('createPolicyEngineConfig', () => {
   function mockPolicyFile(path: string, content: string) {
     const resolvedPath = nodePath.resolve(path);
     vi.mocked(
-      fs.readdir as (path: PathLike) => Promise<string[] | Dirent[]>,
-    ).mockImplementation(async (p) => {
+      fs.readdir as (
+        path: PathLike,
+        options?: { withFileTypes?: boolean },
+      ) => Promise<string[] | Dirent[]>,
+    ).mockImplementation(async (p, options) => {
       if (nodePath.resolve(p.toString()) === nodePath.dirname(resolvedPath)) {
         return [
           {
@@ -86,11 +90,13 @@ describe('createPolicyEngineConfig', () => {
           } as unknown as Dirent,
         ];
       }
-      return (
+      const actualFs =
         await vi.importActual<typeof import('node:fs/promises')>(
           'node:fs/promises',
-        )
-      ).readdir(p);
+        );
+      return options?.withFileTypes
+        ? actualFs.readdir(p, { withFileTypes: true })
+        : actualFs.readdir(p);
     });
 
     vi.mocked(fs.stat).mockImplementation(async (p) => {
@@ -113,7 +119,7 @@ describe('createPolicyEngineConfig', () => {
       ).stat(p);
     });
 
-    vi.mocked(fs.readFile).mockImplementation(async (p) => {
+    vi.mocked(fs.readFile).mockImplementation(async (p, options) => {
       if (nodePath.resolve(p.toString()) === resolvedPath) {
         return content;
       }
@@ -121,7 +127,7 @@ describe('createPolicyEngineConfig', () => {
         await vi.importActual<typeof import('node:fs/promises')>(
           'node:fs/promises',
         )
-      ).readFile(p);
+      ).readFile(p, options);
     });
   }
 
@@ -877,6 +883,191 @@ modes = ["plan"]
     );
     expect(subagentRule).toBeDefined();
     expect(subagentRule?.priority).toBeCloseTo(4.1, 5);
+  });
+
+  it('should restrict tools.allowed rules to non-plan modes and deny non-plan tools in Plan Mode', async () => {
+    const nonPlanModes = [
+      ApprovalMode.DEFAULT,
+      ApprovalMode.AUTO_EDIT,
+      ApprovalMode.YOLO,
+    ];
+    const config = await createPolicyEngineConfig(
+      { tools: { allowed: ['run_shell_command'] } },
+      ApprovalMode.PLAN,
+    );
+
+    const allowRule = config.rules?.find(
+      (r) =>
+        r.toolName === 'run_shell_command' &&
+        r.decision === PolicyDecision.ALLOW &&
+        r.source === 'Settings (Tools Allowed)',
+    );
+    expect(allowRule).toBeDefined();
+    expect(allowRule?.modes).toEqual(nonPlanModes);
+
+    const engine = new PolicyEngine(config);
+
+    // Denied in Plan Mode via plan.toml catch-all, while read-only tools remain allowed.
+    expect(
+      (
+        await engine.check(
+          { name: 'run_shell_command', args: { command: 'echo hello' } },
+          undefined,
+        )
+      ).decision,
+    ).toBe(PolicyDecision.DENY);
+    expect(
+      (
+        await engine.check(
+          { name: 'read_file', args: { file_path: 'foo.ts' } },
+          undefined,
+        )
+      ).decision,
+    ).toBe(PolicyDecision.ALLOW);
+
+    // Allowed in all non-plan modes.
+    for (const mode of nonPlanModes) {
+      engine.setApprovalMode(mode);
+      expect(
+        (
+          await engine.check(
+            { name: 'run_shell_command', args: { command: 'echo hello' } },
+            undefined,
+          )
+        ).decision,
+      ).toBe(PolicyDecision.ALLOW);
+    }
+  });
+
+  it('should restrict narrowed tools.allowed patterns and narrowing enforcement to non-plan modes', async () => {
+    const nonPlanModes = [
+      ApprovalMode.DEFAULT,
+      ApprovalMode.AUTO_EDIT,
+      ApprovalMode.YOLO,
+    ];
+    const config = await createPolicyEngineConfig(
+      { tools: { allowed: ['run_shell_command(git)'] } },
+      ApprovalMode.PLAN,
+    );
+
+    const allowRule = config.rules?.find(
+      (r) =>
+        r.toolName === 'run_shell_command' &&
+        r.decision === PolicyDecision.ALLOW &&
+        r.source === 'Settings (Tools Allowed)',
+    );
+    const narrowingDenyRule = config.rules?.find(
+      (r) =>
+        r.toolName === 'run_shell_command' &&
+        r.decision === PolicyDecision.DENY &&
+        r.source === 'Settings (Tools Allowed) (Narrowing Enforcement)',
+    );
+    expect(allowRule).toBeDefined();
+    expect(allowRule?.modes).toEqual(nonPlanModes);
+    expect(narrowingDenyRule).toBeDefined();
+    expect(narrowingDenyRule?.modes).toEqual(nonPlanModes);
+
+    const engine = new PolicyEngine(config);
+
+    // Both matching and non-matching commands are denied in Plan Mode.
+    expect(
+      (
+        await engine.check(
+          { name: 'run_shell_command', args: { command: 'git status' } },
+          undefined,
+        )
+      ).decision,
+    ).toBe(PolicyDecision.DENY);
+    expect(
+      (
+        await engine.check(
+          { name: 'run_shell_command', args: { command: 'echo hello' } },
+          undefined,
+        )
+      ).decision,
+    ).toBe(PolicyDecision.DENY);
+
+    // Matching command is allowed and non-matching command is denied by narrowing in non-plan modes.
+    for (const mode of nonPlanModes) {
+      engine.setApprovalMode(mode);
+      expect(
+        (
+          await engine.check(
+            { name: 'run_shell_command', args: { command: 'git status' } },
+            undefined,
+          )
+        ).decision,
+      ).toBe(PolicyDecision.ALLOW);
+      expect(
+        (
+          await engine.check(
+            { name: 'run_shell_command', args: { command: 'echo hello' } },
+            undefined,
+          )
+        ).decision,
+      ).toBe(PolicyDecision.DENY);
+    }
+  });
+
+  it('should not let tools.allowed narrowing enforcement override explicit Plan Mode user policies', async () => {
+    const userPolicyDir = '/tmp/gemini-cli-test/user/policies';
+    vi.spyOn(Storage, 'getUserPoliciesDir').mockReturnValue(userPolicyDir);
+
+    mockPolicyFile(
+      nodePath.join(userPolicyDir, 'user-plan.toml'),
+      `
+[[rule]]
+toolName = "run_shell_command"
+commandPrefix = ["git status"]
+decision = "allow"
+priority = 100
+modes = ["plan"]
+`,
+    );
+
+    const config = await createPolicyEngineConfig(
+      { tools: { allowed: ['run_shell_command(npm test)'] } },
+      ApprovalMode.PLAN,
+      nodePath.join(__dirname, 'policies'),
+    );
+    const engine = new PolicyEngine(config);
+
+    // In Plan Mode, explicit user plan policy applies while tools.allowed does not.
+    expect(
+      (
+        await engine.check(
+          { name: 'run_shell_command', args: { command: 'git status' } },
+          undefined,
+        )
+      ).decision,
+    ).toBe(PolicyDecision.ALLOW);
+    expect(
+      (
+        await engine.check(
+          { name: 'run_shell_command', args: { command: 'npm test' } },
+          undefined,
+        )
+      ).decision,
+    ).toBe(PolicyDecision.DENY);
+
+    // In Default Mode, tools.allowed and its narrowing enforcement apply as expected.
+    engine.setApprovalMode(ApprovalMode.DEFAULT);
+    expect(
+      (
+        await engine.check(
+          { name: 'run_shell_command', args: { command: 'npm test' } },
+          undefined,
+        )
+      ).decision,
+    ).toBe(PolicyDecision.ALLOW);
+    expect(
+      (
+        await engine.check(
+          { name: 'run_shell_command', args: { command: 'git status' } },
+          undefined,
+        )
+      ).decision,
+    ).toBe(PolicyDecision.DENY);
   });
 
   it('should deduplicate security warnings when called multiple times', async () => {
