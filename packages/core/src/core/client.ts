@@ -783,7 +783,7 @@ export class GeminiClient {
     const remainingTokenCount =
       tokenLimit(modelForLimitCheck) - this.getChat().getLastPromptTokenCount();
 
-    await this.tryMaskToolOutputs(this.getHistory());
+    await this.tryMaskToolOutputs();
 
     // Estimate tokens. For text-only requests, we estimate based on character length.
     // For requests with non-text parts (like images, tools), we use the countTokens API.
@@ -1390,8 +1390,12 @@ export class GeminiClient {
   /**
    * Masks bulky tool outputs to save context window space.
    */
-  private async tryMaskToolOutputs(history: readonly Content[]): Promise<void> {
+  private async tryMaskToolOutputs(): Promise<void> {
     const chat = this.getChat();
+    // The API view merges adjacent turns and strips thoughts. Mask the original
+    // turns so each result is written back under its own durable ID.
+    const turns = chat.agentHistory?.get() ?? chat.getHistoryTurns?.(false);
+    const history = turns?.map((turn) => turn.content) ?? this.getHistory();
     const result = await this.toolOutputMaskingService.mask(
       history,
       this.config,
@@ -1411,16 +1415,13 @@ export class GeminiClient {
       }
     }
     if (updatedHistory !== history) {
-      const existingTurns = chat.getHistoryTurns?.(false);
-      if (existingTurns) {
-        const turns = updatedHistory.map((c, idx) => ({
-          id: existingTurns[idx]?.id ?? randomUUID(),
-          content: c,
-        }));
-        chat.setHistory(turns);
-      } else {
-        chat.setHistory([...updatedHistory]);
-      }
+      chat.setHistory(
+        updatedHistory.map((content, i) => {
+          const turn = turns?.[i];
+          if (!turn) return content;
+          return turn.content === content ? turn : { ...turn, content };
+        }),
+      );
     }
   }
 

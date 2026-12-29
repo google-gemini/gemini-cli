@@ -15,6 +15,7 @@ import {
   deleteStoredSession,
 } from '../utils/sessionOperations.js';
 import readline from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
 import { randomUUID } from 'node:crypto';
 import type {
   PartListUnion,
@@ -628,22 +629,36 @@ function loadConversationRecordSync(
   }
 
   try {
-    const content = fs.readFileSync(filePath, 'utf8');
     const accumulator = createJsonlRecordAccumulator(options);
-    let start = 0;
-    while (start < content.length) {
-      const nl = content.indexOf('\n', start);
-      const line = nl === -1 ? content.slice(start) : content.slice(start, nl);
-      accumulator.processLine(line);
-      if (nl === -1) break;
-      start = nl + 1;
+    // A JSONL session can exceed Node's string limit even when each record is small.
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const buffer = Buffer.alloc(64 * 1024);
+      const decoder = new StringDecoder('utf8');
+      let partial = '';
+      for (;;) {
+        const bytesRead = fs.readSync(fd, buffer);
+        if (bytesRead === 0) break;
+        const lines = decoder.write(buffer.subarray(0, bytesRead)).split('\n');
+        lines[0] = partial + lines[0];
+        partial = lines.pop() ?? '';
+        for (const line of lines) {
+          accumulator.processLine(line);
+        }
+      }
+      accumulator.processLine(partial + decoder.end());
+    } finally {
+      fs.closeSync(fd);
     }
 
     const result = accumulator.finalize();
     if (result) {
       return result;
     }
-    return parseLegacyContentFallback(content, options);
+    return parseLegacyContentFallback(
+      fs.readFileSync(filePath, 'utf8'),
+      options,
+    );
   } catch (error) {
     debugLogger.error(
       'Error loading conversation record synchronously:',
