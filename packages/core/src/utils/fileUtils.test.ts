@@ -1703,6 +1703,26 @@ describe('fileUtils', () => {
       expect(result.linesShown).toEqual([1, 2]);
     });
 
+    it('should report startLine past the end of the file', async () => {
+      const lines = Array.from({ length: 50 }, (_, i) => `Line ${i + 1}`);
+      actualNodeFs.writeFileSync(testTextFilePath, lines.join('\n'));
+
+      for (const startLine of [51, 100]) {
+        const result = await processSingleFileContent(
+          testTextFilePath,
+          tempRootDir,
+          new StandardFileSystemService(),
+          startLine,
+        );
+        expect(result.llmContent).toContain(
+          `start_line ${startLine} is past the end`,
+        );
+        expect(result.llmContent).toContain('50 lines');
+        expect(result.isTruncated).toBe(false);
+        expect(result.originalLineCount).toBe(50);
+      }
+    });
+
     it('should truncate long lines in text files', async () => {
       const longLine = 'a'.repeat(2500);
       actualNodeFs.writeFileSync(
