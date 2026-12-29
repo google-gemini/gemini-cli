@@ -432,10 +432,29 @@ export function validateImportPath(
   // Imports inline file contents into the model context, so they must not
   // bypass the sensitive-path block that read_file enforces via
   // isPathWithinWorkspace. Check the path relative to each containing
-  // allowed directory (as workspaceContext and the built-in safety checker
-  // do) so a project that itself lives under e.g. node_modules is not
-  // rejected wholesale, while @./.env, @./.git/config and similar are.
-  return !containingDirs.some((realAllowedDir) =>
-    hasBlockedPathSegment(path.relative(realAllowedDir, resolvedPath)),
-  );
+  // allowed directory so a project that itself lives under e.g.
+  // node_modules is not rejected wholesale, while @./.env,
+  // @./.git/config and similar are. With nested allowed directories the
+  // import is allowed when it is safe relative to at least one of them:
+  // an explicitly allowed directory inside node_modules must not be
+  // vetoed by the outer directory, while a path that is sensitive
+  // relative to every containing directory (e.g. .env inside both) is
+  // still rejected.
+  const isCaseInsensitiveFs =
+    process.platform === 'win32' || process.platform === 'darwin';
+  return containingDirs.some((realAllowedDir) => {
+    // path.relative is case-sensitive on POSIX, so on case-insensitive
+    // filesystems (macOS/Windows) a casing difference between the allowed
+    // directory and the resolved path would make the relative path climb
+    // out and back in (e.g. ../../NODE_MODULES/project/docs/guide.md),
+    // reintroducing blocked segments that actually sit above the allowed
+    // directory. Compare lowercased copies there, mirroring isSubpath.
+    // hasBlockedPathSegment already lowercases each segment, so this
+    // cannot unblock a sensitive name such as .ENV.
+    const from = isCaseInsensitiveFs
+      ? realAllowedDir.toLowerCase()
+      : realAllowedDir;
+    const to = isCaseInsensitiveFs ? resolvedPath.toLowerCase() : resolvedPath;
+    return !hasBlockedPathSegment(path.relative(from, to));
+  });
 }

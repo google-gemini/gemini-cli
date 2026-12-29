@@ -1007,5 +1007,77 @@ describe('memoryImportProcessor', () => {
         fsSync.rmSync(testRoot, { recursive: true, force: true });
       }
     });
+
+    it('should allow a file that is safe relative to one of several nested allowed directories', () => {
+      const basePath = path.resolve(testPath('base'));
+      const nestedAllowed = path.join(basePath, 'node_modules', 'some-package');
+      const guidePath = path.join(nestedAllowed, 'docs', 'guide.md');
+
+      // Blocked relative to basePath (node_modules segment), but safe
+      // relative to the explicitly allowed nested directory, so the
+      // outer directory must not veto it, in either order.
+      expect(
+        validateImportPath(guidePath, basePath, [basePath, nestedAllowed]),
+      ).toBe(true);
+      expect(
+        validateImportPath(guidePath, basePath, [nestedAllowed, basePath]),
+      ).toBe(true);
+
+      // Sensitive relative to every containing directory stays blocked.
+      expect(
+        validateImportPath(path.join(nestedAllowed, '.env'), basePath, [
+          basePath,
+          nestedAllowed,
+        ]),
+      ).toBe(false);
+      expect(
+        validateImportPath(
+          path.join(nestedAllowed, '.git', 'config'),
+          basePath,
+          [basePath, nestedAllowed],
+        ),
+      ).toBe(false);
+    });
+
+    it('should compare case-insensitively on darwin/win32 so casing differences do not reintroduce blocked segments', () => {
+      const basePath = path.resolve(testPath('base'));
+      const allowedDir = path.join(basePath, 'node_modules', 'project');
+      // Same directory, different casing, as a case-insensitive
+      // filesystem would happily resolve.
+      const differentlyCased = path.join(basePath, 'NODE_MODULES', 'PROJECT');
+      const originalPlatform = process.platform;
+
+      for (const platform of ['darwin', 'win32'] as const) {
+        Object.defineProperty(process, 'platform', { value: platform });
+        try {
+          // Safe file under an allowed directory that itself lives in
+          // node_modules: the casing difference must not make the
+          // relative path climb out through NODE_MODULES again.
+          expect(
+            validateImportPath(
+              path.join(differentlyCased, 'docs', 'guide.md'),
+              basePath,
+              [allowedDir],
+            ),
+          ).toBe(true);
+
+          // Sensitive names stay blocked whatever their casing.
+          expect(
+            validateImportPath(path.join(differentlyCased, '.env'), basePath, [
+              allowedDir,
+            ]),
+          ).toBe(false);
+          expect(
+            validateImportPath(path.join(differentlyCased, '.ENV'), basePath, [
+              allowedDir,
+            ]),
+          ).toBe(false);
+        } finally {
+          Object.defineProperty(process, 'platform', {
+            value: originalPlatform,
+          });
+        }
+      }
+    });
   });
 });
