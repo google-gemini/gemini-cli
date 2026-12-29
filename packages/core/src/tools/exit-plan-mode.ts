@@ -284,8 +284,10 @@ Ask the user for specific feedback on how to improve the plan.`,
     if (!this.config.isInteractive()) {
       const launchMode = this.config.getLaunchApprovalMode();
       if (
-        launchMode === ApprovalMode.YOLO &&
-        this.config.isYoloModeDisabled()
+        (launchMode === ApprovalMode.YOLO &&
+          this.config.isYoloModeDisabled()) ||
+        (launchMode === ApprovalMode.AUTO_EDIT &&
+          !this.config.isTrustedFolder())
       ) {
         return ApprovalMode.DEFAULT;
       }

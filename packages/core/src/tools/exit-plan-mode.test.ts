@@ -53,6 +53,7 @@ describe('ExitPlanModeTool', () => {
       getProjectRoot: vi.fn().mockReturnValue(tempRootDir),
       getLaunchApprovalMode: vi.fn().mockReturnValue(ApprovalMode.DEFAULT),
       isYoloModeDisabled: vi.fn().mockReturnValue(false),
+      isTrustedFolder: vi.fn().mockReturnValue(true),
       setApprovalMode: vi.fn(),
       setApprovedPlanPath: vi.fn(),
       storage: {
@@ -413,6 +414,7 @@ Ask the user for specific feedback on how to improve the plan.`,
       mockConfig.getLaunchApprovalMode = vi
         .fn()
         .mockReturnValue(ApprovalMode.AUTO_EDIT);
+      mockConfig.isTrustedFolder = vi.fn().mockReturnValue(true);
       const planRelativePath = createPlanFile('test.md', '# Content');
       const invocation = tool.build({ plan_filename: planRelativePath });
 
@@ -423,6 +425,25 @@ Ask the user for specific feedback on how to improve the plan.`,
       expect(result.llmContent).toContain('Auto-Edit mode');
       expect(mockConfig.setApprovalMode).toHaveBeenCalledWith(
         ApprovalMode.AUTO_EDIT,
+      );
+    });
+
+    it('should fall back to DEFAULT when launch mode is AUTO_EDIT in an untrusted folder', async () => {
+      mockConfig.isInteractive = vi.fn().mockReturnValue(false);
+      mockConfig.getLaunchApprovalMode = vi
+        .fn()
+        .mockReturnValue(ApprovalMode.AUTO_EDIT);
+      mockConfig.isTrustedFolder = vi.fn().mockReturnValue(false);
+      const planRelativePath = createPlanFile('test.md', '# Content');
+      const invocation = tool.build({ plan_filename: planRelativePath });
+
+      const result = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(result.llmContent).toContain('Default mode');
+      expect(mockConfig.setApprovalMode).toHaveBeenCalledWith(
+        ApprovalMode.DEFAULT,
       );
     });
 
