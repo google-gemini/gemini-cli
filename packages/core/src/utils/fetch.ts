@@ -494,12 +494,15 @@ export function createSafeProxyAgent(
     const urlString = trimmedProxy.includes('://')
       ? trimmedProxy
       : `http://${trimmedProxy}`;
-    proxyHostname = sanitizeHostname(new URL(urlString).hostname);
+    proxyHostname = sanitizeHostname(new URL(urlString).hostname).toLowerCase();
   } catch {
     proxyHostname = undefined;
   }
   const proxyAwareLookup: typeof safeLookup = (hostname, options, callback) => {
-    if (proxyHostname && sanitizeHostname(hostname) === proxyHostname) {
+    if (
+      proxyHostname &&
+      sanitizeHostname(hostname).toLowerCase() === proxyHostname
+    ) {
       dnsLookup(hostname, options, callback);
       return;
     }
