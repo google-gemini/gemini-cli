@@ -6,9 +6,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { parse as shellParse } from 'shell-quote';
 import {
-  extractStringFromParseEntry,
   initializeShellParsers,
   splitCommands,
   splitCommandsAsync,
@@ -21,6 +19,97 @@ import {
   isGitCommand,
   isSafeGitCommand,
 } from '../utils/commandSafety.js';
+
+const WINDOWS_OPERATOR_DELIMITERS = new Set([
+  '(',
+  ')',
+  '{',
+  '}',
+  ';',
+  '|',
+  '&',
+  '<',
+  '>',
+]);
+
+/**
+ * Tokenizes a Windows (PowerShell / CMD) shell command without POSIX
+ * backslash-stripping or silent `$VAR` expansion.
+ *
+ * Returns `null` on unterminated quotes so callers fail closed.
+ */
+export function tokenizeWindowsShellCommand(command: string): string[] | null {
+  const tokens: string[] = [];
+  let current = '';
+  let hasToken = false;
+  let quote: '"' | "'" | null = null;
+
+  const flush = () => {
+    if (hasToken) {
+      tokens.push(current);
+      current = '';
+      hasToken = false;
+    }
+  };
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+
+    if (quote === "'") {
+      if (ch === "'") {
+        if (command[i + 1] === "'") {
+          current += "'";
+          i++;
+        } else {
+          quote = null;
+        }
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+
+    if (quote === '"') {
+      if (ch === '`' && i + 1 < command.length) {
+        // Keep PowerShell backtick escapes visible so safety checks fail closed.
+        current += ch + command[i + 1];
+        i++;
+      } else if (ch === '"') {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+
+    if (/[\s\u0085]/.test(ch)) {
+      flush();
+      continue;
+    }
+
+    if (WINDOWS_OPERATOR_DELIMITERS.has(ch)) {
+      flush();
+      tokens.push(ch);
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+
+    current += ch;
+    hasToken = true;
+  }
+
+  if (quote !== null) {
+    return null;
+  }
+
+  flush();
+  return tokens;
+}
 
 /**
  * Determines if a command is strictly approved for execution on Windows.
@@ -65,7 +154,8 @@ export async function isStrictlyApproved(
     const trimmed = cmdString.trim();
     if (!trimmed) return true;
 
-    const parsedArgs = shellParse(trimmed).map(extractStringFromParseEntry);
+    const parsedArgs = tokenizeWindowsShellCommand(trimmed);
+    if (parsedArgs === null) return false;
     if (parsedArgs.length === 0) return true;
 
     let root = parsedArgs[0].toLowerCase();
@@ -137,6 +227,13 @@ function resolvePathFollowingSymlinksWin32(
   return curr;
 }
 
+// Include PowerShell SpecialChars (NextLine \u0085, Unicode dashes \u2013-\u2015,
+// and Unicode smart quotes \u2018-\u201e) so lexer-level smuggling fails closed.
+const WINDOWS_UNSAFE_PATH_TOKEN_REGEX =
+  /[$`%!,*?[\](){};|&<>@\u0085\u2013-\u2015\u2018-\u201e]/;
+const WINDOWS_UNSAFE_SWITCH_TOKEN_REGEX =
+  /[$`%!(){};|&<>@,\u0085\u2013-\u2015\u2018-\u201e]/;
+
 function isPathEscapingWorkspace(
   arg: string,
   workspaceRoot: string,
@@ -144,8 +241,23 @@ function isPathEscapingWorkspace(
 ): boolean {
   if (!arg || typeof arg !== 'string') return false;
 
-  if (arg.includes('$') || arg.includes('`') || arg.includes('%')) {
+  if (WINDOWS_UNSAFE_PATH_TOKEN_REGEX.test(arg)) {
     return true;
+  }
+
+  // Only allow a single-letter absolute drive prefix (e.g. `C:\...` or `C:/...`)
+  // with no additional colons. Rejects PowerShell providers (`FileSystem::...`),
+  // multi-character PSDrives (`Env:\`, `HKLM:\`), drive-relative paths (`D:foo`),
+  // leading colons, and NTFS alternate data streams.
+  const colonIdx = arg.indexOf(':');
+  if (colonIdx !== -1) {
+    if (
+      colonIdx !== 1 ||
+      !/^[A-Za-z]:[/\\]/.test(arg) ||
+      arg.indexOf(':', 2) !== -1
+    ) {
+      return true;
+    }
   }
 
   if (
@@ -241,7 +353,6 @@ export function isKnownSafeCommand(
     'systeminfo',
     'attrib',
     'findstr',
-    'where',
     'sort',
     'more',
     'get-childitem',
@@ -250,19 +361,42 @@ export function isKnownSafeCommand(
     'get-help',
     'get-process',
     'get-service',
-    'get-eventlog',
     'select-string',
   ]);
 
   if (safeCommands.has(cmd)) {
+    // Reject unresolved PowerShell/CMD expansions, drive-qualified file variables
+    // (e.g. `echo ${D:\outside\secret.txt}`), subexpressions, and operators across
+    // all safe commands before any command-specific allow path.
+    for (let i = 1; i < args.length; i++) {
+      if (WINDOWS_UNSAFE_SWITCH_TOKEN_REGEX.test(args[i])) {
+        return false;
+      }
+    }
+
     if (cmd === 'cd') {
       let hasPath = false;
       for (let i = 1; i < args.length; i++) {
         const arg = args[i];
-        const isSwitch =
-          arg.startsWith('-') ||
-          (arg.startsWith('/') && /^\/[a-zA-Z0-9?]{1,4}(?::.*)?$/.test(arg));
+        const isSwitch = arg.startsWith('-');
         if (isSwitch) {
+          const eqIdx = arg.indexOf('=');
+          const colonIdx = arg.indexOf(':');
+          const sepIdx =
+            eqIdx !== -1 && colonIdx !== -1
+              ? Math.min(eqIdx, colonIdx)
+              : eqIdx !== -1
+                ? eqIdx
+                : colonIdx;
+          if (sepIdx !== -1) {
+            hasPath = true;
+            const val = arg.slice(sepIdx + 1);
+            if (
+              isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd)
+            ) {
+              return false;
+            }
+          }
           continue;
         }
         hasPath = true;
@@ -286,12 +420,23 @@ export function isKnownSafeCommand(
       'findstr',
       'get-childitem',
       'get-content',
+      'get-help',
       'select-string',
       '__read',
       'sort',
     ]);
 
+    // Only classic CMD utilities accept `/` switches; PowerShell cmdlets and
+    // aliases (`dir`, `type`) treat `/foo` as a drive-root path.
+    const cmdSlashSwitchCommands = new Set([
+      'attrib',
+      'more',
+      'findstr',
+      'sort',
+    ]);
+
     if (fileReadingCommands.has(cmd)) {
+      const acceptsSlashSwitch = cmdSlashSwitchCommands.has(cmd);
       let passedDoubleDash = false;
       for (let i = 1; i < args.length; i++) {
         const arg = args[i];
@@ -302,10 +447,50 @@ export function isKnownSafeCommand(
           }
           const isSwitch =
             arg.startsWith('-') ||
-            (arg.startsWith('/') && /^\/[a-zA-Z0-9?]{1,4}(?::.*)?$/.test(arg));
+            (acceptsSlashSwitch &&
+              arg.startsWith('/') &&
+              /^\/(?:[a-zA-Z0-9?]|[a-zA-Z0-9?]{1,4}:.*)$/.test(arg));
           if (isSwitch) {
+            if (cmd === 'get-childitem' || cmd === 'dir') {
+              const lowerArg = arg.toLowerCase();
+              if (lowerArg.startsWith('-fol')) {
+                return false;
+              }
+            }
+            if (cmd === 'sort') {
+              const lowerArg = arg.toLowerCase();
+              if (
+                lowerArg.startsWith('/o') ||
+                lowerArg.startsWith('--o') ||
+                (lowerArg.startsWith('-') &&
+                  !lowerArg.startsWith('--') &&
+                  lowerArg.includes('o'))
+              ) {
+                return false;
+              }
+            }
+            const eqIdx = arg.indexOf('=');
+            const colonIdx = arg.indexOf(':');
             const sepIdx =
-              arg.indexOf('=') !== -1 ? arg.indexOf('=') : arg.indexOf(':');
+              eqIdx !== -1 && colonIdx !== -1
+                ? Math.min(eqIdx, colonIdx)
+                : eqIdx !== -1
+                  ? eqIdx
+                  : colonIdx;
+            if (cmd === 'findstr') {
+              const switchPrefix = (
+                sepIdx !== -1 ? arg.slice(0, sepIdx) : arg
+              ).toLowerCase();
+              if (
+                switchPrefix !== '/off' &&
+                switchPrefix !== '-off' &&
+                switchPrefix !== '/offline' &&
+                switchPrefix !== '-offline' &&
+                switchPrefix.includes('f')
+              ) {
+                return false;
+              }
+            }
             if (sepIdx !== -1) {
               const val = arg.slice(sepIdx + 1);
               if (
