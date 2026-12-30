@@ -265,6 +265,7 @@ import { type ExtensionManager } from '../config/extension-manager.js';
 import {
   WARNING_PROMPT_DURATION_MS,
   EXPAND_HINT_DURATION_MS,
+  SHELL_COMMAND_NAME,
 } from './constants.js';
 
 // In the default inline mode, refreshStatic must only clear the visible
@@ -2398,6 +2399,52 @@ describe('AppContainer State Management', () => {
         pressKey('\t');
 
         expect(capturedUIState.embeddedShellFocused).toBe(true);
+        unmount();
+      });
+
+      it('should keep the foreground shell focused when Tab is pressed again', async () => {
+        await setupKeypressTest();
+
+        pressKey('\t');
+        pressKey('\t');
+        act(() => {
+          vi.advanceTimersByTime(150);
+        });
+
+        expect(capturedUIState.embeddedShellFocused).toBe(true);
+        unmount();
+      });
+
+      it('should report a running local shell command when it is unfocused', async () => {
+        mockedUseGeminiStream.mockReturnValue({
+          ...DEFAULT_GEMINI_STREAM_MOCK,
+          activePtyId: 1,
+          streamingState: StreamingState.Responding,
+          pendingHistoryItems: [
+            {
+              type: 'tool_group',
+              tools: [
+                {
+                  callId: 'shell-1',
+                  name: SHELL_COMMAND_NAME,
+                  description: 'less file',
+                  resultDisplay: '',
+                  status: CoreToolCallStatus.Executing,
+                  confirmationDetails: undefined,
+                  isClientInitiated: true,
+                  ptyId: 1,
+                },
+              ],
+            },
+          ],
+        });
+        await setupKeypressTest();
+
+        expect(capturedUIState.statusPhrase).toBe('Running shell command...');
+        pressKey('\t');
+        expect(capturedUIState.statusPhrase).toBeUndefined();
+        pressKey('\x1b[Z');
+        expect(capturedUIState.statusPhrase).toBe('Running shell command...');
         unmount();
       });
 

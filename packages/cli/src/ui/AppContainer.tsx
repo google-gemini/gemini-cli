@@ -70,6 +70,7 @@ import {
   isValidEditorType,
   coreEvents,
   CoreEvent,
+  CoreToolCallStatus,
   flattenMemory,
   type MemoryChangedPayload,
   writeToStdout,
@@ -172,6 +173,7 @@ import {
   WARNING_PROMPT_DURATION_MS,
   QUEUE_ERROR_DISPLAY_DURATION_MS,
   EXPAND_HINT_DURATION_MS,
+  SHELL_COMMAND_NAME,
 } from './constants.js';
 import { NewAgentsChoice } from './components/NewAgentsNotification.js';
 import { isSlashCommand } from './utils/commandUtils.js';
@@ -2329,6 +2331,10 @@ Logging in with Google... Restarting Gemini CLI to continue.
         (activePtyId || (isBackgroundTaskVisible && backgroundTasks.size > 0))
       ) {
         if (embeddedShellFocused) {
+          if (activePtyId) {
+            return false;
+          }
+
           const capturedTime = lastOutputTimeRef.current;
           if (tabFocusTimeoutRef.current)
             clearTimeout(tabFocusTimeoutRef.current);
@@ -2593,6 +2599,24 @@ Logging in with Google... Restarting Gemini CLI to continue.
     streamingState === StreamingState.Responding &&
     !hasPendingActionRequired;
 
+  const allToolCalls = useMemo(
+    () => getAllToolCalls(pendingHistoryItems),
+    [pendingHistoryItems],
+  );
+
+  const shellStatusPhrase =
+    showLoadingIndicator &&
+    !embeddedShellFocused &&
+    !shouldShowFocusHint &&
+    allToolCalls.some(
+      (tool) =>
+        tool.isClientInitiated &&
+        tool.name === SHELL_COMMAND_NAME &&
+        tool.status === CoreToolCallStatus.Executing,
+    )
+      ? 'Running shell command...'
+      : undefined;
+
   let estimatedStatusLength = 0;
   if (activeHooks.length > 0 && settings.merged.hooksConfig.notifications) {
     const hookLabel =
@@ -2606,7 +2630,8 @@ Logging in with Google... Restarting Gemini CLI to continue.
       .join(', ');
     estimatedStatusLength = hookLabel.length + hookNames.length + 10;
   } else if (showLoadingIndicator) {
-    const thoughtText = thought?.subject || 'Waiting for model...';
+    const thoughtText =
+      shellStatusPhrase ?? (thought?.subject || 'Waiting for model...');
     estimatedStatusLength = thoughtText.length + 25;
   } else if (hasPendingActionRequired) {
     estimatedStatusLength = 35;
@@ -2617,7 +2642,7 @@ Logging in with Google... Restarting Gemini CLI to continue.
   const {
     elapsedTime,
     currentLoadingPhrase,
-    statusPhrase,
+    statusPhrase: loadingStatusPhrase,
     currentTip,
     currentWittyPhrase,
   } = useLoadingIndicator({
@@ -2632,6 +2657,8 @@ Logging in with Google... Restarting Gemini CLI to continue.
     pauseUpdates:
       !constrainHeight && !isAlternateBuffer && !config.getUseTerminalBuffer(),
   });
+
+  const statusPhrase = loadingStatusPhrase ?? shellStatusPhrase;
 
   const allowPlanMode =
     config.isPlanEnabled() &&
@@ -2704,11 +2731,6 @@ Logging in with Google... Restarting Gemini CLI to continue.
     pendingHistoryItems,
     pendingHintCount,
   ]);
-
-  const allToolCalls = useMemo(
-    () => getAllToolCalls(pendingHistoryItems),
-    [pendingHistoryItems],
-  );
 
   const [geminiMdFileCount, setGeminiMdFileCount] = useState<number>(
     config.getGeminiMdFileCount(),
