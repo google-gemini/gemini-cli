@@ -230,6 +230,141 @@ describe('memoryService', () => {
       const newLockAge = Date.now() - new Date(content.startedAt).getTime();
       expect(newLockAge).toBeLessThan(5000);
     });
+
+    it('grants a missing lock to at most one concurrent caller', async () => {
+      const { tryAcquireLock } = await import('./memoryService.js');
+
+      const lockPath = path.join(tmpDir, '.extraction.lock');
+      const results = await Promise.all(
+        Array.from({ length: 10 }, () => tryAcquireLock(lockPath)),
+      );
+
+      expect(results.filter(Boolean)).toHaveLength(1);
+    });
+
+    it('grants a stale lock (dead PID) to at most one concurrent caller', async () => {
+      const { tryAcquireLock } = await import('./memoryService.js');
+
+      const lockPath = path.join(tmpDir, '.extraction.lock');
+      await fs.writeFile(
+        lockPath,
+        JSON.stringify({
+          pid: 2147483646,
+          startedAt: new Date().toISOString(),
+        }),
+      );
+
+      const results = await Promise.all(
+        Array.from({ length: 10 }, () => tryAcquireLock(lockPath)),
+      );
+
+      expect(results.filter(Boolean)).toHaveLength(1);
+      const files = await fs.readdir(tmpDir);
+      expect(files).toEqual(['.extraction.lock']);
+    });
+
+    it('grants an aged lock to at most one concurrent caller', async () => {
+      const { tryAcquireLock } = await import('./memoryService.js');
+
+      const lockPath = path.join(tmpDir, '.extraction.lock');
+      const oldDate = new Date(Date.now() - 40 * 60 * 1000).toISOString();
+      await fs.writeFile(
+        lockPath,
+        JSON.stringify({
+          pid: process.pid,
+          startedAt: oldDate,
+        }),
+      );
+
+      const results = await Promise.all(
+        Array.from({ length: 10 }, () => tryAcquireLock(lockPath)),
+      );
+
+      expect(results.filter(Boolean)).toHaveLength(1);
+      const files = await fs.readdir(tmpDir);
+      expect(files).toEqual(['.extraction.lock']);
+    });
+
+    it('grants a corrupt lock file to at most one concurrent caller', async () => {
+      const { tryAcquireLock } = await import('./memoryService.js');
+
+      const lockPath = path.join(tmpDir, '.extraction.lock');
+      await fs.writeFile(lockPath, '{');
+
+      const results = await Promise.all(
+        Array.from({ length: 10 }, () => tryAcquireLock(lockPath)),
+      );
+
+      expect(results.filter(Boolean)).toHaveLength(1);
+      const files = await fs.readdir(tmpDir);
+      expect(files).toEqual(['.extraction.lock']);
+    });
+
+    it('recovers when a stale reclaim lock was left by a dead process', async () => {
+      const { tryAcquireLock } = await import('./memoryService.js');
+
+      const lockPath = path.join(tmpDir, '.extraction.lock');
+      const reclaimPath = `${lockPath}.reclaim`;
+      await fs.writeFile(
+        lockPath,
+        JSON.stringify({
+          pid: 2147483646,
+          startedAt: new Date().toISOString(),
+        }),
+      );
+      await fs.writeFile(
+        reclaimPath,
+        JSON.stringify({
+          pid: 2147483646,
+          startedAt: new Date().toISOString(),
+          token: 'dead-reclaim-token',
+        }),
+      );
+
+      const acquired = await tryAcquireLock(lockPath);
+
+      expect(acquired).toBe(true);
+      const files = await fs.readdir(tmpDir);
+      expect(files).toEqual(['.extraction.lock']);
+    });
+
+    it('does not reclaim a stale lock when retries is 0', async () => {
+      const { tryAcquireLock } = await import('./memoryService.js');
+
+      const lockPath = path.join(tmpDir, '.extraction.lock');
+      await fs.writeFile(
+        lockPath,
+        JSON.stringify({
+          pid: 2147483646,
+          startedAt: new Date().toISOString(),
+        }),
+      );
+
+      expect(await tryAcquireLock(lockPath, 0)).toBe(false);
+    });
+
+    it('recovers a corrupt reclaim lock without double acquisition', async () => {
+      const { tryAcquireLock } = await import('./memoryService.js');
+
+      const lockPath = path.join(tmpDir, '.extraction.lock');
+      const reclaimPath = `${lockPath}.reclaim`;
+      await fs.writeFile(
+        lockPath,
+        JSON.stringify({
+          pid: 2147483646,
+          startedAt: new Date().toISOString(),
+        }),
+      );
+      await fs.writeFile(reclaimPath, '{');
+
+      const results = await Promise.all(
+        Array.from({ length: 10 }, () => tryAcquireLock(lockPath)),
+      );
+
+      expect(results.filter(Boolean)).toHaveLength(1);
+      const files = await fs.readdir(tmpDir);
+      expect(files).toEqual(['.extraction.lock']);
+    });
   });
 
   describe('isLockStale', () => {
@@ -280,6 +415,23 @@ describe('memoryService', () => {
 
       expect(await isLockStale(lockPath)).toBe(true);
     });
+
+    it('returns true when startedAt is invalid or pid is non-positive', async () => {
+      const { isLockStale } = await import('./memoryService.js');
+
+      const lockPath = path.join(tmpDir, '.extraction.lock');
+      await fs.writeFile(
+        lockPath,
+        JSON.stringify({ pid: process.pid, startedAt: 'not-a-date' }),
+      );
+      expect(await isLockStale(lockPath)).toBe(true);
+
+      await fs.writeFile(
+        lockPath,
+        JSON.stringify({ pid: 0, startedAt: new Date().toISOString() }),
+      );
+      expect(await isLockStale(lockPath)).toBe(true);
+    });
   });
 
   describe('releaseLock', () => {
@@ -300,6 +452,35 @@ describe('memoryService', () => {
       const lockPath = path.join(tmpDir, 'nonexistent.lock');
 
       await expect(releaseLock(lockPath)).resolves.not.toThrow();
+    });
+
+    it('does not throw when lock parent directory is gone', async () => {
+      const { releaseLock } = await import('./memoryService.js');
+
+      const lockPath = path.join(tmpDir, 'missing-dir', '.extraction.lock');
+
+      await expect(releaseLock(lockPath)).resolves.not.toThrow();
+    });
+
+    it('does not delete a lock replaced by another owner', async () => {
+      const { tryAcquireLock, releaseLock } = await import(
+        './memoryService.js'
+      );
+
+      const lockPath = path.join(tmpDir, '.extraction.lock');
+      expect(await tryAcquireLock(lockPath)).toBe(true);
+
+      const otherOwner = {
+        pid: process.pid,
+        startedAt: new Date().toISOString(),
+        token: 'other-owner-token',
+      };
+      await fs.writeFile(lockPath, JSON.stringify(otherOwner));
+
+      await releaseLock(lockPath);
+
+      const remaining = JSON.parse(await fs.readFile(lockPath, 'utf-8'));
+      expect(remaining).toEqual(otherOwner);
     });
   });
 

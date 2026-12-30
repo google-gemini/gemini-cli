@@ -6,7 +6,7 @@
 
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { constants as fsConstants, type Dirent } from 'node:fs';
+import { type Dirent } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import * as Diff from 'diff';
 import type { Config } from '../config/config.js';
@@ -48,6 +48,9 @@ import { sanitizeWorkflowSummaryForScratchpad } from './sessionScratchpadUtils.j
 const LOCK_FILENAME = '.extraction.lock';
 const STATE_FILENAME = '.extraction-state.json';
 const LOCK_STALE_MS = 35 * 60 * 1000; // 35 minutes (exceeds agent's 30-min time limit)
+const RECLAIM_LOCK_STALE_MS = 30 * 1000;
+const RECLAIM_WAIT_ATTEMPTS = 10;
+const RECLAIM_WAIT_MS = 10;
 // Throttle: skip background extraction if the most recent run finished less
 // than this long ago. Pairs with the advisory lock — the lock prevents
 // concurrent runs; this throttle prevents back-to-back runs across short
@@ -64,7 +67,16 @@ const MAX_NEW_SESSION_BATCH_SIZE = 10;
 interface LockInfo {
   pid: number;
   startedAt: string;
+  token?: string;
 }
+
+type LockState =
+  | { state: 'missing' }
+  | { state: 'active'; lockInfo: LockInfo }
+  | { state: 'busy' }
+  | { state: 'stale'; lockInfo?: LockInfo; rawContent?: string };
+
+const heldLockTokens = new Map<string, string>();
 
 interface SessionVersion {
   sessionId: string;
@@ -124,7 +136,10 @@ function isLockInfo(value: unknown): value is LockInfo {
     'pid' in value &&
     typeof value.pid === 'number' &&
     'startedAt' in value &&
-    typeof value.startedAt === 'string'
+    typeof value.startedAt === 'string' &&
+    (!('token' in value) ||
+      value.token === undefined ||
+      typeof value.token === 'string')
   );
 }
 
@@ -413,87 +428,290 @@ function isSupportedSessionFile(fileName: string): boolean {
   );
 }
 
+function createLockPayload(token: string): string {
+  const lockInfo: LockInfo = {
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+    token,
+  };
+  return JSON.stringify(lockInfo);
+}
+
+function parseLockContent(content: string): LockInfo | null {
+  try {
+    const parsed: unknown = JSON.parse(content);
+    return isLockInfo(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function isLockInfoStale(lockInfo: LockInfo, maxAgeMs: number): boolean {
+  if (!Number.isInteger(lockInfo.pid) || lockInfo.pid <= 0) {
+    return true;
+  }
+
+  try {
+    process.kill(lockInfo.pid, 0);
+  } catch {
+    return true;
+  }
+
+  const startedAtMs = Date.parse(lockInfo.startedAt);
+  return !Number.isFinite(startedAtMs) || Date.now() - startedAtMs > maxAgeMs;
+}
+
+function isContentionError(error: unknown): boolean {
+  return (
+    isNodeError(error) &&
+    (error.code === 'EBUSY' ||
+      error.code === 'EPERM' ||
+      error.code === 'EACCES')
+  );
+}
+
+async function readLockState(
+  lockPath: string,
+  maxAgeMs: number,
+): Promise<LockState> {
+  try {
+    const content = await fs.readFile(lockPath, 'utf-8');
+    const lockInfo = parseLockContent(content);
+    if (!lockInfo) {
+      return { state: 'stale', rawContent: content };
+    }
+    return isLockInfoStale(lockInfo, maxAgeMs)
+      ? { state: 'stale', lockInfo, rawContent: content }
+      : { state: 'active', lockInfo };
+  } catch (error: unknown) {
+    if (isNodeError(error) && error.code === 'ENOENT') {
+      return { state: 'missing' };
+    }
+    if (isContentionError(error)) {
+      return { state: 'busy' };
+    }
+    return { state: 'stale' };
+  }
+}
+
+async function unlinkIgnoreNotFound(filePath: string): Promise<void> {
+  try {
+    await fs.unlink(filePath);
+  } catch (error: unknown) {
+    if (!(isNodeError(error) && error.code === 'ENOENT')) {
+      throw error;
+    }
+  }
+}
+
+async function releaseFileIf(
+  filePath: string,
+  shouldRelease?: (content: string) => boolean,
+): Promise<void> {
+  if (shouldRelease) {
+    let content: string;
+    try {
+      content = await fs.readFile(filePath, 'utf-8');
+    } catch (error: unknown) {
+      if (isNodeError(error) && error.code === 'ENOENT') {
+        return;
+      }
+      throw error;
+    }
+    if (!shouldRelease(content)) {
+      return;
+    }
+  }
+  await unlinkIgnoreNotFound(filePath);
+}
+
+async function releaseOwnedFile(
+  filePath: string,
+  expectedToken: string | undefined,
+): Promise<void> {
+  await releaseFileIf(
+    filePath,
+    expectedToken === undefined
+      ? undefined
+      : (content) => parseLockContent(content)?.token === expectedToken,
+  );
+}
+
+async function releaseReclaimLock(
+  reclaimPath: string,
+  reclaimToken: string,
+): Promise<void> {
+  try {
+    await releaseOwnedFile(reclaimPath, reclaimToken);
+  } catch (error: unknown) {
+    debugLogger.warn(
+      `[MemoryService] Failed to release reclaim lock: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+async function publishFileExclusive(
+  targetPath: string,
+  content: string,
+): Promise<boolean> {
+  const tmpPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(tmpPath, content, { flag: 'wx' });
+    try {
+      await fs.link(tmpPath, targetPath);
+      return true;
+    } catch (error: unknown) {
+      if (
+        (isNodeError(error) && error.code === 'EEXIST') ||
+        isContentionError(error)
+      ) {
+        return false;
+      }
+      throw error;
+    }
+  } finally {
+    await unlinkIgnoreNotFound(tmpPath).catch((error: unknown) => {
+      debugLogger.debug(
+        `[MemoryService] Failed to remove temp lock file: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
+  }
+}
+
+async function tryAcquireReclaimLock(
+  reclaimPath: string,
+): Promise<string | null> {
+  const token = randomUUID();
+  const content = createLockPayload(token);
+
+  if (await publishFileExclusive(reclaimPath, content)) {
+    return token;
+  }
+
+  const existing = await readLockState(reclaimPath, RECLAIM_LOCK_STALE_MS);
+  if (existing.state === 'stale' && existing.rawContent !== undefined) {
+    const staleContent = existing.rawContent;
+    try {
+      await releaseFileIf(reclaimPath, (current) => current === staleContent);
+    } catch (error: unknown) {
+      if (isContentionError(error)) {
+        return null;
+      }
+      throw error;
+    }
+  } else if (existing.state !== 'missing') {
+    return null;
+  }
+
+  return (await publishFileExclusive(reclaimPath, content)) ? token : null;
+}
+
+async function acquireLock(
+  lockPath: string,
+  retries = 1,
+): Promise<string | null> {
+  const resolvedPath = path.resolve(lockPath);
+  const token = randomUUID();
+  const content = createLockPayload(token);
+
+  if (await publishFileExclusive(lockPath, content)) {
+    heldLockTokens.set(resolvedPath, token);
+    return token;
+  }
+
+  if (retries <= 0) {
+    return null;
+  }
+
+  const initialState = await readLockState(lockPath, LOCK_STALE_MS);
+  if (initialState.state === 'missing') {
+    return acquireLock(lockPath, retries - 1);
+  }
+  if (initialState.state !== 'stale') {
+    debugLogger.debug(
+      '[MemoryService] Lock held by another instance, skipping',
+    );
+    return null;
+  }
+
+  const reclaimPath = `${lockPath}.reclaim`;
+  const reclaimToken = await tryAcquireReclaimLock(reclaimPath);
+  if (!reclaimToken) {
+    debugLogger.debug(
+      '[MemoryService] Another instance is reclaiming the lock, skipping',
+    );
+    return null;
+  }
+
+  try {
+    // Re-check under the reclaim lock so a live lock acquired in the meantime
+    // is never removed.
+    const currentState = await readLockState(lockPath, LOCK_STALE_MS);
+    if (currentState.state === 'active' || currentState.state === 'busy') {
+      return null;
+    }
+    if (currentState.state === 'stale') {
+      debugLogger.debug('[MemoryService] Cleaning up stale lock file');
+      await unlinkIgnoreNotFound(lockPath);
+    }
+    if (await publishFileExclusive(lockPath, content)) {
+      heldLockTokens.set(resolvedPath, token);
+      return token;
+    }
+    return null;
+  } finally {
+    await releaseReclaimLock(reclaimPath, reclaimToken);
+  }
+}
+
 /**
- * Attempts to acquire an exclusive lock file using O_CREAT | O_EXCL.
+ * Attempts to acquire an exclusive lock file atomically via temp file + link.
  * Returns true if the lock was acquired, false if another instance owns it.
  */
 export async function tryAcquireLock(
   lockPath: string,
   retries = 1,
 ): Promise<boolean> {
-  const lockInfo: LockInfo = {
-    pid: process.pid,
-    startedAt: new Date().toISOString(),
-  };
-
-  try {
-    // Atomic create-if-not-exists
-    const fd = await fs.open(
-      lockPath,
-      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
-    );
-    try {
-      await fd.writeFile(JSON.stringify(lockInfo));
-    } finally {
-      await fd.close();
-    }
-    return true;
-  } catch (error: unknown) {
-    if (isNodeError(error) && error.code === 'EEXIST') {
-      // Lock exists — check if it's stale
-      if (retries > 0 && (await isLockStale(lockPath))) {
-        debugLogger.debug('[MemoryService] Cleaning up stale lock file');
-        await releaseLock(lockPath);
-        return tryAcquireLock(lockPath, retries - 1);
-      }
-      debugLogger.debug(
-        '[MemoryService] Lock held by another instance, skipping',
-      );
-      return false;
-    }
-    throw error;
-  }
+  return (await acquireLock(lockPath, retries)) !== null;
 }
 
 /**
  * Checks if a lock file is stale (owner PID is dead or lock is too old).
  */
 export async function isLockStale(lockPath: string): Promise<boolean> {
-  try {
-    const content = await fs.readFile(lockPath, 'utf-8');
-    const parsed: unknown = JSON.parse(content);
-    if (!isLockInfo(parsed)) {
-      return true; // Invalid lock data — treat as stale
-    }
-    const lockInfo = parsed;
-
-    // Check if PID is still alive
-    try {
-      process.kill(lockInfo.pid, 0);
-    } catch {
-      // PID is dead — lock is stale
-      return true;
-    }
-
-    // Check if lock is too old
-    const lockAge = Date.now() - new Date(lockInfo.startedAt).getTime();
-    if (lockAge > LOCK_STALE_MS) {
-      return true;
-    }
-
-    return false;
-  } catch {
-    // Can't read lock — treat as stale
-    return true;
-  }
+  const lockState = await readLockState(lockPath, LOCK_STALE_MS);
+  return lockState.state === 'missing' || lockState.state === 'stale';
 }
 
 /**
- * Releases the lock file.
+ * Releases the lock file if it is still owned by this caller.
  */
-export async function releaseLock(lockPath: string): Promise<void> {
+export async function releaseLock(
+  lockPath: string,
+  expectedToken?: string,
+): Promise<void> {
+  const resolvedPath = path.resolve(lockPath);
+  const ownerToken = expectedToken ?? heldLockTokens.get(resolvedPath);
+  const reclaimPath = `${lockPath}.reclaim`;
+
+  let reclaimToken: string | null = null;
   try {
-    await fs.unlink(lockPath);
+    for (let attempt = 0; attempt < RECLAIM_WAIT_ATTEMPTS; attempt++) {
+      reclaimToken = await tryAcquireReclaimLock(reclaimPath);
+      if (reclaimToken) {
+        break;
+      }
+      await new Promise<void>((resolve) =>
+        setTimeout(resolve, RECLAIM_WAIT_MS),
+      );
+    }
+    if (!reclaimToken) {
+      debugLogger.warn(
+        '[MemoryService] Skipped releasing lock because reclaim lock stayed busy',
+      );
+      return;
+    }
+    await releaseOwnedFile(lockPath, ownerToken);
   } catch (error: unknown) {
     if (isNodeError(error) && error.code === 'ENOENT') {
       return; // Already removed
@@ -501,6 +719,16 @@ export async function releaseLock(lockPath: string): Promise<void> {
     debugLogger.warn(
       `[MemoryService] Failed to release lock: ${error instanceof Error ? error.message : String(error)}`,
     );
+  } finally {
+    if (reclaimToken) {
+      await releaseReclaimLock(reclaimPath, reclaimToken);
+    }
+    if (
+      ownerToken !== undefined &&
+      heldLockTokens.get(resolvedPath) === ownerToken
+    ) {
+      heldLockTokens.delete(resolvedPath);
+    }
   }
 }
 
@@ -1143,7 +1371,8 @@ export async function startMemoryService(config: Config): Promise<void> {
   debugLogger.log(`[MemoryService] Starting. Skills dir: ${skillsDir}`);
 
   // Try to acquire exclusive lock
-  if (!(await tryAcquireLock(lockPath))) {
+  const lockToken = await acquireLock(lockPath);
+  if (!lockToken) {
     debugLogger.log('[MemoryService] Skipped: lock held by another instance');
     return;
   }
@@ -1475,7 +1704,7 @@ export async function startMemoryService(config: Config): Promise<void> {
     };
     return;
   } finally {
-    await releaseLock(lockPath);
+    await releaseLock(lockPath, lockToken);
     debugLogger.log('[MemoryService] Lock released');
     if (executionId !== undefined) {
       ExecutionLifecycleService.completeExecution(
