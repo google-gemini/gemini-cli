@@ -222,4 +222,68 @@ describe('GitIgnoreParser', () => {
       expect(parser.isIgnored('file.tmp', false)).toBe(true);
     });
   });
+
+  describe('Nested .gitignore directory patterns', () => {
+    beforeEach(async () => {
+      await setupGitRepo();
+    });
+
+    it('matches a trailing-slash directory pattern at any depth below the nested file', async () => {
+      await createTestFile('web/.gitignore', 'node_modules/\n');
+
+      expect(parser.isIgnored('web/node_modules', true)).toBe(true);
+      expect(parser.isIgnored('web/packages/app/node_modules', true)).toBe(
+        true,
+      );
+      expect(
+        parser.isIgnored('web/packages/app/node_modules/dep/index.js', false),
+      ).toBe(true);
+    });
+
+    it('does not let a nested trailing-slash pattern escape its own directory', async () => {
+      await createTestFile('web/.gitignore', 'dist/\n');
+
+      expect(parser.isIgnored('dist', true)).toBe(false);
+      expect(parser.isIgnored('other/dist', true)).toBe(false);
+      expect(parser.isIgnored('web/dist', true)).toBe(true);
+      expect(parser.isIgnored('web/src/dist', true)).toBe(true);
+    });
+
+    it('keeps a trailing-slash pattern directory-only at deeper levels', async () => {
+      await createTestFile('web/.gitignore', 'dist/\n');
+
+      expect(parser.isIgnored('web/src/dist', true)).toBe(true);
+      expect(parser.isIgnored('web/src/dist', false)).toBe(false);
+    });
+
+    it('still anchors a nested pattern that has a slash in the middle', async () => {
+      await createTestFile('web/.gitignore', 'build/out/\n');
+
+      expect(parser.isIgnored('web/build/out', true)).toBe(true);
+      expect(parser.isIgnored('web/src/build/out', true)).toBe(false);
+    });
+
+    it('still anchors a nested pattern that starts with a slash', async () => {
+      await createTestFile('web/.gitignore', '/dist/\n');
+
+      expect(parser.isIgnored('web/dist', true)).toBe(true);
+      expect(parser.isIgnored('web/src/dist', true)).toBe(false);
+    });
+
+    it('applies a nested trailing-slash negation at any depth', async () => {
+      await createTestFile('.gitignore', '**/build/\n');
+      await createTestFile('web/.gitignore', '!build/\n');
+
+      expect(parser.isIgnored('web/build', true)).toBe(false);
+      expect(parser.isIgnored('web/packages/app/build', true)).toBe(false);
+      expect(parser.isIgnored('other/build', true)).toBe(true);
+    });
+
+    it('matches a nested pattern without a trailing slash at any depth', async () => {
+      await createTestFile('web/.gitignore', 'coverage\n');
+
+      expect(parser.isIgnored('web/coverage', true)).toBe(true);
+      expect(parser.isIgnored('web/src/coverage', true)).toBe(true);
+    });
+  });
 });
