@@ -37,6 +37,10 @@ import {
   isGemini2Model,
 } from '../config/models.js';
 import { hasCycleInSchema } from '../tools/tools.js';
+import {
+  getMaxFunctionDeclarations,
+  emitToolLimitWarningOnce,
+} from '../tools/constants.js';
 import type { StructuredError } from './turn.js';
 import {
   CoreToolCallStatus,
@@ -454,6 +458,7 @@ export class GeminiChat {
   private lastPromptId?: string;
   private promptOriginalHistoryLength?: number;
   private promptOriginalTokenCount?: number;
+  private currentModelId?: string;
 
   constructor(
     readonly context: AgentLoopContext,
@@ -1155,6 +1160,11 @@ export class GeminiChat {
         currentGenerateContentConfig = newConfig;
       }
 
+      if (this.onModelChanged && this.currentModelId !== modelToUse) {
+        this.tools = await this.onModelChanged(modelToUse);
+        this.currentModelId = modelToUse;
+      }
+
       lastModelToUse = modelToUse;
       const config: GenerateContentConfig = {
         ...currentGenerateContentConfig,
@@ -1239,6 +1249,13 @@ export class GeminiChat {
           if (nudgeMessage) {
             contentsToUse = applyRetryNudge(contentsToUse, nudgeMessage);
           }
+          if (this.onModelChanged && this.currentModelId !== modelToUse) {
+            this.tools = await this.onModelChanged(modelToUse);
+            this.currentModelId = modelToUse;
+            if (!beforeModelResult.modifiedConfig?.tools) {
+              config.tools = this.tools;
+            }
+          }
         }
         if (beforeModelResult.modifiedConfig) {
           Object.assign(config, beforeModelResult.modifiedConfig);
@@ -1273,8 +1290,60 @@ export class GeminiChat {
         }
       }
 
-      if (this.onModelChanged) {
-        this.tools = await this.onModelChanged(modelToUse);
+      // Enforce tool limit for Gemini API.
+      const maxTools = getMaxFunctionDeclarations(modelToUse);
+      if (config.tools && config.tools.length > 0) {
+        let totalTools = 0;
+        for (const tool of config.tools) {
+          if (
+            tool &&
+            typeof tool === 'object' &&
+            'functionDeclarations' in tool &&
+            Array.isArray(tool.functionDeclarations)
+          ) {
+            totalTools += tool.functionDeclarations.length;
+          }
+        }
+
+        if (totalTools > maxTools) {
+          debugLogger.warn(
+            `Total tools exceed Gemini API limit of ${maxTools} (found ${totalTools}). Truncating.`,
+          );
+          emitToolLimitWarningOnce(
+            `Total tools exceed Gemini API limit of ${maxTools} (found ${totalTools}). Capping to ${maxTools} function declarations.`,
+          );
+          // Truncate function declarations to fit within the limit.
+          let remainingSlots = maxTools;
+          const limitedTools: NonNullable<GenerateContentConfig['tools']> = [];
+          for (const tool of config.tools) {
+            if (
+              tool &&
+              typeof tool === 'object' &&
+              'functionDeclarations' in tool &&
+              Array.isArray(tool.functionDeclarations)
+            ) {
+              if (remainingSlots <= 0) {
+                continue;
+              }
+              if (tool.functionDeclarations.length <= remainingSlots) {
+                limitedTools.push(tool);
+                remainingSlots -= tool.functionDeclarations.length;
+              } else {
+                limitedTools.push({
+                  ...tool,
+                  functionDeclarations: tool.functionDeclarations.slice(
+                    0,
+                    remainingSlots,
+                  ),
+                });
+                remainingSlots = 0;
+              }
+            } else {
+              limitedTools.push(tool);
+            }
+          }
+          config.tools = limitedTools;
+        }
       }
 
       // Strip tool call ID prefixes and empty parts first, then normalize the
@@ -1566,6 +1635,7 @@ export class GeminiChat {
 
   setTools(tools: Tool[]): void {
     this.tools = tools;
+    this.currentModelId = undefined;
   }
 
   getTools(): Tool[] {
