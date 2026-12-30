@@ -485,22 +485,28 @@ those files are not automatically deleted and must be managed manually.
 
 ## Non-interactive execution
 
-When running Gemini CLI in non-interactive environments (such as headless
-scripts or CI/CD pipelines), Plan Mode optimizes for automated workflows:
+When you run Gemini CLI in non-interactive environments (such as headless
+scripts or CI/CD pipelines), Plan Mode preserves the approval mode you launched
+the session with:
 
-- **Automatic transitions:** The policy engine automatically approves the
+- **Automatic transitions:** The policy engine automatically allows the
   `enter_plan_mode` and `exit_plan_mode` tools without prompting for user
   confirmation.
-- **Automated implementation:** When exiting Plan Mode to execute the plan,
-  Gemini CLI automatically switches to
-  [YOLO mode](../reference/policy-engine.md#approval-modes) instead of the
-  standard Default mode. This allows the CLI to execute the implementation steps
-  automatically without hanging on interactive tool approvals.
+- **No privilege escalation:** When exiting Plan Mode, Gemini CLI returns to the
+  [approval mode](../reference/policy-engine.md#approval-modes) you launched the
+  session with instead of escalating to YOLO mode. If you launch with
+  `--approval-mode plan`, the session finalizes the plan and stays in read-only
+  Plan Mode. To plan and then run implementation steps automatically, launch
+  with `--yolo` (or `--approval-mode auto_edit` for file edits only).
 
-**Example:**
+**Examples:**
 
 ```bash
+# Generate a plan in read-only mode without modifying files or running commands
 gemini --approval-mode plan -p "Analyze telemetry and suggest improvements"
+
+# Plan and autonomously implement changes using YOLO mode
+gemini --yolo -p "Plan and implement telemetry improvements"
 ```
 
 [`plan.toml`]:
