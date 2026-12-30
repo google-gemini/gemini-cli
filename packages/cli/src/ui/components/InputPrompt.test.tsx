@@ -8,7 +8,7 @@ import { renderWithProviders, cleanup } from '../../test-utils/render.js';
 import { createMockSettings } from '../../test-utils/settings.js';
 import { makeFakeConfig } from '@google/gemini-cli-core';
 import { waitFor } from '../../test-utils/async.js';
-import { act, useState, useMemo } from 'react';
+import { act, useEffect, useState, useMemo } from 'react';
 import type { EventEmitter } from 'node:events';
 
 const { fakeTranscriptionProvider } = vi.hoisted(() => {
@@ -47,6 +47,7 @@ import { type UIState } from '../contexts/UIStateContext.js';
 import {
   calculateTransformationsForLine,
   calculateTransformedLine,
+  useTextBuffer,
   type TextBuffer,
 } from './shared/text-buffer.js';
 import {
@@ -534,6 +535,295 @@ describe('InputPrompt', () => {
       expect(props.buffer.setText).toHaveBeenCalledWith('previous command');
     });
     unmount();
+  });
+
+  describe('shell mode history arrow navigation', () => {
+    const setupStatefulShellHistory = (initialNewestFirst: string[]) => {
+      const entries = [...initialNewestFirst];
+      let historyIndex = -1;
+
+      mockShellHistory.history = entries;
+      mockShellHistory.addCommandToHistory = vi.fn((command: string) => {
+        if (!command.trim()) return;
+        const existing = entries.indexOf(command);
+        if (existing !== -1) entries.splice(existing, 1);
+        entries.unshift(command);
+        historyIndex = -1;
+      });
+      mockShellHistory.getPreviousCommand = vi.fn(() => {
+        if (entries.length === 0) return null;
+        historyIndex = Math.min(historyIndex + 1, entries.length - 1);
+        return entries[historyIndex] ?? null;
+      });
+      mockShellHistory.getNextCommand = vi.fn(() => {
+        if (historyIndex < 0) return null;
+        historyIndex -= 1;
+        return historyIndex < 0 ? '' : (entries[historyIndex] ?? null);
+      });
+      mockShellHistory.resetHistoryPosition = vi.fn(() => {
+        historyIndex = -1;
+      });
+    };
+
+    const renderWithRealShellBuffer = async (
+      width = 20,
+      height = 10,
+      initialText = '',
+    ) => {
+      const bufferRef: { current: TextBuffer | null } = { current: null };
+
+      const RealShellBufferHarness = () => {
+        const realBuffer = useTextBuffer({
+          initialText,
+          initialCursorOffset: initialText.length,
+          viewport: { width, height },
+          stdin: process.stdin,
+          setRawMode: () => {},
+          shellModeActive: true,
+        });
+        useEffect(() => {
+          bufferRef.current = realBuffer;
+        }, [realBuffer]);
+        return (
+          <TestInputPrompt
+            {...props}
+            buffer={realBuffer}
+            shellModeActive={true}
+            inputWidth={width}
+          />
+        );
+      };
+
+      const renderResult = await renderWithProviders(
+        <RealShellBufferHarness />,
+        {
+          uiActions,
+        },
+      );
+      await waitFor(() => expect(bufferRef.current).not.toBeNull());
+      return { ...renderResult, bufferRef };
+    };
+
+    it('should cycle backward through shell history on each single Up arrow press', async () => {
+      setupStatefulShellHistory([]);
+      const { stdin, unmount, bufferRef } = await renderWithRealShellBuffer();
+
+      for (const cmd of ['cmd1', 'cmd2', 'cmd3']) {
+        act(() => {
+          bufferRef.current!.setText(cmd);
+        });
+        await waitFor(() => expect(bufferRef.current!.text).toBe(cmd));
+        await act(async () => {
+          stdin.write('\r');
+        });
+        await waitFor(() => expect(bufferRef.current!.text).toBe(''));
+      }
+
+      for (const [step, expected] of ['cmd3', 'cmd2', 'cmd1'].entries()) {
+        await act(async () => {
+          stdin.write('\u001B[A');
+        });
+        await waitFor(() => {
+          expect(mockShellHistory.getPreviousCommand).toHaveBeenCalledTimes(
+            step + 1,
+          );
+          expect(bufferRef.current!.text).toBe(expected);
+        });
+        expect(bufferRef.current!.visualCursor).toEqual([0, expected.length]);
+      }
+
+      unmount();
+    });
+
+    it('should immediately move forward on a single Down arrow press after Up -> Up reversal', async () => {
+      setupStatefulShellHistory(['cmd3', 'cmd2', 'cmd1']);
+      const { stdin, unmount, bufferRef } = await renderWithRealShellBuffer();
+
+      // Up -> Up: cmd3 -> cmd2
+      await act(async () => {
+        stdin.write('\u001B[A');
+      });
+      await waitFor(() => expect(bufferRef.current!.text).toBe('cmd3'));
+
+      await act(async () => {
+        stdin.write('\u001B[A');
+      });
+      await waitFor(() => expect(bufferRef.current!.text).toBe('cmd2'));
+
+      // Single Down press should immediately load cmd3 (no double-press required)
+      await act(async () => {
+        stdin.write('\u001B[B');
+      });
+      await waitFor(() => {
+        expect(mockShellHistory.getNextCommand).toHaveBeenCalledTimes(1);
+        expect(bufferRef.current!.text).toBe('cmd3');
+      });
+      expect(bufferRef.current!.visualCursor).toEqual([0, 'cmd3'.length]);
+
+      // Next single Down press clears back to empty prompt
+      await act(async () => {
+        stdin.write('\u001B[B');
+      });
+      await waitFor(() => {
+        expect(mockShellHistory.getNextCommand).toHaveBeenCalledTimes(2);
+        expect(bufferRef.current!.text).toBe('');
+      });
+
+      unmount();
+    });
+
+    it('should traverse wrapped visual lines on Up before cycling history from visual line 0', async () => {
+      setupStatefulShellHistory(['cmd3', 'cmd2']);
+      const wrappedCmd = 'echo 0123456789abcdef';
+      const { stdin, unmount, bufferRef } = await renderWithRealShellBuffer(
+        20,
+        10,
+        wrappedCmd,
+      );
+
+      expect(bufferRef.current!.allVisualLines.length).toBeGreaterThan(1);
+      expect(bufferRef.current!.visualCursor[0]).toBe(1);
+
+      // First Up moves from visual line 1 to visual line 0 without recalling history
+      await act(async () => {
+        stdin.write('\u001B[A');
+      });
+      await waitFor(() => {
+        expect(bufferRef.current!.visualCursor[0]).toBe(0);
+      });
+      expect(bufferRef.current!.text).toBe(wrappedCmd);
+      expect(mockShellHistory.getPreviousCommand).not.toHaveBeenCalled();
+
+      // Next single Up from visual line 0 (even with col > 0) immediately recalls cmd3
+      await act(async () => {
+        stdin.write('\u001B[A');
+      });
+      await waitFor(() => {
+        expect(mockShellHistory.getPreviousCommand).toHaveBeenCalledTimes(1);
+        expect(bufferRef.current!.text).toBe('cmd3');
+      });
+
+      unmount();
+    });
+
+    it('should traverse recalled wrapped shell commands upward before cycling to older history', async () => {
+      const wrappedCmd = 'echo 0123456789abcdef';
+      setupStatefulShellHistory(['ls', wrappedCmd, 'pwd']);
+      const { stdin, unmount, bufferRef } = await renderWithRealShellBuffer(
+        20,
+        10,
+      );
+
+      // 1st Up recalls 'ls'
+      await act(async () => {
+        stdin.write('\u001B[A');
+      });
+      await waitFor(() => expect(bufferRef.current!.text).toBe('ls'));
+
+      // 2nd Up recalls wrappedCmd with cursor at end (visual line 1)
+      await act(async () => {
+        stdin.write('\u001B[A');
+      });
+      await waitFor(() => expect(bufferRef.current!.text).toBe(wrappedCmd));
+      expect(bufferRef.current!.visualCursor[0]).toBe(1);
+
+      // 3rd Up moves to visual line 0 within wrappedCmd first
+      await act(async () => {
+        stdin.write('\u001B[A');
+      });
+      await waitFor(() => expect(bufferRef.current!.visualCursor[0]).toBe(0));
+      expect(bufferRef.current!.text).toBe(wrappedCmd);
+      expect(mockShellHistory.getPreviousCommand).toHaveBeenCalledTimes(2);
+
+      // 4th Up (now on visual line 0) immediately recalls 'pwd'
+      await act(async () => {
+        stdin.write('\u001B[A');
+      });
+      await waitFor(() => {
+        expect(mockShellHistory.getPreviousCommand).toHaveBeenCalledTimes(3);
+        expect(bufferRef.current!.text).toBe('pwd');
+      });
+
+      unmount();
+    });
+
+    it('should traverse multiline visual lines on Down before cycling history from the last visual line', async () => {
+      setupStatefulShellHistory(['cmd3', 'cmd2']);
+      const { stdin, unmount, bufferRef } = await renderWithRealShellBuffer();
+
+      // Navigate into history ('cmd3' -> 'cmd2')
+      await act(async () => {
+        stdin.write('\u001B[A');
+      });
+      await waitFor(() => expect(bufferRef.current!.text).toBe('cmd3'));
+
+      await act(async () => {
+        stdin.write('\u001B[A');
+      });
+      await waitFor(() => expect(bufferRef.current!.text).toBe('cmd2'));
+
+      // Replace buffer with a 2-line shell command and place cursor on line 0
+      act(() => {
+        bufferRef.current!.setText('echo 1\necho 2', 'start');
+      });
+      await waitFor(() =>
+        expect(bufferRef.current!.visualCursor).toEqual([0, 0]),
+      );
+
+      // First Down moves cursor to line 1 without recalling history
+      await act(async () => {
+        stdin.write('\u001B[B');
+      });
+      await waitFor(() => expect(bufferRef.current!.visualCursor[0]).toBe(1));
+      expect(bufferRef.current!.text).toBe('echo 1\necho 2');
+      expect(mockShellHistory.getNextCommand).not.toHaveBeenCalled();
+
+      // Next single Down on the last visual line recalls 'cmd3'
+      await act(async () => {
+        stdin.write('\u001B[B');
+      });
+      await waitFor(() => {
+        expect(mockShellHistory.getNextCommand).toHaveBeenCalledTimes(1);
+        expect(bufferRef.current!.text).toBe('cmd3');
+      });
+
+      unmount();
+    });
+
+    it('should scroll scrolled multiline shell commands up to visual line 0 before cycling history', async () => {
+      setupStatefulShellHistory(['cmd3', 'cmd2']);
+      const scrolledCmd = 'line1\nline2\nline3\nline4\nline5';
+      const { stdin, unmount, bufferRef } = await renderWithRealShellBuffer(
+        20,
+        3,
+        scrolledCmd,
+      );
+
+      expect(bufferRef.current!.visualCursor).toEqual([4, 5]);
+      expect(bufferRef.current!.visualScrollRow).toBe(2);
+
+      for (const expectedRow of [3, 2, 1, 0]) {
+        await act(async () => {
+          stdin.write('\u001B[A');
+        });
+        await waitFor(() =>
+          expect(bufferRef.current!.visualCursor[0]).toBe(expectedRow),
+        );
+        expect(bufferRef.current!.text).toBe(scrolledCmd);
+        expect(mockShellHistory.getPreviousCommand).not.toHaveBeenCalled();
+      }
+      expect(bufferRef.current!.visualScrollRow).toBe(0);
+
+      await act(async () => {
+        stdin.write('\u001B[A');
+      });
+      await waitFor(() => {
+        expect(mockShellHistory.getPreviousCommand).toHaveBeenCalledTimes(1);
+        expect(bufferRef.current!.text).toBe('cmd3');
+      });
+
+      unmount();
+    });
   });
 
   it('should call shellHistory.addCommandToHistory on submit in shell mode', async () => {

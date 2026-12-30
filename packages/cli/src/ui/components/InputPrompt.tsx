@@ -690,21 +690,26 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
 
       if (handleVoiceInput(key)) return true;
 
+      const isAtFirstVisualLine = buffer.visualCursor[0] === 0;
+      const isAtLastVisualLine =
+        buffer.visualCursor[0] === buffer.allVisualLines.length - 1;
+
       // Determine if this keypress is a history navigation command
       const isHistoryUp =
         !shellModeActive &&
         (keyMatchers[Command.HISTORY_UP](key) ||
-          (keyMatchers[Command.NAVIGATION_UP](key) &&
-            (buffer.allVisualLines.length === 1 ||
-              (buffer.visualCursor[0] === 0 && buffer.visualScrollRow === 0))));
+          (keyMatchers[Command.NAVIGATION_UP](key) && isAtFirstVisualLine));
       const isHistoryDown =
         !shellModeActive &&
         (keyMatchers[Command.HISTORY_DOWN](key) ||
-          (keyMatchers[Command.NAVIGATION_DOWN](key) &&
-            (buffer.allVisualLines.length === 1 ||
-              buffer.visualCursor[0] === buffer.allVisualLines.length - 1)));
+          (keyMatchers[Command.NAVIGATION_DOWN](key) && isAtLastVisualLine));
 
-      const isHistoryNav = isHistoryUp || isHistoryDown;
+      const isShellHistoryNav =
+        shellModeActive &&
+        ((keyMatchers[Command.NAVIGATION_UP](key) && isAtFirstVisualLine) ||
+          (keyMatchers[Command.NAVIGATION_DOWN](key) && isAtLastVisualLine));
+
+      const isHistoryNav = isHistoryUp || isHistoryDown || isShellHistoryNav;
       const isCursorMovement =
         keyMatchers[Command.MOVE_LEFT](key) ||
         keyMatchers[Command.MOVE_RIGHT](key) ||
@@ -1222,29 +1227,12 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         }
       } else {
         // Shell History Navigation
-        if (keyMatchers[Command.NAVIGATION_UP](key)) {
-          if (
-            (buffer.allVisualLines.length === 1 ||
-              (buffer.visualCursor[0] === 0 && buffer.visualScrollRow === 0)) &&
-            buffer.visualCursor[1] > 0
-          ) {
-            buffer.move('home');
-            return true;
-          }
+        if (keyMatchers[Command.NAVIGATION_UP](key) && isAtFirstVisualLine) {
           const prevCommand = shellHistory.getPreviousCommand();
           if (prevCommand !== null) buffer.setText(prevCommand);
           return true;
         }
-        if (keyMatchers[Command.NAVIGATION_DOWN](key)) {
-          if (
-            (buffer.allVisualLines.length === 1 ||
-              buffer.visualCursor[0] === buffer.allVisualLines.length - 1) &&
-            buffer.visualCursor[1] <
-              cpLen(buffer.allVisualLines[buffer.visualCursor[0]] || '')
-          ) {
-            buffer.move('end');
-            return true;
-          }
+        if (keyMatchers[Command.NAVIGATION_DOWN](key) && isAtLastVisualLine) {
           const nextCommand = shellHistory.getNextCommand();
           if (nextCommand !== null) buffer.setText(nextCommand);
           return true;
