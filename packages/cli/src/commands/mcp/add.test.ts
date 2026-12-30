@@ -107,6 +107,27 @@ describe('mcp add command', () => {
     );
   });
 
+  it('should keep the full env value when it contains "=" characters', async () => {
+    await parser.parseAsync(
+      'add -e TOKEN=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.e30.abc=def= -e URL=https://example.com/?a=b&c=d my-server /path/to/server',
+    );
+
+    expect(mockSetValue).toHaveBeenCalledWith(
+      SettingScope.Workspace,
+      'mcpServers',
+      {
+        'my-server': {
+          command: '/path/to/server',
+          args: [],
+          env: {
+            TOKEN: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.e30.abc=def=',
+            URL: 'https://example.com/?a=b&c=d',
+          },
+        },
+      },
+    );
+  });
+
   it('should add an sse server to user settings', async () => {
     await parser.parseAsync(
       'add --transport sse --scope user -H "X-API-Key: your-key" sse-server https://example.com/sse-endpoint',
