@@ -17,6 +17,7 @@ vi.mock('node:fs', async (importOriginal) => {
     appendFileSync: vi.fn(actual.appendFileSync),
     writeFileSync: vi.fn(actual.writeFileSync),
     readFileSync: vi.fn(actual.readFileSync),
+    readSync: vi.fn(actual.readSync),
     unlinkSync: vi.fn(actual.unlinkSync),
     existsSync: vi.fn(actual.existsSync),
     readdirSync: vi.fn(actual.readdirSync),
@@ -733,6 +734,7 @@ describe('ChatRecordingService', () => {
 
       const readFileSyncSpy = vi.mocked(fs.readFileSync);
       readFileSyncSpy.mockClear();
+      vi.mocked(fs.readSync).mockClear();
 
       // These operations should all use the in-memory cache
       chatRecordingService.recordMessageTokens({
@@ -750,8 +752,8 @@ describe('ChatRecordingService', () => {
 
       chatRecordingService.saveSummary('Test summary');
 
-      // readFileSync should NOT have been called since we use the in-memory cache
       expect(readFileSyncSpy).not.toHaveBeenCalled();
+      expect(fs.readSync).not.toHaveBeenCalled();
     });
   });
 
@@ -2332,6 +2334,30 @@ describe('ChatRecordingService', () => {
       expect(metaLoaded!.hasResumableContent).toBe(true);
     });
 
+    it('replays evicted messages without reading the entire JSONL file as one string', async () => {
+      await chatRecordingService.initialize();
+      const id = chatRecordingService.recordSyntheticMessage('user', 'draft');
+      for (let i = 0; i < MAX_HISTORY_MESSAGES; i++) {
+        chatRecordingService.recordSyntheticMessage('user', `Turn ${i}`);
+      }
+
+      // A final record without a newline spans several reads, including a
+      // split inside a three-byte UTF-8 character.
+      const content = '界'.repeat(50_000);
+      const sessionFile = chatRecordingService.getConversationFilePath()!;
+      fs.appendFileSync(
+        sessionFile,
+        JSON.stringify({ $patch: { updates: [{ id, content }] } }),
+      );
+      vi.mocked(fs.readFileSync).mockClear();
+
+      const conversation = chatRecordingService.getConversation();
+
+      expect(conversation?.messages).toHaveLength(MAX_HISTORY_MESSAGES + 1);
+      expect(conversation?.messages[0]).toMatchObject({ id, content });
+      expect(fs.readFileSync).not.toHaveBeenCalled();
+    });
+
     it('should reload previously evicted messages into the active trailing window when turns are removed in updateMessagesFromHistory', async () => {
       await chatRecordingService.initialize();
 
@@ -2452,7 +2478,7 @@ describe('ChatRecordingService', () => {
       ]);
     });
 
-    it('should avoid synchronous readFileSync on compression/pruning when evicted messages exist and target window is cached, and support async getConversationAsync/rewindToAsync', async () => {
+    it('should avoid synchronous reads on compression/pruning when evicted messages exist and target window is cached, and support async getConversationAsync/rewindToAsync', async () => {
       await chatRecordingService.initialize();
 
       const totalMessages = MAX_HISTORY_MESSAGES + 20;
@@ -2475,6 +2501,7 @@ describe('ChatRecordingService', () => {
       chatRecordingService.updateMessagesFromHistory(history);
 
       vi.mocked(fs.readFileSync).mockClear();
+      vi.mocked(fs.readSync).mockClear();
 
       // Simulate context compression keeping a new summary turn + the most recent 10 turns
       // (all 10 recent turns are already inside cachedConversation.messages).
@@ -2492,8 +2519,9 @@ describe('ChatRecordingService', () => {
 
       chatRecordingService.updateMessagesFromHistory(compressedHistory);
       expect(fs.readFileSync).not.toHaveBeenCalled();
+      expect(fs.readSync).not.toHaveBeenCalled();
 
-      // Rebuild > MAX_HISTORY_MESSAGES to verify getConversationAsync and rewindToAsync avoid readFileSync
+      // Rebuild > MAX_HISTORY_MESSAGES to verify getConversationAsync and rewindToAsync avoid synchronous reads
       const expandedHistory = [...compressedHistory];
       for (let i = 0; i < MAX_HISTORY_MESSAGES + 10; i++) {
         const isUser = i % 2 === 0;
@@ -2511,16 +2539,19 @@ describe('ChatRecordingService', () => {
       chatRecordingService.updateMessagesFromHistory(expandedHistory);
 
       vi.mocked(fs.readFileSync).mockClear();
+      vi.mocked(fs.readSync).mockClear();
 
       const asyncFull = await chatRecordingService.getConversationAsync();
       expect(asyncFull?.messages.length).toBe(expandedHistory.length);
       expect(fs.readFileSync).not.toHaveBeenCalled();
+      expect(fs.readSync).not.toHaveBeenCalled();
 
       const rewoundAsync = await chatRecordingService.rewindToAsync(
         expandedHistory[5].id,
       );
       expect(rewoundAsync?.messages).toHaveLength(5);
       expect(fs.readFileSync).not.toHaveBeenCalled();
+      expect(fs.readSync).not.toHaveBeenCalled();
     });
 
     it('should update pre-persisted scheduled tool calls in place even when an info message is recorded in between', async () => {

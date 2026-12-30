@@ -493,6 +493,61 @@ describe('Gemini Client (client.ts)', () => {
   });
 
   describe('tryMaskToolOutputs', () => {
+    it('keeps adjacent prompts and thought-only turns when masking', async () => {
+      vi.mocked(mockConfig.getModel).mockReturnValue('gemini-2.5-pro');
+      const chat = client.getChat();
+      const response = (output: string): Content => ({
+        role: 'user',
+        parts: [
+          {
+            functionResponse: { name: 'shell', id: 'c', response: { output } },
+          },
+        ],
+      });
+      const turns = [
+        {
+          id: 'context',
+          content: { role: 'user', parts: [{ text: 'context' }] },
+        },
+        {
+          id: 'prompt',
+          content: {
+            role: 'user',
+            parts: [{ inlineData: { mimeType: 'image/png', data: 'YQ==' } }],
+          },
+        },
+        {
+          id: 'thought',
+          content: { role: 'model', parts: [{ text: 'plan', thought: true }] },
+        },
+        {
+          id: 'call',
+          content: {
+            role: 'model',
+            parts: [{ functionCall: { name: 'shell', id: 'c' } }],
+          },
+        },
+      ];
+      chat.agentHistory.set([
+        ...turns,
+        { id: 'response', content: response('original') },
+      ]);
+      vi.spyOn(client['toolOutputMaskingService'], 'mask').mockImplementation(
+        async (history) => ({
+          maskedCount: 1,
+          tokensSaved: 10,
+          newHistory: [...history.slice(0, -1), response('masked')],
+        }),
+      );
+
+      await client['tryMaskToolOutputs']();
+
+      expect(chat.agentHistory.get()).toEqual([
+        ...turns,
+        { id: 'response', content: response('masked') },
+      ]);
+    });
+
     it.each([
       { maskedCount: 0, oldBytes: 4096, rewrites: false },
       { maskedCount: 1, oldBytes: 4096, rewrites: true },
@@ -550,7 +605,12 @@ describe('Gemini Client (client.ts)', () => {
           .spyOn(client.getChat(), 'setHistory')
           .mockImplementation(() => {});
 
-        await client['tryMaskToolOutputs'](history);
+        client
+          .getChat()
+          .agentHistory.set(
+            history.map((content, i) => ({ id: String(i), content })),
+          );
+        await client['tryMaskToolOutputs']();
 
         expect(setHistory).toHaveBeenCalledTimes(rewrites ? 1 : 0);
         if (rewrites) {
