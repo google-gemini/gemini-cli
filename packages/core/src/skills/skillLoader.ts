@@ -158,6 +158,7 @@ export async function loadSkillsFromDir(
       nodir: true,
       ignore: ['**/node_modules/**', '**/.git/**'],
     });
+    skillFiles.sort();
 
     for (const skillFile of skillFiles) {
       const metadata = await loadSkillFromFile(skillFile);
