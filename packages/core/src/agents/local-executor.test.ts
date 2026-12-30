@@ -4677,6 +4677,45 @@ describe('LocalAgentExecutor', () => {
       );
     });
 
+    it('should remove the same registry set it registered when the run finishes', async () => {
+      const { MCPServerConfig } = await import('../config/config.js');
+      const definition = {
+        ...createTestDefinition(),
+        mcpServers: {
+          'test-server': new MCPServerConfig('node', ['server.js']),
+        },
+      };
+      const mockRemoveRegistries = vi.fn();
+
+      vi.spyOn(mockConfig, 'getMcpClientManager').mockReturnValue({
+        maybeDiscoverMcpServer: mockMaybeDiscoverMcpServer,
+        removeRegistries: mockRemoveRegistries,
+      } as unknown as ReturnType<typeof mockConfig.getMcpClientManager>);
+
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { finalResult: 'done' },
+          id: 'c1',
+        },
+      ]);
+
+      await executor.run({ goal: 'test' }, signal);
+
+      const registered = mockMaybeDiscoverMcpServer.mock.calls[0][2];
+      expect(registered).toBeDefined();
+      expect(mockRemoveRegistries).toHaveBeenCalledOnce();
+      // Registries are tracked by object identity, so cleanup must pass the
+      // exact object that was registered.
+      expect(mockRemoveRegistries.mock.calls[0][0]).toBe(registered);
+    });
+
     it('should inherit main registry tools', async () => {
       const parentMcpTool = new DiscoveredMCPTool(
         {} as unknown as CallableTool,

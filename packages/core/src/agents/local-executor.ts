@@ -22,6 +22,7 @@ import {
 import { ToolRegistry } from '../tools/tool-registry.js';
 import { PromptRegistry } from '../prompts/prompt-registry.js';
 import { ResourceRegistry } from '../resources/resource-registry.js';
+import type { RegistrySet } from '../tools/mcp-client.js';
 import {
   type AnyDeclarativeTool,
   ToolConfirmationOutcome,
@@ -205,16 +206,23 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     );
     const agentPromptRegistry = new PromptRegistry();
     const agentResourceRegistry = new ResourceRegistry();
+    // Kept as one object so the same reference is registered and later removed,
+    // since registries are tracked by object identity.
+    const agentRegistries: RegistrySet = {
+      toolRegistry: agentToolRegistry,
+      promptRegistry: agentPromptRegistry,
+      resourceRegistry: agentResourceRegistry,
+    };
 
     if (definition.mcpServers) {
       const globalMcpManager = context.config.getMcpClientManager();
       if (globalMcpManager) {
         for (const [name, config] of Object.entries(definition.mcpServers)) {
-          await globalMcpManager.maybeDiscoverMcpServer(name, config, {
-            toolRegistry: agentToolRegistry,
-            promptRegistry: agentPromptRegistry,
-            resourceRegistry: agentResourceRegistry,
-          });
+          await globalMcpManager.maybeDiscoverMcpServer(
+            name,
+            config,
+            agentRegistries,
+          );
         }
       }
     }
@@ -318,6 +326,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       agentToolRegistry,
       agentPromptRegistry,
       agentResourceRegistry,
+      agentRegistries,
       onActivity,
       parentCallId,
     );
@@ -335,6 +344,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     toolRegistry: ToolRegistry,
     promptRegistry: PromptRegistry,
     resourceRegistry: ResourceRegistry,
+    private readonly mcpRegistries: RegistrySet,
     onActivity?: ActivityCallback,
     parentCallId?: string,
   ) {
@@ -804,11 +814,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
 
         const globalMcpManager = this.context.config.getMcpClientManager();
         if (globalMcpManager) {
-          globalMcpManager.removeRegistries({
-            toolRegistry: this.toolRegistry,
-            promptRegistry: this.promptRegistry,
-            resourceRegistry: this.resourceRegistry,
-          });
+          globalMcpManager.removeRegistries(this.mcpRegistries);
         }
       }
 

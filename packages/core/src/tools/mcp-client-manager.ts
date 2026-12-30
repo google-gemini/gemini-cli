@@ -15,6 +15,7 @@ import {
   MCPDiscoveryState,
   MCPServerStatus,
   populateMcpServerCommand,
+  type RegistrySet,
 } from './mcp-client.js';
 import { getErrorMessage, isAuthenticationError } from '../utils/errors.js';
 import type { EventEmitter } from 'node:events';
@@ -53,6 +54,7 @@ export class McpClientManager {
   private mainToolRegistry: ToolRegistry | undefined;
   private mainPromptRegistry: PromptRegistry | undefined;
   private mainResourceRegistry: ResourceRegistry | undefined;
+  private mainRegistries: RegistrySet | undefined;
 
   /**
    * Track whether the user has explicitly interacted with MCP in this session
@@ -94,6 +96,9 @@ export class McpClientManager {
     this.mainToolRegistry = registries.toolRegistry;
     this.mainPromptRegistry = registries.promptRegistry;
     this.mainResourceRegistry = registries.resourceRegistry;
+    // Keep the caller's object so repeated main-agent discoveries register the
+    // same reference instead of adding a new entry each time.
+    this.mainRegistries = registries;
   }
 
   setUserInteractedWithMcp() {
@@ -493,11 +498,7 @@ export class McpClientManager {
             (this.mainToolRegistry &&
             this.mainPromptRegistry &&
             this.mainResourceRegistry
-              ? {
-                  toolRegistry: this.mainToolRegistry,
-                  promptRegistry: this.mainPromptRegistry,
-                  resourceRegistry: this.mainResourceRegistry,
-                }
+              ? this.mainRegistries
               : undefined);
 
           try {

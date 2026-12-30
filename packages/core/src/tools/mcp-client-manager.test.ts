@@ -303,6 +303,24 @@ describe('McpClientManager', () => {
     expect(manager.getMcpServers()).toHaveProperty('test-server');
   });
 
+  describe('main registry registration', () => {
+    it('should pass the same main registry set on repeated discoveries', async () => {
+      const manager = setupManager(new McpClientManager('0.0.1', mockConfig));
+      const serverConfig = new MCPServerConfig('node', ['server.js']);
+      mockedMcpClient.getStatus.mockReturnValue(MCPServerStatus.CONNECTED);
+      mockedMcpClient.getServerConfig.mockReturnValue(serverConfig);
+
+      await manager.maybeDiscoverMcpServer('test-server', serverConfig);
+      await manager.maybeDiscoverMcpServer('test-server', serverConfig);
+
+      const calls = mockedMcpClient.discoverInto.mock.calls;
+      expect(calls).toHaveLength(2);
+      // Registries are tracked by object identity, so a new object per call
+      // would add a duplicate entry for the main registries.
+      expect(calls[1][1]).toBe(calls[0][1]);
+    });
+  });
+
   describe('restart', () => {
     it('should restart all running servers', async () => {
       const serverConfig = { command: 'node' };
