@@ -591,8 +591,14 @@ export interface LoopDetectionConfirmationRequest {
   onComplete: (result: { userSelection: 'disable' | 'keep' }) => void;
 }
 
+export interface SensitiveFileMatch {
+  path: string;
+  reason: string;
+}
+
 export interface PermissionConfirmationRequest {
   files: string[];
+  sensitiveFiles?: SensitiveFileMatch[];
   onComplete: (result: { allowed: boolean }) => void;
 }
 

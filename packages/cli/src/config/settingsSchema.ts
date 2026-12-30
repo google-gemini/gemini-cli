@@ -623,7 +623,7 @@ const SETTINGS_SCHEMA = {
         label: 'Escape Pasted @ Symbols',
         category: 'UI',
         requiresRestart: false,
-        default: false,
+        default: true,
         description:
           'When enabled, @ symbols in pasted text are escaped to prevent unintended @path expansion.',
         showInDialog: true,

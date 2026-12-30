@@ -141,6 +141,30 @@ describe('DialogManager', () => {
       'LoopDetectionConfirmation',
     ],
     [
+      {
+        permissionConfirmationRequest: {
+          files: ['/outside/file.txt'],
+          onComplete: vi.fn(),
+        },
+      },
+      'ConsentPrompt',
+    ],
+    [
+      {
+        permissionConfirmationRequest: {
+          files: [],
+          sensitiveFiles: [
+            {
+              path: '/workspace/.ssh/prodbox',
+              reason: 'in .ssh directory, restrictive permissions (0600)',
+            },
+          ],
+          onComplete: vi.fn(),
+        },
+      },
+      'ConsentPrompt (default: No)',
+    ],
+    [
       { commandConfirmationRequest: { prompt: 'foo', onConfirm: vi.fn() } },
       'ConsentPrompt',
     ],

@@ -575,7 +575,9 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         stdout.write('\x1b]52;c;?\x07');
       } else {
         const textToInsert = await clipboardy.read();
-        const escapedText = settings.ui?.escapePastedAtSymbols
+        const shouldEscapePastedAt =
+          !shellModeActive && settings.ui?.escapePastedAtSymbols;
+        const escapedText = shouldEscapePastedAt
           ? escapeAtSymbols(textToInsert)
           : textToInsert;
         buffer.insert(escapedText, { paste: true });
@@ -595,6 +597,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
     config,
     stdout,
     settings,
+    shellModeActive,
     shortcutsHelpVisible,
     setShortcutsHelpVisible,
   ]);
@@ -837,7 +840,9 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
             pasteTimeoutRef.current = null;
           }, 40);
         }
-        if (settings.ui?.escapePastedAtSymbols) {
+        const shouldEscapePastedAt =
+          !shellModeActive && settings.ui?.escapePastedAtSymbols;
+        if (shouldEscapePastedAt) {
           buffer.handleInput({
             ...key,
             sequence: escapeAtSymbols(key.sequence || ''),

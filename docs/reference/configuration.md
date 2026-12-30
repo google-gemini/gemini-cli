@@ -328,7 +328,7 @@ their corresponding top-level category object in your `settings.json` file.
 
   - **Description:** When enabled, @ symbols in pasted text are escaped to
     prevent unintended @path expansion.
-  - **Default:** `false`
+  - **Default:** `true`
 
 - **`ui.showShortcutsHint`** (boolean):
 

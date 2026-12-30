@@ -162,11 +162,41 @@ export const DialogManager = ({
   }
 
   if (uiState.permissionConfirmationRequest) {
-    const files = uiState.permissionConfirmationRequest.files;
-    const filesList = files.map((f) => `- ${f}`).join('\n');
+    const { files, sensitiveFiles } = uiState.permissionConfirmationRequest;
+    const hasSensitiveFiles = (sensitiveFiles?.length ?? 0) > 0;
+    const sensitivePathSet = new Set(sensitiveFiles?.map((f) => f.path) ?? []);
+    const outsidePathSet = new Set(files);
+    const outsideWorkspaceOnly = files.filter((f) => !sensitivePathSet.has(f));
+
+    const sections: string[] = [];
+    if (outsideWorkspaceOnly.length > 0) {
+      const filesList = outsideWorkspaceOnly.map((f) => `- ${f}`).join('\n');
+      sections.push(
+        `The following files are outside your workspace:\n\n${filesList}`,
+      );
+    }
+    if (hasSensitiveFiles && sensitiveFiles) {
+      const sensitiveList = sensitiveFiles
+        .map((f) => {
+          const qualifiers = outsidePathSet.has(f.path)
+            ? `outside workspace, ${f.reason}`
+            : f.reason;
+          return `- ${f.path} (${qualifiers})`;
+        })
+        .join('\n');
+      sections.push(
+        `The following files appear sensitive and may contain secrets:\n\n${sensitiveList}`,
+      );
+    }
+
+    const promptQuestion = hasSensitiveFiles
+      ? 'Do you want to allow reading and sending these files to the model?'
+      : 'Do you want to allow this read?';
+
     return (
       <ConsentPrompt
-        prompt={`The following files are outside your workspace:\n\n${filesList}\n\nDo you want to allow this read?`}
+        prompt={`${sections.join('\n\n')}\n\n${promptQuestion}`}
+        defaultToNo={hasSensitiveFiles}
         onConfirm={(allowed) => {
           uiState.permissionConfirmationRequest?.onComplete({ allowed });
         }}

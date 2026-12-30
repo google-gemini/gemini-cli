@@ -1078,6 +1078,94 @@ describe('InputPrompt', () => {
       expect(clipboardy.read).not.toHaveBeenCalled();
       unmount();
     });
+
+    it('should escape @ symbols on Ctrl+V clipboard paste by default (#26730)', async () => {
+      vi.mocked(clipboardUtils.clipboardHasImage).mockResolvedValue(false);
+      vi.mocked(clipboardy.read).mockResolvedValue(
+        '[alice@prodbox ~]$ cat @.ssh/prodbox',
+      );
+
+      const { stdin, unmount } = await renderWithProviders(
+        <TestInputPrompt {...props} />,
+      );
+
+      await act(async () => {
+        stdin.write('\x16'); // Ctrl+V
+      });
+
+      await waitFor(() => {
+        expect(mockBuffer.insert).toHaveBeenCalledWith(
+          '[alice\\@prodbox ~]$ cat \\@.ssh/prodbox',
+          expect.objectContaining({ paste: true }),
+        );
+      });
+      unmount();
+    });
+
+    it('should not escape @ symbols on Ctrl+V clipboard paste when ui.escapePastedAtSymbols is false', async () => {
+      vi.mocked(clipboardUtils.clipboardHasImage).mockResolvedValue(false);
+      vi.mocked(clipboardy.read).mockResolvedValue('@src/index.ts');
+      const settings = createMockSettings({
+        ui: { escapePastedAtSymbols: false },
+      });
+
+      const { stdin, unmount } = await renderWithProviders(
+        <TestInputPrompt {...props} />,
+        { settings },
+      );
+
+      await act(async () => {
+        stdin.write('\x16'); // Ctrl+V
+      });
+
+      await waitFor(() => {
+        expect(mockBuffer.insert).toHaveBeenCalledWith(
+          '@src/index.ts',
+          expect.objectContaining({ paste: true }),
+        );
+      });
+      unmount();
+    });
+
+    it('should escape @ symbols on bracketed terminal paste by default (#26730)', async () => {
+      const { stdin, unmount } = await renderWithProviders(
+        <TestInputPrompt {...props} />,
+      );
+
+      await act(async () => {
+        stdin.write('\x1b[200~[alice@prodbox ~]$ ls @.ssh/prodbox\x1b[201~');
+      });
+
+      await waitFor(() => {
+        expect(mockBuffer.handleInput).toHaveBeenCalledWith(
+          expect.objectContaining({
+            name: 'paste',
+            sequence: '[alice\\@prodbox ~]$ ls \\@.ssh/prodbox',
+          }),
+        );
+      });
+      unmount();
+    });
+
+    it('should not escape @ symbols when pasting in shell mode', async () => {
+      const { stdin, unmount } = await renderWithProviders(
+        <TestInputPrompt {...props} shellModeActive={true} />,
+      );
+
+      await act(async () => {
+        stdin.write('\x1b[200~ssh alice@prodbox\x1b[201~');
+      });
+
+      await waitFor(() => {
+        expect(mockBuffer.handleInput).toHaveBeenCalledWith(
+          expect.objectContaining({
+            name: 'paste',
+            sequence: 'ssh alice@prodbox',
+          }),
+        );
+      });
+      unmount();
+    });
   });
 
   it.each([
