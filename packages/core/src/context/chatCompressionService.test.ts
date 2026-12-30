@@ -1611,4 +1611,76 @@ describe('ChatCompressionService', () => {
       expect(turn2Content).not.toContain('[Tool output collapsed');
     });
   });
+
+  describe('turn ID preservation', () => {
+    function makeTurns(count: number) {
+      return Array.from({ length: count }, (_, i) => ({
+        id: `turn-${i + 1}`,
+        content: {
+          role: i % 2 === 0 ? 'user' : 'model',
+          parts: [{ text: `message number ${i + 1} with some content` }],
+        },
+      }));
+    }
+
+    it('keeps retained turn IDs and gives summary turns fresh IDs', async () => {
+      const turns = makeTurns(8);
+      const mockChatWithTurns = {
+        getHistory: vi.fn(() => turns.map((t) => t.content)),
+        getHistoryTurns: vi.fn(() => turns),
+        getLastPromptTokenCount: vi.fn().mockReturnValue(600000),
+      } as unknown as GeminiChat;
+
+      const result = await service.compress(
+        mockChatWithTurns,
+        mockPromptId,
+        false,
+        mockModel,
+        mockConfig,
+        false,
+      );
+
+      expect(result.info.compressionStatus).toBe(CompressionStatus.COMPRESSED);
+      expect(result.newHistory).not.toBeNull();
+      expect(result.turnIds).toBeDefined();
+      expect(result.turnIds).toHaveLength(result.newHistory!.length);
+
+      const retainedTurnCount = result.newHistory!.length - 2;
+      expect(retainedTurnCount).toBeGreaterThan(0);
+      expect(result.turnIds!.slice(2)).toEqual(
+        turns.slice(-retainedTurnCount).map((t) => t.id),
+      );
+
+      const summaryIds = result.turnIds!.slice(0, 2);
+      expect(summaryIds[0]).toBeTruthy();
+      expect(summaryIds[1]).toBeTruthy();
+      expect(summaryIds[0]).not.toBe(summaryIds[1]);
+      for (const turn of turns) {
+        expect(summaryIds).not.toContain(turn.id);
+      }
+    });
+
+    it('keeps turn IDs on the truncation-only path', async () => {
+      const turns = makeTurns(4);
+      const mockChatWithTurns = {
+        getHistory: vi.fn(() => turns.map((t) => t.content)),
+        getHistoryTurns: vi.fn(() => turns),
+        getLastPromptTokenCount: vi.fn().mockReturnValue(600000),
+      } as unknown as GeminiChat;
+
+      const result = await service.compress(
+        mockChatWithTurns,
+        mockPromptId,
+        false,
+        mockModel,
+        mockConfig,
+        true,
+      );
+
+      expect(result.info.compressionStatus).toBe(
+        CompressionStatus.CONTENT_TRUNCATED,
+      );
+      expect(result.turnIds).toEqual(turns.map((t) => t.id));
+    });
+  });
 });

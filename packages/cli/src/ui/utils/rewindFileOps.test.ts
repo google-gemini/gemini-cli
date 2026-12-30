@@ -608,4 +608,113 @@ describe('rewindFileOps', () => {
       );
     });
   });
+
+  describe('summarized tool calls recovered across compression', () => {
+    const fileDiff = {
+      filePath: '/abs/path/a.ts',
+      fileName: 'a.ts',
+      originalContent: 'ORIGINAL',
+      newContent: 'NEW',
+      isNewFile: false,
+      diffStat: {
+        model_added_lines: 0,
+        model_removed_lines: 0,
+        model_added_chars: 0,
+        model_removed_chars: 0,
+        user_added_lines: 0,
+        user_removed_lines: 0,
+        user_added_chars: 0,
+        user_removed_chars: 0,
+      },
+      fileDiff: 'diff',
+    };
+
+    it('counts file edits attached to the compression summary message', async () => {
+      const { getFileDiffFromResultDisplay, computeModelAddedAndRemovedLines } =
+        await import('@google/gemini-cli-core');
+      vi.mocked(getFileDiffFromResultDisplay).mockReturnValue(fileDiff);
+      vi.mocked(computeModelAddedAndRemovedLines).mockReturnValue({
+        addedLines: 2,
+        removedLines: 1,
+      });
+
+      const summaryUser = {
+        id: 'summary-user',
+        type: 'user',
+      } as unknown as MessageRecord;
+      const conversation = {
+        messages: [
+          summaryUser,
+          {
+            id: 'summary-ack',
+            type: 'gemini',
+            summarizedToolCalls: [
+              {
+                id: 'edit-1',
+                name: 'replace',
+                resultDisplay: 'diff',
+              },
+            ],
+          } as unknown as MessageRecord,
+        ],
+      };
+
+      const result = calculateTurnStats(
+        conversation as unknown as ConversationRecord,
+        summaryUser,
+      );
+      expect(result).toEqual({
+        fileCount: 1,
+        addedLines: 2,
+        removedLines: 1,
+      });
+
+      const impact = calculateRewindImpact(
+        conversation as unknown as ConversationRecord,
+        summaryUser,
+      );
+      expect(impact).toEqual({
+        fileCount: 1,
+        addedLines: 2,
+        removedLines: 1,
+        details: [{ fileName: 'a.ts', diff: 'diff' }],
+      });
+    });
+
+    it('reverts file edits attached to the compression summary message', async () => {
+      const { getFileDiffFromResultDisplay } = await import(
+        '@google/gemini-cli-core'
+      );
+      vi.mocked(getFileDiffFromResultDisplay).mockReturnValue(fileDiff);
+
+      const summaryUser = {
+        id: 'summary-user',
+        type: 'user',
+      } as unknown as MessageRecord;
+      const conversation = {
+        messages: [
+          summaryUser,
+          {
+            id: 'summary-ack',
+            type: 'gemini',
+            summarizedToolCalls: [
+              {
+                id: 'edit-1',
+                name: 'replace',
+                resultDisplay: 'diff',
+              },
+            ],
+          } as unknown as MessageRecord,
+        ],
+      };
+      vi.mocked(fs.readFile).mockResolvedValue('NEW');
+
+      await revertFileChanges(
+        conversation as unknown as ConversationRecord,
+        'summary-user',
+      );
+
+      expect(fs.writeFile).toHaveBeenCalledWith('/abs/path/a.ts', 'ORIGINAL');
+    });
+  });
 });

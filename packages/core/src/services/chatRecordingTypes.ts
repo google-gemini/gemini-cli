@@ -77,6 +77,12 @@ export type ConversationRecordExtra =
   | {
       type: 'gemini';
       toolCalls?: ToolCallRecord[];
+      /**
+       * File-editing tool calls recovered from turns that chat compression
+       * summarized away. Only populated when loading a session so `/rewind`
+       * can still list and revert those edits; never sent to the model.
+       */
+      summarizedToolCalls?: ToolCallRecord[];
       thoughts?: Array<ThoughtSummary & { timestamp: string }>;
       tokens?: TokensSummary | null;
       model?: string;
@@ -161,6 +167,19 @@ export interface MessagePatchRecord {
     updates?: MessagePatch[];
     removeIds?: string[];
     orderIds?: string[];
+  };
+}
+
+/**
+ * Records that a compression summary replaced earlier turns so `/rewind` can
+ * still recover the file edits made by those summarized turns.
+ */
+export interface SummarizedEditsRecord {
+  $summarizedEdits: {
+    /** ID of the message record the recovered edits are attributed to. */
+    targetId: string;
+    /** IDs of the message records removed by compression, in order. */
+    sourceIds: string[];
   };
 }
 

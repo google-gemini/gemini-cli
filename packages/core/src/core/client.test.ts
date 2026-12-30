@@ -851,6 +851,89 @@ describe('Gemini Client (client.ts)', () => {
       );
     });
 
+    it('preserves retained turn IDs and links summarized edits for rewind', async () => {
+      const { client, mockOriginalChat } = setup({
+        compressionStatus: CompressionStatus.COMPRESSED,
+      });
+
+      const keptUser = { role: 'user', parts: [{ text: 'kept' }] };
+      const keptModel = { role: 'model', parts: [{ text: 'kept reply' }] };
+      const newHistory: Content[] = [
+        { role: 'user', parts: [{ text: 'Summary' }] },
+        { role: 'model', parts: [{ text: 'Got it' }] },
+        keptUser,
+        keptModel,
+      ];
+      vi.mocked(ChatCompressionService.prototype.compress).mockResolvedValue({
+        newHistory,
+        turnIds: ['summary-user', 'summary-ack', 'kept-user', 'kept-model'],
+        info: {
+          originalTokenCount: 1000,
+          newTokenCount: 500,
+          compressionStatus: CompressionStatus.COMPRESSED,
+        },
+      });
+
+      const mockConversation = {
+        sessionId: 'session-1',
+        projectHash: 'hash',
+        startTime: '2026-01-01T00:00:00.000Z',
+        lastUpdated: '2026-01-01T00:00:00.000Z',
+        messages: [
+          {
+            id: 'old-edit-user',
+            timestamp: '',
+            type: 'user',
+            content: 'edit the file',
+          },
+          {
+            id: 'old-edit-gemini',
+            timestamp: '',
+            type: 'gemini',
+            content: '',
+          },
+          {
+            id: 'kept-user',
+            timestamp: '',
+            type: 'user',
+            content: 'kept',
+          },
+          {
+            id: 'kept-model',
+            timestamp: '',
+            type: 'gemini',
+            content: 'kept reply',
+          },
+        ],
+      };
+      const recordSummarizedEdits = vi.fn();
+      vi.mocked(mockOriginalChat.getChatRecordingService!).mockReturnValue({
+        getConversation: vi.fn(),
+        getConversationAsync: vi.fn().mockResolvedValue(mockConversation),
+        getConversationFilePath: vi.fn().mockReturnValue('/tmp/session.jsonl'),
+      } as unknown as ChatRecordingService);
+      vi.mocked(client['startChat']).mockResolvedValue({
+        getChatRecordingService: () => ({ recordSummarizedEdits }),
+        getLastPromptTokenCount: () => 500,
+      } as unknown as GeminiChat);
+
+      await client.tryCompressChat('prompt-id', false);
+
+      expect(client['startChat']).toHaveBeenCalledWith(
+        [
+          expect.objectContaining({ id: 'summary-user' }),
+          expect.objectContaining({ id: 'summary-ack' }),
+          expect.objectContaining({ id: 'kept-user', content: keptUser }),
+          expect.objectContaining({ id: 'kept-model', content: keptModel }),
+        ],
+        expect.anything(),
+      );
+      expect(recordSummarizedEdits).toHaveBeenCalledWith('summary-ack', [
+        'old-edit-user',
+        'old-edit-gemini',
+      ]);
+    });
+
     it('prefers non-blocking getConversationAsync over synchronous getConversation during compression', async () => {
       const { client, mockOriginalChat } = setup({
         compressionStatus: CompressionStatus.COMPRESSED,

@@ -2593,4 +2593,177 @@ describe('ChatRecordingService', () => {
       ]);
     });
   });
+
+  describe('summarized edits recovery (/rewind after compression)', () => {
+    const fileDiff = {
+      fileDiff: '@@ -1 +1 @@\n-old\n+new',
+      fileName: 'a.ts',
+      filePath: '/tmp/a.ts',
+      originalContent: 'old',
+      newContent: 'new',
+      isNewFile: false,
+      diffStat: {
+        model_added_lines: 1,
+        model_removed_lines: 1,
+        model_added_chars: 3,
+        model_removed_chars: 3,
+        user_added_lines: 0,
+        user_removed_lines: 0,
+        user_added_chars: 0,
+        user_removed_chars: 0,
+      },
+    };
+
+    function editToolCall(id: string): ToolCallRecord {
+      return {
+        id,
+        name: 'replace',
+        args: { file_path: '/tmp/a.ts' },
+        status: CoreToolCallStatus.Success,
+        timestamp: new Date().toISOString(),
+        resultDisplay: fileDiff as unknown as ToolCallRecord['resultDisplay'],
+      };
+    }
+
+    it('recovers summarized file edits from the session file for /rewind', async () => {
+      await chatRecordingService.initialize();
+
+      const user1Id = chatRecordingService.recordMessage({
+        type: 'user',
+        content: 'edit the file',
+        model: 'gemini-pro',
+      });
+      const gemini1Id = chatRecordingService.recordMessage({
+        type: 'gemini',
+        content: '',
+        model: 'gemini-pro',
+      });
+      chatRecordingService.recordToolCalls('gemini-pro', [
+        editToolCall('edit-1'),
+      ]);
+      const user2Id = chatRecordingService.recordMessage({
+        type: 'user',
+        content: 'thanks, keep going',
+        model: 'gemini-pro',
+      });
+      const gemini2Id = chatRecordingService.recordMessage({
+        type: 'gemini',
+        content: 'sure',
+        model: 'gemini-pro',
+      });
+
+      const summaryUserId = 'summary-user';
+      const summaryAckId = 'summary-ack';
+      chatRecordingService.updateMessagesFromHistory([
+        {
+          id: summaryUserId,
+          content: { role: 'user', parts: [{ text: '<state_snapshot/>' }] },
+        },
+        {
+          id: summaryAckId,
+          content: { role: 'model', parts: [{ text: 'Got it.' }] },
+        },
+        {
+          id: user2Id,
+          content: { role: 'user', parts: [{ text: 'thanks, keep going' }] },
+        },
+        {
+          id: gemini2Id,
+          content: { role: 'model', parts: [{ text: 'sure' }] },
+        },
+      ]);
+      chatRecordingService.recordSummarizedEdits(summaryAckId, [
+        user1Id,
+        gemini1Id,
+      ]);
+
+      const conversation = chatRecordingService.getConversation();
+      expect(conversation).not.toBeNull();
+      const ack = conversation!.messages.find((m) => m.id === summaryAckId);
+      expect(ack?.type).toBe('gemini');
+      if (ack?.type !== 'gemini') throw new Error('expected gemini message');
+      expect(ack.summarizedToolCalls?.map((tc) => tc.id)).toEqual(['edit-1']);
+      // Retained messages keep their recorded tool calls.
+      const kept = conversation!.messages.find((m) => m.id === gemini2Id);
+      expect(kept).toBeDefined();
+
+      // Recovery also works when loading the session from disk (e.g. after resume).
+      const sessionFile = chatRecordingService.getConversationFilePath()!;
+      const loaded = await loadConversationRecord(sessionFile);
+      const loadedAck = loaded?.messages.find((m) => m.id === summaryAckId);
+      expect(loadedAck?.type).toBe('gemini');
+      if (loadedAck?.type !== 'gemini') throw new Error('expected gemini');
+      expect(loadedAck.summarizedToolCalls?.map((tc) => tc.id)).toEqual([
+        'edit-1',
+      ]);
+
+      // The async getter used by /rewind also returns the recovered edits.
+      const asyncConversation =
+        await chatRecordingService.getConversationAsync();
+      const asyncAck = asyncConversation?.messages.find(
+        (m) => m.id === summaryAckId,
+      );
+      expect(asyncAck?.type).toBe('gemini');
+      if (asyncAck?.type !== 'gemini') throw new Error('expected gemini');
+      expect(asyncAck.summarizedToolCalls?.map((tc) => tc.id)).toEqual([
+        'edit-1',
+      ]);
+    });
+
+    it('recovers summarized edits across chained compressions', async () => {
+      await chatRecordingService.initialize();
+
+      const user1Id = chatRecordingService.recordMessage({
+        type: 'user',
+        content: 'edit the file',
+        model: 'gemini-pro',
+      });
+      const gemini1Id = chatRecordingService.recordMessage({
+        type: 'gemini',
+        content: '',
+        model: 'gemini-pro',
+      });
+      chatRecordingService.recordToolCalls('gemini-pro', [
+        editToolCall('edit-1'),
+      ]);
+
+      // First compression summarizes the original turns.
+      chatRecordingService.updateMessagesFromHistory([
+        {
+          id: 'summary-user-1',
+          content: { role: 'user', parts: [{ text: '<state_snapshot/>' }] },
+        },
+        {
+          id: 'summary-ack-1',
+          content: { role: 'model', parts: [{ text: 'Got it.' }] },
+        },
+      ]);
+      chatRecordingService.recordSummarizedEdits('summary-ack-1', [
+        user1Id,
+        gemini1Id,
+      ]);
+
+      // Second compression summarizes the first summary away as well.
+      chatRecordingService.updateMessagesFromHistory([
+        {
+          id: 'summary-user-2',
+          content: { role: 'user', parts: [{ text: '<state_snapshot/>' }] },
+        },
+        {
+          id: 'summary-ack-2',
+          content: { role: 'model', parts: [{ text: 'Got it.' }] },
+        },
+      ]);
+      chatRecordingService.recordSummarizedEdits('summary-ack-2', [
+        'summary-user-1',
+        'summary-ack-1',
+      ]);
+
+      const conversation = await chatRecordingService.getConversationAsync();
+      const ack = conversation?.messages.find((m) => m.id === 'summary-ack-2');
+      expect(ack?.type).toBe('gemini');
+      if (ack?.type !== 'gemini') throw new Error('expected gemini message');
+      expect(ack.summarizedToolCalls?.map((tc) => tc.id)).toEqual(['edit-1']);
+    });
+  });
 });

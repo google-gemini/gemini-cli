@@ -1084,15 +1084,16 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       }
     }
 
-    const { newHistory, info } = await this.compressionService.compress(
-      chat,
-      prompt_id,
-      false,
-      model,
-      this.context.config,
-      this.hasFailedCompressionAttempt,
-      abortSignal,
-    );
+    const { newHistory, info, turnIds } =
+      await this.compressionService.compress(
+        chat,
+        prompt_id,
+        false,
+        model,
+        this.context.config,
+        this.hasFailedCompressionAttempt,
+        abortSignal,
+      );
 
     if (
       info.compressionStatus ===
@@ -1101,9 +1102,8 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       this.hasFailedCompressionAttempt = true;
     } else if (info.compressionStatus === CompressionStatus.COMPRESSED) {
       if (newHistory) {
-        const existingTurns = chat.getHistoryTurns?.(false) ?? [];
         const turns = newHistory.map((c, idx) => ({
-          id: existingTurns[idx]?.id ?? randomUUID(),
+          id: turnIds?.[idx] ?? randomUUID(),
           content: c,
         }));
         chat.setHistory(turns);
@@ -1111,9 +1111,8 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       }
     } else if (info.compressionStatus === CompressionStatus.CONTENT_TRUNCATED) {
       if (newHistory) {
-        const existingTurns = chat.getHistoryTurns?.(false) ?? [];
         const turns = newHistory.map((c, idx) => ({
-          id: existingTurns[idx]?.id ?? randomUUID(),
+          id: turnIds?.[idx] ?? randomUUID(),
           content: c,
         }));
         chat.setHistory(turns);

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { randomUUID } from 'node:crypto';
 import type { Content, Part } from '@google/genai';
 import type { Config } from '../config/config.js';
 import type { GeminiChat } from '../core/geminiChat.js';
@@ -683,6 +684,18 @@ async function truncateHistoryToBudget(
   return truncatedHistory;
 }
 
+export interface ChatCompressionResult {
+  newHistory: Content[] | null;
+  info: ChatCompressionInfo;
+  /**
+   * Durable turn IDs aligned with `newHistory`, when the chat exposes them.
+   * Retained turns keep their original IDs so the session recording (and
+   * `/rewind`) keep pointing at the same messages; synthetic turns such as the
+   * compression summary get fresh IDs.
+   */
+  turnIds?: Array<string | undefined>;
+}
+
 export class ChatCompressionService {
   async compress(
     chat: GeminiChat,
@@ -692,8 +705,14 @@ export class ChatCompressionService {
     config: Config,
     hasFailedCompressionAttempt: boolean,
     abortSignal?: AbortSignal,
-  ): Promise<{ newHistory: Content[] | null; info: ChatCompressionInfo }> {
-    const curatedHistory = chat.getHistory(true);
+  ): Promise<ChatCompressionResult> {
+    const curatedTurns =
+      typeof chat.getHistoryTurns === 'function'
+        ? chat.getHistoryTurns(true)
+        : undefined;
+    const curatedHistory = curatedTurns
+      ? curatedTurns.map((turn) => turn.content)
+      : chat.getHistory(true);
 
     // Regardless of `force`, don't do anything if the history is empty.
     if (curatedHistory.length === 0) {
@@ -756,6 +775,7 @@ export class ChatCompressionService {
       if (truncatedTokenCount < originalTokenCount) {
         return {
           newHistory: truncatedHistory,
+          turnIds: curatedTurns?.map((turn) => turn.id),
           info: {
             originalTokenCount,
             newTokenCount: truncatedTokenCount,
@@ -882,6 +902,8 @@ export class ChatCompressionService {
       };
     }
 
+    const summaryUserId = curatedTurns ? randomUUID() : undefined;
+    const summaryAckId = curatedTurns ? randomUUID() : undefined;
     const extraHistory: Content[] = [
       {
         role: 'user',
@@ -893,6 +915,13 @@ export class ChatCompressionService {
       },
       ...historyToKeepTruncated,
     ];
+    const turnIds = curatedTurns
+      ? [
+          summaryUserId,
+          summaryAckId,
+          ...curatedTurns.slice(splitPoint).map((turn) => turn.id),
+        ]
+      : undefined;
 
     // Use a shared utility to construct the initial history for an accurate token count.
     const fullNewHistory = await getInitialChatHistory(config, extraHistory);
@@ -930,6 +959,7 @@ export class ChatCompressionService {
 
       return {
         newHistory: extraHistory,
+        turnIds,
         info: {
           originalTokenCount,
           newTokenCount,

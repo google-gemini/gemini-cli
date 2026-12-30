@@ -76,6 +76,7 @@ import {
 import { getDisplayString, resolveModel } from '../config/models.js';
 import { partToString } from '../utils/partUtils.js';
 import { randomUUID } from 'node:crypto';
+import { deriveStableId } from '../utils/cryptoUtils.js';
 import {
   coreEvents,
   CoreEvent,
@@ -139,6 +140,23 @@ type BeforeAgentHookReturn =
     }
   | { additionalContext: string | undefined }
   | undefined;
+
+/**
+ * Rebuilds history entries with their durable turn IDs (when available) so
+ * retained turns keep their recorded message IDs across compression.
+ */
+function restoreTurnIds(
+  history: readonly Content[],
+  turnIds?: Array<string | undefined>,
+): Array<Content | HistoryTurn> {
+  if (!turnIds) {
+    return [...history];
+  }
+  return history.map((content, idx) => {
+    const id = turnIds[idx];
+    return id ? { id, content } : content;
+  });
+}
 
 export class GeminiClient {
   private chat?: GeminiChat;
@@ -1337,15 +1355,16 @@ export class GeminiClient {
     // before the model is chosen would result in an error.
     const model = this._getActiveModelForCurrentTurn();
 
-    const { newHistory, info } = await this.compressionService.compress(
-      this.getChat(),
-      prompt_id,
-      force,
-      model,
-      this.config,
-      this.hasFailedCompressionAttempt,
-      abortSignal,
-    );
+    const { newHistory, info, turnIds } =
+      await this.compressionService.compress(
+        this.getChat(),
+        prompt_id,
+        force,
+        model,
+        this.config,
+        this.hasFailedCompressionAttempt,
+        abortSignal,
+      );
 
     if (
       info.compressionStatus ===
@@ -1369,15 +1388,39 @@ export class GeminiClient {
           resumedData = { conversation, filePath };
         }
 
-        this.chat = await this.startChat(newHistory, resumedData);
+        this.chat = await this.startChat(
+          restoreTurnIds(newHistory, turnIds),
+          resumedData,
+        );
         this.updateTelemetryTokenCount();
         this.forceFullIdeContext = true;
+
+        // Remember which messages were summarized away so `/rewind` can still
+        // recover their file edits from the session file.
+        const summaryAckId =
+          newHistory[1]?.role === 'model' ? turnIds?.[1] : undefined;
+        if (conversation && summaryAckId) {
+          const keptIds = new Set<string>([
+            deriveStableId(['environment-context']),
+          ]);
+          for (const id of turnIds ?? []) {
+            if (id) keptIds.add(id);
+          }
+          const summarizedMessageIds = (conversation.messages ?? [])
+            .map((message) => message.id)
+            .filter((id) => !keptIds.has(id));
+          if (summarizedMessageIds.length > 0) {
+            this.chat
+              .getChatRecordingService()
+              .recordSummarizedEdits(summaryAckId, summarizedMessageIds);
+          }
+        }
       }
     } else if (info.compressionStatus === CompressionStatus.CONTENT_TRUNCATED) {
       if (newHistory) {
         // We truncated content to save space, but summarization is still "failed".
         // We update the chat context directly without resetting the failure flag.
-        this.getChat().setHistory(newHistory);
+        this.getChat().setHistory(restoreTurnIds(newHistory, turnIds));
         this.updateTelemetryTokenCount();
         // We don't reset the chat session fully like in COMPRESSED because
         // this is a lighter-weight intervention.
