@@ -1,5 +1,8 @@
 name: 'Release: Manual'
 
+permissions:
+  contents: 'read'
+
 on:
   workflow_dispatch:
     inputs:
@@ -48,6 +51,8 @@ on:
 jobs:
   build-mac:
     if: "github.repository == 'google-gemini/gemini-cli'"
+    permissions:
+      contents: 'read'
     uses: './.github/workflows/build-unsigned-mac-binaries.yml'
     with:
       ref: '${{ github.event.inputs.ref }}'
@@ -61,6 +66,7 @@ jobs:
       contents: 'write'
       packages: 'write'
       issues: 'write'
+      id-token: 'write'
     steps:
       - name: 'Checkout'
         uses: 'actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8'
