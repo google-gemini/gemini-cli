@@ -339,27 +339,28 @@ function hasSubstringInTexts(texts: readonly string[], value: string): boolean {
   return texts.some((text) => text.toLowerCase().includes(normalized));
 }
 
-function normalizeScriptLookup(value: string): string {
+function normalizePathLookup(value: string): string {
   return path.posix.normalize(value.replace(/\\/g, '/'));
 }
 
-function getScriptLookupCandidates(rawToken: string): string[] {
-  const candidates = new Set<string>([
-    rawToken.toLowerCase(),
-    normalizeScriptLookup(rawToken.toLowerCase()),
-  ]);
+function getPathLookupCandidates(rawToken: string): string[] {
+  const lower = rawToken.toLowerCase();
+  if (lower.startsWith('http://') || lower.startsWith('https://')) {
+    return [lower];
+  }
+  const candidates = new Set<string>([lower, normalizePathLookup(lower)]);
   if (rawToken.startsWith('~/') || rawToken.startsWith('~\\')) {
     const expanded = path.join(homedir(), rawToken.slice(2));
-    candidates.add(normalizeScriptLookup(expanded.toLowerCase()));
+    candidates.add(normalizePathLookup(expanded.toLowerCase()));
     const tildeified = tildeifyPath(expanded);
     if (tildeified !== expanded) {
-      candidates.add(normalizeScriptLookup(tildeified.toLowerCase()));
+      candidates.add(normalizePathLookup(tildeified.toLowerCase()));
     }
   } else {
     const normalized = path.normalize(rawToken);
     const tildeified = tildeifyPath(normalized);
     if (tildeified !== normalized) {
-      candidates.add(normalizeScriptLookup(tildeified.toLowerCase()));
+      candidates.add(normalizePathLookup(tildeified.toLowerCase()));
     }
   }
   return Array.from(candidates);
@@ -596,6 +597,9 @@ export function findUntrustedFlags(
       if (valToCheck && rawValToCheck) {
         const isLocalPath = isWorkspaceLocalPath(rawValToCheck, options);
         const isScript = EXECUTABLE_SCRIPT_REGEX.test(rawValToCheck);
+        const isRiskyValuePattern =
+          isHighRiskPatternToken(rawValToCheck) &&
+          (isHighRiskFlag || !isLocalPath || isScript);
         const scopeToExternal = isLocalPath && isScript && !isHighRiskFlag;
         const valSourceTokens = scopeToExternal
           ? externalTokens
@@ -603,12 +607,9 @@ export function findUntrustedFlags(
         const valSourceTexts = scopeToExternal
           ? externalTexts
           : untrustedContext.untrustedTexts;
-        const valLookups = scopeToExternal
-          ? getScriptLookupCandidates(rawValToCheck)
+        const valLookups = isRiskyValuePattern
+          ? getPathLookupCandidates(rawValToCheck)
           : [valToCheck];
-        const isRiskyValuePattern =
-          isHighRiskPatternToken(rawValToCheck) &&
-          (isHighRiskFlag || !isLocalPath || isScript);
         const isValUntrusted =
           valLookups.some((lookup) => valSourceTokens.has(lookup)) &&
           (isHighRiskFlag || (!isSafeFlag && isRiskyValuePattern));
@@ -631,13 +632,23 @@ export function findUntrustedFlags(
           nextToken &&
           !nextToken.startsWith('-') &&
           !BARE_SHELL_VARIABLE_REGEX.test(nextToken) &&
-          !BENIGN_SUBCOMMAND_TOKENS.has(nextToken.toLowerCase()) &&
-          (untrustedContext.untrustedTokens.has(nextToken.toLowerCase()) ||
-            (isHighRiskPatternToken(nextToken) &&
-              hasSubstringInTexts(untrustedContext.untrustedTexts, nextToken)))
+          !BENIGN_SUBCOMMAND_TOKENS.has(nextToken.toLowerCase())
         ) {
-          detected.add(token);
-          detected.add(nextToken);
+          const isNextRiskyPattern = isHighRiskPatternToken(nextToken);
+          const nextLookups = isNextRiskyPattern
+            ? getPathLookupCandidates(nextToken)
+            : [nextToken.toLowerCase()];
+          if (
+            nextLookups.some(
+              (lookup) =>
+                untrustedContext.untrustedTokens.has(lookup) ||
+                (isNextRiskyPattern &&
+                  hasSubstringInTexts(untrustedContext.untrustedTexts, lookup)),
+            )
+          ) {
+            detected.add(token);
+            detected.add(nextToken);
+          }
         }
       }
     } else {
@@ -651,14 +662,18 @@ export function findUntrustedFlags(
         const isLocalPath = isWorkspaceLocalPath(token, options);
         const isScript = EXECUTABLE_SCRIPT_REGEX.test(token);
         if (!isLocalPath) {
+          const pathLookups = getPathLookupCandidates(token);
           if (
-            untrustedContext.untrustedTokens.has(lowerToken) ||
-            hasSubstringInTexts(untrustedContext.untrustedTexts, lowerToken)
+            pathLookups.some(
+              (lookup) =>
+                untrustedContext.untrustedTokens.has(lookup) ||
+                hasSubstringInTexts(untrustedContext.untrustedTexts, lookup),
+            )
           ) {
             detected.add(token);
           }
         } else if (isScript) {
-          const scriptLookups = getScriptLookupCandidates(token);
+          const scriptLookups = getPathLookupCandidates(token);
           if (
             scriptLookups.some(
               (lookup) =>

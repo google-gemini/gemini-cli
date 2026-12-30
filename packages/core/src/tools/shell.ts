@@ -371,13 +371,11 @@ export class ShellToolInvocation extends BaseToolInvocation<
         : targetDir,
       isPathWithinWorkspace: (absolutePath) => {
         try {
+          const realPath = resolveToRealPath(absolutePath);
           return (
-            workspaceContext.isPathWithinWorkspace(absolutePath) ||
+            workspaceContext.isPathWithinWorkspace(realPath) ||
             (resolvedProjectTempDir !== undefined &&
-              isSubpath(
-                resolvedProjectTempDir,
-                resolveToRealPath(absolutePath),
-              ))
+              isSubpath(resolvedProjectTempDir, realPath))
           );
         } catch {
           return false;

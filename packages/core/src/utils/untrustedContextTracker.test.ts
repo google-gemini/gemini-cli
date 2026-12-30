@@ -810,6 +810,20 @@ done`;
         ).toEqual(['/usr/bin/node']);
         expect(
           findUntrustedFlags(
+            '/usr//bin/node --version',
+            untrustedContext,
+            workspaceOptions,
+          ),
+        ).toEqual(['/usr//bin/node']);
+        expect(
+          findUntrustedFlags(
+            'tool --bin=/usr//bin/node',
+            untrustedContext,
+            workspaceOptions,
+          ),
+        ).toEqual(['--bin=/usr//bin/node']);
+        expect(
+          findUntrustedFlags(
             'cat ../shared/notes.txt',
             untrustedContext,
             workspaceOptions,
