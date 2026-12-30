@@ -481,8 +481,37 @@ export function findCompressSplitPoint(
     return contents.length;
   }
 
-  // Can't compress everything so just compress at last splitpoint.
-  return lastSplitPoint;
+  if (lastSplitPoint > 0) {
+    return lastSplitPoint;
+  }
+
+  // Fallback for single-user-turn autonomous tool loops where no plain user turn
+  // exists after index 0: split immediately before a model(functionCall) turn
+  // that follows a completed user(functionResponse) turn so call/response pairs
+  // stay intact. Callers must omit the synthetic model ack turn when keeping a
+  // leading model turn.
+  let fallbackSplitPoint = 0;
+  let fallbackCumulativeCharCount = 0;
+  for (let i = 0; i < contents.length; i++) {
+    const content = contents[i];
+    const prevContent = i > 0 ? contents[i - 1] : undefined;
+    if (
+      i > 0 &&
+      content.role === 'model' &&
+      content.parts?.some((part) => !!part.functionCall) &&
+      prevContent?.role === 'user' &&
+      prevContent.parts?.some((part) => !!part.functionResponse)
+    ) {
+      if (fallbackCumulativeCharCount >= targetCharCount) {
+        return i;
+      }
+      fallbackSplitPoint = i;
+    }
+    fallbackCumulativeCharCount += charCounts[i];
+  }
+
+  // Can't compress everything so just compress at the best available split point.
+  return fallbackSplitPoint;
 }
 
 export function modelStringToModelConfigAlias(model: string): string {
@@ -745,9 +774,10 @@ export class ChatCompressionService {
       config,
     );
 
-    // If summarization previously failed (and not forced), we only rely on truncation.
-    // We do NOT attempt to invoke the LLM for summarization again to avoid repeated failures/costs.
-    if (hasFailedCompressionAttempt && !force) {
+    const tryReturnTruncatedHistory = (): {
+      newHistory: Content[] | null;
+      info: ChatCompressionInfo;
+    } | null => {
       const truncatedTokenCount = estimateTokenCountSync(
         truncatedHistory.flatMap((c) => c.parts || []),
       );
@@ -762,6 +792,17 @@ export class ChatCompressionService {
             compressionStatus: CompressionStatus.CONTENT_TRUNCATED,
           },
         };
+      }
+
+      return null;
+    };
+
+    // If summarization previously failed (and not forced), we only rely on truncation.
+    // We do NOT attempt to invoke the LLM for summarization again to avoid repeated failures/costs.
+    if (hasFailedCompressionAttempt && !force) {
+      const truncatedResult = tryReturnTruncatedHistory();
+      if (truncatedResult) {
+        return truncatedResult;
       }
 
       return {
@@ -783,6 +824,11 @@ export class ChatCompressionService {
     const historyToKeepTruncated = truncatedHistory.slice(splitPoint);
 
     if (historyToCompressTruncated.length === 0) {
+      const truncatedResult = tryReturnTruncatedHistory();
+      if (truncatedResult) {
+        return truncatedResult;
+      }
+
       return {
         newHistory: null,
         info: {
@@ -882,17 +928,29 @@ export class ChatCompressionService {
       };
     }
 
-    const extraHistory: Content[] = [
-      {
-        role: 'user',
-        parts: [{ text: finalSummary }],
-      },
-      {
-        role: 'model',
-        parts: [{ text: 'Got it. Thanks for the additional context!' }],
-      },
-      ...historyToKeepTruncated,
-    ];
+    // When splitting inside a single-user-turn tool loop, historyToKeepTruncated
+    // starts with a model(functionCall) turn. Omit the synthetic model ack turn
+    // so the resulting history preserves strict user/model alternation.
+    const extraHistory: Content[] =
+      historyToKeepTruncated[0]?.role === 'model'
+        ? [
+            {
+              role: 'user',
+              parts: [{ text: finalSummary }],
+            },
+            ...historyToKeepTruncated,
+          ]
+        : [
+            {
+              role: 'user',
+              parts: [{ text: finalSummary }],
+            },
+            {
+              role: 'model',
+              parts: [{ text: 'Got it. Thanks for the additional context!' }],
+            },
+            ...historyToKeepTruncated,
+          ];
 
     // Use a shared utility to construct the initial history for an accurate token count.
     const fullNewHistory = await getInitialChatHistory(config, extraHistory);
