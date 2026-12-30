@@ -662,6 +662,23 @@ describe('LoopDetectionService', () => {
       expect(loggers.logLoopDetected).not.toHaveBeenCalled();
     });
 
+    it('resets tracking for a dash list item before the same repeated text', () => {
+      const repeatedContent = createRepetitiveContent(1, CONTENT_CHUNK_SIZE);
+      for (const marker of ['* ', '- ', '+ ']) {
+        service.reset('');
+        for (let i = 0; i < CONTENT_LOOP_THRESHOLD - 1; i++) {
+          service.addAndCheck(createContentEvent(repeatedContent));
+        }
+        service.addAndCheck(createContentEvent('\n' + marker + 'item'));
+        for (let i = 0; i < CONTENT_LOOP_THRESHOLD - 1; i++) {
+          const result = service.addAndCheck(
+            createContentEvent(repeatedContent),
+          );
+          expect(result.count).toBe(0);
+        }
+      }
+    });
+
     it('should reset tracking for various list item formats', () => {
       const repeatedContent = createRepetitiveContent(1, CONTENT_CHUNK_SIZE);
 
@@ -795,6 +812,37 @@ describe('LoopDetectionService', () => {
         expect(result.count).toBe(0);
       }
       expect(loggers.logLoopDetected).not.toHaveBeenCalled();
+    });
+
+    it('detects a loop in repeated chunks of digits, capitals, or punctuation', () => {
+      for (const chunk of ['0.0.0.0.', 'AAAAAAAA', '\\\\\\\\', '????????']) {
+        service.reset('');
+        const repeated = chunk
+          .repeat(Math.ceil(CONTENT_CHUNK_SIZE / chunk.length))
+          .slice(0, CONTENT_CHUNK_SIZE);
+        let detected = false;
+        for (let i = 0; i < CONTENT_LOOP_THRESHOLD + 5; i++) {
+          const result = service.addAndCheck(createContentEvent(repeated));
+          if (result.count > 0) {
+            detected = true;
+            break;
+          }
+        }
+        expect(detected).toBe(true);
+      }
+    });
+
+    it('still ignores repeated divider characters', () => {
+      for (const chunk of ['-', '+', '_', '=', '*']) {
+        service.reset('');
+        const dividerContent = chunk.repeat(CONTENT_CHUNK_SIZE);
+        for (let i = 0; i < CONTENT_LOOP_THRESHOLD + 5; i++) {
+          const result = service.addAndCheck(
+            createContentEvent(dividerContent),
+          );
+          expect(result.count).toBe(0);
+        }
+      }
     });
 
     it('should not detect a loop for repeating complex box-drawing dividers', () => {
