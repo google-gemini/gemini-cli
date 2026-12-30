@@ -453,8 +453,10 @@ function isLockInfoStale(lockInfo: LockInfo, maxAgeMs: number): boolean {
 
   try {
     process.kill(lockInfo.pid, 0);
-  } catch {
-    return true;
+  } catch (error: unknown) {
+    if (!(isNodeError(error) && error.code === 'EPERM')) {
+      return true;
+    }
   }
 
   const startedAtMs = Date.parse(lockInfo.startedAt);
@@ -591,13 +593,45 @@ async function tryAcquireReclaimLock(
   const existing = await readLockState(reclaimPath, RECLAIM_LOCK_STALE_MS);
   if (existing.state === 'stale' && existing.rawContent !== undefined) {
     const staleContent = existing.rawContent;
+    const claimPath = `${reclaimPath}.${process.pid}.${randomUUID()}.claim`;
+    let claimed = false;
     try {
-      await releaseFileIf(reclaimPath, (current) => current === staleContent);
-    } catch (error: unknown) {
-      if (isContentionError(error)) {
+      await fs.rename(reclaimPath, claimPath);
+      claimed = true;
+      const claimedContent = await fs.readFile(claimPath, 'utf-8');
+      if (claimedContent !== staleContent) {
+        try {
+          await fs.link(claimPath, reclaimPath);
+        } catch (error: unknown) {
+          if (
+            !(
+              (isNodeError(error) && error.code === 'EEXIST') ||
+              isContentionError(error)
+            )
+          ) {
+            throw error;
+          }
+        }
         return null;
       }
-      throw error;
+    } catch (error: unknown) {
+      if (isNodeError(error) && error.code === 'ENOENT') {
+        if (claimed) {
+          return null;
+        }
+      } else if (isContentionError(error)) {
+        return null;
+      } else {
+        throw error;
+      }
+    } finally {
+      if (claimed) {
+        await unlinkIgnoreNotFound(claimPath).catch((error: unknown) => {
+          debugLogger.debug(
+            `[MemoryService] Failed to remove claimed reclaim lock file: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        });
+      }
     }
   } else if (existing.state !== 'missing') {
     return null;

@@ -432,6 +432,37 @@ describe('memoryService', () => {
       );
       expect(await isLockStale(lockPath)).toBe(true);
     });
+
+    it('treats EPERM from process.kill as alive and checks lock age', async () => {
+      const { isLockStale } = await import('./memoryService.js');
+
+      const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => {
+        const err = Object.assign(new Error('operation not permitted'), {
+          code: 'EPERM',
+        });
+        throw err;
+      });
+
+      try {
+        const lockPath = path.join(tmpDir, '.extraction.lock');
+        await fs.writeFile(
+          lockPath,
+          JSON.stringify({ pid: 12345, startedAt: new Date().toISOString() }),
+        );
+        expect(await isLockStale(lockPath)).toBe(false);
+
+        await fs.writeFile(
+          lockPath,
+          JSON.stringify({
+            pid: 12345,
+            startedAt: new Date(Date.now() - 40 * 60 * 1000).toISOString(),
+          }),
+        );
+        expect(await isLockStale(lockPath)).toBe(true);
+      } finally {
+        killSpy.mockRestore();
+      }
+    });
   });
 
   describe('releaseLock', () => {
