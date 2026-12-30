@@ -163,5 +163,42 @@ describe('messageInspectors', () => {
       };
       expect(isFunctionCall(content)).toBe(true);
     });
+
+    it('should return true if a functionCall appears alongside a thought part', () => {
+      const content = {
+        role: 'model',
+        parts: [
+          {
+            thought: true,
+            text: 'Let me check the file first.',
+          },
+          {
+            functionCall: {
+              name: 'read_file',
+              args: { path: 'index.ts' },
+            },
+          },
+        ],
+      };
+      expect(isFunctionCall(content)).toBe(true);
+    });
+
+    it('should return true if a functionCall appears alongside a text part', () => {
+      const content = {
+        role: 'model',
+        parts: [
+          {
+            text: 'Calling tool now.',
+          },
+          {
+            functionCall: {
+              name: 'test_tool',
+              args: {},
+            },
+          },
+        ],
+      };
+      expect(isFunctionCall(content)).toBe(true);
+    });
   });
 });
