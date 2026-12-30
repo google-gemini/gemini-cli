@@ -369,7 +369,7 @@ export class LoopDetectionService {
       /(^|\n)\s*[*-+]\s/.test(content) || /(^|\n)\s*\d+\.\s/.test(content);
     const hasHeading = /(^|\n)#+\s/.test(content);
     const hasBlockquote = /(^|\n)>\s/.test(content);
-    const isDivider = /^[+-_=*\u2500-\u257F]+$/.test(content);
+    const isDivider = /^[-+_=*\u2500-\u259F]+$/.test(content);
 
     if (
       numFences ||
@@ -391,7 +391,14 @@ export class LoopDetectionService {
       return false;
     }
 
-    this.streamContentHistory += content;
+    // Strip visual divider/bar runs (e.g. '━━━...', '===...', '███...', '- - -...')
+    // and collapse repeated horizontal whitespace (e.g. wide space-padded boxes)
+    // without resetting tracking, so visual banners do not false-positive while
+    // genuine repeating prose loops around them are still caught.
+    const sanitizedContent = content
+      .replace(/(?:[-+_=*\u2500-\u259F][ \t]*){3,}/g, '')
+      .replace(/[ \t]{2,}/g, ' ');
+    this.streamContentHistory += sanitizedContent;
 
     this.truncateAndUpdate();
     return this.analyzeContentChunksForLoop();
@@ -754,11 +761,14 @@ export class LoopDetectionService {
   }
 
   /**
-   * Resets the loop detected flag to allow a recovery turn to proceed.
-   * This preserves the detectedCount so that the next detection will be count 2.
+   * Resets the loop detected flag and content stream tracking to allow a
+   * recovery turn to proceed cleanly. Preserves detectedCount (and tool call
+   * history) so that a subsequent loop detection will be count 2.
    */
   clearDetection(): void {
     this.loopDetected = false;
+    this.inCodeBlock = false;
+    this.resetContentTracking();
   }
 
   private resetToolCallCount(): void {

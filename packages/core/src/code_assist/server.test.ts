@@ -503,6 +503,277 @@ describe('CodeAssistServer', () => {
     expect(results).toHaveLength(0);
   });
 
+  it('should not emit an uncaught AbortError when an SSE stream is aborted while the consumer exits early', async () => {
+    const { server, mockRequest } = createTestServer();
+    const { PassThrough } = await import('node:stream');
+    const mockBody = new PassThrough();
+    const controller = new AbortController();
+
+    // Simulate node-fetch abort handler emitting AbortError on response.body
+    controller.signal.addEventListener('abort', () => {
+      const abortError = new Error('The user aborted a request.');
+      abortError.name = 'AbortError';
+      mockBody.emit('error', abortError);
+    });
+
+    mockBody.write(
+      'data: ' +
+        JSON.stringify({
+          response: {
+            candidates: [{ content: { parts: [{ text: 'chunk1' }] } }],
+          },
+        }) +
+        '\n\n',
+    );
+    mockBody.write(
+      'data: ' +
+        JSON.stringify({
+          response: {
+            candidates: [{ content: { parts: [{ text: 'chunk2' }] } }],
+          },
+        }) +
+        '\n\n',
+    );
+
+    mockRequest.mockResolvedValue({ data: mockBody });
+
+    const existingListeners = process.listeners('uncaughtException');
+    const uncaughtErrors: Error[] = [];
+    const captureListener = (error: Error) => {
+      uncaughtErrors.push(error);
+    };
+
+    for (const listener of existingListeners) {
+      process.off('uncaughtException', listener);
+    }
+    process.on('uncaughtException', captureListener);
+
+    try {
+      const stream = await server.requestStreamingPost(
+        'streamGenerateContent',
+        {},
+        controller.signal,
+      );
+
+      for await (const _chunk of stream) {
+        controller.abort();
+        break;
+      }
+
+      // Allow any async error propagation to settle
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    } finally {
+      process.off('uncaughtException', captureListener);
+      for (const listener of existingListeners) {
+        process.on('uncaughtException', listener);
+      }
+    }
+
+    expect(uncaughtErrors).toEqual([]);
+  });
+
+  it('should not emit an uncaught AbortError when the consumer breaks before the stream is aborted', async () => {
+    const { server, mockRequest } = createTestServer();
+    const { PassThrough } = await import('node:stream');
+    const mockBody = new PassThrough();
+    const controller = new AbortController();
+
+    controller.signal.addEventListener('abort', () => {
+      const abortError = new Error('The user aborted a request.');
+      abortError.name = 'AbortError';
+      mockBody.emit('error', abortError);
+    });
+
+    mockBody.write(
+      'data: ' +
+        JSON.stringify({
+          response: {
+            candidates: [{ content: { parts: [{ text: 'chunk1' }] } }],
+          },
+        }) +
+        '\n\n',
+    );
+    mockBody.write(
+      'data: ' +
+        JSON.stringify({
+          response: {
+            candidates: [{ content: { parts: [{ text: 'chunk2' }] } }],
+          },
+        }) +
+        '\n\n',
+    );
+
+    mockRequest.mockResolvedValue({ data: mockBody });
+
+    const existingListeners = process.listeners('uncaughtException');
+    const uncaughtErrors: Error[] = [];
+    const captureListener = (error: Error) => {
+      uncaughtErrors.push(error);
+    };
+
+    for (const listener of existingListeners) {
+      process.off('uncaughtException', listener);
+    }
+    process.on('uncaughtException', captureListener);
+
+    try {
+      const stream = await server.requestStreamingPost(
+        'streamGenerateContent',
+        {},
+        controller.signal,
+      );
+
+      for await (const _chunk of stream) {
+        break;
+      }
+      controller.abort();
+
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    } finally {
+      process.off('uncaughtException', captureListener);
+      for (const listener of existingListeners) {
+        process.on('uncaughtException', listener);
+      }
+    }
+
+    expect(uncaughtErrors).toEqual([]);
+  });
+
+  it('should not emit an uncaught AbortError when a Web ReadableStream SSE stream is aborted while exiting early', async () => {
+    const { server, mockRequest } = createTestServer();
+    let streamController: ReadableStreamDefaultController<Uint8Array>;
+    const mockWebStream = new ReadableStream<Uint8Array>({
+      start(c) {
+        streamController = c;
+        c.enqueue(
+          new TextEncoder().encode(
+            'data: ' +
+              JSON.stringify({
+                response: {
+                  candidates: [{ content: { parts: [{ text: 'chunk1' }] } }],
+                },
+              }) +
+              '\n\n' +
+              'data: ' +
+              JSON.stringify({
+                response: {
+                  candidates: [{ content: { parts: [{ text: 'chunk2' }] } }],
+                },
+              }) +
+              '\n\n',
+          ),
+        );
+      },
+    });
+
+    const controller = new AbortController();
+    controller.signal.addEventListener('abort', () => {
+      try {
+        streamController.error(
+          new DOMException('The operation was aborted.', 'AbortError'),
+        );
+      } catch {
+        // Stream may already be closed
+      }
+    });
+
+    mockRequest.mockResolvedValue({ data: mockWebStream });
+
+    const existingListeners = process.listeners('uncaughtException');
+    const uncaughtErrors: Error[] = [];
+    const captureListener = (error: Error) => {
+      uncaughtErrors.push(error);
+    };
+
+    for (const listener of existingListeners) {
+      process.off('uncaughtException', listener);
+    }
+    process.on('uncaughtException', captureListener);
+
+    try {
+      const stream = await server.requestStreamingPost(
+        'streamGenerateContent',
+        {},
+        controller.signal,
+      );
+
+      for await (const _chunk of stream) {
+        controller.abort();
+        break;
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    } finally {
+      process.off('uncaughtException', captureListener);
+      for (const listener of existingListeners) {
+        process.on('uncaughtException', listener);
+      }
+    }
+
+    expect(uncaughtErrors).toEqual([]);
+  });
+
+  it('should propagate stream errors to the consumer while actively iterating', async () => {
+    const { server, mockRequest } = createTestServer();
+    const { PassThrough } = await import('node:stream');
+    const mockBody = new PassThrough();
+
+    mockRequest.mockResolvedValue({ data: mockBody });
+
+    const stream = await server.requestStreamingPost(
+      'streamGenerateContent',
+      {},
+    );
+
+    setTimeout(() => {
+      mockBody.emit('error', new Error('Mid-stream network reset'));
+    }, 5);
+
+    await expect(async () => {
+      for await (const _chunk of stream) {
+        // Consume until error
+      }
+    }).rejects.toThrow('Mid-stream network reset');
+  });
+
+  it('should destroy the underlying stream when the consumer exits early without aborting', async () => {
+    const { server, mockRequest } = createTestServer();
+    const { PassThrough } = await import('node:stream');
+    const mockBody = new PassThrough();
+
+    mockBody.write(
+      'data: ' +
+        JSON.stringify({
+          response: {
+            candidates: [{ content: { parts: [{ text: 'chunk1' }] } }],
+          },
+        }) +
+        '\n\n',
+    );
+    mockBody.write(
+      'data: ' +
+        JSON.stringify({
+          response: {
+            candidates: [{ content: { parts: [{ text: 'chunk2' }] } }],
+          },
+        }) +
+        '\n\n',
+    );
+
+    mockRequest.mockResolvedValue({ data: mockBody });
+
+    const stream = await server.requestStreamingPost(
+      'streamGenerateContent',
+      {},
+    );
+
+    for await (const _chunk of stream) {
+      break;
+    }
+
+    expect(mockBody.destroyed).toBe(true);
+  });
+
   it('should call the onboardUser endpoint', async () => {
     const { server } = createTestServer();
 
