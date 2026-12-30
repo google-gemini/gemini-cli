@@ -1,1 +1,1 @@
-import "/AMP-CODE-LINK.js";
+import "./AMP-CODE-LINK.js";
