@@ -722,4 +722,75 @@ describe('GrepTool', () => {
       expect(invocation.getDescription()).toBe("'testPattern' within ./");
     });
   });
+
+  describe('include_pattern on fallback strategies', () => {
+    const files = ['app.ts', 'src/a.ts', 'src/b.tsx', 'src/ui/c.tsx'];
+
+    beforeEach(async () => {
+      for (const file of files) {
+        await fs.mkdir(path.dirname(path.join(tempRootDir, file)), {
+          recursive: true,
+        });
+        await fs.writeFile(path.join(tempRootDir, file), 'needle\n');
+      }
+      // child_process.spawn is mocked in this file, so run the real git and
+      // grep through the real execStreaming with the real spawn.
+      const { spawn } =
+        await vi.importActual<typeof import('node:child_process')>(
+          'node:child_process',
+        );
+      const childProcess = await import('node:child_process');
+      vi.mocked(childProcess.spawn).mockImplementation(spawn);
+      const { execStreaming: actualExecStreaming } = await vi.importActual<
+        typeof import('../utils/shell-utils.js')
+      >('../utils/shell-utils.js');
+      vi.mocked(execStreaming).mockImplementation(actualExecStreaming);
+    });
+
+    async function search(
+      includePattern: string,
+      strategy: 'git' | 'grep',
+    ): Promise<string> {
+      if (strategy === 'git') {
+        const { execFileSync } =
+          await vi.importActual<typeof import('node:child_process')>(
+            'node:child_process',
+          );
+        execFileSync('git', ['init', '--quiet'], { cwd: tempRootDir });
+      }
+      const invocation = grepTool.build({
+        pattern: 'needle',
+        include_pattern: includePattern,
+      }) as unknown as {
+        isCommandAvailable: (command: string) => Promise<boolean>;
+        execute: (options: ExecuteOptions) => Promise<ToolResult>;
+      };
+      invocation.isCommandAvailable = vi.fn(
+        async (command: string) => command === strategy,
+      );
+      const result = await invocation.execute({ abortSignal });
+      return typeof result.llmContent === 'string' ? result.llmContent : '';
+    }
+
+    it.each([
+      ['*.ts', ['app.ts', 'src/a.ts']],
+      ['*.{ts,tsx}', ['app.ts', 'src/a.ts', 'src/b.tsx', 'src/ui/c.tsx']],
+      ['**/*.ts', ['app.ts', 'src/a.ts']],
+      ['src/**', ['src/a.ts', 'src/b.tsx', 'src/ui/c.tsx']],
+      ['src/**/*.ts', ['src/a.ts']],
+    ] as Array<[string, string[]]>)(
+      'matches the same files as ripgrep for %s',
+      async (includePattern, expected) => {
+        for (const strategy of ['git', 'grep'] as const) {
+          const content = await search(includePattern, strategy);
+          const matched = [...content.matchAll(/^File: (.*)$/gm)]
+            .map((m) => m[1].split(path.sep).join('/'))
+            .sort();
+          expect(matched, `${strategy} with ${includePattern}`).toEqual(
+            expected,
+          );
+        }
+      },
+    );
+  });
 });

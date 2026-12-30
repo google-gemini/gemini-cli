@@ -10,6 +10,7 @@ import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { globStream } from 'glob';
+import picomatch from 'picomatch';
 import { execStreaming } from '../utils/shell-utils.js';
 import {
   DEFAULT_TOTAL_MAX_MATCHES,
@@ -99,6 +100,23 @@ class GrepToolInvocation extends BaseToolInvocation<
   ) {
     super(params, messageBus, _toolName, _toolDisplayName);
     this.fileExclusions = config.getFileExclusions();
+  }
+
+  /**
+   * Builds a matcher for `include_pattern` with ripgrep glob semantics: a
+   * pattern without a slash matches the file name in any directory, and a
+   * pattern with a slash matches the path relative to the search directory.
+   */
+  private createIncludeMatcher(
+    includePattern: string,
+  ): (relativeFilePath: string) => boolean {
+    const pattern = includePattern.replace(/\\/g, '/');
+    const isMatch = picomatch(pattern, { dot: true });
+    if (pattern.includes('/')) {
+      return (relativeFilePath) =>
+        isMatch(relativeFilePath.split(path.sep).join('/'));
+    }
+    return (relativeFilePath) => isMatch(path.basename(relativeFilePath));
   }
 
   /**
@@ -434,6 +452,9 @@ class GrepToolInvocation extends BaseToolInvocation<
       if (exclude_pattern) {
         excludeRegex = new RegExp(exclude_pattern, 'i');
       }
+      const matchesInclude = include_pattern
+        ? this.createIncludeMatcher(include_pattern)
+        : null;
 
       // --- Strategy 1: git grep ---
       const isGit = isGitRepository(absolutePath);
@@ -452,9 +473,9 @@ class GrepToolInvocation extends BaseToolInvocation<
         if (max_matches_per_file) {
           gitArgs.push('--max-count', max_matches_per_file.toString());
         }
-        if (include_pattern) {
-          gitArgs.push('--', include_pattern);
-        }
+        // The include pattern is applied to the results below, because git
+        // pathspecs do not support brace expansion and treat `**/` differently
+        // from the globs that ripgrep accepts.
 
         try {
           const generator = execStreaming('git', gitArgs, {
@@ -468,6 +489,9 @@ class GrepToolInvocation extends BaseToolInvocation<
           const results: GrepMatch[] = [];
           for await (const line of generator) {
             const match = this.parseGrepLine(line, absolutePath);
+            if (match && matchesInclude && !matchesInclude(match.filePath)) {
+              continue;
+            }
             if (match) {
               if (excludeRegex && excludeRegex.test(match.line)) {
                 continue;
@@ -522,9 +546,8 @@ class GrepToolInvocation extends BaseToolInvocation<
         if (max_matches_per_file) {
           grepArgs.push('--max-count', max_matches_per_file.toString());
         }
-        if (include_pattern) {
-          grepArgs.push(`--include=${include_pattern}`);
-        }
+        // The include pattern is applied to the results below, because
+        // --include only matches file names and has no brace support.
         grepArgs.push(pattern);
         grepArgs.push('.');
 
@@ -539,6 +562,9 @@ class GrepToolInvocation extends BaseToolInvocation<
 
           for await (const line of generator) {
             const match = this.parseGrepLine(line, absolutePath);
+            if (match && matchesInclude && !matchesInclude(match.filePath)) {
+              continue;
+            }
             if (match) {
               if (excludeRegex && excludeRegex.test(match.line)) {
                 continue;
