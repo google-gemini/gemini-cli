@@ -1232,7 +1232,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
             return true;
           }
           const prevCommand = shellHistory.getPreviousCommand();
-          if (prevCommand !== null) buffer.setText(prevCommand);
+          if (prevCommand !== null) buffer.setText(prevCommand, 'start');
           return true;
         }
         if (keyMatchers[Command.NAVIGATION_DOWN](key)) {
@@ -1246,7 +1246,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
             return true;
           }
           const nextCommand = shellHistory.getNextCommand();
-          if (nextCommand !== null) buffer.setText(nextCommand);
+          if (nextCommand !== null) buffer.setText(nextCommand, 'end');
           return true;
         }
       }
