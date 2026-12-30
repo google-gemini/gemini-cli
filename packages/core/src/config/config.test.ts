@@ -2336,6 +2336,73 @@ describe('setApprovalMode with folder trust', () => {
     );
   });
 
+  it('should throw an error when setting YOLO mode when disableYoloMode is true even in a trusted folder', () => {
+    const config = new Config({ ...baseParams, disableYoloMode: true });
+    vi.spyOn(config, 'isTrustedFolder').mockReturnValue(true);
+    expect(() => config.setApprovalMode(ApprovalMode.YOLO)).toThrow(
+      /YOLO mode is disabled/i,
+    );
+  });
+
+  it('should throw when constructing Config with YOLO or AUTO_EDIT in an untrusted folder', () => {
+    vi.stubEnv('GEMINI_CLI_TRUST_WORKSPACE', 'false');
+    try {
+      expect(
+        () =>
+          new Config({
+            ...baseParams,
+            folderTrust: true,
+            trustedFolder: false,
+            approvalMode: ApprovalMode.YOLO,
+          }),
+      ).toThrow(
+        'Cannot enable privileged approval modes in an untrusted folder.',
+      );
+
+      expect(
+        () =>
+          new Config({
+            ...baseParams,
+            folderTrust: true,
+            trustedFolder: false,
+            approvalMode: ApprovalMode.AUTO_EDIT,
+          }),
+      ).toThrow(
+        'Cannot enable privileged approval modes in an untrusted folder.',
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('should throw when constructing Config with YOLO mode when disableYoloMode is true', () => {
+    expect(
+      () =>
+        new Config({
+          ...baseParams,
+          trustedFolder: true,
+          disableYoloMode: true,
+          approvalMode: ApprovalMode.YOLO,
+        }),
+    ).toThrow(/YOLO mode is disabled/i);
+  });
+
+  it('should preserve launchApprovalMode across approval mode transitions', () => {
+    const config = new Config({
+      ...baseParams,
+      approvalMode: ApprovalMode.AUTO_EDIT,
+    });
+    vi.spyOn(config, 'isTrustedFolder').mockReturnValue(true);
+    expect(config.getLaunchApprovalMode()).toBe(ApprovalMode.AUTO_EDIT);
+
+    config.setApprovalMode(ApprovalMode.PLAN);
+    expect(config.getApprovalMode()).toBe(ApprovalMode.PLAN);
+    expect(config.getLaunchApprovalMode()).toBe(ApprovalMode.AUTO_EDIT);
+
+    config.setApprovalMode(ApprovalMode.DEFAULT);
+    expect(config.getLaunchApprovalMode()).toBe(ApprovalMode.AUTO_EDIT);
+  });
+
   it('should throw an error when setting AUTO_EDIT mode in an untrusted folder', () => {
     const config = new Config(baseParams);
     vi.spyOn(config, 'isTrustedFolder').mockReturnValue(false);
