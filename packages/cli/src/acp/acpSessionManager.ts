@@ -239,19 +239,16 @@ export class AcpSessionManager {
     await storage.initialize();
     const sessionSelector = new SessionSelector(storage);
 
-    let resolvedSession;
-    try {
-      resolvedSession = await sessionSelector.resolveSession(sessionId, {
-        allowEmpty: true,
+    const resolvedSession = await sessionSelector
+      .resolveSession(sessionId, { allowEmpty: true })
+      .catch((error) => {
+        if (error instanceof SessionError) {
+          throw new acp.RequestError(-32002, 'Resource not found', {
+            sessionId,
+          });
+        }
+        throw error;
       });
-    } catch (error) {
-      if (error instanceof SessionError) {
-        throw new acp.RequestError(-32002, 'Resource not found', {
-          sessionId,
-        });
-      }
-      throw error;
-    }
     const { sessionData, sessionPath } = resolvedSession;
 
     const existingSession = this.sessions.get(sessionId);
