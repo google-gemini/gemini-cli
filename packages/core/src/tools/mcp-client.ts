@@ -333,23 +333,40 @@ export class McpClient implements McpProgressReporter {
       if (!alreadyRegistered) {
         this.removeRegistries(registries);
         if (writingRegistries) {
-          const others = Array.from(this.registeredRegistries);
-          const { toolRegistry, promptRegistry, resourceRegistry } = registries;
-          if (!others.some((r) => r.toolRegistry === toolRegistry)) {
-            toolRegistry.removeMcpToolsByServer(this.serverName);
-          }
-          if (!others.some((r) => r.promptRegistry === promptRegistry)) {
-            promptRegistry.removePromptsByServer(this.serverName);
-          }
-          if (!others.some((r) => r.resourceRegistry === resourceRegistry)) {
-            resourceRegistry.removeResourcesByServer(this.serverName);
-          }
+          this.rollbackDiscovery(registries);
         }
       }
       throw error;
     } finally {
       this.activeDiscoveryAbortControllers.delete(abortController);
     }
+  }
+
+  private rollbackDiscovery(registries: RegistrySet): void {
+    const others = Array.from(this.registeredRegistries);
+    const cleanup = (key: keyof RegistrySet, remove: () => void) => {
+      if (others.some((other) => other[key] === registries[key])) {
+        return;
+      }
+      try {
+        remove();
+      } catch (cleanupError) {
+        debugLogger.error(
+          `Error cleaning up ${key} for server ${this.serverName} after failed discovery:`,
+          cleanupError,
+        );
+      }
+    };
+
+    cleanup('toolRegistry', () =>
+      registries.toolRegistry.removeMcpToolsByServer(this.serverName),
+    );
+    cleanup('promptRegistry', () =>
+      registries.promptRegistry.removePromptsByServer(this.serverName),
+    );
+    cleanup('resourceRegistry', () =>
+      registries.resourceRegistry.removeResourcesByServer(this.serverName),
+    );
   }
 
   /**

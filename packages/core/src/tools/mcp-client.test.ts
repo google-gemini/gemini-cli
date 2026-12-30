@@ -49,6 +49,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { cleanupTmpDir } from '@google/gemini-cli-test-utils';
+import { debugLogger } from '../utils/debugLogger.js';
 import { coreEvents } from '../utils/events.js';
 import type { EnvironmentSanitizationConfig } from '../services/environmentSanitization.js';
 
@@ -181,6 +182,7 @@ describe('mcp-client', () => {
       );
       const mockedToolRegistry = {
         registerTool: vi.fn(),
+        removeMcpToolsByServer: vi.fn(),
         sortTools: vi.fn(),
         getToolsByServer: vi.fn().mockReturnValue([]),
         getMessageBus: vi.fn().mockReturnValue(undefined),
@@ -253,6 +255,38 @@ describe('mcp-client', () => {
       expect(
         registries.resourceRegistry.removeResourcesByServer,
       ).not.toHaveBeenCalled();
+    });
+
+    it('preserves the discovery error and continues cleanup if a registry throws', async () => {
+      const { client, registries } = await setupToolDiscovery();
+      const discoveryError = new Error('sort failed');
+      const cleanupError = new Error('tool cleanup failed');
+      const log = vi.spyOn(debugLogger, 'error').mockImplementation(() => {});
+      vi.mocked(registries.toolRegistry.sortTools).mockImplementationOnce(
+        () => {
+          throw discoveryError;
+        },
+      );
+      vi.mocked(
+        registries.toolRegistry.removeMcpToolsByServer,
+      ).mockImplementationOnce(() => {
+        throw cleanupError;
+      });
+
+      await expect(client.discoverInto(MOCK_CONTEXT, registries)).rejects.toBe(
+        discoveryError,
+      );
+      expect(log).toHaveBeenCalledWith(
+        expect.stringContaining('test-server'),
+        cleanupError,
+      );
+      expect(
+        registries.promptRegistry.removePromptsByServer,
+      ).toHaveBeenCalledWith('test-server');
+      expect(
+        registries.resourceRegistry.removeResourcesByServer,
+      ).toHaveBeenCalledWith('test-server');
+      expect(client.hasRegisteredRegistries()).toBe(false);
     });
 
     it('should discover tools', async () => {
