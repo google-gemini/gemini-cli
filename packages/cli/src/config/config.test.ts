@@ -404,6 +404,112 @@ describe('parseArguments', () => {
     expect(parsedArgs.promptInteractive).toBe(expected.promptInteractive);
   });
 
+  describe('--prompt-interactive-fd', () => {
+    it.each([
+      {
+        description: 'separate argument form',
+        argv: ['node', 'script.js', '--prompt-interactive-fd', '3'],
+        expectedFd: 3,
+      },
+      {
+        description: 'equals argument form',
+        argv: ['node', 'script.js', '--prompt-interactive-fd=5'],
+        expectedFd: 5,
+      },
+      {
+        description: 'combined with exact --resume UUID',
+        argv: [
+          'node',
+          'script.js',
+          '--resume',
+          'a1b2c3d4-e5f6-7890-abcd-ef1234567890',
+          '--prompt-interactive-fd',
+          '4',
+        ],
+        expectedFd: 4,
+      },
+    ])('parses $description', async ({ argv, expectedFd }) => {
+      process.argv = argv;
+      const parsedArgs = await parseArguments(createTestMergedSettings());
+      expect(parsedArgs.promptInteractiveFd).toBe(expectedFd);
+      expect(parsedArgs.prompt).toBeUndefined();
+      expect(parsedArgs.promptInteractive).toBeUndefined();
+    });
+
+    it.each([
+      {
+        description: 'fd 0 (stdin)',
+        argv: ['node', 'script.js', '--prompt-interactive-fd', '0'],
+        expectedError: 'Invalid --prompt-interactive-fd value',
+      },
+      {
+        description: 'fd 1 (stdout)',
+        argv: ['node', 'script.js', '--prompt-interactive-fd', '1'],
+        expectedError: 'Invalid --prompt-interactive-fd value',
+      },
+      {
+        description: 'fd 2 (stderr)',
+        argv: ['node', 'script.js', '--prompt-interactive-fd', '2'],
+        expectedError: 'Invalid --prompt-interactive-fd value',
+      },
+      {
+        description: 'non-numeric value',
+        argv: ['node', 'script.js', '--prompt-interactive-fd', 'abc'],
+        expectedError: 'Invalid --prompt-interactive-fd value',
+      },
+      {
+        description: 'combined with --prompt',
+        argv: [
+          'node',
+          'script.js',
+          '--prompt',
+          'hello',
+          '--prompt-interactive-fd',
+          '3',
+        ],
+        expectedError:
+          'Cannot use both --prompt (-p) and --prompt-interactive-fd together',
+      },
+      {
+        description: 'combined with --prompt-interactive',
+        argv: [
+          'node',
+          'script.js',
+          '--prompt-interactive',
+          'hello',
+          '--prompt-interactive-fd',
+          '3',
+        ],
+        expectedError:
+          'Cannot use both --prompt-interactive (-i) and --prompt-interactive-fd together',
+      },
+      {
+        description: 'combined with positional prompt',
+        argv: ['node', 'script.js', '--prompt-interactive-fd', '3', 'hello'],
+        expectedError:
+          'Cannot use both a positional prompt and the --prompt-interactive-fd flag together',
+      },
+    ])(
+      'rejects invalid or conflicting usage ($description)',
+      async ({ argv, expectedError }) => {
+        process.argv = argv;
+        vi.spyOn(process, 'exit').mockImplementation(() => {
+          throw new Error('process.exit called');
+        });
+        const mockConsoleError = vi
+          .spyOn(console, 'error')
+          .mockImplementation(() => {});
+
+        await expect(
+          parseArguments(createTestMergedSettings()),
+        ).rejects.toThrow('process.exit called');
+        expect(mockConsoleError).toHaveBeenCalledWith(
+          expect.stringContaining(expectedError),
+        );
+      },
+    );
+  });
+
   describe('positional arguments and @commands', () => {
     beforeEach(() => {
       // Default to headless mode for these tests as they mostly expect one-shot behavior
@@ -2527,6 +2633,20 @@ describe('loadCliConfig interactive', () => {
       argv,
     );
     expect(config.isInteractive()).toBe(true);
+  });
+
+  it('should be interactive if prompt-interactive-fd is set even when prompt text is empty', async () => {
+    process.stdin.isTTY = false;
+    process.argv = ['node', 'script.js', '--prompt-interactive-fd', '3'];
+    const argv = await parseArguments(createTestMergedSettings());
+    argv.promptInteractive = '';
+    const config = await loadCliConfig(
+      createTestMergedSettings(),
+      'test-session',
+      argv,
+    );
+    expect(config.isInteractive()).toBe(true);
+    expect(config.getQuestion()).toBe('');
   });
 
   it('should not be interactive if not isTTY and no prompt', async () => {

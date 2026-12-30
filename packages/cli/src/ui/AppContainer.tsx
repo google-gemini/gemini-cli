@@ -143,7 +143,7 @@ import {
   removeCleanup,
   runExitCleanup,
 } from '../utils/cleanup.js';
-import { relaunchApp } from '../utils/processUtils.js';
+import { isIPCAvailable, relaunchApp } from '../utils/processUtils.js';
 import type { SessionInfo } from '../utils/sessionUtils.js';
 import { useMessageQueue } from './hooks/useMessageQueue.js';
 import { useMcpStatus } from './hooks/useMcpStatus.js';
@@ -1007,7 +1007,11 @@ export const AppContainer = (props: AppContainerProps) => {
   // Session browser and resume functionality
   const isGeminiClientInitialized = config.getGeminiClient()?.isInitialized();
 
-  const { loadHistoryForResume, isResuming } = useSessionResume({
+  const {
+    loadHistoryForResume,
+    isResuming,
+    hasCompletedInitialResume = !resumedSessionData,
+  } = useSessionResume({
     config,
     historyManager,
     refreshStatic,
@@ -1850,37 +1854,6 @@ Logging in with Google... Restarting Gemini CLI to continue.
         : [fromSettings]
       : getAllGeminiMdFilenames();
   }, [settings.merged.context.fileName]);
-  // Initial prompt handling
-  const initialPrompt = useMemo(() => config.getQuestion(), [config]);
-  const initialPromptSubmitted = useRef(false);
-  const geminiClient = config.getGeminiClient();
-
-  useEffect(() => {
-    if (
-      initialPrompt &&
-      isConfigInitialized &&
-      !initialPromptSubmitted.current &&
-      !isAuthenticating &&
-      !isAuthDialogOpen &&
-      !isThemeDialogOpen &&
-      !isEditorDialogOpen &&
-      !showPrivacyNotice &&
-      geminiClient?.isInitialized?.()
-    ) {
-      void handleFinalSubmit(initialPrompt);
-      initialPromptSubmitted.current = true;
-    }
-  }, [
-    initialPrompt,
-    isConfigInitialized,
-    handleFinalSubmit,
-    isAuthenticating,
-    isAuthDialogOpen,
-    isThemeDialogOpen,
-    isEditorDialogOpen,
-    showPrivacyNotice,
-    geminiClient,
-  ]);
 
   const [idePromptAnswered, setIdePromptAnswered] = useState(false);
   const [currentIDE, setCurrentIDE] = useState<IdeInfo | null>(null);
@@ -1955,6 +1928,55 @@ Logging in with Google... Restarting Gemini CLI to continue.
   const [isPolicyUpdateDialogOpen, setIsPolicyUpdateDialogOpen] = useState(
     !!policyUpdateConfirmationRequest,
   );
+
+  // Initial prompt handling (waits for trust, policy, and initial session resume)
+  const initialPrompt = useMemo(() => config.getQuestion(), [config]);
+  const initialPromptSubmitted = useRef(false);
+  const geminiClient = config.getGeminiClient();
+
+  useEffect(() => {
+    if (
+      initialPrompt &&
+      isConfigInitialized &&
+      !initialPromptSubmitted.current &&
+      !isAuthenticating &&
+      !isAuthDialogOpen &&
+      !isThemeDialogOpen &&
+      !isEditorDialogOpen &&
+      !showPrivacyNotice &&
+      !isFolderTrustDialogOpen &&
+      !isRestarting &&
+      !isPolicyUpdateDialogOpen &&
+      !isResuming &&
+      hasCompletedInitialResume &&
+      geminiClient?.isInitialized?.()
+    ) {
+      initialPromptSubmitted.current = true;
+      if (isIPCAvailable()) {
+        try {
+          process.send?.({ type: 'initial-prompt-submitted' });
+        } catch {
+          // Ignore IPC errors if the supervisor channel is closed
+        }
+      }
+      void handleFinalSubmit(initialPrompt);
+    }
+  }, [
+    initialPrompt,
+    isConfigInitialized,
+    handleFinalSubmit,
+    isAuthenticating,
+    isAuthDialogOpen,
+    isThemeDialogOpen,
+    isEditorDialogOpen,
+    showPrivacyNotice,
+    isFolderTrustDialogOpen,
+    isRestarting,
+    isPolicyUpdateDialogOpen,
+    isResuming,
+    hasCompletedInitialResume,
+    geminiClient,
+  ]);
   const {
     needsRestart: ideNeedsRestart,
     restartReason: ideTrustRestartReason,

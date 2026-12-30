@@ -4331,4 +4331,160 @@ describe('AppContainer State Management', () => {
       unmount();
     });
   });
+
+  describe('Initial Prompt Submission Guards', () => {
+    let mockSubmitQuery: Mock;
+
+    beforeEach(async () => {
+      const { checkPermissions } = await import(
+        './hooks/atCommandProcessor.js'
+      );
+      vi.mocked(checkPermissions).mockResolvedValue([]);
+      mockSubmitQuery = vi.fn().mockResolvedValue(undefined);
+      mockedUseGeminiStream.mockReturnValue({
+        ...DEFAULT_GEMINI_STREAM_MOCK,
+        submitQuery: mockSubmitQuery,
+      });
+    });
+
+    it('waits for folder trust dialog to close before submitting initialPrompt once', async () => {
+      const verbatimPrompt = '  keep leading\n\tand inner whitespace  \n';
+      vi.spyOn(mockConfig, 'getQuestion').mockReturnValue(verbatimPrompt);
+      const mockGeminiClient = {
+        isInitialized: vi.fn(() => true),
+        resumeChat: vi.fn().mockResolvedValue(undefined),
+        getUserTier: vi.fn(),
+        getChatRecordingService: vi.fn(),
+      };
+      vi.spyOn(mockConfig, 'getGeminiClient').mockReturnValue(
+        mockGeminiClient as unknown as ReturnType<Config['getGeminiClient']>,
+      );
+
+      let trustOpen = true;
+      mockedUseFolderTrust.mockImplementation(() => ({
+        isFolderTrustDialogOpen: trustOpen,
+        handleFolderTrustSelect: vi.fn(),
+        isRestarting: false,
+      }));
+
+      const { rerender, unmount } = await act(async () => renderAppContainer());
+
+      expect(mockSubmitQuery).not.toHaveBeenCalled();
+
+      trustOpen = false;
+      await act(async () => {
+        rerender(getAppContainer());
+      });
+
+      await waitFor(() => {
+        expect(mockSubmitQuery).toHaveBeenCalledTimes(1);
+      });
+      expect(mockSubmitQuery).toHaveBeenCalledWith(verbatimPrompt);
+      unmount();
+    });
+
+    it('waits for resumed session history to load before submitting initialPrompt on exact resume', async () => {
+      const verbatimPrompt = 'follow up after exact resume\n  with indent';
+      vi.spyOn(mockConfig, 'getQuestion').mockReturnValue(verbatimPrompt);
+
+      let resolveResume!: () => void;
+      const resumeChat = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveResume = resolve;
+          }),
+      );
+      const mockGeminiClient = {
+        isInitialized: vi.fn(() => true),
+        resumeChat,
+        getUserTier: vi.fn(),
+        getChatRecordingService: vi.fn(),
+      };
+      vi.spyOn(mockConfig, 'getGeminiClient').mockReturnValue(
+        mockGeminiClient as unknown as ReturnType<Config['getGeminiClient']>,
+      );
+
+      const resumedData = {
+        conversation: {
+          sessionId: 'exact-resume-uuid',
+          projectHash: 'project-hash',
+          startTime: '2025-01-01T00:00:00Z',
+          lastUpdated: '2025-01-01T00:01:00Z',
+          messages: [
+            {
+              id: 'msg-1',
+              type: 'user' as const,
+              content: 'Earlier question',
+              timestamp: '2025-01-01T00:00:00Z',
+            },
+          ],
+        },
+        filePath: '/tmp/exact-resume.json',
+      };
+
+      const { unmount } = await act(async () =>
+        renderAppContainer({
+          config: mockConfig,
+          settings: mockSettings,
+          version: '1.0.0',
+          initResult: mockInitResult,
+          resumedSessionData: resumedData,
+        }),
+      );
+
+      await waitFor(() => {
+        expect(resumeChat).toHaveBeenCalledTimes(1);
+      });
+      expect(mockSubmitQuery).not.toHaveBeenCalled();
+
+      await act(async () => {
+        resolveResume();
+      });
+
+      await waitFor(() => {
+        expect(mockSubmitQuery).toHaveBeenCalledTimes(1);
+      });
+      expect(mockSubmitQuery).toHaveBeenCalledWith(verbatimPrompt);
+      unmount();
+    });
+
+    it('notifies supervisor via IPC when initialPrompt is submitted', async () => {
+      const sendSpy = vi.fn();
+      const originalSend = process.send;
+      Object.defineProperty(process, 'send', {
+        value: sendSpy,
+        configurable: true,
+        writable: true,
+      });
+
+      try {
+        vi.spyOn(mockConfig, 'getQuestion').mockReturnValue('initial turn');
+        const mockGeminiClient = {
+          isInitialized: vi.fn(() => true),
+          resumeChat: vi.fn().mockResolvedValue(undefined),
+          getUserTier: vi.fn(),
+          getChatRecordingService: vi.fn(),
+        };
+        vi.spyOn(mockConfig, 'getGeminiClient').mockReturnValue(
+          mockGeminiClient as unknown as ReturnType<Config['getGeminiClient']>,
+        );
+
+        const { unmount } = await act(async () => renderAppContainer());
+
+        await waitFor(() => {
+          expect(mockSubmitQuery).toHaveBeenCalledWith('initial turn');
+        });
+        expect(sendSpy).toHaveBeenCalledWith({
+          type: 'initial-prompt-submitted',
+        });
+        unmount();
+      } finally {
+        Object.defineProperty(process, 'send', {
+          value: originalSend,
+          configurable: true,
+          writable: true,
+        });
+      }
+    });
+  });
 });

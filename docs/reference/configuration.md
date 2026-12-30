@@ -2966,6 +2966,16 @@ for that specific session.
   - The prompt is processed within the interactive session, not before it.
   - Cannot be used when piping input from stdin.
   - Example: `gemini -i "explain this code"`
+- **`--prompt-interactive-fd <fd>`**:
+  - Reads the initial interactive prompt verbatim as UTF-8 until EOF from an
+    explicit file descriptor (`>= 3`), closes that descriptor, and starts an
+    interactive session using the controlling terminal for trust dialogs,
+    approvals, and follow-up turns.
+  - Works with `--resume` and preserves whitespace, workspace file filters, and
+    interactive paste safeguards.
+  - Cannot be used when piping input from stdin, or alongside `--prompt` (`-p`),
+    `--prompt-interactive` (`-i`), or a positional prompt.
+  - Example: `gemini --prompt-interactive-fd 3 3<prompt.txt`
 - **`--record-responses`**:
   - Path to a file to record model responses for testing.
 - **`--resume [session_id]`** (**`-r [session_id]`**):

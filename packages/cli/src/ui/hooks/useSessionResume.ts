@@ -44,6 +44,8 @@ export function useSessionResume({
   isAuthenticating,
 }: UseSessionResumeParams) {
   const [isResuming, setIsResuming] = useState(false);
+  const [hasCompletedInitialResume, setHasCompletedInitialResume] =
+    useState(!resumedSessionData);
 
   // Use refs to avoid dependency chain that causes infinite loop
   const historyManagerRef = useRef(historyManager);
@@ -94,6 +96,10 @@ export function useSessionResume({
           // but filter out ones that no longer exist
           workspaceContext.addDirectories(resumedData.conversation.directories);
         }
+
+        if (resumedData === resumedSessionData) {
+          setHasCompletedInitialResume(true);
+        }
       } catch (error) {
         coreEvents.emitFeedback(
           'error',
@@ -104,10 +110,15 @@ export function useSessionResume({
         setIsResuming(false);
       }
     },
-    [config, isGeminiClientInitialized, setQuittingMessages],
+    [
+      config,
+      isGeminiClientInitialized,
+      setQuittingMessages,
+      resumedSessionData,
+    ],
   );
 
-  // Handle interactive resume from the command line (-r/--resume without -p/--prompt-interactive).
+  // Handle interactive resume from the command line (-r/--resume).
   // Only if we're not authenticating and the client is initialized, though.
   const hasLoadedResumedSession = useRef(false);
   useEffect(() => {
@@ -134,5 +145,5 @@ export function useSessionResume({
     loadHistoryForResume,
   ]);
 
-  return { loadHistoryForResume, isResuming };
+  return { loadHistoryForResume, isResuming, hasCompletedInitialResume };
 }

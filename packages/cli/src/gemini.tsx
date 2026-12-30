@@ -33,6 +33,7 @@ import {
   ValidationRequiredError,
   type AdminControlsSettings,
   debugLogger,
+  getErrorMessage,
   isHeadlessMode,
   Storage,
   getProjectHash,
@@ -43,6 +44,10 @@ import {
 import { loadCliConfig, parseArguments } from './config/config.js';
 import * as cliConfig from './config/config.js';
 import { readStdin } from './utils/readStdin.js';
+import {
+  readPromptFromFd,
+  rewritePromptInteractiveFdArgs,
+} from './utils/promptInteractiveFd.js';
 import { createHash } from 'node:crypto';
 import v8 from 'node:v8';
 import os from 'node:os';
@@ -583,12 +588,35 @@ export async function main() {
   }
 
   // Check for invalid input combinations early to prevent crashes
-  if (argv.promptInteractive && !process.stdin.isTTY) {
+  if (
+    (argv.promptInteractive || argv.promptInteractiveFd !== undefined) &&
+    !process.stdin.isTTY
+  ) {
+    const flagName =
+      argv.promptInteractiveFd !== undefined
+        ? '--prompt-interactive-fd'
+        : '--prompt-interactive';
     writeToStderr(
-      'Error: The --prompt-interactive flag cannot be used when input is piped from stdin.\n',
+      `Error: The ${flagName} flag cannot be used when input is piped from stdin.\n`,
     );
     await runExitCleanup();
     process.exit(ExitCodes.FATAL_INPUT_ERROR);
+  }
+
+  let promptInteractiveFromFd: string | undefined;
+  if (argv.promptInteractiveFd !== undefined) {
+    try {
+      promptInteractiveFromFd = await readPromptFromFd(
+        argv.promptInteractiveFd,
+      );
+    } catch (error) {
+      writeToStderr(
+        `Error: Failed to read initial prompt from file descriptor ${argv.promptInteractiveFd}: ${getErrorMessage(error)}\n`,
+      );
+      await runExitCleanup();
+      process.exit(ExitCodes.FATAL_INPUT_ERROR);
+    }
+    argv.promptInteractive = promptInteractiveFromFd;
   }
 
   const isDebugMode = cliConfig.isDebugMode(argv);
@@ -750,8 +778,15 @@ export async function main() {
       const injectStdinIntoArgs = (
         args: string[],
         stdinData?: string,
+        promptFromFd?: string,
       ): string[] => {
-        const finalArgs = [...args];
+        const finalArgs =
+          promptFromFd !== undefined
+            ? rewritePromptInteractiveFdArgs(args, null)
+            : [...args];
+        if (promptFromFd) {
+          finalArgs.push(`--prompt-interactive=${promptFromFd}`);
+        }
         if (stdinData) {
           const promptIndex = finalArgs.findIndex(
             (arg) => arg === '--prompt' || arg === '-p',
@@ -768,7 +803,11 @@ export async function main() {
         return finalArgs;
       };
 
-      const sandboxArgs = injectStdinIntoArgs(process.argv, stdinData);
+      const sandboxArgs = injectStdinIntoArgs(
+        process.argv,
+        stdinData,
+        promptInteractiveFromFd,
+      );
 
       // Resolve folder trust before entering the sandbox, for every sandbox
       // method: the sandboxed process can't read or update the host trusted

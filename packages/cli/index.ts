@@ -19,6 +19,11 @@ import {
   setupSignalForwarding,
   handleChildProcessClose,
 } from './src/utils/processUtils.js';
+import {
+  inspectPromptInteractiveFdArgs,
+  readPromptFromFd,
+  rewritePromptInteractiveFdArgs,
+} from './src/utils/promptInteractiveFd.js';
 
 // --- Global Entry Point ---
 
@@ -71,7 +76,23 @@ async function run() {
 
     const scriptArgs = getScriptArgs();
     const memoryArgs = await getMemoryNodeArgs();
-    const { spawnArgs, env: newEnv } = getSpawnConfig(memoryArgs, scriptArgs);
+
+    const promptFdArg = process.stdin.isTTY
+      ? inspectPromptInteractiveFdArgs(scriptArgs)
+      : undefined;
+    const hasPromptInteractiveFd = promptFdArg !== undefined;
+    let pendingInteractivePrompt: Buffer | undefined;
+    if (promptFdArg !== undefined) {
+      try {
+        const promptText = await readPromptFromFd(promptFdArg.fd);
+        pendingInteractivePrompt = Buffer.from(promptText, 'utf8');
+      } catch (error: unknown) {
+        process.stderr.write(
+          `Error: Failed to read initial prompt from file descriptor ${promptFdArg.fd}: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+        process.exit(42);
+      }
+    }
 
     let latestAdminSettings: unknown = undefined;
     let selectedWorktreePath: string | undefined = undefined;
@@ -79,11 +100,35 @@ async function run() {
     const runner = () => {
       process.stdin.pause();
 
+      const effectiveScriptArgs =
+        pendingInteractivePrompt !== undefined
+          ? rewritePromptInteractiveFdArgs(scriptArgs, 4)
+          : hasPromptInteractiveFd
+            ? rewritePromptInteractiveFdArgs(scriptArgs, null)
+            : scriptArgs;
+      const { spawnArgs, env: newEnv } = getSpawnConfig(
+        memoryArgs,
+        effectiveScriptArgs,
+      );
+
       const child = spawn(process.execPath, spawnArgs, {
-        stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
+        stdio:
+          pendingInteractivePrompt !== undefined
+            ? ['inherit', 'inherit', 'inherit', 'ipc', 'pipe']
+            : ['inherit', 'inherit', 'inherit', 'ipc'],
         env: newEnv,
         ...(selectedWorktreePath ? { cwd: selectedWorktreePath } : {}),
       });
+
+      if (pendingInteractivePrompt !== undefined) {
+        const promptStream = child.stdio[4];
+        if (promptStream && 'end' in promptStream) {
+          promptStream.on('error', () => {
+            // Ignore EPIPE/ERR_STREAM_DESTROYED if the child exits early before reading fd 4.
+          });
+          promptStream.end(pendingInteractivePrompt);
+        }
+      }
 
       // Clear one-time auth override from supervisor environment after passing to child
       delete process.env['GEMINI_CLI_AUTH_OVERRIDE'];
@@ -103,6 +148,9 @@ async function run() {
         }) => {
           if (msg?.type === 'admin-settings-update' && msg.settings) {
             latestAdminSettings = msg.settings;
+          }
+          if (msg?.type === 'initial-prompt-submitted') {
+            pendingInteractivePrompt = undefined;
           }
           if (msg?.type === 'auth-selected-type' && msg.authType) {
             process.env['GEMINI_CLI_AUTH_OVERRIDE'] = msg.authType;
