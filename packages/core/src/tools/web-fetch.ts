@@ -106,6 +106,69 @@ export function normalizeUrl(urlStr: string): string {
   }
 }
 
+const TRAILING_URL_PUNCTUATION = new Set(['.', ',', ';', ':']);
+const CLOSING_TO_OPENING = new Map<string, '(' | '[' | '{'>([
+  [')', '('],
+  [']', '['],
+  ['}', '{'],
+]);
+
+/**
+ * Removes trailing sentence punctuation and unmatched closing brackets from a
+ * URL-like prompt token in O(n) time and O(1) extra space without regexes.
+ */
+function trimTrailingUrlPunctuation(token: string): string {
+  let suffixStart = token.length;
+  let hasClosingBracket = false;
+
+  while (suffixStart > 0) {
+    const ch = token[suffixStart - 1];
+    if (TRAILING_URL_PUNCTUATION.has(ch)) {
+      suffixStart--;
+    } else if (CLOSING_TO_OPENING.has(ch)) {
+      hasClosingBracket = true;
+      suffixStart--;
+    } else {
+      break;
+    }
+  }
+
+  if (suffixStart === token.length) {
+    return token;
+  }
+  if (!hasClosingBracket) {
+    return token.slice(0, suffixStart);
+  }
+
+  // Clamp depth at 0 so earlier unmatched closers don't cancel later pairs.
+  const openDepth = { '(': 0, '[': 0, '{': 0 };
+  for (let i = 0; i < suffixStart; i++) {
+    const ch = token[i];
+    if (ch === '(' || ch === '[' || ch === '{') {
+      openDepth[ch]++;
+    } else {
+      const opener = CLOSING_TO_OPENING.get(ch);
+      if (opener && openDepth[opener] > 0) {
+        openDepth[opener]--;
+      }
+    }
+  }
+
+  let end = suffixStart;
+  for (let i = suffixStart; i < token.length; i++) {
+    if (openDepth['('] === 0 && openDepth['['] === 0 && openDepth['{'] === 0) {
+      break;
+    }
+    const opener = CLOSING_TO_OPENING.get(token[i]);
+    if (opener && openDepth[opener] > 0) {
+      openDepth[opener]--;
+      end = i + 1;
+    }
+  }
+
+  return token.slice(0, end);
+}
+
 /**
  * Parses a prompt to extract valid URLs and identify malformed ones.
  */
@@ -124,7 +187,7 @@ export function parsePrompt(text: string): {
     if (token.includes('://')) {
       try {
         // Validate with new URL()
-        const url = new URL(token);
+        const url = new URL(trimTrailingUrlPunctuation(token));
 
         // Allowlist protocols
         if (['http:', 'https:'].includes(url.protocol)) {
