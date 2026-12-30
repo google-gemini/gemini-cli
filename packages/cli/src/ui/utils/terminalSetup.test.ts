@@ -115,7 +115,9 @@ describe('terminalSetup', () => {
   describe('configureVSCodeStyle', () => {
     it('should create new keybindings file if none exists', async () => {
       process.env['TERM_PROGRAM'] = 'vscode';
-      mocks.readFile.mockRejectedValue(new Error('ENOENT'));
+      mocks.readFile.mockRejectedValue(
+        Object.assign(new Error('ENOENT'), { code: 'ENOENT' }),
+      );
 
       const result = await terminalSetup();
 
@@ -177,6 +179,22 @@ describe('terminalSetup', () => {
 
       expect(result.success).toBe(true);
       expect(mocks.writeFile).not.toHaveBeenCalled();
+    });
+
+    it('should not write when an existing keybindings file cannot be read', async () => {
+      process.env['TERM_PROGRAM'] = 'vscode';
+      mocks.readFile.mockRejectedValue(
+        Object.assign(new Error('EBUSY: resource busy or locked'), {
+          code: 'EBUSY',
+        }),
+      );
+
+      const result = await terminalSetup();
+
+      expect(result.success).toBe(false);
+      expect(result.message).toContain('The file was not modified.');
+      expect(mocks.writeFile).not.toHaveBeenCalled();
+      expect(mocks.copyFile).not.toHaveBeenCalled();
     });
 
     it('should fail gracefully if json is invalid', async () => {
@@ -241,7 +259,9 @@ describe('terminalSetup', () => {
       ).mockReturnValue(false);
       process.env['TERM_PROGRAM'] = 'vscode';
 
-      mocks.readFile.mockRejectedValue(new Error('ENOENT'));
+      mocks.readFile.mockRejectedValue(
+        Object.assign(new Error('ENOENT'), { code: 'ENOENT' }),
+      );
 
       const result = await shouldPromptForTerminalSetup();
       expect(result).toBe(true);
