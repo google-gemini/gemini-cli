@@ -642,6 +642,21 @@ describe('ChatCompressionService', () => {
         },
       ]);
 
+      // Each compress call consumes a summary and a verification response.
+      // Give the generation mock a default so the second call does not run out
+      // of responses queued in beforeEach.
+      vi.mocked(
+        mockConfig.getBaseLlmClient().generateContent,
+      ).mockResolvedValue({
+        candidates: [
+          {
+            content: {
+              parts: [{ text: 'Verified Summary' }],
+            },
+          },
+        ],
+      } as unknown as GenerateContentResponse);
+
       const saveSpy = vi.spyOn(fileUtils, 'saveTruncatedToolOutput');
 
       await service.compress(
