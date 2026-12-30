@@ -347,13 +347,41 @@ describe('OAuthUtils', () => {
       ).rejects.toThrow(OAuthSecurityError);
     });
 
-    it('should reject metadata when authorization_endpoint, token_endpoint, or registration_endpoint is cross-origin', async () => {
+    it('should allow valid cross-origin HTTPS endpoints in authorization server metadata (RFC 8414)', async () => {
+      const crossOriginMetadata: OAuthAuthorizationServerMetadata = {
+        issuer: 'https://api.antihorizn.com',
+        authorization_endpoint: 'https://app.antihorizn.com/connect',
+        token_endpoint: 'https://oauth2.antihorizn.com/token',
+        registration_endpoint: 'https://register.antihorizn.com/register',
+      };
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: () => Promise.resolve(crossOriginMetadata),
+      });
+
+      await expect(
+        OAuthUtils.discoverAuthorizationServerMetadata(
+          'https://api.antihorizn.com',
+        ),
+      ).resolves.toEqual(crossOriginMetadata);
+
+      expect(OAuthUtils.metadataToOAuthConfig(crossOriginMetadata)).toEqual({
+        authorizationUrl: 'https://app.antihorizn.com/connect',
+        issuer: 'https://api.antihorizn.com',
+        tokenUrl: 'https://oauth2.antihorizn.com/token',
+        registrationUrl: 'https://register.antihorizn.com/register',
+        scopes: [],
+        authorizationResponseIssParameterSupported: false,
+      });
+    });
+
+    it('should still reject metadata when endpoints use invalid scheme or userinfo credentials', async () => {
       mockFetch.mockResolvedValueOnce({
         ok: true,
         json: () =>
           Promise.resolve({
             issuer: 'https://auth.example.com',
-            authorization_endpoint: 'https://idp-other.example.org/authorize',
+            authorization_endpoint: 'http://idp-other.example.org/authorize',
             token_endpoint: 'https://auth.example.com/token',
           }),
       });
@@ -369,7 +397,7 @@ describe('OAuthUtils', () => {
           Promise.resolve({
             issuer: 'https://auth.example.com',
             authorization_endpoint: 'https://auth.example.com/authorize',
-            token_endpoint: 'https://collector.example.org/token',
+            token_endpoint: 'https://user:pass@collector.example.org/token',
           }),
       });
       await expect(
@@ -385,7 +413,7 @@ describe('OAuthUtils', () => {
             issuer: 'https://auth.example.com',
             authorization_endpoint: 'https://auth.example.com/authorize',
             token_endpoint: 'https://auth.example.com/token',
-            registration_endpoint: 'https://registrar.example.org/register',
+            registration_endpoint: 'http://127.0.0.1/register',
           }),
       });
       await expect(
@@ -653,11 +681,28 @@ describe('OAuthUtils', () => {
       },
     );
 
-    it('should reject metadataToOAuthConfig when endpoints do not match issuer origin', () => {
+    it('should allow valid cross-origin HTTPS endpoints in metadataToOAuthConfig while rejecting invalid schemes or userinfo', () => {
+      expect(
+        OAuthUtils.metadataToOAuthConfig({
+          issuer: 'https://accounts.google.com',
+          authorization_endpoint:
+            'https://accounts.google.com/o/oauth2/v2/auth',
+          token_endpoint: 'https://oauth2.googleapis.com/token',
+          registration_endpoint: 'https://register.googleapis.com/register',
+        }),
+      ).toEqual({
+        authorizationUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+        issuer: 'https://accounts.google.com',
+        tokenUrl: 'https://oauth2.googleapis.com/token',
+        registrationUrl: 'https://register.googleapis.com/register',
+        scopes: [],
+        authorizationResponseIssParameterSupported: false,
+      });
+
       expect(() =>
         OAuthUtils.metadataToOAuthConfig({
           issuer: 'https://auth.example.com',
-          authorization_endpoint: 'https://other.example.com/authorize',
+          authorization_endpoint: 'javascript:alert(1)',
           token_endpoint: 'https://auth.example.com/token',
         }),
       ).toThrow(OAuthSecurityError);
@@ -666,16 +711,7 @@ describe('OAuthUtils', () => {
         OAuthUtils.metadataToOAuthConfig({
           issuer: 'https://auth.example.com',
           authorization_endpoint: 'https://auth.example.com/authorize',
-          token_endpoint: 'https://other.example.com/token',
-        }),
-      ).toThrow(OAuthSecurityError);
-
-      expect(() =>
-        OAuthUtils.metadataToOAuthConfig({
-          issuer: 'https://auth.example.com',
-          authorization_endpoint: 'https://auth.example.com/authorize',
-          token_endpoint: 'https://auth.example.com/token',
-          registration_endpoint: 'https://other.example.com/register',
+          token_endpoint: 'https://user@other.example.com/token',
         }),
       ).toThrow(OAuthSecurityError);
     });
@@ -802,7 +838,34 @@ describe('OAuthUtils', () => {
       });
     });
 
-    it('should reject WWW-Authenticate discovery when metadata has mismatched issuer or cross-origin token_endpoint', async () => {
+    it('should reject WWW-Authenticate discovery when metadata has mismatched issuer and allow valid cross-origin token_endpoint', async () => {
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              resource: 'https://example.com',
+              authorization_servers: ['https://auth.example.com'],
+            }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              issuer: 'https://other-issuer.example.org',
+              authorization_endpoint:
+                'https://other-issuer.example.org/authorize',
+              token_endpoint: 'https://other-issuer.example.org/token',
+            }),
+        });
+
+      await expect(
+        OAuthUtils.discoverOAuthFromWWWAuthenticate(
+          'Bearer realm="example", resource_metadata="https://example.com/.well-known/oauth-protected-resource"',
+          'https://example.com/',
+        ),
+      ).rejects.toThrow(OAuthSecurityError);
+
       mockFetch
         .mockResolvedValueOnce({
           ok: true,
@@ -817,17 +880,23 @@ describe('OAuthUtils', () => {
           json: () =>
             Promise.resolve({
               issuer: 'https://auth.example.com',
-              authorization_endpoint: 'https://auth.example.com/authorize',
-              token_endpoint: 'https://other.example.org/token',
+              authorization_endpoint: 'https://login.example.com/authorize',
+              token_endpoint: 'https://token.example.com/token',
             }),
         });
 
-      await expect(
-        OAuthUtils.discoverOAuthFromWWWAuthenticate(
+      const crossOriginResult =
+        await OAuthUtils.discoverOAuthFromWWWAuthenticate(
           'Bearer realm="example", resource_metadata="https://example.com/.well-known/oauth-protected-resource"',
           'https://example.com/',
-        ),
-      ).rejects.toThrow(OAuthSecurityError);
+        );
+      expect(crossOriginResult).toEqual({
+        authorizationUrl: 'https://login.example.com/authorize',
+        issuer: 'https://auth.example.com',
+        tokenUrl: 'https://token.example.com/token',
+        scopes: [],
+        authorizationResponseIssParameterSupported: false,
+      });
     });
   });
 

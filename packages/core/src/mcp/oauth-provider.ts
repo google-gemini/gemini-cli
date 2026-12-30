@@ -252,21 +252,10 @@ export class MCPOAuthProvider {
       );
     }
 
-    const discoveredRegistrationEndpoint = normalizeOptionalEndpointUrl(
+    normalizeOptionalEndpointUrl(
       discoveredMetadata.registration_endpoint,
       'registration_endpoint',
     );
-    if (discoveredRegistrationEndpoint !== undefined) {
-      const registrationOrigin = extractOAuthUrlOrigin(
-        discoveredRegistrationEndpoint,
-        'registration_endpoint',
-      );
-      if (registrationOrigin !== authUrl.origin) {
-        throw new OAuthSecurityError(
-          `OAuth registration_endpoint origin "${registrationOrigin}" does not match expected origin "${authUrl.origin}".`,
-        );
-      }
-    }
 
     debugLogger.debug(`   Selected issuer URL: ${selectedIssuer}`);
     return {
@@ -352,11 +341,6 @@ export class MCPOAuthProvider {
       coreEvents.emitFeedback('info', message);
     };
 
-    const hadExplicitAuthUrl = Boolean(config.authorizationUrl);
-    const hadExplicitTokenUrl = Boolean(config.tokenUrl);
-    const hadExplicitClientId = Boolean(config.clientId);
-    let usedDiscovery = false;
-
     const mergeDiscoveredConfig = (
       current: MCPOAuthConfig,
       discovered: MCPOAuthConfig,
@@ -370,15 +354,70 @@ export class MCPOAuthProvider {
           `Discovered OAuth issuer "${discovered.issuer ?? ''}" does not match configured issuer "${current.issuer}".`,
         );
       }
-      const mergedRegistrationUrl =
-        normalizeOptionalEndpointUrl(
-          current.registrationUrl,
-          'registration_endpoint',
-        ) ??
-        normalizeOptionalEndpointUrl(
-          discovered.registrationUrl,
+      const endpointChecks: Array<{
+        configuredUrl: string | undefined;
+        discoveredUrl: string | undefined;
+        label: string;
+        field: string;
+      }> = [
+        {
+          configuredUrl: current.authorizationUrl,
+          discoveredUrl: discovered.authorizationUrl,
+          label: 'authorization_endpoint',
+          field: 'authorizationUrl',
+        },
+        {
+          configuredUrl: current.tokenUrl,
+          discoveredUrl: discovered.tokenUrl,
+          label: 'token_endpoint',
+          field: 'tokenUrl',
+        },
+      ];
+      for (const check of endpointChecks) {
+        if (check.configuredUrl && check.discoveredUrl) {
+          const configuredOrigin = extractOAuthUrlOrigin(
+            check.configuredUrl,
+            check.label,
+          );
+          const discoveredEndpointOrigin = extractOAuthUrlOrigin(
+            check.discoveredUrl,
+            check.label,
+          );
+          if (configuredOrigin !== discoveredEndpointOrigin) {
+            throw new OAuthSecurityError(
+              `Configured OAuth ${check.field} origin "${configuredOrigin}" does not match discovered origin "${discoveredEndpointOrigin}".`,
+            );
+          }
+        }
+      }
+      const configuredRegistrationUrl = normalizeOptionalEndpointUrl(
+        current.registrationUrl,
+        'registration_endpoint',
+      );
+      const discoveredRegistrationUrl = normalizeOptionalEndpointUrl(
+        discovered.registrationUrl,
+        'registration_endpoint',
+      );
+      if (
+        configuredRegistrationUrl !== undefined &&
+        discoveredRegistrationUrl !== undefined
+      ) {
+        const configuredRegOrigin = extractOAuthUrlOrigin(
+          configuredRegistrationUrl,
           'registration_endpoint',
         );
+        const discoveredRegOrigin = extractOAuthUrlOrigin(
+          discoveredRegistrationUrl,
+          'registration_endpoint',
+        );
+        if (configuredRegOrigin !== discoveredRegOrigin) {
+          throw new OAuthSecurityError(
+            `Configured OAuth registrationUrl origin "${configuredRegOrigin}" does not match discovered origin "${discoveredRegOrigin}".`,
+          );
+        }
+      }
+      const mergedRegistrationUrl =
+        configuredRegistrationUrl ?? discoveredRegistrationUrl;
       return {
         ...current,
         authorizationUrl:
@@ -398,7 +437,6 @@ export class MCPOAuthProvider {
 
     // If authorization URL or token URL is missing, try to discover OAuth configuration
     if ((!config.authorizationUrl || !config.tokenUrl) && mcpServerUrl) {
-      usedDiscovery = true;
       debugLogger.debug(`Starting OAuth for MCP server "${serverName}"…
 ✓ Incomplete OAuth endpoints; using OAuth discovery`);
 
@@ -476,61 +514,53 @@ export class MCPOAuthProvider {
       : isLoopbackUrl(config.authorizationUrl) ||
         isLoopbackUrl(config.tokenUrl);
 
-    const issuerOrigin = config.issuer
-      ? extractOAuthUrlOrigin(config.issuer, 'issuer')
-      : undefined;
-
-    // Explicit manual multi-origin configurations (e.g., Google OAuth where
-    // authorizationUrl is accounts.google.com and tokenUrl is oauth2.googleapis.com)
-    // are permitted only when authorizationUrl, tokenUrl, and clientId were all
-    // explicitly provided upfront without remote discovery. Even then, if an
-    // explicit issuer is configured, authorizationUrl must still match issuerOrigin.
-    const allowExplicitCrossOriginTokenUrl =
-      !usedDiscovery &&
-      hadExplicitAuthUrl &&
-      hadExplicitTokenUrl &&
-      hadExplicitClientId;
-
     const validatedAuthUrl = await validateOAuthEndpointUrl(
       config.authorizationUrl,
       {
         allowLoopback,
         allowPrivateNetwork: config.allowPrivateNetwork,
-        expectedOrigin: issuerOrigin,
       },
     );
     const authOrigin = new URL(validatedAuthUrl).origin;
 
-    const expectedTokenOrigin = allowExplicitCrossOriginTokenUrl
-      ? undefined
-      : (issuerOrigin ?? authOrigin);
     const validatedTokenUrl = await validateOAuthEndpointUrl(config.tokenUrl, {
       allowLoopback,
       allowPrivateNetwork: config.allowPrivateNetwork,
-      expectedOrigin: expectedTokenOrigin,
     });
     const tokenOrigin = new URL(validatedTokenUrl).origin;
 
-    const pinnedRegistrationOrigin = issuerOrigin ?? authOrigin;
     const configuredRegistrationUrl = normalizeOptionalEndpointUrl(
       config.registrationUrl,
       'registration_endpoint',
     );
     config = { ...config, registrationUrl: configuredRegistrationUrl };
+    let registrationOrigin: string | undefined;
     if (configuredRegistrationUrl !== undefined) {
-      await validateOAuthEndpointUrl(configuredRegistrationUrl, {
-        allowLoopback,
-        allowPrivateNetwork: config.allowPrivateNetwork,
-        expectedOrigin: pinnedRegistrationOrigin,
-      });
+      const validatedRegistrationUrl = await validateOAuthEndpointUrl(
+        configuredRegistrationUrl,
+        {
+          allowLoopback,
+          allowPrivateNetwork: config.allowPrivateNetwork,
+        },
+      );
+      registrationOrigin = new URL(validatedRegistrationUrl).origin;
     }
 
     // Obtain user consent displaying target origin(s) strictly BEFORE starting
     // the callback server or performing Dynamic Client Registration
-    const originDetails =
-      tokenOrigin !== authOrigin
-        ? `Authorization origin: ${authOrigin}, Token origin: ${tokenOrigin}`
-        : `Authorization origin: ${authOrigin}`;
+    const originParts = [`Authorization origin: ${authOrigin}`];
+    if (tokenOrigin !== authOrigin) {
+      originParts.push(`Token origin: ${tokenOrigin}`);
+    }
+    if (
+      !config.clientId &&
+      registrationOrigin &&
+      registrationOrigin !== authOrigin &&
+      registrationOrigin !== tokenOrigin
+    ) {
+      originParts.push(`Registration origin: ${registrationOrigin}`);
+    }
+    const originDetails = originParts.join(', ');
     const userConsent = await getConsentForOauth(
       `Authentication required for MCP Server: '${serverName}' (${originDetails}).`,
     );
@@ -607,7 +637,6 @@ export class MCPOAuthProvider {
             config,
             redirectPort,
             mcpServerUrl,
-            pinnedRegistrationOrigin,
           );
 
           config.clientId = clientRegistration.client_id;
