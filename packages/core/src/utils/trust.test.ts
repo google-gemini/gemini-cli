@@ -120,6 +120,100 @@ describe('Trust Utility (Core)', () => {
     ).toBe(true);
   });
 
+  it('should prioritize shorter sibling DO_NOT_TRUST over longer stored TRUST_PARENT rule', () => {
+    const config = {
+      [path.resolve('/workspace/long-infrastructure-service-module')]:
+        TrustLevel.TRUST_PARENT,
+      [path.resolve('/workspace/short')]: TrustLevel.DO_NOT_TRUST,
+    };
+    fs.writeFileSync(trustedFoldersPath, JSON.stringify(config));
+
+    const folders = loadTrustedFolders();
+
+    expect(folders.isPathTrusted(path.resolve('/workspace/short'))).toBe(false);
+    expect(
+      folders.isPathTrusted(path.resolve('/workspace/short/src/index.ts')),
+    ).toBe(false);
+    expect(
+      folders.isPathTrusted(path.resolve('/workspace/other-sibling')),
+    ).toBe(true);
+    expect(
+      folders.isPathTrusted(
+        path.resolve('/workspace/long-infrastructure-service-module'),
+      ),
+    ).toBe(true);
+  });
+
+  it('should prioritize DO_NOT_TRUST on equal effective path ties regardless of rule order', () => {
+    const trustParentFirst = {
+      [path.resolve('/workspace/sub')]: TrustLevel.TRUST_PARENT,
+      [path.resolve('/workspace')]: TrustLevel.DO_NOT_TRUST,
+    };
+    fs.writeFileSync(trustedFoldersPath, JSON.stringify(trustParentFirst));
+
+    let folders = loadTrustedFolders();
+    expect(folders.isPathTrusted(path.resolve('/workspace'))).toBe(false);
+    expect(folders.isPathTrusted(path.resolve('/workspace/other'))).toBe(false);
+
+    resetTrustedFoldersForTesting();
+
+    const distrustFirst = {
+      [path.resolve('/workspace')]: TrustLevel.DO_NOT_TRUST,
+      [path.resolve('/workspace/sub')]: TrustLevel.TRUST_PARENT,
+    };
+    fs.writeFileSync(trustedFoldersPath, JSON.stringify(distrustFirst));
+
+    folders = loadTrustedFolders();
+    expect(folders.isPathTrusted(path.resolve('/workspace'))).toBe(false);
+    expect(folders.isPathTrusted(path.resolve('/workspace/other'))).toBe(false);
+  });
+
+  it('should respect nested TRUST_FOLDER inside DO_NOT_TRUST despite longer sibling TRUST_PARENT', () => {
+    const config = {
+      [path.resolve('/workspace/very-long-sibling-project-name')]:
+        TrustLevel.TRUST_PARENT,
+      [path.resolve('/workspace/a')]: TrustLevel.DO_NOT_TRUST,
+      [path.resolve('/workspace/a/b')]: TrustLevel.TRUST_FOLDER,
+    };
+    fs.writeFileSync(trustedFoldersPath, JSON.stringify(config));
+
+    const folders = loadTrustedFolders();
+
+    expect(folders.isPathTrusted(path.resolve('/workspace/a'))).toBe(false);
+    expect(folders.isPathTrusted(path.resolve('/workspace/a/x'))).toBe(false);
+    expect(folders.isPathTrusted(path.resolve('/workspace/a/b/c'))).toBe(true);
+    expect(folders.isPathTrusted(path.resolve('/workspace/other'))).toBe(true);
+  });
+
+  it('should handle sibling DO_NOT_TRUST vs TRUST_PARENT on real filesystem directories', async () => {
+    const workspaceDir = path.join(tempDir, 'workspace');
+    const longProjectDir = path.join(
+      workspaceDir,
+      'long-infrastructure-service-module',
+    );
+    const shortUntrustedDir = path.join(workspaceDir, 'short');
+    const nestedFile = path.join(shortUntrustedDir, 'src', 'index.ts');
+
+    fs.mkdirSync(longProjectDir, { recursive: true });
+    fs.mkdirSync(path.dirname(nestedFile), { recursive: true });
+    fs.writeFileSync(nestedFile, '// test');
+
+    const folders = loadTrustedFolders();
+    await folders.setValue(longProjectDir, TrustLevel.TRUST_PARENT);
+    await folders.setValue(shortUntrustedDir, TrustLevel.DO_NOT_TRUST);
+
+    resetTrustedFoldersForTesting();
+
+    const result = checkPathTrust({
+      path: shortUntrustedDir,
+      isFolderTrustEnabled: true,
+    });
+    expect(result).toEqual({ isTrusted: false, source: 'file' });
+
+    const reloaded = loadTrustedFolders();
+    expect(reloaded.isPathTrusted(nestedFile)).toBe(false);
+  });
+
   it('should save config correctly', async () => {
     const folders = loadTrustedFolders();
     const testPath = path.resolve('/new/trusted/path');
