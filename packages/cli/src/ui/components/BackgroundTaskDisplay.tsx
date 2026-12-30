@@ -61,6 +61,29 @@ const formatShellCommandForDisplay = (command: string, maxWidth: number) => {
     : commandFirstLine;
 };
 
+interface BackgroundTaskExitStatus {
+  label: string;
+  color: string;
+}
+
+// Mirrors list_background_processes: a signal-terminated process has no
+// meaningful exit code (node-pty reports 0), so show only the signal.
+export const getBackgroundTaskExitStatus = (
+  task: Pick<BackgroundTask, 'status' | 'exitCode' | 'signal'>,
+): BackgroundTaskExitStatus | null => {
+  if (task.status !== 'exited') return null;
+  if (task.signal) {
+    return { label: `(Signal: ${task.signal})`, color: theme.status.error };
+  }
+  if (typeof task.exitCode === 'number') {
+    return {
+      label: `(Exit Code: ${task.exitCode})`,
+      color: task.exitCode === 0 ? theme.status.success : theme.status.error,
+    };
+  }
+  return null;
+};
+
 export const BackgroundTaskDisplay = ({
   shells,
   activePid,
@@ -314,8 +337,9 @@ export const BackgroundTaskDisplay = ({
       );
 
       let label = `${index + 1}: ${truncatedCommand} (PID: ${shell.pid})`;
-      if (shell.status === 'exited') {
-        label += ` (Exit Code: ${shell.exitCode})`;
+      const exitStatus = getBackgroundTaskExitStatus(shell);
+      if (exitStatus) {
+        label += ` ${exitStatus.label}`;
       }
 
       return {
@@ -369,21 +393,13 @@ export const BackgroundTaskDisplay = ({
                 shell.command,
                 maxCommandLength,
               );
+              const exitStatus = getBackgroundTaskExitStatus(shell);
 
               return (
                 <Text>
                   {truncatedCommand} (PID: {shell.pid})
-                  {shell.status === 'exited' ? (
-                    <Text
-                      color={
-                        shell.exitCode === 0
-                          ? theme.status.success
-                          : theme.status.error
-                      }
-                    >
-                      {' '}
-                      (Exit Code: {shell.exitCode})
-                    </Text>
+                  {exitStatus ? (
+                    <Text color={exitStatus.color}> {exitStatus.label}</Text>
                   ) : null}
                 </Text>
               );

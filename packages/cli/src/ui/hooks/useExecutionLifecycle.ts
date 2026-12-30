@@ -266,24 +266,27 @@ export const useExecutionLifecycle = (
       });
 
       // Subscribe to exit via ExecutionLifecycleService (works for all execution types)
-      const exitUnsubscribe = ExecutionLifecycleService.onExit(pid, (code) => {
-        dispatch({
-          type: 'UPDATE_TASK',
-          pid,
-          update: { status: 'exited', exitCode: code },
-        });
-        // Auto-dismiss for inject/notify (output was delivered to conversation).
-        // Silent tasks stay in the UI until manually dismissed.
-        if (completionBehavior !== 'silent') {
-          dispatch({ type: 'DISMISS_TASK', pid });
-        }
-        const unsub = m.subscriptions.get(pid);
-        if (unsub) {
-          unsub();
-          m.subscriptions.delete(pid);
-        }
-        m.backgroundedPids.delete(pid);
-      });
+      const exitUnsubscribe = ExecutionLifecycleService.onExit(
+        pid,
+        (code, signal) => {
+          dispatch({
+            type: 'UPDATE_TASK',
+            pid,
+            update: { status: 'exited', exitCode: code, signal },
+          });
+          // Auto-dismiss for inject/notify (output was delivered to conversation).
+          // Silent tasks stay in the UI until manually dismissed.
+          if (completionBehavior !== 'silent') {
+            dispatch({ type: 'DISMISS_TASK', pid });
+          }
+          const unsub = m.subscriptions.get(pid);
+          if (unsub) {
+            unsub();
+            m.subscriptions.delete(pid);
+          }
+          m.backgroundedPids.delete(pid);
+        },
+      );
 
       // Subscribe to output via ExecutionLifecycleService (works for all execution types)
       const dataUnsubscribe = ExecutionLifecycleService.subscribe(

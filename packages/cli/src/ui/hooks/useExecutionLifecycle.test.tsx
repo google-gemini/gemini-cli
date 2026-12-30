@@ -1050,6 +1050,33 @@ describe('useExecutionLifecycle', () => {
       expect(result.current.backgroundTasks.has(999)).toBe(false);
     });
 
+    it('should preserve the exit signal for silent background tasks', async () => {
+      const { result } = await renderProcessorHook();
+
+      act(() => {
+        result.current.registerBackgroundTask(1001, 'sleep 300', '', 'silent');
+      });
+
+      const exitCallback = mockLifecycleOnExit.mock.calls.find(
+        (call) => call[0] === 1001,
+      )?.[1];
+      expect(exitCallback).toBeDefined();
+
+      if (exitCallback) {
+        act(() => {
+          exitCallback(0, 15);
+        });
+      }
+
+      expect(result.current.backgroundTasks.get(1001)).toEqual(
+        expect.objectContaining({
+          status: 'exited',
+          exitCode: 0,
+          signal: 15,
+        }),
+      );
+    });
+
     it('should NOT trigger re-render on background shell output when visible', async () => {
       const { result, getRenderCount } = await renderProcessorHook();
 

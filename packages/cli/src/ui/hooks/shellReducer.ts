@@ -18,6 +18,7 @@ export interface BackgroundTask {
   binaryBytesReceived: number;
   status: 'running' | 'exited';
   exitCode?: number;
+  signal?: number;
   completionBehavior?: CompletionBehavior;
 }
 
