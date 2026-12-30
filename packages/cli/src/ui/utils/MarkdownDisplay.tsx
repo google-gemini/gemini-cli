@@ -143,7 +143,11 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
         addContentBlock(
           <Box key={key}>
             <Text wrap="wrap" color={responseColor}>
-              <RenderInline text={line} defaultColor={responseColor} />
+              <RenderInline
+                text={line}
+                defaultColor={responseColor}
+                maxWidth={terminalWidth}
+              />
             </Text>
           </Box>,
         );
@@ -182,7 +186,11 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
         addContentBlock(
           <Box key={key}>
             <Text wrap="wrap" color={responseColor}>
-              <RenderInline text={line} defaultColor={responseColor} />
+              <RenderInline
+                text={line}
+                defaultColor={responseColor}
+                maxWidth={terminalWidth}
+              />
             </Text>
           </Box>,
         );
@@ -196,48 +204,23 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
     } else if (headerMatch) {
       const level = headerMatch[1].length;
       const headerText = headerMatch[2];
-      let headerNode: React.ReactNode = null;
-      switch (level) {
-        case 1:
-          headerNode = (
-            <Text bold color={theme.text.link}>
-              <RenderInline text={headerText} defaultColor={theme.text.link} />
-            </Text>
-          );
-          break;
-        case 2:
-          headerNode = (
-            <Text bold color={theme.text.link}>
-              <RenderInline text={headerText} defaultColor={theme.text.link} />
-            </Text>
-          );
-          break;
-        case 3:
-          headerNode = (
-            <Text bold color={responseColor}>
-              <RenderInline text={headerText} defaultColor={responseColor} />
-            </Text>
-          );
-          break;
-        case 4:
-          headerNode = (
-            <Text italic color={theme.text.secondary}>
-              <RenderInline
-                text={headerText}
-                defaultColor={theme.text.secondary}
-              />
-            </Text>
-          );
-          break;
-        default:
-          headerNode = (
-            <Text color={responseColor}>
-              <RenderInline text={headerText} defaultColor={responseColor} />
-            </Text>
-          );
-          break;
-      }
-      if (headerNode) addContentBlock(<Box key={key}>{headerNode}</Box>);
+      const headerColor =
+        level <= 2
+          ? theme.text.link
+          : level === 4
+            ? theme.text.secondary
+            : responseColor;
+      addContentBlock(
+        <Box key={key}>
+          <Text bold={level <= 3} italic={level === 4} color={headerColor}>
+            <RenderInline
+              text={headerText}
+              defaultColor={headerColor}
+              maxWidth={terminalWidth}
+            />
+          </Text>
+        </Box>,
+      );
     } else if (ulMatch) {
       const leadingWhitespace = ulMatch[1];
       const marker = ulMatch[2];
@@ -248,6 +231,7 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
           itemText={itemText}
           type="ul"
           marker={marker}
+          terminalWidth={terminalWidth}
           leadingWhitespace={leadingWhitespace}
         />,
       );
@@ -261,6 +245,7 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
           itemText={itemText}
           type="ol"
           marker={marker}
+          terminalWidth={terminalWidth}
           leadingWhitespace={leadingWhitespace}
         />,
       );
@@ -276,7 +261,11 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
         addContentBlock(
           <Box key={key}>
             <Text wrap="wrap" color={responseColor}>
-              <RenderInline text={line} defaultColor={responseColor} />
+              <RenderInline
+                text={line}
+                defaultColor={responseColor}
+                maxWidth={terminalWidth}
+              />
             </Text>
           </Box>,
         );
@@ -403,6 +392,7 @@ interface RenderListItemProps {
   itemText: string;
   type: 'ul' | 'ol';
   marker: string;
+  terminalWidth: number;
   leadingWhitespace?: string;
 }
 
@@ -410,25 +400,27 @@ const RenderListItemInternal: React.FC<RenderListItemProps> = ({
   itemText,
   type,
   marker,
+  terminalWidth,
   leadingWhitespace = '',
 }) => {
   const prefix = type === 'ol' ? `${marker}. ` : `${marker} `;
   const prefixWidth = prefix.length;
   // Account for leading whitespace (indentation level) plus the standard prefix padding
-  const indentation = leadingWhitespace.length;
+  const paddingLeft = leadingWhitespace.length + LIST_ITEM_PREFIX_PADDING;
   const listResponseColor = theme.text.response ?? theme.text.primary;
 
   return (
-    <Box
-      paddingLeft={indentation + LIST_ITEM_PREFIX_PADDING}
-      flexDirection="row"
-    >
+    <Box paddingLeft={paddingLeft} flexDirection="row">
       <Box width={prefixWidth} flexShrink={0}>
         <Text color={listResponseColor}>{prefix}</Text>
       </Box>
       <Box flexGrow={LIST_ITEM_TEXT_FLEX_GROW}>
         <Text wrap="wrap" color={listResponseColor}>
-          <RenderInline text={itemText} defaultColor={listResponseColor} />
+          <RenderInline
+            text={itemText}
+            defaultColor={listResponseColor}
+            maxWidth={Math.max(1, terminalWidth - paddingLeft - prefixWidth)}
+          />
         </Text>
       </Box>
     </Box>
