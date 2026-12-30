@@ -102,6 +102,8 @@ export class ExitPlanModeInvocation extends BaseToolInvocation<
   private confirmationOutcome: ToolConfirmationOutcome | null = null;
   private approvalPayload: ToolExitPlanModeConfirmationPayload | null = null;
   private planValidationError: string | null = null;
+  private planValidated = false;
+  private approvedByPolicy = false;
 
   constructor(
     params: ExitPlanModeParams,
@@ -113,24 +115,27 @@ export class ExitPlanModeInvocation extends BaseToolInvocation<
     super(params, messageBus, toolName, toolDisplayName);
   }
 
-  override async shouldConfirmExecute(
-    abortSignal: AbortSignal,
-  ): Promise<ToolExitPlanModeConfirmationDetails | false> {
-    const resolvedPlanPath = this.getResolvedPlanPath();
-
+  private async validatePlan(resolvedPlanPath: string): Promise<string | null> {
     const pathError = await validatePlanPath(
       this.params.plan_filename,
       this.config.storage.getPlansDir(),
       this.config.getProjectRoot(),
     );
     if (pathError) {
-      this.planValidationError = pathError;
-      return false;
+      return pathError;
     }
 
-    const contentError = await validatePlanContent(resolvedPlanPath);
-    if (contentError) {
-      this.planValidationError = contentError;
+    return validatePlanContent(resolvedPlanPath);
+  }
+
+  override async shouldConfirmExecute(
+    abortSignal: AbortSignal,
+  ): Promise<ToolExitPlanModeConfirmationDetails | false> {
+    const resolvedPlanPath = this.getResolvedPlanPath();
+
+    this.planValidationError = await this.validatePlan(resolvedPlanPath);
+    this.planValidated = true;
+    if (this.planValidationError) {
       return false;
     }
 
@@ -144,8 +149,9 @@ export class ExitPlanModeInvocation extends BaseToolInvocation<
     }
 
     if (decision === 'allow') {
-      // If policy is allow, auto-approve with default settings and execute.
+      // If policy is allow, auto-approve with the policy-permitted mode and execute.
       this.confirmationOutcome = ToolConfirmationOutcome.ProceedOnce;
+      this.approvedByPolicy = true;
       this.approvalPayload = {
         approved: true,
         approvalMode: this.getAllowApprovalMode(),
@@ -189,6 +195,11 @@ export class ExitPlanModeInvocation extends BaseToolInvocation<
   async execute({ abortSignal: _signal }: ExecuteOptions): Promise<ToolResult> {
     const resolvedPlanPath = this.getResolvedPlanPath();
 
+    if (!this.planValidated) {
+      this.planValidationError = await this.validatePlan(resolvedPlanPath);
+      this.planValidated = true;
+    }
+
     if (this.planValidationError) {
       return {
         llmContent: this.planValidationError,
@@ -204,9 +215,11 @@ export class ExitPlanModeInvocation extends BaseToolInvocation<
       };
     }
 
-    // When a user policy grants `allow` for exit_plan_mode, the scheduler
+    // When a policy grants `allow` for exit_plan_mode, the scheduler
     // skips the confirmation phase entirely and shouldConfirmExecute is never
     // called, leaving approvalPayload null.
+    const isPolicyAutoApproved =
+      this.approvalPayload === null || this.approvedByPolicy;
     const payload = this.approvalPayload ?? {
       approved: true,
       approvalMode: this.getAllowApprovalMode(),
@@ -215,6 +228,14 @@ export class ExitPlanModeInvocation extends BaseToolInvocation<
       const newMode = payload.approvalMode ?? ApprovalMode.DEFAULT;
 
       if (newMode === ApprovalMode.PLAN) {
+        if (!this.config.isInteractive() && isPolicyAutoApproved) {
+          return {
+            llmContent: `Plan finalized at: ${resolvedPlanPath}
+
+Remaining in Plan mode (read-only) because the session was launched in Plan mode in a non-interactive environment. Provide the plan summary to the user without attempting to modify source code or run shell commands.`,
+            returnDisplay: `Plan finalized (read-only): ${resolvedPlanPath}`,
+          };
+        }
         throw new Error(`Unexpected approval mode: ${newMode}`);
       }
 
@@ -256,12 +277,21 @@ Ask the user for specific feedback on how to improve the plan.`,
 
   /**
    * Determines the approval mode to switch to when plan mode is exited via a policy ALLOW.
-   * In non-interactive environments, this defaults to YOLO to allow automated execution.
+   * In non-interactive environments, the session's launch approval mode acts as the ceiling
+   * so plan mode transitions can never escalate privileges beyond what the operator granted.
    */
   private getAllowApprovalMode(): ApprovalMode {
     if (!this.config.isInteractive()) {
-      // For non-interactive environment requires minimal user action, exit as YOLO mode for plan implementation.
-      return ApprovalMode.YOLO;
+      const launchMode = this.config.getLaunchApprovalMode();
+      if (
+        (launchMode === ApprovalMode.YOLO &&
+          this.config.isYoloModeDisabled()) ||
+        (launchMode === ApprovalMode.AUTO_EDIT &&
+          !this.config.isTrustedFolder())
+      ) {
+        return ApprovalMode.DEFAULT;
+      }
+      return launchMode;
     }
     // By default, YOLO mode in interactive environment cannot enter/exit plan mode.
     // Always exit plan mode and move to default approval mode if exit_plan_mode tool is configured with allow decision.
