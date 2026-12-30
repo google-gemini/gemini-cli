@@ -369,10 +369,20 @@ export class ShellToolInvocation extends BaseToolInvocation<
       cwd: this.params.dir_path
         ? path.resolve(targetDir, this.params.dir_path)
         : targetDir,
-      isPathWithinWorkspace: (absolutePath) =>
-        workspaceContext.isPathWithinWorkspace(absolutePath) ||
-        (resolvedProjectTempDir !== undefined &&
-          isSubpath(resolvedProjectTempDir, resolveToRealPath(absolutePath))),
+      isPathWithinWorkspace: (absolutePath) => {
+        try {
+          return (
+            workspaceContext.isPathWithinWorkspace(absolutePath) ||
+            (resolvedProjectTempDir !== undefined &&
+              isSubpath(
+                resolvedProjectTempDir,
+                resolveToRealPath(absolutePath),
+              ))
+          );
+        } catch {
+          return false;
+        }
+      },
     });
     let roots: string[] = [];
     try {
