@@ -1963,8 +1963,6 @@ Logging in with Google... Restarting Gemini CLI to continue.
 
   useIncludeDirsTrust(config, isTrustedFolder, historyManager, setCustomDialog);
 
-  const tabFocusTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-
   useEffect(() => {
     const handleTransientMessage = (payload: {
       message: string;
@@ -1994,9 +1992,6 @@ Logging in with Google... Restarting Gemini CLI to continue.
       appEvents.off(AppEvent.TransientMessage, handleTransientMessage);
       appEvents.off(AppEvent.SelectionWarning, handleSelectionWarning);
       appEvents.off(AppEvent.PasteTimeout, handlePasteTimeout);
-      if (tabFocusTimeoutRef.current) {
-        clearTimeout(tabFocusTimeoutRef.current);
-      }
     };
   }, [showTransientMessage]);
 
@@ -2329,27 +2324,12 @@ Logging in with Google... Restarting Gemini CLI to continue.
         (activePtyId || (isBackgroundTaskVisible && backgroundTasks.size > 0))
       ) {
         if (embeddedShellFocused) {
-          const capturedTime = lastOutputTimeRef.current;
-          if (tabFocusTimeoutRef.current)
-            clearTimeout(tabFocusTimeoutRef.current);
-          tabFocusTimeoutRef.current = setTimeout(() => {
-            if (lastOutputTimeRef.current === capturedTime) {
-              setEmbeddedShellFocused(false);
-            } else {
-              showTransientMessage({
-                text: 'Use Shift+Tab to unfocus',
-                type: TransientMessageType.Warning,
-              });
-            }
-          }, 150);
           return false;
         }
 
         const isIdle = Date.now() - lastOutputTimeRef.current >= 100;
 
         if (isIdle && !activePtyId && !isBackgroundTaskVisible) {
-          if (tabFocusTimeoutRef.current)
-            clearTimeout(tabFocusTimeoutRef.current);
           toggleBackgroundTasks();
           setEmbeddedShellFocused(true);
           if (backgroundTasks.size > 1) setIsBackgroundTaskListOpen(true);
@@ -2411,7 +2391,6 @@ Logging in with Google... Restarting Gemini CLI to continue.
       settings.merged.general.debugKeystrokeLogging,
       refreshStatic,
       setCopyModeEnabled,
-      tabFocusTimeoutRef,
       isAlternateBuffer,
       shortcutsHelpVisible,
       backgroundCurrentExecution,
@@ -2589,6 +2568,7 @@ Logging in with Google... Restarting Gemini CLI to continue.
   const showStatusWit = loadingPhrases === 'witty' || loadingPhrases === 'all';
 
   const showLoadingIndicator =
+    !shellModeActive &&
     (!embeddedShellFocused || isBackgroundTaskVisible) &&
     streamingState === StreamingState.Responding &&
     !hasPendingActionRequired;
