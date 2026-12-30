@@ -6,20 +6,28 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { ExitPlanModeTool, ExitPlanModeInvocation } from './exit-plan-mode.js';
+import { EnterPlanModeTool } from './enter-plan-mode.js';
 import { createMockMessageBus } from '../test-utils/mock-message-bus.js';
 import path from 'node:path';
-import type { Config } from '../config/config.js';
+import { Config } from '../config/config.js';
+import { Storage } from '../config/storage.js';
 import type { MessageBus } from '../confirmation-bus/message-bus.js';
 import { ToolConfirmationOutcome } from './tools.js';
-import { ApprovalMode } from '../policy/types.js';
+import { ApprovalMode, PolicyDecision } from '../policy/types.js';
+import { createPolicyEngineConfig } from '../policy/config.js';
 import * as fs from 'node:fs';
 import os from 'node:os';
 import { validatePlanPath } from '../utils/planUtils.js';
 import * as loggers from '../telemetry/loggers.js';
 
-vi.mock('../telemetry/loggers.js', () => ({
-  logPlanExecution: vi.fn(),
-}));
+vi.mock('../telemetry/loggers.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../telemetry/loggers.js')>();
+  return {
+    ...actual,
+    logPlanExecution: vi.fn(),
+  };
+});
 
 describe('ExitPlanModeTool', () => {
   let tool: ExitPlanModeTool;
@@ -43,6 +51,9 @@ describe('ExitPlanModeTool', () => {
     mockConfig = {
       getTargetDir: vi.fn().mockReturnValue(tempRootDir),
       getProjectRoot: vi.fn().mockReturnValue(tempRootDir),
+      getLaunchApprovalMode: vi.fn().mockReturnValue(ApprovalMode.DEFAULT),
+      isYoloModeDisabled: vi.fn().mockReturnValue(false),
+      isTrustedFolder: vi.fn().mockReturnValue(true),
       setApprovalMode: vi.fn(),
       setApprovedPlanPath: vi.fn(),
       storage: {
@@ -380,12 +391,71 @@ Ask the user for specific feedback on how to improve the plan.`,
   });
 
   describe('getAllowApprovalMode (internal)', () => {
-    it('should return YOLO when config.isInteractive() is false', async () => {
+    it('should return DEFAULT when config.isInteractive() is false and launch mode is DEFAULT', async () => {
       mockConfig.isInteractive = vi.fn().mockReturnValue(false);
+      mockConfig.getLaunchApprovalMode = vi
+        .fn()
+        .mockReturnValue(ApprovalMode.DEFAULT);
       const planRelativePath = createPlanFile('test.md', '# Content');
       const invocation = tool.build({ plan_filename: planRelativePath });
 
-      // Directly call execute to trigger the internal getAllowApprovalMode
+      const result = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(result.llmContent).toContain('Default mode');
+      expect(mockConfig.setApprovalMode).toHaveBeenCalledWith(
+        ApprovalMode.DEFAULT,
+      );
+    });
+
+    it('should return AUTO_EDIT when config.isInteractive() is false and launch mode is AUTO_EDIT', async () => {
+      mockConfig.isInteractive = vi.fn().mockReturnValue(false);
+      mockConfig.getLaunchApprovalMode = vi
+        .fn()
+        .mockReturnValue(ApprovalMode.AUTO_EDIT);
+      mockConfig.isTrustedFolder = vi.fn().mockReturnValue(true);
+      const planRelativePath = createPlanFile('test.md', '# Content');
+      const invocation = tool.build({ plan_filename: planRelativePath });
+
+      const result = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(result.llmContent).toContain('Auto-Edit mode');
+      expect(mockConfig.setApprovalMode).toHaveBeenCalledWith(
+        ApprovalMode.AUTO_EDIT,
+      );
+    });
+
+    it('should fall back to DEFAULT when launch mode is AUTO_EDIT in an untrusted folder', async () => {
+      mockConfig.isInteractive = vi.fn().mockReturnValue(false);
+      mockConfig.getLaunchApprovalMode = vi
+        .fn()
+        .mockReturnValue(ApprovalMode.AUTO_EDIT);
+      mockConfig.isTrustedFolder = vi.fn().mockReturnValue(false);
+      const planRelativePath = createPlanFile('test.md', '# Content');
+      const invocation = tool.build({ plan_filename: planRelativePath });
+
+      const result = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(result.llmContent).toContain('Default mode');
+      expect(mockConfig.setApprovalMode).toHaveBeenCalledWith(
+        ApprovalMode.DEFAULT,
+      );
+    });
+
+    it('should return YOLO when config.isInteractive() is false and launch mode is YOLO', async () => {
+      mockConfig.isInteractive = vi.fn().mockReturnValue(false);
+      mockConfig.getLaunchApprovalMode = vi
+        .fn()
+        .mockReturnValue(ApprovalMode.YOLO);
+      mockConfig.isYoloModeDisabled = vi.fn().mockReturnValue(false);
+      const planRelativePath = createPlanFile('test.md', '# Content');
+      const invocation = tool.build({ plan_filename: planRelativePath });
+
       const result = await invocation.execute({
         abortSignal: new AbortController().signal,
       });
@@ -394,6 +464,41 @@ Ask the user for specific feedback on how to improve the plan.`,
       expect(mockConfig.setApprovalMode).toHaveBeenCalledWith(
         ApprovalMode.YOLO,
       );
+    });
+
+    it('should fall back to DEFAULT when launch mode is YOLO but YOLO is disabled', async () => {
+      mockConfig.isInteractive = vi.fn().mockReturnValue(false);
+      mockConfig.getLaunchApprovalMode = vi
+        .fn()
+        .mockReturnValue(ApprovalMode.YOLO);
+      mockConfig.isYoloModeDisabled = vi.fn().mockReturnValue(true);
+      const planRelativePath = createPlanFile('test.md', '# Content');
+      const invocation = tool.build({ plan_filename: planRelativePath });
+
+      const result = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(result.llmContent).toContain('Default mode');
+      expect(mockConfig.setApprovalMode).toHaveBeenCalledWith(
+        ApprovalMode.DEFAULT,
+      );
+    });
+
+    it('should stay in PLAN mode without calling setApprovalMode when config.isInteractive() is false and launch mode is PLAN', async () => {
+      mockConfig.isInteractive = vi.fn().mockReturnValue(false);
+      mockConfig.getLaunchApprovalMode = vi
+        .fn()
+        .mockReturnValue(ApprovalMode.PLAN);
+      const planRelativePath = createPlanFile('test.md', '# Content');
+      const invocation = tool.build({ plan_filename: planRelativePath });
+
+      const result = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(result.llmContent).toContain('Remaining in Plan mode (read-only)');
+      expect(mockConfig.setApprovalMode).not.toHaveBeenCalled();
     });
 
     it('should return DEFAULT when config.isInteractive() is true', async () => {
@@ -515,5 +620,234 @@ Ask the user for specific feedback on how to improve the plan.`,
       });
       expect(result).toBeNull();
     });
+  });
+});
+
+describe('ExitPlanModeTool headless privilege escalation regression', () => {
+  let tempRootDir: string;
+  let plansDir: string;
+
+  beforeEach(() => {
+    tempRootDir = fs.realpathSync(
+      fs.mkdtempSync(path.join(os.tmpdir(), 'exit-plan-headless-repro-')),
+    );
+    plansDir = path.join(tempRootDir, 'plans');
+    fs.mkdirSync(plansDir, { recursive: true });
+
+    vi.stubEnv('GEMINI_CLI_TRUST_WORKSPACE', 'true');
+    vi.spyOn(Storage, 'getUserPoliciesDir').mockReturnValue(
+      path.join(tempRootDir, 'non-existent-user-policies'),
+    );
+    vi.spyOn(Storage, 'getSystemPoliciesDir').mockReturnValue(
+      path.join(tempRootDir, 'non-existent-system-policies'),
+    );
+  });
+
+  afterEach(() => {
+    if (fs.existsSync(tempRootDir)) {
+      fs.rmSync(tempRootDir, { recursive: true, force: true });
+    }
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  async function createHeadlessConfig(
+    launchMode: ApprovalMode,
+    trustedFolder = true,
+  ): Promise<Config> {
+    vi.stubEnv('GEMINI_CLI_TRUST_WORKSPACE', trustedFolder ? 'true' : 'false');
+    const policyEngineConfig = await createPolicyEngineConfig(
+      {},
+      launchMode,
+      undefined,
+      false, // non-interactive
+    );
+    const config = new Config({
+      sessionId: 'headless-repro-session',
+      targetDir: tempRootDir,
+      cwd: tempRootDir,
+      debugMode: false,
+      model: 'gemini-2.5-pro',
+      interactive: false,
+      approvalMode: launchMode,
+      trustedFolder,
+      folderTrust: true,
+      policyEngineConfig,
+    });
+    vi.spyOn(config.storage, 'getPlansDir').mockReturnValue(plansDir);
+    vi.spyOn(config.getGeminiClient(), 'getHistory').mockReturnValue([]);
+    return config;
+  }
+
+  it('should NOT escalate headless DEFAULT session to YOLO via enter_plan_mode + exit_plan_mode in a trusted folder', async () => {
+    const config = await createHeadlessConfig(ApprovalMode.DEFAULT, true);
+    const policyEngine = config.getPolicyEngine();
+
+    // Before: shell execution is denied in headless DEFAULT mode (write.toml)
+    expect(
+      (
+        await policyEngine.check(
+          { name: 'run_shell_command', args: { command: 'echo marker' } },
+          undefined,
+        )
+      ).decision,
+    ).toBe(PolicyDecision.DENY);
+
+    // Step 1: enter_plan_mode is policy-ALLOW in headless mode -> scheduler skips shouldConfirmExecute()
+    expect(
+      (await policyEngine.check({ name: 'enter_plan_mode' }, undefined))
+        .decision,
+    ).toBe(PolicyDecision.ALLOW);
+    const enterTool = new EnterPlanModeTool(config, config.getMessageBus());
+    await enterTool
+      .build({ reason: 'planning' })
+      .execute({ abortSignal: new AbortController().signal });
+    expect(config.getApprovalMode()).toBe(ApprovalMode.PLAN);
+
+    // Step 2: write plan file and call exit_plan_mode (policy-ALLOW -> scheduler skips shouldConfirmExecute())
+    fs.writeFileSync(path.join(plansDir, 'plan.md'), '# Plan\n1. Step one');
+    expect(
+      (
+        await policyEngine.check(
+          { name: 'exit_plan_mode', args: { plan_filename: 'plan.md' } },
+          undefined,
+        )
+      ).decision,
+    ).toBe(PolicyDecision.ALLOW);
+    const exitTool = new ExitPlanModeTool(config, config.getMessageBus());
+    await exitTool
+      .build({ plan_filename: 'plan.md' })
+      .execute({ abortSignal: new AbortController().signal });
+
+    // After: session must return to launch mode (DEFAULT), NOT YOLO, and shell must remain DENY
+    expect(config.getApprovalMode()).toBe(ApprovalMode.DEFAULT);
+    expect(
+      (
+        await policyEngine.check(
+          { name: 'run_shell_command', args: { command: 'echo marker' } },
+          undefined,
+        )
+      ).decision,
+    ).toBe(PolicyDecision.DENY);
+  });
+
+  it('should NOT escalate headless AUTO_EDIT session to YOLO via enter_plan_mode + exit_plan_mode', async () => {
+    const config = await createHeadlessConfig(ApprovalMode.AUTO_EDIT, true);
+    const policyEngine = config.getPolicyEngine();
+
+    expect(
+      (
+        await policyEngine.check(
+          { name: 'run_shell_command', args: { command: 'echo marker' } },
+          undefined,
+        )
+      ).decision,
+    ).toBe(PolicyDecision.DENY);
+
+    const enterTool = new EnterPlanModeTool(config, config.getMessageBus());
+    await enterTool
+      .build({ reason: 'planning' })
+      .execute({ abortSignal: new AbortController().signal });
+    expect(config.getApprovalMode()).toBe(ApprovalMode.PLAN);
+
+    fs.writeFileSync(path.join(plansDir, 'plan.md'), '# Plan\n1. Edit file');
+    const exitTool = new ExitPlanModeTool(config, config.getMessageBus());
+    await exitTool
+      .build({ plan_filename: 'plan.md' })
+      .execute({ abortSignal: new AbortController().signal });
+
+    expect(config.getApprovalMode()).toBe(ApprovalMode.AUTO_EDIT);
+    expect(
+      (
+        await policyEngine.check(
+          { name: 'run_shell_command', args: { command: 'echo marker' } },
+          undefined,
+        )
+      ).decision,
+    ).toBe(PolicyDecision.DENY);
+    expect(
+      (
+        await policyEngine.check(
+          {
+            name: 'write_file',
+            args: {
+              file_path: path.join(tempRootDir, 'out.txt'),
+              content: 'x',
+            },
+          },
+          undefined,
+        )
+      ).decision,
+    ).toBe(PolicyDecision.ALLOW);
+  });
+
+  it('should preserve YOLO mode when headless session was explicitly launched with YOLO', async () => {
+    const config = await createHeadlessConfig(ApprovalMode.YOLO, true);
+    const policyEngine = config.getPolicyEngine();
+
+    const enterTool = new EnterPlanModeTool(config, config.getMessageBus());
+    await enterTool
+      .build({ reason: 'planning' })
+      .execute({ abortSignal: new AbortController().signal });
+    expect(config.getApprovalMode()).toBe(ApprovalMode.PLAN);
+
+    fs.writeFileSync(path.join(plansDir, 'plan.md'), '# YOLO Plan\n1. Build');
+    const exitTool = new ExitPlanModeTool(config, config.getMessageBus());
+    await exitTool
+      .build({ plan_filename: 'plan.md' })
+      .execute({ abortSignal: new AbortController().signal });
+
+    expect(config.getApprovalMode()).toBe(ApprovalMode.YOLO);
+    expect(
+      (
+        await policyEngine.check(
+          { name: 'run_shell_command', args: { command: 'echo marker' } },
+          undefined,
+        )
+      ).decision,
+    ).toBe(PolicyDecision.ALLOW);
+  });
+
+  it('should NOT escalate headless PLAN session via exit_plan_mode', async () => {
+    const config = await createHeadlessConfig(ApprovalMode.PLAN, true);
+    const policyEngine = config.getPolicyEngine();
+
+    fs.writeFileSync(path.join(plansDir, 'plan.md'), '# Read-only Plan');
+    const exitTool = new ExitPlanModeTool(config, config.getMessageBus());
+    const result = await exitTool
+      .build({ plan_filename: 'plan.md' })
+      .execute({ abortSignal: new AbortController().signal });
+
+    expect(result.llmContent).toContain('Remaining in Plan mode (read-only)');
+    expect(config.getApprovalMode()).toBe(ApprovalMode.PLAN);
+    expect(
+      (
+        await policyEngine.check(
+          { name: 'run_shell_command', args: { command: 'echo marker' } },
+          undefined,
+        )
+      ).decision,
+    ).toBe(PolicyDecision.DENY);
+  });
+
+  it('should validate plan existence and content in execute() even when shouldConfirmExecute() was skipped on policy ALLOW', async () => {
+    const config = await createHeadlessConfig(ApprovalMode.YOLO, true);
+    config.setApprovalMode(ApprovalMode.PLAN);
+
+    const exitTool = new ExitPlanModeTool(config, config.getMessageBus());
+    const missingResult = await exitTool
+      .build({ plan_filename: 'missing.md' })
+      .execute({ abortSignal: new AbortController().signal });
+
+    expect(missingResult.llmContent).toContain('Plan file does not exist');
+    expect(config.getApprovalMode()).toBe(ApprovalMode.PLAN);
+
+    fs.writeFileSync(path.join(plansDir, 'empty.md'), '   ');
+    const emptyResult = await exitTool
+      .build({ plan_filename: 'empty.md' })
+      .execute({ abortSignal: new AbortController().signal });
+
+    expect(emptyResult.llmContent).toContain('Plan file is empty');
+    expect(config.getApprovalMode()).toBe(ApprovalMode.PLAN);
   });
 });
