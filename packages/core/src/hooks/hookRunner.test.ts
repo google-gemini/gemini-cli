@@ -583,6 +583,113 @@ describe('HookRunner', () => {
       expect(executionOrder).toEqual(['./hook1.sh', './hook2.sh']);
     });
 
+    it.each([
+      {
+        label: 'decision=deny on AfterTool',
+        eventName: HookEventName.AfterTool,
+        payload: { decision: 'deny', reason: 'blocked' },
+      },
+      {
+        label: 'decision=block on BeforeTool',
+        eventName: HookEventName.BeforeTool,
+        payload: { decision: 'block', reason: 'blocked' },
+      },
+      {
+        label: 'continue=false on BeforeAgent',
+        eventName: HookEventName.BeforeAgent,
+        payload: { continue: false, stopReason: 'stopped' },
+      },
+    ])(
+      'should stop executing remaining hooks when $label',
+      async ({ eventName, payload }) => {
+        const configs: HookConfig[] = [
+          { name: 'guard', type: HookType.Command, command: './guard.sh' },
+          {
+            name: 'observer',
+            type: HookType.Command,
+            command: './observer.sh',
+          },
+        ];
+        const onHookStart = vi.fn();
+        const onHookEnd = vi.fn();
+
+        mockSpawn.mockStdoutOn.mockImplementation(
+          (event: string, callback: (data: Buffer) => void) => {
+            if (event === 'data') {
+              setImmediate(() =>
+                callback(Buffer.from(JSON.stringify(payload))),
+              );
+            }
+          },
+        );
+        mockSpawn.mockProcessOn.mockImplementation(
+          (event: string, callback: (code: number) => void) => {
+            if (event === 'close') {
+              setImmediate(() => callback(0));
+            }
+          },
+        );
+
+        const results = await hookRunner.executeHooksSequential(
+          configs,
+          eventName,
+          mockInput,
+          onHookStart,
+          onHookEnd,
+        );
+
+        expect(results).toHaveLength(1);
+        expect(spawn).toHaveBeenCalledTimes(1);
+        expect(onHookStart).toHaveBeenCalledTimes(1);
+        expect(onHookEnd).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('should not short-circuit non-blocking events such as BeforeToolSelection on deny', async () => {
+      const configs: HookConfig[] = [
+        { name: 'failing-logger', type: HookType.Command, command: './log.sh' },
+        { name: 'restrictor', type: HookType.Command, command: './allow.sh' },
+      ];
+      let callCount = 0;
+
+      mockSpawn.mockStdoutOn.mockImplementation(
+        (event: string, callback: (data: Buffer) => void) => {
+          if (event === 'data') {
+            callCount++;
+            const payload =
+              callCount === 1
+                ? { decision: 'deny', reason: 'command not found' }
+                : {
+                    hookSpecificOutput: {
+                      hookEventName: 'BeforeToolSelection',
+                      toolConfig: {
+                        mode: 'ANY',
+                        allowedFunctionNames: ['read_file'],
+                      },
+                    },
+                  };
+            setImmediate(() => callback(Buffer.from(JSON.stringify(payload))));
+          }
+        },
+      );
+      mockSpawn.mockProcessOn.mockImplementation(
+        (event: string, callback: (code: number) => void) => {
+          if (event === 'close') {
+            setImmediate(() => callback(0));
+          }
+        },
+      );
+
+      const results = await hookRunner.executeHooksSequential(
+        configs,
+        HookEventName.BeforeToolSelection,
+        mockInput,
+      );
+
+      expect(results).toHaveLength(2);
+      expect(spawn).toHaveBeenCalledTimes(2);
+    });
+
     it('should call onHookStart and onHookEnd callbacks sequentially', async () => {
       const configs: HookConfig[] = [
         { name: 'hook1', type: HookType.Command, command: './hook1.sh' },

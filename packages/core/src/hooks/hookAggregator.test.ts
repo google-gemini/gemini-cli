@@ -260,7 +260,7 @@ describe('HookAggregator', () => {
       expect(toolConfig?.allowedFunctionNames).toEqual([]);
     });
 
-    it('should merge tool configurations with ANY mode', () => {
+    it('should intersect allowedFunctionNames and keep ANY mode when non-empty', () => {
       const results: HookExecutionResult[] = [
         {
           hookConfig: {
@@ -275,7 +275,7 @@ describe('HookAggregator', () => {
               hookEventName: 'BeforeToolSelection',
               toolConfig: {
                 mode: 'AUTO',
-                allowedFunctionNames: ['tool1'],
+                allowedFunctionNames: ['tool1', 'tool2'],
               },
             },
           } as BeforeToolSelectionOutput,
@@ -311,14 +311,10 @@ describe('HookAggregator', () => {
       const output = aggregated.finalOutput as BeforeToolSelectionOutput;
       const toolConfig = output.hookSpecificOutput?.toolConfig;
       expect(toolConfig?.mode).toBe('ANY');
-      expect(toolConfig?.allowedFunctionNames).toEqual([
-        'tool1',
-        'tool2',
-        'tool3',
-      ]);
+      expect(toolConfig?.allowedFunctionNames).toEqual(['tool2']);
     });
 
-    it('should merge tool configurations with AUTO mode when all are AUTO', () => {
+    it('should return NONE mode when allowedFunctionNames intersections are empty', () => {
       const results: HookExecutionResult[] = [
         {
           hookConfig: {
@@ -368,8 +364,97 @@ describe('HookAggregator', () => {
       expect(aggregated.success).toBe(true);
       const output = aggregated.finalOutput as BeforeToolSelectionOutput;
       const toolConfig = output.hookSpecificOutput?.toolConfig;
+      expect(toolConfig?.mode).toBe('NONE');
+      expect(toolConfig?.allowedFunctionNames).toEqual([]);
+    });
+
+    it('should preserve AUTO mode when a single hook returns an empty allowlist', () => {
+      const results: HookExecutionResult[] = [
+        {
+          hookConfig: {
+            type: HookType.Command,
+            command: 'test-command',
+            timeout: 30000,
+          },
+          eventName: HookEventName.BeforeToolSelection,
+          success: true,
+          output: {
+            hookSpecificOutput: {
+              hookEventName: 'BeforeToolSelection',
+              toolConfig: {
+                mode: 'AUTO',
+                allowedFunctionNames: [],
+              },
+            },
+          } as BeforeToolSelectionOutput,
+          duration: 100,
+        },
+      ];
+
+      const aggregated = aggregator.aggregateResults(
+        results,
+        HookEventName.BeforeToolSelection,
+      );
+
+      expect(aggregated.success).toBe(true);
+      const output = aggregated.finalOutput as BeforeToolSelectionOutput;
+      const toolConfig = output.hookSpecificOutput?.toolConfig;
       expect(toolConfig?.mode).toBe('AUTO');
-      expect(toolConfig?.allowedFunctionNames).toEqual(['tool1', 'tool2']);
+      expect(toolConfig?.allowedFunctionNames).toEqual([]);
+    });
+
+    it('should ignore empty allowlist without NONE mode when intersecting with a non-empty list', () => {
+      const results: HookExecutionResult[] = [
+        {
+          hookConfig: {
+            type: HookType.Command,
+            command: 'test-command',
+            timeout: 30000,
+          },
+          eventName: HookEventName.BeforeToolSelection,
+          success: true,
+          output: {
+            hookSpecificOutput: {
+              hookEventName: 'BeforeToolSelection',
+              toolConfig: {
+                mode: 'AUTO',
+                allowedFunctionNames: [],
+              },
+            },
+          } as BeforeToolSelectionOutput,
+          duration: 100,
+        },
+        {
+          hookConfig: {
+            type: HookType.Command,
+            command: 'test-command',
+            timeout: 30000,
+          },
+          eventName: HookEventName.BeforeToolSelection,
+          success: true,
+          output: {
+            hookSpecificOutput: {
+              hookEventName: 'BeforeToolSelection',
+              toolConfig: {
+                mode: 'ANY',
+                allowedFunctionNames: ['read_file'],
+              },
+            },
+          } as BeforeToolSelectionOutput,
+          duration: 150,
+        },
+      ];
+
+      const aggregated = aggregator.aggregateResults(
+        results,
+        HookEventName.BeforeToolSelection,
+      );
+
+      expect(aggregated.success).toBe(true);
+      const output = aggregated.finalOutput as BeforeToolSelectionOutput;
+      const toolConfig = output.hookSpecificOutput?.toolConfig;
+      expect(toolConfig?.mode).toBe('ANY');
+      expect(toolConfig?.allowedFunctionNames).toEqual(['read_file']);
     });
   });
 

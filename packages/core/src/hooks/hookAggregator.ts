@@ -238,24 +238,26 @@ export class HookAggregator {
   }
 
   /**
-   * Merge tool selection outputs with specific logic for tool config
+   * Merge tool selection outputs with most-restrictive-wins semantics
    *
    * Tool Selection Strategy:
-   * - The intent is to provide a UNION of tools from all hooks
    * - If any hook specifies NONE mode, no tools are available (most restrictive wins)
-   * - If any hook specifies ANY mode (and no NONE), ANY mode is used
-   * - Otherwise AUTO mode is used
-   * - Function names are collected from all hooks and sorted for deterministic caching
-   *
-   * This means hooks can only add/enable tools, not filter them out individually.
-   * If one hook restricts and another re-enables, the union takes the re-enabled tool.
+   * - If multiple hooks specify non-empty allowedFunctionNames, take their
+   *   intersection so one hook cannot widen restrictions imposed by another
+   * - An empty allowedFunctionNames list without NONE mode is treated as no
+   *   function-name restriction for backward compatibility (use mode: 'NONE'
+   *   to disable all tools directly)
+   * - If the intersection of non-empty allowedFunctionNames lists is empty, fall
+   *   back to NONE mode with an empty allowlist
+   * - Otherwise use ANY mode if any hook specifies ANY, else AUTO mode
+   * - Function names are sorted for deterministic caching
    */
   private mergeToolSelectionOutputs(
     outputs: BeforeToolSelectionOutput[],
   ): BeforeToolSelectionOutput {
     const merged: BeforeToolSelectionOutput = {};
 
-    const allFunctionNames = new Set<string>();
+    let allowedFunctionNames: Set<string> | undefined;
     let hasNoneMode = false;
     let hasAnyMode = false;
 
@@ -272,10 +274,21 @@ export class HookAggregator {
         hasAnyMode = true;
       }
 
-      // Collect function names (union of all hooks)
-      if (toolConfig.allowedFunctionNames) {
-        for (const name of toolConfig.allowedFunctionNames) {
-          allFunctionNames.add(name);
+      // Intersect non-empty allowlists so a later hook cannot widen restrictions,
+      // while treating [] without NONE mode as no explicit function-name filter.
+      if (
+        toolConfig.allowedFunctionNames &&
+        toolConfig.allowedFunctionNames.length > 0
+      ) {
+        const currentSet = new Set(toolConfig.allowedFunctionNames);
+        if (allowedFunctionNames === undefined) {
+          allowedFunctionNames = currentSet;
+        } else {
+          for (const name of allowedFunctionNames) {
+            if (!currentSet.has(name)) {
+              allowedFunctionNames.delete(name);
+            }
+          }
         }
       }
     }
@@ -284,20 +297,23 @@ export class HookAggregator {
     let finalMode: FunctionCallingConfigMode;
     let finalFunctionNames: string[] = [];
 
-    if (hasNoneMode) {
-      // NONE mode wins - most restrictive
+    if (
+      hasNoneMode ||
+      (allowedFunctionNames !== undefined && allowedFunctionNames.size === 0)
+    ) {
+      // NONE mode or empty intersection wins - most restrictive
       finalMode = FunctionCallingConfigMode.NONE;
       finalFunctionNames = [];
     } else if (hasAnyMode) {
       // ANY mode if present (and no NONE)
       finalMode = FunctionCallingConfigMode.ANY;
       // Sort for deterministic output to ensure consistent caching
-      finalFunctionNames = Array.from(allFunctionNames).sort();
+      finalFunctionNames = Array.from(allowedFunctionNames ?? []).sort();
     } else {
       // Default to AUTO mode
       finalMode = FunctionCallingConfigMode.AUTO;
       // Sort for deterministic output to ensure consistent caching
-      finalFunctionNames = Array.from(allFunctionNames).sort();
+      finalFunctionNames = Array.from(allowedFunctionNames ?? []).sort();
     }
 
     merged.hookSpecificOutput = {
