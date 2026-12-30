@@ -102,6 +102,7 @@ vi.mock('./services/CommandService.js', () => ({
 vi.mock('./services/FileCommandLoader.js');
 vi.mock('./services/McpPromptLoader.js');
 vi.mock('./services/BuiltinCommandLoader.js');
+vi.mock('./services/SkillCommandLoader.js');
 
 describe('runNonInteractive', () => {
   let mockConfig: Config;
@@ -1710,6 +1711,9 @@ describe('runNonInteractive', () => {
     const { BuiltinCommandLoader } = await import(
       './services/BuiltinCommandLoader.js'
     );
+    const { SkillCommandLoader } = await import(
+      './services/SkillCommandLoader.js'
+    );
     mockGetCommands.mockReturnValue([]); // No commands found, so it will fall through
     const events: ServerGeminiStreamEvent[] = [
       { type: GeminiEventType.Content, value: 'Acknowledged' },
@@ -1735,16 +1739,19 @@ describe('runNonInteractive', () => {
     expect(McpPromptLoader).toHaveBeenCalledTimes(1);
     expect(McpPromptLoader).toHaveBeenCalledWith(mockConfig);
     expect(BuiltinCommandLoader).toHaveBeenCalledWith(mockConfig);
+    expect(SkillCommandLoader).toHaveBeenCalledTimes(1);
+    expect(SkillCommandLoader).toHaveBeenCalledWith(mockConfig);
 
     // Check that instances were passed to CommandService.create
     expect(mockCommandServiceCreate).toHaveBeenCalledTimes(1);
     const loadersArg = mockCommandServiceCreate.mock.calls[0][0];
-    expect(loadersArg).toHaveLength(3);
+    expect(loadersArg).toHaveLength(4);
     expect(loadersArg[0]).toBe(
       vi.mocked(BuiltinCommandLoader).mock.instances[0],
     );
     expect(loadersArg[1]).toBe(vi.mocked(McpPromptLoader).mock.instances[0]);
     expect(loadersArg[2]).toBe(vi.mocked(FileCommandLoader).mock.instances[0]);
+    expect(loadersArg[3]).toBe(vi.mocked(SkillCommandLoader).mock.instances[0]);
   });
 
   it('should allow a normally-excluded tool when --allowed-tools is set', async () => {

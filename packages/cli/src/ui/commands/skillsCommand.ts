@@ -131,6 +131,7 @@ async function linkAction(
     if (context.services.agentContext?.config) {
       await context.services.agentContext.config.reloadSkills();
     }
+    context.ui.reloadCommands();
   } catch (error) {
     context.ui.addItem({
       type: MessageType.ERROR,
