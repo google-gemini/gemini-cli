@@ -125,6 +125,28 @@ function canNegationMatchInsideDir(
  * unless there are negative patterns matching or under that directory.
  * This allows directory subtree pruning to identify the directory as ignored.
  */
+/**
+ * Strips unescaped trailing whitespace while preserving whitespace escaped with a backslash
+ * (e.g. `foo\ ` keeps the escaped space, while `foo\\ ` strips the unescaped space).
+ */
+export function trimUnescapedTrailingWhitespace(line: string): string {
+  let end = line.length;
+  while (end > 0 && /\s/.test(line[end - 1])) {
+    end--;
+  }
+  if (end === line.length) {
+    return line;
+  }
+  let backslashes = 0;
+  while (end - 1 - backslashes >= 0 && line[end - 1 - backslashes] === '\\') {
+    backslashes++;
+  }
+  if (backslashes % 2 === 1) {
+    return line.slice(0, end + 1);
+  }
+  return line.slice(0, end);
+}
+
 export function expandWildcardDirectoryPatterns(
   rawPatterns: string[],
   extraRawPatterns?: string[],
@@ -136,9 +158,10 @@ export function expandWildcardDirectoryPatterns(
     : rawPatterns;
 
   for (const p of allPatternSources) {
-    const trimmed = p.trim();
+    // Keep leading whitespace: git treats it as part of the pattern.
+    const trimmed = trimUnescapedTrailingWhitespace(p);
     if (trimmed.startsWith('!')) {
-      const neg = trimmed.slice(1).trim();
+      const neg = trimmed.slice(1);
       if (neg !== '') {
         negations.add(neg);
       }
@@ -148,7 +171,7 @@ export function expandWildcardDirectoryPatterns(
   const expanded: string[] = [];
   for (const p of rawPatterns) {
     expanded.push(p);
-    const trimmed = p.trim();
+    const trimmed = trimUnescapedTrailingWhitespace(p);
 
     if (trimmed.startsWith('!') || trimmed.startsWith('#')) {
       continue;

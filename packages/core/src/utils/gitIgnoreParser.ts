@@ -13,6 +13,7 @@ const ignore = ((ignorePkg as unknown as { default?: () => Ignore }).default ??
 import {
   getNormalizedRelativePath,
   expandWildcardDirectoryPatterns,
+  trimUnescapedTrailingWhitespace,
 } from './ignorePathUtils.js';
 import { isWithinRoot } from './fileUtils.js';
 
@@ -61,7 +62,9 @@ export class GitIgnoreParser implements GitIgnoreFilter {
   private loadPatternsForFile(patternsFilePath: string): string[] {
     let content: string;
     try {
-      content = fs.readFileSync(patternsFilePath, 'utf-8');
+      content = fs
+        .readFileSync(patternsFilePath, 'utf-8')
+        .replace(/^\uFEFF/, '');
     } catch {
       return [];
     }
@@ -105,10 +108,13 @@ export class GitIgnoreParser implements GitIgnoreFilter {
         return false;
       }
       try {
-        const content = fs.readFileSync(gitignorePath, 'utf-8');
+        const content = fs
+          .readFileSync(gitignorePath, 'utf-8')
+          .replace(/^\uFEFF/, '');
         result = false;
         for (const line of content.split(/\r\n|\n|\r/)) {
-          const trimmed = line.trim();
+          // Leading whitespace is part of the pattern. Only unescaped trailing spaces are insignificant.
+          const trimmed = trimUnescapedTrailingWhitespace(line);
           if (trimmed.startsWith('!') && trimmed.slice(1).trim() !== '') {
             result = true;
             break;
@@ -127,8 +133,7 @@ export class GitIgnoreParser implements GitIgnoreFilter {
       hasNestedNegation,
     );
     return expandedPatterns
-      .map((p) => p.trimStart())
-      .filter((p) => p !== '' && !p.startsWith('#'))
+      .filter((p) => p.trim() !== '' && !p.startsWith('#'))
       .map((p) => {
         const isNegative = p.startsWith('!');
         if (isNegative) {

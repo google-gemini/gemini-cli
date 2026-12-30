@@ -222,4 +222,115 @@ describe('GitIgnoreParser', () => {
       expect(parser.isIgnored('file.tmp', false)).toBe(true);
     });
   });
+
+  describe('Leading whitespace in patterns', () => {
+    beforeEach(async () => {
+      await setupGitRepo();
+    });
+
+    it('treats a leading space as part of the pattern', async () => {
+      await createTestFile('.gitignore', ' foo\n');
+
+      expect(parser.isIgnored('foo', false)).toBe(false);
+      expect(parser.isIgnored(' foo', false)).toBe(true);
+    });
+
+    it('treats a leading tab as part of the pattern', async () => {
+      await createTestFile('.gitignore', '\tfoo\n');
+
+      expect(parser.isIgnored('foo', false)).toBe(false);
+      expect(parser.isIgnored('\tfoo', false)).toBe(true);
+    });
+
+    it('does not treat a leading-space hash as a comment', async () => {
+      await createTestFile('.gitignore', ' #comment\n');
+
+      expect(parser.isIgnored('#comment', false)).toBe(false);
+      expect(parser.isIgnored(' #comment', false)).toBe(true);
+    });
+
+    it('still ignores blank lines that contain only whitespace', async () => {
+      await createTestFile('.gitignore', '   \nfoo\n');
+
+      expect(parser.isIgnored('foo', false)).toBe(true);
+      expect(parser.isIgnored('   ', false)).toBe(false);
+    });
+
+    it('keeps leading whitespace in a nested .gitignore', async () => {
+      await createTestFile('sub/.gitignore', ' foo\n');
+
+      expect(parser.isIgnored('sub/foo', false)).toBe(false);
+      expect(parser.isIgnored('sub/ foo', false)).toBe(true);
+    });
+
+    it('does not expand a leading-space directory wildcard onto the unspaced directory', async () => {
+      await createTestFile('.gitignore', ' build/**\n');
+
+      expect(parser.isIgnored('build/a.txt', false)).toBe(false);
+      expect(parser.isIgnored(' build/a.txt', false)).toBe(true);
+      expect(parser.isIgnored('build', true)).toBe(false);
+      expect(parser.isIgnored(' build', true)).toBe(true);
+    });
+
+    it('still strips insignificant trailing spaces', async () => {
+      await createTestFile('.gitignore', 'bar \n');
+
+      expect(parser.isIgnored('bar', false)).toBe(true);
+      expect(parser.isIgnored('bar ', false)).toBe(false);
+    });
+  });
+
+  it('should preserve escaped trailing spaces while stripping unescaped trailing spaces', async () => {
+    const { expandWildcardDirectoryPatterns, trimUnescapedTrailingWhitespace } =
+      await import('./ignorePathUtils.js');
+
+    expect(trimUnescapedTrailingWhitespace('foo   ')).toBe('foo');
+    expect(trimUnescapedTrailingWhitespace('foo\\ ')).toBe('foo\\ ');
+    expect(trimUnescapedTrailingWhitespace('foo\\   ')).toBe('foo\\ ');
+    expect(trimUnescapedTrailingWhitespace('foo\\\\ ')).toBe('foo\\\\');
+    expect(trimUnescapedTrailingWhitespace('foo\\\\\\ ')).toBe('foo\\\\\\ ');
+    expect(trimUnescapedTrailingWhitespace('!\\ ')).toBe('!\\ ');
+    expect(trimUnescapedTrailingWhitespace('   ')).toBe('');
+
+    // Negation with escaped trailing space should prevent dir/** expansion.
+    const expanded = expandWildcardDirectoryPatterns([
+      'dir/**',
+      '!dir/keep\\ ',
+    ]);
+    expect(expanded).not.toContain('/dir/');
+
+    // Unescaped trailing space after dir/** still expands; escaped trailing space does not.
+    expect(expandWildcardDirectoryPatterns(['dir/**   '])).toContain('/dir/');
+    expect(expandWildcardDirectoryPatterns(['dir/**\\ '])).not.toContain(
+      '/dir/',
+    );
+  });
+
+  describe('UTF-8 BOM handling', () => {
+    beforeEach(async () => {
+      await setupGitRepo();
+    });
+
+    it('strips a leading UTF-8 BOM in a nested .gitignore', async () => {
+      await createTestFile('web/.gitignore', '\uFEFFsecret.txt\n');
+
+      expect(parser.isIgnored('web/secret.txt', false)).toBe(true);
+    });
+
+    it('strips a leading UTF-8 BOM before a first-line negation', async () => {
+      await createTestFile('.gitignore', '*.log\n');
+      await createTestFile('sub/.gitignore', '\uFEFF!keep.log\n');
+
+      expect(parser.isIgnored('sub/drop.log', false)).toBe(true);
+      expect(parser.isIgnored('sub/keep.log', false)).toBe(false);
+    });
+
+    it('detects a first-line nested negation after a UTF-8 BOM when parent ignores the directory', async () => {
+      await createTestFile('.gitignore', 'sub/**\n');
+      await createTestFile('sub/.gitignore', '\uFEFF!keep.log\n');
+
+      expect(parser.isIgnored('sub/drop.log', false)).toBe(true);
+      expect(parser.isIgnored('sub/keep.log', false)).toBe(false);
+    });
+  });
 });
