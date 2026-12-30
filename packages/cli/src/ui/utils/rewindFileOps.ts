@@ -99,7 +99,7 @@ export function calculateTurnStats(
           addedLines += calculations.addedLines;
           removedLines += calculations.removedLines;
 
-          files.add(fileDiff.fileName);
+          files.add(fileDiff.filePath);
         }
       }
     }
@@ -149,7 +149,7 @@ export function calculateRewindImpact(
           const calculations = computeModelAddedAndRemovedLines(stats);
           addedLines += calculations.addedLines;
           removedLines += calculations.removedLines;
-          files.add(fileDiff.fileName);
+          files.add(fileDiff.filePath);
           details.push({
             fileName: fileDiff.fileName,
             diff: fileDiff.fileDiff,

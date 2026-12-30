@@ -194,6 +194,62 @@ describe('rewindFileOps', () => {
         removedLines: 2,
       });
     });
+
+    it('counts same-named files in different directories as distinct files', async () => {
+      const { getFileDiffFromResultDisplay, computeModelAddedAndRemovedLines } =
+        await import('@google/gemini-cli-core');
+      vi.mocked(getFileDiffFromResultDisplay).mockImplementation(
+        (resultDisplay) =>
+          ({
+            filePath: String(resultDisplay),
+            fileName: String(resultDisplay).split('/').pop(),
+            originalContent: 'old',
+            newContent: 'new',
+            isNewFile: false,
+            diffStat: {
+              model_added_lines: 0,
+              model_removed_lines: 0,
+              model_added_chars: 0,
+              model_removed_chars: 0,
+              user_added_lines: 0,
+              user_removed_lines: 0,
+              user_added_chars: 0,
+              user_removed_chars: 0,
+            },
+            fileDiff: 'diff',
+          }) as ReturnType<typeof getFileDiffFromResultDisplay>,
+      );
+      vi.mocked(computeModelAddedAndRemovedLines).mockReturnValue({
+        addedLines: 1,
+        removedLines: 1,
+      });
+
+      const userMsg = { type: 'user' } as unknown as MessageRecord;
+      const edit = (file: string) =>
+        ({
+          type: 'gemini',
+          toolCalls: [{ name: 'replace', args: {}, resultDisplay: file }],
+        }) as unknown as MessageRecord;
+      const conversation = {
+        messages: [
+          userMsg,
+          edit('client/index.ts'),
+          edit('server/index.ts'),
+          // Editing the same path again must not inflate the count.
+          edit('client/index.ts'),
+        ],
+      };
+
+      const result = calculateTurnStats(
+        conversation as unknown as ConversationRecord,
+        userMsg,
+      );
+      expect(result).toEqual({
+        fileCount: 2,
+        addedLines: 3,
+        removedLines: 3,
+      });
+    });
   });
 
   describe('isToolResponseMessage', () => {
@@ -342,6 +398,57 @@ describe('rewindFileOps', () => {
           { fileName: 'file2.ts', diff: 'diff2' },
         ],
       });
+    });
+
+    it('counts same-named files in different directories as distinct files', async () => {
+      const { getFileDiffFromResultDisplay, computeModelAddedAndRemovedLines } =
+        await import('@google/gemini-cli-core');
+      vi.mocked(getFileDiffFromResultDisplay).mockImplementation(
+        (resultDisplay) =>
+          ({
+            filePath: String(resultDisplay),
+            fileName: String(resultDisplay).split('/').pop(),
+            originalContent: 'old',
+            newContent: 'new',
+            isNewFile: false,
+            diffStat: {
+              model_added_lines: 0,
+              model_removed_lines: 0,
+              model_added_chars: 0,
+              model_removed_chars: 0,
+              user_added_lines: 0,
+              user_removed_lines: 0,
+              user_added_chars: 0,
+              user_removed_chars: 0,
+            },
+            fileDiff: 'diff',
+          }) as ReturnType<typeof getFileDiffFromResultDisplay>,
+      );
+      vi.mocked(computeModelAddedAndRemovedLines).mockReturnValue({
+        addedLines: 1,
+        removedLines: 1,
+      });
+
+      const userMsg = { type: 'user' } as unknown as MessageRecord;
+      const edit = (file: string) =>
+        ({
+          type: 'gemini',
+          toolCalls: [{ name: 'replace', args: {}, resultDisplay: file }],
+        }) as unknown as MessageRecord;
+      const conversation = {
+        messages: [
+          userMsg,
+          edit('client/index.ts'),
+          edit('server/index.ts'),
+          edit('client/index.ts'),
+        ],
+      };
+
+      const result = calculateRewindImpact(
+        conversation as unknown as ConversationRecord,
+        userMsg,
+      );
+      expect(result?.fileCount).toBe(2);
     });
   });
 
