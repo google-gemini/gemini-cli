@@ -178,15 +178,38 @@ class ReadBackgroundOutputInvocation extends BaseToolInvocation<
       );
 
       let content = '';
-      let position = 0;
+      let truncated = false;
+      let startsOnLineBoundary = true;
       try {
         const stats = await fileHandle.stat();
         const readSize = Math.min(stats.size, MAX_BUFFER_LOAD_CAP_BYTES);
-        position = Math.max(0, stats.size - readSize);
+        const position = Math.max(0, stats.size - readSize);
+        truncated = position > 0;
 
-        const buffer = Buffer.alloc(readSize);
-        await fileHandle.read(buffer, 0, readSize, position);
-        content = buffer.toString('utf-8');
+        // When starting mid-file, also read the preceding byte to learn whether
+        // the window begins exactly on a line boundary.
+        const lookbehind = truncated ? 1 : 0;
+        const buffer = Buffer.alloc(readSize + lookbehind);
+        // The log can shrink between stat() and read(), so only decode the
+        // bytes that were actually read.
+        const { bytesRead } = await fileHandle.read(
+          buffer,
+          0,
+          buffer.length,
+          position - lookbehind,
+        );
+
+        let start = Math.min(lookbehind, bytesRead);
+        if (truncated && bytesRead > 0) {
+          startsOnLineBoundary = buffer[0] === 0x0a;
+          if (!startsOnLineBoundary) {
+            // Skip the tail of a UTF-8 character that the byte cap cut in half.
+            while (start < bytesRead && (buffer[start] & 0xc0) === 0x80) {
+              start++;
+            }
+          }
+        }
+        content = buffer.toString('utf-8', start, bytesRead);
       } finally {
         await fileHandle.close();
       }
@@ -203,8 +226,12 @@ class ReadBackgroundOutputInvocation extends BaseToolInvocation<
         logLines.pop();
       }
 
-      // Discard first line if we started reading from middle of file to avoid partial lines
-      if (position > 0 && logLines.length > 0) {
+      // Discard a partial first line when we started reading mid-line, unless
+      // only blank lines follow it (an oversized line): keep its tail then.
+      if (
+        !startsOnLineBoundary &&
+        logLines.slice(1).some((line) => line.trim() !== '')
+      ) {
         logLines.shift();
       }
 
@@ -212,10 +239,14 @@ class ReadBackgroundOutputInvocation extends BaseToolInvocation<
       const tailLines = logLines.slice(-requestedLinesCount);
       const output = tailLines.join('\n');
 
-      const header =
-        requestedLinesCount < logLines.length
-          ? `Showing last ${requestedLinesCount} of ${logLines.length} lines:\n`
-          : 'Full Log Output:\n';
+      let header: string;
+      if (truncated) {
+        header = `Partial Log Output (last ${MAX_BUFFER_LOAD_CAP_BYTES / 1024} KB):\n`;
+      } else if (requestedLinesCount < logLines.length) {
+        header = `Showing last ${requestedLinesCount} of ${logLines.length} lines:\n`;
+      } else {
+        header = 'Full Log Output:\n';
+      }
 
       const responseContent = header + output;
 
