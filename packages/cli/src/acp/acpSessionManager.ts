@@ -17,7 +17,7 @@ import {
 import * as acp from '@agentclientprotocol/sdk';
 import { randomUUID } from 'node:crypto';
 import { loadSettings, type LoadedSettings } from '../config/settings.js';
-import { SessionSelector } from '../utils/sessionUtils.js';
+import { SessionError, SessionSelector } from '../utils/sessionUtils.js';
 import { Session } from './acpSession.js';
 import { AcpFileSystemService } from './acpFileSystemService.js';
 import { getAcpErrorMessage } from './acpErrors.js';
@@ -239,10 +239,17 @@ export class AcpSessionManager {
     await storage.initialize();
     const sessionSelector = new SessionSelector(storage);
 
-    const { sessionData, sessionPath } = await sessionSelector.resolveSession(
-      sessionId,
-      { allowEmpty: true },
-    );
+    const resolvedSession = await sessionSelector
+      .resolveSession(sessionId, { allowEmpty: true })
+      .catch((error) => {
+        if (error instanceof SessionError) {
+          throw new acp.RequestError(-32002, 'Resource not found', {
+            sessionId,
+          });
+        }
+        throw error;
+      });
+    const { sessionData, sessionPath } = resolvedSession;
 
     const existingSession = this.sessions.get(sessionId);
     if (existingSession) {

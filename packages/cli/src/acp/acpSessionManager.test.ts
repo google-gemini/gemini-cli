@@ -556,7 +556,14 @@ describe('AcpSessionManager', () => {
           },
           {},
         ),
-      ).rejects.toThrow('Invalid session identifier');
+      ).rejects.toSatisfy((error) => {
+        expect(error).toBeInstanceOf(acp.RequestError);
+        expect((error as acp.RequestError).code).toBe(-32002);
+        expect((error as acp.RequestError).data).toEqual({
+          sessionId: `non-existent-id-${i}`,
+        });
+        return true;
+      });
     }
 
     // Verify no listeners were leaked
