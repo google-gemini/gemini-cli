@@ -1427,6 +1427,10 @@ function getFuzzyMatchFeedback(editData: CalculatedEdit): string | null {
   return null;
 }
 
+function comparisonOperators(text: string): string | undefined {
+  return text.match(/[<>]=?|[!=]==?/g)?.join(' ');
+}
+
 async function calculateFuzzyReplacement(
   config: Config,
   context: ReplacementContext,
@@ -1465,6 +1469,7 @@ async function calculateFuzzyReplacement(
   const N = searchLines.length;
   const candidates: Array<{ index: number; score: number }> = [];
   const searchBlock = searchLines.join('\n');
+  const searchOperators = comparisonOperators(searchBlock);
 
   // Sliding window
   for (let i = 0; i <= sourceLines.length - N; i++) {
@@ -1490,7 +1495,11 @@ async function calculateFuzzyReplacement(
     const weightedDist = d_norm + (d_raw - d_norm) * WHITESPACE_PENALTY_FACTOR;
     const score = weightedDist / searchBlock.length;
 
-    if (score <= FUZZY_MATCH_THRESHOLD) {
+    // A one-character difference can invert a condition, even in a long block.
+    if (
+      score <= FUZZY_MATCH_THRESHOLD &&
+      comparisonOperators(windowText) === searchOperators
+    ) {
       candidates.push({ index: i, score });
     }
   }
