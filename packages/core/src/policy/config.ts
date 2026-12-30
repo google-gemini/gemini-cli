@@ -549,7 +549,7 @@ export async function createPolicyEngineConfig(
       settings.tools.allowed,
       ALLOWED_TOOLS_FLAG_PRIORITY,
       'Settings (Tools Allowed)',
-      undefined,
+      nonPlanModes,
       true,
     );
   }
