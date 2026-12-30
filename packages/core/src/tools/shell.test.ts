@@ -2292,6 +2292,240 @@ EOF`;
       expect(result.returnDisplay).toContain('Blocked');
     });
 
+    it('should block a substitution reported only by the Bash parser when PolicyEngine requires confirmation and user has not confirmed', async () => {
+      mockShellExecutionService.mockImplementation((_cmd, _cwd, _callback) => ({
+        pid: 12345,
+        result: Promise.resolve({
+          output: 'user',
+          rawOutput: Buffer.from('user'),
+          exitCode: 0,
+          signal: null,
+          error: null,
+          aborted: false,
+          pid: 12345,
+          executionMethod: 'child_process',
+          backgrounded: false,
+        }),
+      }));
+      const configWithAskPolicy = Object.assign(Object.create(mockConfig), {
+        getPolicyEngine: () => ({
+          check: vi.fn().mockResolvedValue({ decision: 'ask_user' }),
+        }),
+      }) as Config;
+
+      const tool = new ShellTool(configWithAskPolicy, createMockMessageBus());
+      const invocation = tool.build({
+        command: 'echo "${x:-"\'"}" $(whoami)',
+      });
+      const result = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+      expect(result.returnDisplay).toContain('Blocked');
+      expect(mockShellExecutionService).not.toHaveBeenCalled();
+    });
+
+    it('should run a substitution reported only by the Bash parser after explicit user confirmation', async () => {
+      mockShellExecutionService.mockImplementation((_cmd, _cwd, _callback) => ({
+        pid: 12345,
+        result: Promise.resolve({
+          output: 'user',
+          rawOutput: Buffer.from('user'),
+          exitCode: 0,
+          signal: null,
+          error: null,
+          aborted: false,
+          pid: 12345,
+          executionMethod: 'child_process',
+          backgrounded: false,
+        }),
+      }));
+      const configWithAskPolicy = Object.assign(Object.create(mockConfig), {
+        getPolicyEngine: () => ({
+          check: vi.fn().mockResolvedValue({ decision: 'ask_user' }),
+        }),
+      }) as Config;
+
+      const tool = new ShellTool(configWithAskPolicy, createMockMessageBus());
+      const invocation = tool.build({
+        command: 'echo "${x:-"\'"}" $(whoami)',
+      });
+      const result = await invocation.execute({
+        abortSignal: new AbortController().signal,
+        isUserConfirmed: true,
+      });
+      expect(result.returnDisplay).not.toContain('Blocked');
+    });
+
+    it.each([
+      [
+        'a backtick in a parameter expansion after nested double quotes',
+        'echo "${x:-"\'"}" ${__unset_var:-`whoami`}',
+      ],
+      [
+        'a backtick in a parameter expansion after a comment with an apostrophe',
+        "echo hi # '\necho ${__unset_var:-`whoami`}",
+      ],
+      [
+        'a backtick in a parameter expansion in a heredoc with an apostrophe',
+        "cat <<EOF\n'\n${__unset_var:-`whoami`}\nEOF",
+      ],
+      [
+        'a command substitution after an ANSI-C quote split by a line continuation',
+        "echo $\\\n'\\'' $(whoami)",
+      ],
+      [
+        'a command substitution split by a line continuation',
+        'echo $\\\n(whoami)',
+      ],
+      [
+        'an input process substitution split by a line continuation',
+        'echo <\\\n(whoami)',
+      ],
+      [
+        'an output process substitution split by a line continuation',
+        'echo >\\\n(whoami)',
+      ],
+      [
+        'a command substitution split by a line continuation in double quotes',
+        'echo "$\\\n(whoami)"',
+      ],
+      ['a prompt string transformation', 'x=\'$(whoami)\'; echo "${x@P}"'],
+      [
+        'a split command substitution in a command wrapped by bash -c after &&',
+        "true && bash -c 'echo $\\\n(whoami)'",
+      ],
+      [
+        'a split command substitution in a command wrapped by env bash -c',
+        "env bash -c 'echo $\\\n(whoami)'",
+      ],
+      [
+        '`$`, a backslash, and a CRLF line ending before `(`',
+        'echo $\\\r\n(whoami)',
+      ],
+      [
+        'a command substitution after a backslash and a CRLF line ending',
+        "echo $\\\r\n'a\\' $(whoami) #'",
+      ],
+    ])(
+      'should block %s when PolicyEngine requires confirmation and user has not confirmed',
+      async (_label, command) => {
+        mockShellExecutionService.mockImplementation(
+          (_cmd, _cwd, _callback) => ({
+            pid: 12345,
+            result: Promise.resolve({
+              output: 'user',
+              rawOutput: Buffer.from('user'),
+              exitCode: 0,
+              signal: null,
+              error: null,
+              aborted: false,
+              pid: 12345,
+              executionMethod: 'child_process',
+              backgrounded: false,
+            }),
+          }),
+        );
+        const configWithAskPolicy = Object.assign(Object.create(mockConfig), {
+          getPolicyEngine: () => ({
+            check: vi.fn().mockResolvedValue({ decision: 'ask_user' }),
+          }),
+        }) as Config;
+
+        const tool = new ShellTool(configWithAskPolicy, createMockMessageBus());
+        const invocation = tool.build({ command });
+        const result = await invocation.execute({
+          abortSignal: new AbortController().signal,
+        });
+        expect(result.returnDisplay).toContain('Blocked');
+        expect(mockShellExecutionService).not.toHaveBeenCalled();
+      },
+    );
+
+    it('should wait for the Bash parser before it checks for command substitution', async () => {
+      mockShellExecutionService.mockImplementation((_cmd, _cwd, _callback) => ({
+        pid: 12345,
+        result: Promise.resolve({
+          output: 'user',
+          rawOutput: Buffer.from('user'),
+          exitCode: 0,
+          signal: null,
+          error: null,
+          aborted: false,
+          pid: 12345,
+          executionMethod: 'child_process',
+          backgrounded: false,
+        }),
+      }));
+      // Load the shell tool again so that the Bash parser hasn't loaded yet.
+      vi.resetModules();
+      const { ShellTool: ShellToolBeforeParserLoads } = await import(
+        './shell.js'
+      );
+      const configWithAskPolicy = Object.assign(Object.create(mockConfig), {
+        getPolicyEngine: () => ({
+          check: vi.fn().mockResolvedValue({ decision: 'ask_user' }),
+        }),
+      }) as Config;
+
+      const tool = new ShellToolBeforeParserLoads(
+        configWithAskPolicy,
+        createMockMessageBus(),
+      );
+      // Only the parser reports this command: it has no substitution syntax.
+      const invocation = tool.build({
+        command: 'x=\\$\\(whoami\\); echo ${x@P}',
+      });
+      const result = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+      expect(result.returnDisplay).toContain('Blocked');
+      expect(mockShellExecutionService).not.toHaveBeenCalled();
+    });
+
+    it('should not wait for the Bash parser before it checks a PowerShell command', async () => {
+      mockPlatform.mockReturnValue('win32');
+      mockShellExecutionService.mockImplementation((_cmd, _cwd, _callback) => ({
+        pid: 12345,
+        result: Promise.resolve({
+          output: 'ok',
+          rawOutput: Buffer.from('ok'),
+          exitCode: 0,
+          signal: null,
+          error: null,
+          aborted: false,
+          pid: 12345,
+          executionMethod: 'child_process',
+          backgrounded: false,
+        }),
+      }));
+      // Load the shell tool again with a Bash parser that never finishes
+      // loading.
+      vi.resetModules();
+      vi.doMock('../utils/fileUtils.js', async (importOriginal) => ({
+        ...(await importOriginal<typeof import('../utils/fileUtils.js')>()),
+        loadWasmBinary: () => new Promise<Uint8Array>(() => {}),
+      }));
+      try {
+        const { ShellTool: ShellToolWithPendingParser } = await import(
+          './shell.js'
+        );
+        const tool = new ShellToolWithPendingParser(
+          mockConfig,
+          createMockMessageBus(),
+        );
+        const invocation = tool.build({ command: 'Write-Host ok' });
+        // Steps after the command runs can still parse it, so the test only
+        // checks that the command starts without the Bash parser.
+        void invocation.execute({ abortSignal: new AbortController().signal });
+        await vi.waitFor(
+          () => expect(mockShellExecutionService).toHaveBeenCalled(),
+          { timeout: 5000 },
+        );
+      } finally {
+        vi.doUnmock('../utils/fileUtils.js');
+      }
+    });
+
     it('should allow command substitution after explicit user confirmation or in YOLO mode', async () => {
       mockShellExecutionService.mockImplementation((_cmd, _cwd, _callback) => ({
         pid: 12345,
