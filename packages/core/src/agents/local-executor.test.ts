@@ -3194,7 +3194,7 @@ describe('LocalAgentExecutor', () => {
       ]);
     };
 
-    it('should recover successfully if complete_task is called during the grace turn after MAX_TURNS', async () => {
+    it('should preserve MAX_TURNS terminate_reason when complete_task is called during the grace turn', async () => {
       const MAX = 1;
       const definition = createTestDefinition([LS_TOOL_NAME], {
         maxTurns: MAX,
@@ -3222,9 +3222,22 @@ describe('LocalAgentExecutor', () => {
 
       const output = await executor.run({ goal: 'Turns recovery' }, signal);
 
-      expect(output.terminate_reason).toBe(AgentTerminateMode.GOAL);
+      expect(output.terminate_reason).toBe(AgentTerminateMode.MAX_TURNS);
       expect(output.result).toBe('Recovered!');
       expect(mockSendMessageStream).toHaveBeenCalledTimes(MAX + 1); // 1 regular + 1 recovery
+      expect(mockSaveSummary).toHaveBeenCalledWith('Recovered!');
+      expect(mockedLogAgentFinish).toHaveBeenCalledWith(
+        mockConfig,
+        expect.objectContaining({
+          terminate_reason: AgentTerminateMode.MAX_TURNS,
+        }),
+      );
+      expect(mockSaveSubagentMetadata).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          terminateReason: AgentTerminateMode.MAX_TURNS,
+          error: 'Agent reached max turns limit (1).',
+        }),
+      );
 
       expect(activities).toContainEqual(
         expect.objectContaining({
@@ -3240,6 +3253,30 @@ describe('LocalAgentExecutor', () => {
           data: expect.objectContaining({
             text: 'Graceful recovery succeeded.',
           }),
+        }),
+      );
+    });
+
+    it('should skip recovery and return MAX_TURNS without calling the model when maxTurns is 0', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME], {
+        maxTurns: 0,
+      });
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      const output = await executor.run({ goal: 'Zero turns' }, signal);
+
+      expect(output.terminate_reason).toBe(AgentTerminateMode.MAX_TURNS);
+      expect(output.result).toBe('Agent reached max turns limit (0).');
+      expect(mockSendMessageStream).not.toHaveBeenCalled();
+      expect(mockedLogRecoveryAttempt).not.toHaveBeenCalled();
+      expect(mockSaveSubagentMetadata).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          terminateReason: AgentTerminateMode.MAX_TURNS,
+          error: 'Agent reached max turns limit (0).',
         }),
       );
     });
@@ -3366,7 +3403,7 @@ describe('LocalAgentExecutor', () => {
       );
     });
 
-    it('should recover successfully from a TIMEOUT', async () => {
+    it('should preserve TIMEOUT terminate_reason when recovery succeeds after TIMEOUT', async () => {
       const definition = createTestDefinition([LS_TOOL_NAME], {
         maxTimeMinutes: 0.5, // 30 seconds
       });
@@ -3410,8 +3447,21 @@ describe('LocalAgentExecutor', () => {
       const output = await runPromise;
 
       expect(mockSendMessageStream).toHaveBeenCalledTimes(2); // 1 failed + 1 recovery
-      expect(output.terminate_reason).toBe(AgentTerminateMode.GOAL);
+      expect(output.terminate_reason).toBe(AgentTerminateMode.TIMEOUT);
       expect(output.result).toBe('Recovered from timeout!');
+      expect(mockSaveSummary).toHaveBeenCalledWith('Recovered from timeout!');
+      expect(mockedLogAgentFinish).toHaveBeenCalledWith(
+        mockConfig,
+        expect.objectContaining({
+          terminate_reason: AgentTerminateMode.TIMEOUT,
+        }),
+      );
+      expect(mockSaveSubagentMetadata).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          terminateReason: AgentTerminateMode.TIMEOUT,
+          error: 'Agent timed out after 0.5 minutes.',
+        }),
+      );
 
       expect(activities).toContainEqual(
         expect.objectContaining({
@@ -3419,6 +3469,71 @@ describe('LocalAgentExecutor', () => {
           data: expect.objectContaining({
             text: 'Execution limit reached (TIMEOUT). Attempting one final recovery turn with a grace period.',
           }),
+        }),
+      );
+    });
+
+    it('should preserve TIMEOUT terminate_reason when timeout throws AbortError and recovery succeeds', async () => {
+      const definition = createTestDefinition([LS_TOOL_NAME], {
+        maxTimeMinutes: 0.5, // 30 seconds
+      });
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      // Mock a model call that rejects with AbortError when the deadline timer fires.
+      mockSendMessageStream.mockImplementationOnce(
+        async (_key, _message, _promptId, callSignal) =>
+          new Promise((_, reject) => {
+            callSignal?.addEventListener(
+              'abort',
+              () => {
+                const abortErr = new Error('Agent timed out.');
+                abortErr.name = 'AbortError';
+                reject(abortErr);
+              },
+              { once: true },
+            );
+          }),
+      );
+
+      // Recovery turn (succeeds)
+      mockModelResponse(
+        [
+          {
+            name: COMPLETE_TASK_TOOL_NAME,
+            args: { finalResult: 'Recovered after abort!' },
+            id: 't2',
+          },
+        ],
+        'Wrapping up after timeout abort.',
+      );
+
+      const runPromise = executor.run(
+        { goal: 'Timeout abort recovery' },
+        signal,
+      );
+
+      await vi.advanceTimersByTimeAsync(31 * 1000);
+
+      const output = await runPromise;
+
+      expect(mockSendMessageStream).toHaveBeenCalledTimes(2);
+      expect(output.terminate_reason).toBe(AgentTerminateMode.TIMEOUT);
+      expect(output.result).toBe('Recovered after abort!');
+      expect(mockSaveSummary).toHaveBeenCalledWith('Recovered after abort!');
+      expect(mockedLogAgentFinish).toHaveBeenCalledWith(
+        mockConfig,
+        expect.objectContaining({
+          terminate_reason: AgentTerminateMode.TIMEOUT,
+        }),
+      );
+      expect(mockSaveSubagentMetadata).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          terminateReason: AgentTerminateMode.TIMEOUT,
+          error: 'Agent timed out after 0.5 minutes.',
         }),
       );
     });
@@ -3488,7 +3603,7 @@ describe('LocalAgentExecutor', () => {
       );
     });
 
-    it('should recover gracefully when InvalidStreamError occurs mid-run', async () => {
+    it('should preserve ERROR terminate_reason when InvalidStreamError recovery succeeds mid-run', async () => {
       const definition = createTestDefinition([LS_TOOL_NAME]);
       const executor = await LocalAgentExecutor.create(
         definition,
@@ -3553,8 +3668,23 @@ describe('LocalAgentExecutor', () => {
         signal,
       );
 
-      expect(output.terminate_reason).toBe(AgentTerminateMode.GOAL);
+      expect(output.terminate_reason).toBe(AgentTerminateMode.ERROR);
       expect(output.result).toBe('Recovered findings from turn 1.');
+      expect(mockSaveSummary).toHaveBeenCalledWith(
+        'Recovered findings from turn 1.',
+      );
+      expect(mockedLogAgentFinish).toHaveBeenCalledWith(
+        mockConfig,
+        expect.objectContaining({
+          terminate_reason: AgentTerminateMode.ERROR,
+        }),
+      );
+      expect(mockSaveSubagentMetadata).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          terminateReason: AgentTerminateMode.ERROR,
+          error: 'Model stream ended with malformed function call.',
+        }),
+      );
       expect(activities).toContainEqual(
         expect.objectContaining({
           type: 'THOUGHT_CHUNK',

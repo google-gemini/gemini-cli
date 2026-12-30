@@ -815,23 +815,38 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       // === UNIFIED RECOVERY BLOCK ===
       // Only attempt recovery if it's a known recoverable reason.
       // We don't recover from GOAL (already done) or ABORTED (user cancelled).
+      let recovered = false;
       if (
         terminateReason !== AgentTerminateMode.ERROR &&
         terminateReason !== AgentTerminateMode.ABORTED &&
         terminateReason !== AgentTerminateMode.GOAL
       ) {
-        const recoveryResult = await this.executeFinalWarningTurn(
-          chat,
-          turnCounter, // Use current turnCounter for the recovery attempt
-          terminateReason,
-          signal, // Pass the external signal
-          onWaitingForConfirmation,
-        );
+        const recoveryResult =
+          turnCounter > 0
+            ? await this.executeFinalWarningTurn(
+                chat,
+                turnCounter, // Use current turnCounter for the recovery attempt
+                terminateReason,
+                signal, // Pass the external signal
+                onWaitingForConfirmation,
+              )
+            : null;
 
         if (recoveryResult !== null) {
-          // Recovery Succeeded
-          terminateReason = AgentTerminateMode.GOAL;
+          // Recovery Succeeded: preserve interruption reasons (MAX_TURNS / TIMEOUT)
+          // so callers and UI know the run was cut short. Only a protocol violation
+          // (failing to call complete_task) resolves to GOAL once finalized.
+          recovered = true;
           finalResult = recoveryResult;
+          if (
+            terminateReason === AgentTerminateMode.ERROR_NO_COMPLETE_TASK_CALL
+          ) {
+            terminateReason = AgentTerminateMode.GOAL;
+          } else if (terminateReason === AgentTerminateMode.TIMEOUT) {
+            lastError = `Agent timed out after ${maxTimeMinutes} minutes.`;
+          } else if (terminateReason === AgentTerminateMode.MAX_TURNS) {
+            lastError = `Agent reached max turns limit (${maxTurns}).`;
+          }
         } else {
           // Recovery Failed. Set the final error message based on the *original* reason.
           if (terminateReason === AgentTerminateMode.TIMEOUT) {
@@ -864,8 +879,8 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
         }
       }
 
-      if (terminateReason === AgentTerminateMode.GOAL) {
-        // Save the session summary upon completion
+      if (terminateReason === AgentTerminateMode.GOAL || recovered) {
+        // Save the session summary upon completion or graceful recovery
         if (finalResult && chat) {
           try {
             const summary = this.getTruncatedSummary(finalResult);
@@ -901,7 +916,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
         terminateReason = AgentTerminateMode.TIMEOUT;
 
         // Also use the unified recovery logic here
-        if (chat && tools) {
+        if (chat && tools && turnCounter > 0) {
           const recoveryResult = await this.executeFinalWarningTurn(
             chat,
             turnCounter, // Use current turnCounter
@@ -911,9 +926,9 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
           );
 
           if (recoveryResult !== null) {
-            // Recovery Succeeded
-            terminateReason = AgentTerminateMode.GOAL;
+            // Recovery Succeeded: keep TIMEOUT so callers know the run was cut short.
             finalResult = recoveryResult;
+            lastError = `Agent timed out after ${maxTimeMinutes} minutes.`;
 
             // Save the session summary upon successful recovery
             try {
@@ -968,8 +983,11 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
         );
 
         if (recoveryResult !== null) {
-          terminateReason = AgentTerminateMode.GOAL;
+          // Recovery Succeeded: keep ERROR so callers know the run was interrupted
+          // by a model stream error.
+          terminateReason = AgentTerminateMode.ERROR;
           finalResult = recoveryResult;
+          lastError = formatSubagentErrorSummary(error);
 
           try {
             const summary = this.getTruncatedSummary(finalResult);
