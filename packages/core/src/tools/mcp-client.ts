@@ -272,7 +272,9 @@ export class McpClient implements McpProgressReporter {
     registries: RegistrySet,
   ): Promise<void> {
     this.assertConnected();
+    const alreadyRegistered = this.registeredRegistries.has(registries);
     this.registeredRegistries.add(registries);
+    let writingRegistries = false;
 
     const abortController = new AbortController();
     this.activeDiscoveryAbortControllers.add(abortController);
@@ -291,8 +293,6 @@ export class McpClient implements McpProgressReporter {
       const resources = await this.discoverResources({
         signal: abortController.signal,
       });
-      this.updateResourceRegistry(resources, registries.resourceRegistry);
-
       if (
         prompts.length === 0 &&
         tools.length === 0 &&
@@ -301,6 +301,8 @@ export class McpClient implements McpProgressReporter {
         throw new Error('No prompts, tools, or resources found on the server.');
       }
 
+      writingRegistries = true;
+      this.updateResourceRegistry(resources, registries.resourceRegistry);
       for (const prompt of prompts) {
         registries.promptRegistry.registerPrompt(prompt);
       }
@@ -325,6 +327,26 @@ export class McpClient implements McpProgressReporter {
         // Policy engine may not be available in all contexts (e.g. tests).
         // Validation is best-effort; skip silently if unavailable.
       }
+    } catch (error) {
+      // A failed join must not receive future list_changed notifications.
+      // Keep an existing subscription if a refresh of that same set failed.
+      if (!alreadyRegistered) {
+        this.removeRegistries(registries);
+        if (writingRegistries) {
+          const others = Array.from(this.registeredRegistries);
+          const { toolRegistry, promptRegistry, resourceRegistry } = registries;
+          if (!others.some((r) => r.toolRegistry === toolRegistry)) {
+            toolRegistry.removeMcpToolsByServer(this.serverName);
+          }
+          if (!others.some((r) => r.promptRegistry === promptRegistry)) {
+            promptRegistry.removePromptsByServer(this.serverName);
+          }
+          if (!others.some((r) => r.resourceRegistry === resourceRegistry)) {
+            resourceRegistry.removeResourcesByServer(this.serverName);
+          }
+        }
+      }
+      throw error;
     } finally {
       this.activeDiscoveryAbortControllers.delete(abortController);
     }
@@ -336,6 +358,10 @@ export class McpClient implements McpProgressReporter {
    */
   removeRegistries(registries: RegistrySet): void {
     this.registeredRegistries.delete(registries);
+  }
+
+  hasRegisteredRegistries(): boolean {
+    return this.registeredRegistries.size > 0;
   }
 
   /**

@@ -38,6 +38,7 @@ describe('McpClientManager', () => {
     mockedMcpClient = {
       connect: vi.fn(),
       discoverInto: vi.fn(),
+      hasRegisteredRegistries: vi.fn().mockReturnValue(false),
       disconnect: vi.fn(),
       getStatus: vi.fn().mockReturnValue(MCPServerStatus.DISCONNECTED),
       getServerConfig: vi.fn(),
@@ -843,6 +844,28 @@ describe('McpClientManager', () => {
       expect(manager.getLastError('test-server')).toBe(
         'Error in server (test-server)',
       );
+    });
+
+    it('keeps a shared connection when a second agent fails discovery', async () => {
+      const manager = setupManager(new McpClientManager('0.0.1', mockConfig));
+      const server = { command: 'node' };
+      await manager.maybeDiscoverMcpServer('shared', server);
+      mockedMcpClient.getStatus.mockReturnValue(MCPServerStatus.CONNECTED);
+      mockedMcpClient.hasRegisteredRegistries.mockReturnValue(true);
+      mockedMcpClient.discoverInto.mockRejectedValueOnce(
+        new Error('tools/list failed'),
+      );
+      const other = {
+        toolRegistry: { getMessageBus: vi.fn() } as unknown as ToolRegistry,
+        promptRegistry: mockConfig.getPromptRegistry(),
+        resourceRegistry: mockConfig.getResourceRegistry(),
+      };
+      await manager.maybeDiscoverMcpServer('shared', server, other);
+
+      expect(mockedMcpClient.connect).toHaveBeenCalledOnce();
+      expect(mockedMcpClient.discoverInto).toHaveBeenCalledTimes(2);
+      expect(manager.getLastError('shared')).toContain('tools/list failed');
+      expect(mockedMcpClient.disconnect).not.toHaveBeenCalled();
     });
 
     it('should populate getLastError(name) when discoverInto fails during discovery', async () => {

@@ -147,7 +147,7 @@ describe('mcp-client', () => {
   });
 
   describe('McpClient', () => {
-    it('should discover tools', async () => {
+    async function setupToolDiscovery() {
       const mockedClient = {
         connect: vi.fn(),
         discover: vi.fn(),
@@ -206,11 +206,58 @@ describe('mcp-client', () => {
         '0.0.1',
       );
       await client.connect();
-      await client.discoverInto(MOCK_CONTEXT, {
+      const registries = {
         toolRegistry: mockedToolRegistry,
         promptRegistry,
         resourceRegistry,
-      });
+      };
+      return { client, mockedClient, registries };
+    }
+
+    it('does not retain a failed join or drop a previous registration', async () => {
+      const { client, mockedClient, registries } = await setupToolDiscovery();
+      await client.discoverInto(MOCK_CONTEXT, registries);
+      for (const target of [registries, { ...registries }]) {
+        mockedClient.listTools.mockRejectedValueOnce(new Error('list failed'));
+        await expect(client.discoverInto(MOCK_CONTEXT, target)).rejects.toThrow(
+          'list failed',
+        );
+        expect(client.hasRegisteredRegistries()).toBe(true);
+      }
+      client.removeRegistries(registries);
+      expect(client.hasRegisteredRegistries()).toBe(false);
+    });
+
+    it('rolls back only the joining registry on a partial write', async () => {
+      const { client, registries } = await setupToolDiscovery();
+      await client.discoverInto(MOCK_CONTEXT, registries);
+      const removeMcpToolsByServer = vi.fn();
+      const other = {
+        ...registries,
+        toolRegistry: {
+          getMessageBus: vi.fn(),
+          registerTool: vi.fn(),
+          removeMcpToolsByServer,
+          sortTools: vi.fn(() => {
+            throw new Error('sort failed');
+          }),
+        } as unknown as ToolRegistry,
+      };
+      await expect(client.discoverInto(MOCK_CONTEXT, other)).rejects.toThrow(
+        'sort failed',
+      );
+      expect(removeMcpToolsByServer).toHaveBeenCalledWith('test-server');
+      expect(
+        registries.promptRegistry.removePromptsByServer,
+      ).not.toHaveBeenCalled();
+      expect(
+        registries.resourceRegistry.removeResourcesByServer,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('should discover tools', async () => {
+      const { client, mockedClient, registries } = await setupToolDiscovery();
+      await client.discoverInto(MOCK_CONTEXT, registries);
       expect(mockedClient.listTools).toHaveBeenCalledWith(
         {},
         expect.objectContaining({
