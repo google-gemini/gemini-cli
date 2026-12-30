@@ -36,6 +36,7 @@ import type {
  */
 export class McpClientManager {
   private clients: Map<string, McpClient> = new Map();
+  private readonly pendingConnections = new Map<string, Promise<boolean>>();
   // Track all configured servers (including disabled ones) for UI display
   private allServerConfigs: Map<string, MCPServerConfig> = new Map();
   private readonly clientVersion: string;
@@ -293,6 +294,84 @@ export class McpClientManager {
     return false;
   }
 
+  private async ensureConnected(
+    name: string,
+    clientKey: string,
+    client: McpClient,
+  ) {
+    const pending = this.pendingConnections.get(clientKey);
+    if (pending) return pending;
+    if (client.getStatus() !== MCPServerStatus.DISCONNECTED) return true;
+
+    const connection = (async () => {
+      try {
+        await client.connect();
+        return true;
+      } catch (error) {
+        // A failed shared handshake gets one cleanup before anyone retries.
+        await this.handleDiscoveryError(name, clientKey, client, error);
+        return false;
+      }
+    })();
+    this.pendingConnections.set(clientKey, connection);
+    try {
+      return await connection;
+    } finally {
+      // A reload may already have started another client for this key.
+      if (this.pendingConnections.get(clientKey) === connection) {
+        this.pendingConnections.delete(clientKey);
+      }
+    }
+  }
+
+  private async handleDiscoveryError(
+    name: string,
+    clientKey: string,
+    client: McpClient,
+    error: unknown,
+  ) {
+    if (this.clients.get(clientKey) !== client) return;
+    // Another registry can already use (or still be discovering on) this
+    // transport. A catalog failure is not itself a connection failure.
+    if (
+      client.getStatus() !== MCPServerStatus.CONNECTED ||
+      !client.hasDiscoveryConsumers()
+    ) {
+      try {
+        await client.disconnect();
+      } catch (err) {
+        debugLogger.error(
+          `Error disconnecting client ${name} after failed discovery:`,
+          err,
+        );
+      }
+    }
+    if (this.clients.get(clientKey) !== client) return;
+    this.eventEmitter?.emit('mcp-client-update', this.clients);
+    // Check if this is a 401/auth error - if so, don't show as red error
+    // (the info message was already shown in mcp-client.ts)
+    if (!isAuthenticationError(error)) {
+      // Log the error but don't let a single failed server stop the others
+      const errorMessage = getErrorMessage(error);
+      this.emitDiagnostic(
+        'error',
+        `Error during discovery for MCP server '${name}': ${errorMessage}`,
+        error,
+        name,
+      );
+    }
+  }
+
+  private async finishDisconnect(clientKey: string, client: McpClient) {
+    const pending = this.pendingConnections.get(clientKey);
+    this.pendingConnections.delete(clientKey);
+    if (pending) {
+      // The transport is not available to disconnect until connect settles.
+      await pending.catch(() => {});
+    }
+    await client.disconnect();
+  }
+
   private async disconnectClient(clientKey: string, skipRefresh = false) {
     const existing = this.clients.get(clientKey);
     if (existing) {
@@ -300,7 +379,7 @@ export class McpClientManager {
       try {
         this.clients.delete(clientKey);
         this.eventEmitter?.emit('mcp-client-update', this.clients);
-        await existing.disconnect();
+        await this.finishDisconnect(clientKey, existing);
       } catch (error) {
         debugLogger.warn(
           `Error stopping client '${serverName}': ${getErrorMessage(error)}`,
@@ -432,8 +511,6 @@ export class McpClientManager {
       }
     }
 
-    const existing = this.clients.get(clientKey);
-
     // If no connection details are provided, we can't discover this server.
     // This often happens when a user provides only overrides (like excludeTools)
     // for a server that is actually provided by an extension.
@@ -453,9 +530,7 @@ export class McpClientManager {
     }
     // User-disabled servers: disconnect if running, don't start
     if (await this.isDisabledByUser(name)) {
-      if (existing) {
-        await this.disconnectClient(clientKey);
-      }
+      await this.disconnectClient(clientKey);
       return;
     }
     if (!this.cliConfig.isTrustedFolder()) {
@@ -468,7 +543,7 @@ export class McpClientManager {
     const currentDiscoveryPromise = new Promise<void>((resolve) => {
       void (async () => {
         try {
-          let client = existing;
+          let client = this.clients.get(clientKey);
           if (!client) {
             client = new McpClient(
               name,
@@ -483,6 +558,10 @@ export class McpClientManager {
                 );
                 await this.scheduleMcpContextRefresh();
               },
+              (status) =>
+                this.clients.get(clientKey) === client ||
+                (status === MCPServerStatus.DISCONNECTED &&
+                  !this.getClient(name)),
             );
             this.clients.set(clientKey, client);
             this.eventEmitter?.emit('mcp-client-update', this.clients);
@@ -501,35 +580,18 @@ export class McpClientManager {
               : undefined);
 
           try {
-            if (client.getStatus() === MCPServerStatus.DISCONNECTED) {
-              await client.connect();
+            if (
+              !(await this.ensureConnected(name, clientKey, client)) ||
+              this.clients.get(clientKey) !== client
+            ) {
+              return;
             }
             if (targetRegistries) {
               await client.discoverInto(this.cliConfig, targetRegistries);
             }
             this.eventEmitter?.emit('mcp-client-update', this.clients);
           } catch (error) {
-            try {
-              await client.disconnect();
-            } catch (err) {
-              debugLogger.error(
-                `Error disconnecting client ${name} after failed discovery:`,
-                err,
-              );
-            }
-            this.eventEmitter?.emit('mcp-client-update', this.clients);
-            // Check if this is a 401/auth error - if so, don't show as red error
-            // (the info message was already shown in mcp-client.ts)
-            if (!isAuthenticationError(error)) {
-              // Log the error but don't let a single failed server stop the others
-              const errorMessage = getErrorMessage(error);
-              this.emitDiagnostic(
-                'error',
-                `Error during discovery for MCP server '${name}': ${errorMessage}`,
-                error,
-                name,
-              );
-            }
+            await this.handleDiscoveryError(name, clientKey, client, error);
           }
         } catch (error) {
           const errorMessage = getErrorMessage(error);
@@ -672,8 +734,9 @@ export class McpClientManager {
   async stop(): Promise<void> {
     const disconnectionPromises = Array.from(this.clients.entries()).map(
       async ([name, client]) => {
+        this.clients.delete(name);
         try {
-          await client.disconnect();
+          await this.finishDisconnect(name, client);
         } catch (error) {
           this.emitDiagnostic(
             'error',
@@ -685,7 +748,6 @@ export class McpClientManager {
     );
 
     await Promise.all(disconnectionPromises);
-    this.clients.clear();
   }
 
   getDiscoveryState(): MCPDiscoveryState {

@@ -11,6 +11,7 @@ import * as SdkClientStdioLib from '@modelcontextprotocol/sdk/client/stdio.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import {
+  getMCPServerStatus,
   McpClient,
   MCPServerStatus,
   MCP_DEFAULT_DISCOVERY_TIMEOUT_MSEC,
@@ -19,6 +20,8 @@ import {
   removeMCPStatusChangeListener,
   type McpContext,
 } from './mcp-client.js';
+import { McpClientManager } from './mcp-client-manager.js';
+import { makeFakeConfig } from '../test-utils/config.js';
 import type { ToolRegistry } from './tool-registry.js';
 import type { PromptRegistry } from '../prompts/prompt-registry.js';
 import type { ResourceRegistry } from '../resources/resource-registry.js';
@@ -37,6 +40,7 @@ describe('MCP Discovery Mismatched Response ID & Timeouts (Issue #28355)', () =>
       transport: Transport & EventEmitter,
     ) => void,
     capabilities: Record<string, unknown> = { tools: {} },
+    initializeDelay = 10,
   ): Transport & EventEmitter {
     const emitter = new EventEmitter();
     const transport = Object.assign(emitter, {
@@ -58,7 +62,7 @@ describe('MCP Discovery Mismatched Response ID & Timeouts (Issue #28355)', () =>
                 serverInfo: { name: 'test-server', version: '1.0.0' },
               },
             });
-          }, 10);
+          }, initializeDelay);
         }
         onSend?.(message, transport);
       }),
@@ -106,6 +110,154 @@ describe('MCP Discovery Mismatched Response ID & Timeouts (Issue #28355)', () =>
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+  });
+
+  describe('shared inline servers', () => {
+    function manager() {
+      return new McpClientManager(
+        '1.0.0',
+        makeFakeConfig({
+          targetDir: os.tmpdir(),
+          folderTrust: false,
+          usageStatisticsEnabled: false,
+        }),
+      );
+    }
+
+    it.each([true, false])(
+      'isolates an empty catalog (success finishes first: %s)',
+      async (successFirst) => {
+        let lists = 0;
+        const transport = createMockTransport((m, t) => {
+          if (!('id' in m) || !('method' in m) || m.method !== 'tools/list')
+            return;
+          const first = ++lists === 1;
+          const tools = first
+            ? [{ name: 'echo', inputSchema: { type: 'object' } }]
+            : [];
+          setTimeout(
+            () =>
+              t.onmessage?.({ jsonrpc: '2.0', id: m.id, result: { tools } }),
+            first === successFirst ? 1 : 20,
+          );
+        });
+        vi.mocked(SdkClientStdioLib.StdioClientTransport).mockReturnValue(
+          transport as unknown as SdkClientStdioLib.StdioClientTransport,
+        );
+        const mgr = manager();
+        const good = createMockRegistries();
+        const bad = createMockRegistries();
+        const discover = Promise.all(
+          [good, bad].map((registries) =>
+            mgr.maybeDiscoverMcpServer(
+              'shared',
+              { command: 'fixture' },
+              registries,
+            ),
+          ),
+        );
+        await vi.advanceTimersByTimeAsync(100);
+        await discover;
+
+        expect(good.toolRegistry.registerTool).toHaveBeenCalledOnce();
+        expect(good.toolRegistry.removeMcpToolsByServer).not.toHaveBeenCalled();
+        expect(bad.toolRegistry.registerTool).not.toHaveBeenCalled();
+        expect(mgr.getLastError('shared')).toContain(
+          'No prompts, tools, or resources',
+        );
+        expect(transport.close).not.toHaveBeenCalled();
+        await mgr.stop();
+        expect(transport.close).toHaveBeenCalledOnce();
+      },
+    );
+
+    it.each([1, 30])(
+      'does not refresh an unready registry (late response after %i ms)',
+      async (lateDelay) => {
+        let lists = 0;
+        const transport = createMockTransport(
+          (m, t) => {
+            if (!('id' in m) || !('method' in m) || m.method !== 'tools/list')
+              return;
+            const n = ++lists;
+            if (n === 2) {
+              setTimeout(
+                () =>
+                  t.onmessage?.({
+                    jsonrpc: '2.0',
+                    method: 'notifications/tools/list_changed',
+                  }),
+                1,
+              );
+            }
+            const tools =
+              n === 2
+                ? []
+                : [
+                    {
+                      name: n === 1 ? 'initial' : 'updated',
+                      inputSchema: { type: 'object' },
+                    },
+                  ];
+            setTimeout(
+              () =>
+                t.onmessage?.({ jsonrpc: '2.0', id: m.id, result: { tools } }),
+              n === 2 ? 20 : n === 4 ? lateDelay : 1,
+            );
+          },
+          { tools: { listChanged: true } },
+        );
+        vi.mocked(SdkClientStdioLib.StdioClientTransport).mockReturnValue(
+          transport as unknown as SdkClientStdioLib.StdioClientTransport,
+        );
+        const mgr = manager();
+        const good = createMockRegistries();
+        const bad = createMockRegistries();
+        const server = { command: 'fixture' };
+        const first = mgr.maybeDiscoverMcpServer('shared', server, good);
+        await vi.advanceTimersByTimeAsync(100);
+        await first;
+        const second = mgr.maybeDiscoverMcpServer('shared', server, bad);
+        await vi.advanceTimersByTimeAsync(100);
+        await second;
+        expect(good.toolRegistry.registerTool).toHaveBeenCalledTimes(2);
+        expect(bad.toolRegistry.registerTool).not.toHaveBeenCalled();
+        expect(lists).toBe(3);
+        await mgr.stop();
+        expect(transport.close).toHaveBeenCalledOnce();
+      },
+    );
+
+    it('does not publish status from a retired handshake over its replacement', async () => {
+      const old = createMockTransport(undefined, {}, 100);
+      const fresh = createMockTransport(undefined, {});
+      vi.mocked(SdkClientStdioLib.StdioClientTransport)
+        .mockReturnValueOnce(
+          old as unknown as SdkClientStdioLib.StdioClientTransport,
+        )
+        .mockReturnValueOnce(
+          fresh as unknown as SdkClientStdioLib.StdioClientTransport,
+        );
+      const mgr = manager();
+      const server = { command: 'fixture' };
+      const first = mgr.maybeDiscoverMcpServer('shared', server);
+      await vi.advanceTimersByTimeAsync(1);
+      const stopping = mgr.stop();
+      const next = mgr.maybeDiscoverMcpServer('shared', server);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(getMCPServerStatus('shared')).toBe(MCPServerStatus.CONNECTED);
+      await vi.advanceTimersByTimeAsync(100);
+      await Promise.all([first, stopping, next]);
+
+      expect(old.close).toHaveBeenCalledOnce();
+      expect(fresh.close).not.toHaveBeenCalled();
+      expect(getMCPServerStatus('shared')).toBe(MCPServerStatus.CONNECTED);
+      expect(mgr.getClient('shared')?.getStatus()).toBe(
+        MCPServerStatus.CONNECTED,
+      );
+      await mgr.stop();
+      expect(getMCPServerStatus('shared')).toBe(MCPServerStatus.DISCONNECTED);
+    });
   });
 
   it('fails fast immediately when server returns mismatched response ID and closes transport on disconnect', async () => {

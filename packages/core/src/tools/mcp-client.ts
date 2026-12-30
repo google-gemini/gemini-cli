@@ -172,7 +172,12 @@ export class McpClient implements McpProgressReporter {
   private isRefreshingPrompts: boolean = false;
   private pendingPromptRefresh: boolean = false;
 
-  private readonly registeredRegistries = new Set<RegistrySet>();
+  // Keep a registry subscribed while a discovery is pending or has succeeded.
+  private readonly registeredRegistries = new Map<
+    RegistrySet,
+    { pending: number; ready: boolean }
+  >();
+  private readonly catalogVersions = { tools: 0, prompts: 0, resources: 0 };
   private readonly activeDiscoveryAbortControllers = new Set<AbortController>();
 
   private abortActiveDiscoveries(reason?: unknown): void {
@@ -196,6 +201,7 @@ export class McpClient implements McpProgressReporter {
     private readonly debugMode: boolean,
     private readonly clientVersion: string,
     private readonly onContextUpdated?: (signal?: AbortSignal) => Promise<void>,
+    private readonly shouldPublishStatus?: (status: MCPServerStatus) => boolean,
   ) {}
 
   getServerName(): string {
@@ -272,7 +278,16 @@ export class McpClient implements McpProgressReporter {
     registries: RegistrySet,
   ): Promise<void> {
     this.assertConnected();
-    this.registeredRegistries.add(registries);
+    const registration = this.registeredRegistries.get(registries) ?? {
+      pending: 0,
+      ready: false,
+    };
+    registration.pending++;
+    this.registeredRegistries.set(registries, registration);
+    const initialVersions = registration.ready
+      ? undefined
+      : { ...this.catalogVersions };
+    let applying = false;
 
     const abortController = new AbortController();
     this.activeDiscoveryAbortControllers.add(abortController);
@@ -291,7 +306,8 @@ export class McpClient implements McpProgressReporter {
       const resources = await this.discoverResources({
         signal: abortController.signal,
       });
-      this.updateResourceRegistry(resources, registries.resourceRegistry);
+      abortController.signal.throwIfAborted();
+      if (this.registeredRegistries.get(registries) !== registration) return;
 
       if (
         prompts.length === 0 &&
@@ -301,6 +317,8 @@ export class McpClient implements McpProgressReporter {
         throw new Error('No prompts, tools, or resources found on the server.');
       }
 
+      applying = true;
+      this.updateResourceRegistry(resources, registries.resourceRegistry);
       for (const prompt of prompts) {
         registries.promptRegistry.registerPrompt(prompt);
       }
@@ -308,6 +326,18 @@ export class McpClient implements McpProgressReporter {
         registries.toolRegistry.registerTool(tool);
       }
       registries.toolRegistry.sortTools();
+      const firstSuccess = !registration.ready;
+      registration.ready = true;
+      // A notification during the initial read must not write into an
+      // unready registry. Refresh its catalog once it has actually joined.
+      if (firstSuccess && initialVersions) {
+        if (initialVersions.tools !== this.catalogVersions.tools)
+          void this.refreshTools();
+        if (initialVersions.prompts !== this.catalogVersions.prompts)
+          void this.refreshPrompts();
+        if (initialVersions.resources !== this.catalogVersions.resources)
+          void this.refreshResources();
+      }
 
       // Validate MCP tool names in policy rules against discovered tools
       try {
@@ -327,7 +357,25 @@ export class McpClient implements McpProgressReporter {
       }
     } finally {
       this.activeDiscoveryAbortControllers.delete(abortController);
+      registration.pending--;
+      if (
+        !registration.ready &&
+        this.registeredRegistries.get(registries) === registration
+      ) {
+        if (applying) this.clearRegistry(registries);
+        if (!registration.pending) this.registeredRegistries.delete(registries);
+      }
     }
+  }
+
+  hasDiscoveryConsumers(): boolean {
+    return this.registeredRegistries.size > 0;
+  }
+
+  private clearRegistry(registries: RegistrySet) {
+    registries.toolRegistry.removeMcpToolsByServer(this.serverName);
+    registries.promptRegistry.removePromptsByServer(this.serverName);
+    registries.resourceRegistry.removeResourcesByServer(this.serverName);
   }
 
   /**
@@ -358,12 +406,10 @@ export class McpClient implements McpProgressReporter {
       return;
     }
 
-    const registriesToClean = Array.from(this.registeredRegistries);
+    const registriesToClean = Array.from(this.registeredRegistries.keys());
     this.registeredRegistries.clear();
     for (const registries of registriesToClean) {
-      registries.toolRegistry.removeMcpToolsByServer(this.serverName);
-      registries.promptRegistry.removePromptsByServer(this.serverName);
-      registries.resourceRegistry.removeResourcesByServer(this.serverName);
+      this.clearRegistry(registries);
     }
 
     const wasConnected = this.status === MCPServerStatus.CONNECTED;
@@ -401,7 +447,9 @@ export class McpClient implements McpProgressReporter {
 
   private updateStatus(status: MCPServerStatus): void {
     this.status = status;
-    updateMCPServerStatus(this.serverName, status);
+    if (this.shouldPublishStatus?.(status) !== false) {
+      updateMCPServerStatus(this.serverName, status);
+    }
   }
 
   private assertConnected(): void {
@@ -521,6 +569,7 @@ export class McpClient implements McpProgressReporter {
           debugLogger.log(
             `🔔 Received tool update notification from '${this.serverName}'`,
           );
+          this.catalogVersions.tools++;
           await this.refreshTools();
         },
       );
@@ -543,6 +592,7 @@ export class McpClient implements McpProgressReporter {
           debugLogger.log(
             `🔔 Received resource update notification from '${this.serverName}'`,
           );
+          this.catalogVersions.resources++;
           await this.refreshResources();
         },
       );
@@ -565,6 +615,7 @@ export class McpClient implements McpProgressReporter {
           debugLogger.log(
             `🔔 Received prompt update notification from '${this.serverName}'`,
           );
+          this.catalogVersions.prompts++;
           await this.refreshPrompts();
         },
       );
@@ -625,7 +676,8 @@ export class McpClient implements McpProgressReporter {
             signal: abortController.signal,
           });
 
-          for (const registries of this.registeredRegistries) {
+          for (const [registries, registration] of this.registeredRegistries) {
+            if (!registration.ready) continue;
             // Verification Retry: If no resources are found or resources didn't change,
             // wait briefly and try one more time. Some servers notify before they're fully ready.
             const currentResources =
@@ -649,6 +701,8 @@ export class McpClient implements McpProgressReporter {
               });
             }
 
+            if (this.registeredRegistries.get(registries) !== registration)
+              continue;
             this.updateResourceRegistry(
               newResources,
               registries.resourceRegistry,
@@ -728,7 +782,8 @@ export class McpClient implements McpProgressReporter {
             signal: abortController.signal,
           });
 
-          for (const registries of this.registeredRegistries) {
+          for (const [registries, registration] of this.registeredRegistries) {
+            if (!registration.ready) continue;
             // Verification Retry: If no prompts are found or prompts didn't change,
             // wait briefly and try one more time. Some servers notify before they're fully ready.
             const currentPrompts =
@@ -751,6 +806,8 @@ export class McpClient implements McpProgressReporter {
               });
             }
 
+            if (this.registeredRegistries.get(registries) !== registration)
+              continue;
             registries.promptRegistry.removePromptsByServer(this.serverName);
             for (const prompt of newPrompts) {
               registries.promptRegistry.registerPrompt(prompt);
@@ -824,7 +881,8 @@ export class McpClient implements McpProgressReporter {
         const timeoutId = setTimeout(() => abortController.abort(), timeoutMs);
 
         try {
-          for (const registries of this.registeredRegistries) {
+          for (const [registries, registration] of this.registeredRegistries) {
+            if (!registration.ready) continue;
             let newTools = await this.discoverTools(
               this.cliConfig,
               registries.toolRegistry.getMessageBus(),
@@ -869,6 +927,8 @@ export class McpClient implements McpProgressReporter {
               );
             }
 
+            if (this.registeredRegistries.get(registries) !== registration)
+              continue;
             registries.toolRegistry.removeMcpToolsByServer(this.serverName);
 
             for (const tool of newTools) {

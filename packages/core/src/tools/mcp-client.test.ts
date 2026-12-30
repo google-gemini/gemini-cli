@@ -41,6 +41,7 @@ import {
   populateMcpServerCommand,
   discoverPrompts,
   type McpContext,
+  type RegistrySet,
 } from './mcp-client.js';
 import { McpComplianceTransport } from './mcp-compliance-transport.js';
 import type { ToolRegistry } from './tool-registry.js';
@@ -1283,6 +1284,14 @@ describe('mcp-client', () => {
   });
 
   describe('Dynamic Tool Updates', () => {
+    // These tests isolate notifications after the initial discovery has succeeded.
+    const registerReady = (client: McpClient, registries: RegistrySet) => {
+      client['registeredRegistries'].set(registries, {
+        pending: 0,
+        ready: true,
+      });
+    };
+
     it('should set up notification handler if server supports tool list changes', async () => {
       const mockedClient = {
         connect: vi.fn(),
@@ -1324,8 +1333,7 @@ describe('mcp-client', () => {
       );
 
       await client.connect();
-      // INJECTED REGISTRIES
-      (client as any).registeredRegistries?.add({
+      registerReady(client, {
         toolRegistry: mockedToolRegistry,
         promptRegistry: {
           getPromptsByServer: vi.fn().mockReturnValue([]),
@@ -1372,8 +1380,7 @@ describe('mcp-client', () => {
       );
 
       await client.connect();
-      // INJECTED REGISTRIES
-      (client as any).registeredRegistries?.add({
+      registerReady(client, {
         toolRegistry: {
           getToolsByServer: vi.fn().mockReturnValue([]),
           registerTool: vi.fn(),
@@ -1426,8 +1433,7 @@ describe('mcp-client', () => {
       );
 
       await client.connect();
-      // INJECTED REGISTRIES
-      (client as any).registeredRegistries?.add({
+      registerReady(client, {
         toolRegistry: {
           getToolsByServer: vi.fn().mockReturnValue([]),
           registerTool: vi.fn(),
@@ -1505,8 +1511,7 @@ describe('mcp-client', () => {
 
       // 1. Connect (sets up listener)
       await client.connect();
-      // INJECTED REGISTRIES
-      (client as any).registeredRegistries?.add({
+      registerReady(client, {
         toolRegistry: mockedToolRegistry,
         promptRegistry: {} as PromptRegistry,
         resourceRegistry: {
@@ -1586,8 +1591,7 @@ describe('mcp-client', () => {
       );
 
       await client.connect();
-      // INJECTED REGISTRIES
-      (client as any).registeredRegistries?.add({
+      registerReady(client, {
         toolRegistry: mockedToolRegistry,
         promptRegistry: {} as PromptRegistry,
         resourceRegistry: {} as ResourceRegistry,
@@ -1675,15 +1679,13 @@ describe('mcp-client', () => {
       );
 
       await clientA.connect();
-      // INJECTED REGISTRIES
-      (clientA as any).registeredRegistries?.add({
+      registerReady(clientA, {
         toolRegistry: mockedToolRegistry,
         promptRegistry: {} as PromptRegistry,
         resourceRegistry: {} as ResourceRegistry,
       });
       await clientB.connect();
-      // INJECTED REGISTRIES
-      (clientB as any).registeredRegistries?.add({
+      registerReady(clientB, {
         toolRegistry: mockedToolRegistry,
         promptRegistry: {} as PromptRegistry,
         resourceRegistry: {} as ResourceRegistry,
@@ -1779,8 +1781,7 @@ describe('mcp-client', () => {
       );
 
       await client.connect();
-      // INJECTED REGISTRIES
-      (client as any).registeredRegistries?.add({
+      registerReady(client, {
         toolRegistry: mockedToolRegistry,
         promptRegistry: {
           getPromptsByServer: vi.fn().mockReturnValue([]),
@@ -1859,8 +1860,7 @@ describe('mcp-client', () => {
       );
 
       await client.connect();
-      // INJECTED REGISTRIES
-      (client as any).registeredRegistries?.add({
+      registerReady(client, {
         toolRegistry: mockedToolRegistry,
         promptRegistry: {
           getPromptsByServer: vi.fn().mockReturnValue([]),
