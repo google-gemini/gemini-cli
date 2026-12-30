@@ -34,14 +34,14 @@ const TABLE_MARGIN = 2;
 /**
  * Parses markdown to StyledLine by first converting to ANSI.
  * This ensures character counts are accurate (markdown markers are removed
- * and styles are applied to the character's internal style object).
+ * and styles are applied using run-length encoding).
  */
 const parseMarkdownToStyledLine = (
   text: string,
   defaultColor?: string,
 ): StyledLine => {
   const ansi = parseMarkdownToANSI(text, defaultColor);
-  return toStyledCharacters(ansi);
+  return ansiToStyleSpans(ansi);
 };
 
 const calculateWidths = (styledLine: StyledLine) => {
@@ -193,7 +193,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
           contentWidth,
         );
 
-        const maxLineWidth = widestLineFromStyledChars(wrappedStyledLines);
+        const maxLineWidth = widestLineFromStyleSpans(wrappedLines);
         actualColumnWidths[colIndex] = Math.max(
           actualColumnWidths[colIndex],
           maxLineWidth,
