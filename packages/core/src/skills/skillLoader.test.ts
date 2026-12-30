@@ -474,4 +474,23 @@ and another line.
       'A multi-line description: with an unquoted colon on an unindented line and another line.',
     );
   });
+
+  it('should return discovered skills in deterministic sorted path order', async () => {
+    for (const name of ['z-skill', 'a-skill', 'm-skill']) {
+      const skillDir = path.join(testRootDir, name);
+      await fs.mkdir(skillDir, { recursive: true });
+      await fs.writeFile(
+        path.join(skillDir, 'SKILL.md'),
+        `---\nname: ${name}\ndescription: Description for ${name}\n---\n`,
+      );
+    }
+
+    const skills = await loadSkillsFromDir(testRootDir);
+
+    expect(skills.map((s) => s.name)).toEqual([
+      'a-skill',
+      'm-skill',
+      'z-skill',
+    ]);
+  });
 });
