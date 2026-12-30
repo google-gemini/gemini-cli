@@ -349,7 +349,7 @@ describe('policy/utils', () => {
 
     it('should pin the text that may follow a command prefix', () => {
       expect(COMMAND_PREFIX_BOUNDARY).toBe(
-        String.raw`(?:[\s\x0b\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}"]|\\")`,
+        String.raw`(?:[\s\x0b\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}"]|\\t)`,
       );
     });
 
@@ -358,7 +358,7 @@ describe('policy/utils', () => {
       // linear-time engine's `\s` is ASCII-only, so the pattern spells the set
       // out. For example, a rule on "rm" must keep matching "rm<U+00A0>-rf".
       const regex = SafeRegExp.compile(buildArgsPatterns(undefined, 'rm')[0]!);
-      const legacy = new RegExp('\\x00' + /"command":"rm(?:[\s"]|\\")/.source);
+      const legacy = new RegExp('\\x00' + /"command":"rm(?:[\s"]|\\t)/.source);
 
       const differences: string[] = [];
       for (let code = 0; code <= 0xffff; code++) {
@@ -377,18 +377,44 @@ describe('policy/utils', () => {
       expect(differences).toEqual([]);
     });
 
-    it('should end a prefix at whitespace or a quote, but not at a backslash', () => {
+    it('should end a prefix at whitespace, tab, or end of command, but not at an adjacent quote or backslash', () => {
       const regex = SafeRegExp.compile(buildArgsPatterns(undefined, 'git')[0]!);
       const matches = (command: string) =>
         regex.test(stableStringify({ command }));
 
       expect(matches('git')).toBe(true);
       expect(matches('git status')).toBe(true);
+      expect(matches('git\tstatus')).toBe(true);
       expect(matches('git\u00a0status')).toBe(true);
       expect(matches('git\u3000status')).toBe(true);
-      expect(matches('git"status')).toBe(true);
+      expect(matches('git"status')).toBe(false);
+      expect(matches('git"status"')).toBe(false);
       expect(matches('gitstatus')).toBe(false);
       expect(matches('git\\status')).toBe(false);
+      expect(matches('git\\tstatus')).toBe(false);
+
+      const driveRegex = SafeRegExp.compile(
+        buildArgsPatterns(undefined, 'c:')[0]!,
+      );
+      expect(
+        driveRegex.test(stableStringify({ command: 'c:\\tools\\x.exe' })),
+      ).toBe(false);
+    });
+
+    it('should allow a following escaped quote only after an unescaped trailing ASCII blank', () => {
+      const matchesPrefix = (prefix: string, command: string) =>
+        SafeRegExp.compile(buildArgsPatterns(undefined, prefix)[0]!).test(
+          stableStringify({ command }),
+        );
+
+      expect(matchesPrefix('echo ', 'echo "foo"')).toBe(true);
+      expect(matchesPrefix('echo\t', 'echo\t"foo"')).toBe(true);
+      expect(matchesPrefix('tools/my\\ ', 'tools/my\\ "2"')).toBe(false);
+      expect(matchesPrefix('tools/my\\ ', 'tools/my\\  foo')).toBe(true);
+      expect(matchesPrefix('tools/my\\\\ ', 'tools/my\\\\ "2"')).toBe(true);
+      expect(matchesPrefix('.\\tools\\my` ', '.\\tools\\my` "2"')).toBe(false);
+      expect(matchesPrefix('.\\tools\\my`` ', '.\\tools\\my`` "2"')).toBe(true);
+      expect(matchesPrefix('tools/x\u00a0', 'tools/x\u00a0"2"')).toBe(false);
     });
 
     const nestedCommandArgs = [

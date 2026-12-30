@@ -23,6 +23,7 @@ import {
   hasUnresolvedShellExpansion,
   detectCommandSubstitution,
   extractStringFromParseEntry,
+  trimShellCommand,
 } from '../utils/shell-utils.js';
 import { runWithCommandParseCache } from '../utils/shell-parse-cache.js';
 import { parse as shellParse } from 'shell-quote';
@@ -35,8 +36,10 @@ import {
   type SafetyCheckerRule,
   type HookCheckerRule,
   ApprovalMode,
+  MODES_BY_PERMISSIVENESS,
   type CheckResult,
   ALWAYS_ALLOW_PRIORITY_FRACTION,
+  DYNAMIC_CONFIRMED_RULE_SOURCE,
 } from './types.js';
 import { stableStringify } from './stable-stringify.js';
 import { SafeRegExp } from './safe-regex.js';
@@ -81,6 +84,15 @@ function parseShellArgsForPolicy(command: string): string[] | null {
 }
 
 const MAX_POLICY_WRAPPER_DEPTH = 5;
+
+const AUTO_SAVED_RULE_SOURCES: ReadonlySet<string> = new Set([
+  'Workspace: auto-saved.toml',
+  'User: auto-saved.toml',
+]);
+
+type InternalCheckResult = CheckResult & {
+  allowsRedirection?: boolean;
+};
 
 const GIT_EXECUTABLES = new Set(['git']);
 
@@ -558,11 +570,14 @@ export class PolicyEngine {
     subagent?: string,
     hasTopLevelHeuristicDowngrade = false,
     wrapperDepth = 0,
-  ): Promise<CheckResult> {
+  ): Promise<InternalCheckResult> {
     if (!command) {
       return {
         decision: ruleDecision,
         rule,
+        allowsRedirection:
+          ruleDecision === PolicyDecision.ALLOW &&
+          Boolean(rule?.allowRedirection),
       };
     }
 
@@ -660,19 +675,21 @@ export class PolicyEngine {
 
     let evaluatedSubCommands = 0;
     let allSubCommandsExplicitlyAllowed = true;
+    let allSubCommandsAllowRedirection = true;
     let lastAllowedSubRule: PolicyRule | undefined;
     const checkedWrappedPayloads = new Set<string>();
 
     const checkExtractedPayloads = async (
       sourceCommand: string,
       alreadyStripped?: string,
-    ): Promise<CheckResult | null> => {
+    ): Promise<InternalCheckResult | null> => {
       if (typeof extractWrappedShellCommands !== 'function') {
         return null;
       }
       const extracted = extractWrappedShellCommands(sourceCommand);
       if (extracted.some((payload) => payload.uninspectable)) {
         allSubCommandsExplicitlyAllowed = false;
+        allSubCommandsAllowRedirection = false;
         if (aggregateDecision === PolicyDecision.ALLOW) {
           aggregateDecision = PolicyDecision.ASK_USER;
           responsibleRule = undefined;
@@ -706,6 +723,7 @@ export class PolicyEngine {
         }
         if (wrappedResult.decision === PolicyDecision.ASK_USER) {
           allSubCommandsExplicitlyAllowed = false;
+          allSubCommandsAllowRedirection = false;
           if (aggregateDecision === PolicyDecision.ALLOW) {
             responsibleRule = wrappedResult.rule;
           } else {
@@ -718,8 +736,14 @@ export class PolicyEngine {
           Boolean(wrappedResult.rule?.argsPattern)
         ) {
           lastAllowedSubRule = wrappedResult.rule;
+          if (!wrappedResult.allowsRedirection) {
+            allSubCommandsAllowRedirection = false;
+          }
         } else {
           allSubCommandsExplicitlyAllowed = false;
+          if (!wrappedResult.allowsRedirection) {
+            allSubCommandsAllowRedirection = false;
+          }
         }
       }
       return null;
@@ -730,7 +754,7 @@ export class PolicyEngine {
         continue;
       }
 
-      const subCmd = detail.text.trim();
+      const subCmd = trimShellCommand(detail.text);
       const isAtomic =
         subCmd === command ||
         (detail.startIndex === 0 && detail.text.length === command.length);
@@ -753,6 +777,7 @@ export class PolicyEngine {
           return wrapperResult;
         if (wrapperResult.decision === PolicyDecision.ASK_USER) {
           allSubCommandsExplicitlyAllowed = false;
+          allSubCommandsAllowRedirection = false;
           if (aggregateDecision === PolicyDecision.ALLOW) {
             responsibleRule = wrapperResult.rule;
           } else {
@@ -765,8 +790,14 @@ export class PolicyEngine {
           Boolean(wrapperResult.rule?.argsPattern)
         ) {
           lastAllowedSubRule = wrapperResult.rule;
+          if (!wrapperResult.allowsRedirection) {
+            allSubCommandsAllowRedirection = false;
+          }
         } else {
           allSubCommandsExplicitlyAllowed = false;
+          if (!wrapperResult.allowsRedirection) {
+            allSubCommandsAllowRedirection = false;
+          }
         }
       }
 
@@ -794,6 +825,7 @@ export class PolicyEngine {
 
         if (subResult.decision === PolicyDecision.ASK_USER) {
           allSubCommandsExplicitlyAllowed = false;
+          allSubCommandsAllowRedirection = false;
           if (aggregateDecision === PolicyDecision.ALLOW) {
             responsibleRule = subResult.rule;
           } else {
@@ -818,6 +850,7 @@ export class PolicyEngine {
             ))
         ) {
           allSubCommandsExplicitlyAllowed = false;
+          allSubCommandsAllowRedirection = false;
           if (aggregateDecision === PolicyDecision.ALLOW) {
             aggregateDecision = PolicyDecision.ASK_USER;
             responsibleRule = undefined;
@@ -828,8 +861,14 @@ export class PolicyEngine {
           Boolean(subResult.rule?.argsPattern)
         ) {
           lastAllowedSubRule = subResult.rule;
+          if (!subResult.allowsRedirection) {
+            allSubCommandsAllowRedirection = false;
+          }
         } else {
           allSubCommandsExplicitlyAllowed = false;
+          if (!subResult.allowsRedirection) {
+            allSubCommandsAllowRedirection = false;
+          }
         }
       } else if (stripped === subCmd) {
         allSubCommandsExplicitlyAllowed = false;
@@ -863,14 +902,16 @@ export class PolicyEngine {
       this.approvalMode !== ApprovalMode.YOLO &&
       this.sandboxManager.isDangerousCommand(parsedArgs, effectiveCwd);
 
-    // If the top-level compound command (e.g. a `for` loop or subshell) fell through
-    // to a catch-all ASK_USER rule without an argsPattern, but every decomposed
-    // sub-command explicitly matched an ALLOW rule with an argsPattern without redirection,
-    // and neither workspace boundary nor trust constraints are violated, upgrade to ALLOW.
-    if (
+    // If the top-level command (e.g. a `for` loop, subshell, or unspaced
+    // redirection such as `cmd>out.txt`) fell through to a catch-all ASK_USER
+    // rule without an argsPattern, upgrade to ALLOW when every decomposed
+    // sub-command explicitly matched an ALLOW rule with an argsPattern, any
+    // redirection is permitted by every sub-command rule (with no trailing
+    // arguments absorbed into a redirection node), and workspace/trust checks pass.
+    const isUpgradeCandidate =
       aggregateDecision === PolicyDecision.ASK_USER &&
       !rule?.argsPattern &&
-      !hasTopLevelRedirectionDowngrade &&
+      !parsed?.hasRedirectedTrailingArgs &&
       !hasTopLevelCommandSubstitutionDowngrade &&
       !hasTopLevelHeuristicDowngrade &&
       !hasUnparseableArgs &&
@@ -878,15 +919,31 @@ export class PolicyEngine {
       !isUntrustedGit &&
       !isDangerous &&
       evaluatedSubCommands > 0 &&
-      allSubCommandsExplicitlyAllowed
-    ) {
+      allSubCommandsExplicitlyAllowed;
+    const canUpgradeRedirection =
+      isUpgradeCandidate &&
+      (allSubCommandsAllowRedirection ||
+        (!hasTopLevelRedirectionDowngrade &&
+          !(isDefaultHasRedirection(hasRedirection)
+            ? await hasRedirectionAsync(command)
+            : hasRedirection(command))));
+    if (isUpgradeCandidate && canUpgradeRedirection) {
       aggregateDecision = PolicyDecision.ALLOW;
       responsibleRule = lastAllowedSubRule;
     }
 
+    const resultAllowsRedirection =
+      aggregateDecision === PolicyDecision.ALLOW &&
+      allSubCommandsAllowRedirection &&
+      ((evaluatedSubCommands > 0 &&
+        allSubCommandsExplicitlyAllowed &&
+        !rule?.argsPattern) ||
+        Boolean(rule?.allowRedirection));
+
     return {
       decision: aggregateDecision,
       rule: aggregateDecision === ruleDecision ? rule : responsibleRule,
+      allowsRedirection: resultAllowsRedirection,
     };
   }
 
@@ -901,7 +958,7 @@ export class PolicyEngine {
     subagent?: string,
     skipHeuristics = false,
   ): Promise<CheckResult> {
-    return runWithCommandParseCache(() =>
+    const result = await runWithCommandParseCache(() =>
       this.checkInternal(
         toolCall,
         serverName,
@@ -910,6 +967,10 @@ export class PolicyEngine {
         skipHeuristics,
       ),
     );
+    return {
+      decision: result.decision,
+      rule: result.rule,
+    };
   }
 
   private async checkInternal(
@@ -919,7 +980,7 @@ export class PolicyEngine {
     subagent?: string,
     skipHeuristics = false,
     wrapperDepth = 0,
-  ): Promise<CheckResult> {
+  ): Promise<InternalCheckResult> {
     // Case 1: Metadata injection is the primary and safest way to identify an MCP server.
     // If we have explicit `_serverName` metadata (usually injected by tool-registry for active tools), use it.
     if (!serverName && isMcpToolAnnotation(toolAnnotations)) {
@@ -968,6 +1029,7 @@ export class PolicyEngine {
     // Find the first matching rule (already sorted by priority)
     let matchedRule: PolicyRule | undefined;
     let decision: PolicyDecision | undefined;
+    let allowsRedirection: boolean | undefined;
 
     // We also want to check legacy aliases for the tool name.
     const toolNamesToTry = toolCall.name ? getToolAliases(toolCall.name) : [];
@@ -1049,6 +1111,7 @@ export class PolicyEngine {
           );
           decision = shellResult.decision;
           matchedRule = shellResult.rule;
+          allowsRedirection = shellResult.allowsRedirection;
           break;
         } else {
           decision = ruleDecision;
@@ -1103,6 +1166,7 @@ export class PolicyEngine {
           );
           decision = shellResult.decision;
           matchedRule = shellResult.rule;
+          allowsRedirection = shellResult.allowsRedirection;
         } else {
           decision = this.defaultDecision;
         }
@@ -1252,6 +1316,10 @@ export class PolicyEngine {
     return {
       decision,
       rule: matchedRule,
+      allowsRedirection:
+        decision === PolicyDecision.ALLOW
+          ? (allowsRedirection ?? Boolean(matchedRule?.allowRedirection))
+          : false,
     };
   }
 
@@ -1260,9 +1328,139 @@ export class PolicyEngine {
    */
   addRule(rule: PolicyRule): void {
     assertSafeArgsPattern(rule, 'policy rule');
+    if (
+      rule.source === DYNAMIC_CONFIRMED_RULE_SOURCE &&
+      rule.decision === PolicyDecision.ALLOW &&
+      this.isAlwaysAllowRule(rule)
+    ) {
+      this.addOrMergeDynamicAllowRule(rule);
+      return;
+    }
     this.rules.push(rule);
     // Re-sort rules by priority
     this.rules.sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
+  }
+
+  /**
+   * Merges a newly confirmed always-allow rule with any existing equal- or
+   * higher-priority always-allow rule for the same target so later approvals
+   * (such as enabling `allowRedirection` or `allowCommandSubstitution`) are not
+   * shadowed by earlier entries during stable priority sorting. Overlapping mode
+   * sets are partitioned so flags only apply to the modes where they were
+   * granted, and rules loaded from `auto-saved.toml` remain unmodified.
+   */
+  private addOrMergeDynamicAllowRule(rule: PolicyRule): void {
+    const incomingPriority = rule.priority ?? 0;
+    const hasExplicitModes = Boolean(rule.modes && rule.modes.length > 0);
+    let remainingModes = hasExplicitModes
+      ? [...new Set(rule.modes)]
+      : [...MODES_BY_PERMISSIVENESS];
+    const incomingAnnotations = rule.toolAnnotations
+      ? stableStringify(rule.toolAnnotations)
+      : undefined;
+
+    for (
+      let i = 0;
+      i < this.rules.length && remainingModes.length > 0;
+      i += 1
+    ) {
+      const existing = this.rules[i];
+      const existingPriority = existing.priority ?? 0;
+      if (existingPriority < incomingPriority) {
+        break;
+      }
+
+      const isMergeableSource =
+        existing.source === DYNAMIC_CONFIRMED_RULE_SOURCE ||
+        (existing.source !== undefined &&
+          AUTO_SAVED_RULE_SOURCES.has(existing.source));
+      if (
+        !isMergeableSource ||
+        existing.decision !== PolicyDecision.ALLOW ||
+        !this.isAlwaysAllowRule(existing) ||
+        existing.toolName !== rule.toolName ||
+        existing.mcpName !== rule.mcpName ||
+        existing.argsPattern?.source !== rule.argsPattern?.source ||
+        existing.subagent !== rule.subagent ||
+        existing.interactive !== rule.interactive ||
+        (existing.toolAnnotations
+          ? stableStringify(existing.toolAnnotations)
+          : undefined) !== incomingAnnotations
+      ) {
+        continue;
+      }
+
+      const existingModes =
+        existing.modes && existing.modes.length > 0
+          ? existing.modes
+          : MODES_BY_PERMISSIVENESS;
+      const overlap = remainingModes.filter((mode) =>
+        existingModes.includes(mode),
+      );
+      if (overlap.length === 0) {
+        continue;
+      }
+
+      const addsRedirection = Boolean(
+        rule.allowRedirection && !existing.allowRedirection,
+      );
+      const addsSubstitution = Boolean(
+        rule.allowCommandSubstitution && !existing.allowCommandSubstitution,
+      );
+
+      if (addsRedirection || addsSubstitution) {
+        const mergedAllowRedirection =
+          existing.allowRedirection || rule.allowRedirection
+            ? true
+            : existing.allowRedirection;
+        const mergedAllowSubstitution =
+          existing.allowCommandSubstitution || rule.allowCommandSubstitution
+            ? true
+            : existing.allowCommandSubstitution;
+
+        if (existing.source === DYNAMIC_CONFIRMED_RULE_SOURCE) {
+          const onlyExisting = existingModes.filter(
+            (mode) => !overlap.includes(mode),
+          );
+          if (onlyExisting.length === 0) {
+            existing.allowRedirection = mergedAllowRedirection;
+            existing.allowCommandSubstitution = mergedAllowSubstitution;
+          } else {
+            existing.modes = onlyExisting;
+            this.rules.splice(i, 0, {
+              ...existing,
+              modes: overlap,
+              allowRedirection: mergedAllowRedirection,
+              allowCommandSubstitution: mergedAllowSubstitution,
+            });
+            i += 1;
+          }
+        } else {
+          // Insert directly before the matching auto-saved ALLOW rule so any
+          // preceding equal-priority DENY/ASK_USER rules retain precedence.
+          this.rules.splice(i, 0, {
+            ...rule,
+            priority: existingPriority,
+            modes: overlap,
+            allowRedirection: mergedAllowRedirection,
+            allowCommandSubstitution: mergedAllowSubstitution,
+          });
+          i += 1;
+        }
+      }
+
+      remainingModes = remainingModes.filter((mode) => !overlap.includes(mode));
+    }
+
+    if (remainingModes.length > 0) {
+      const modes =
+        !hasExplicitModes &&
+        remainingModes.length === MODES_BY_PERMISSIVENESS.length
+          ? rule.modes
+          : remainingModes;
+      this.rules.push({ ...rule, modes });
+      this.rules.sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
+    }
   }
 
   addChecker(checker: SafetyCheckerRule): void {

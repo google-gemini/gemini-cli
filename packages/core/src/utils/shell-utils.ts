@@ -238,10 +238,15 @@ foreach ($commandAst in $commandAsts) {
       $cmdArgs += $commandAst.CommandElements[$i].Extent.Text.Trim()
     }
   }
+  $prefixEndIndex = $null
+  if ($commandAst.CommandElements.Count -gt 0) {
+    $prefixEndIndex = $commandAst.CommandElements[0].Extent.EndOffset
+  }
   $commandObjects += [PSCustomObject]@{
     name = $name
     text = $commandAst.Extent.Text.Trim()
     startIndex = $commandAst.Extent.StartOffset
+    prefixEndIndex = $prefixEndIndex
     args = @($cmdArgs)
   }
 }
@@ -426,12 +431,32 @@ function extractNameFromNode(node: Node): string | null {
 function collectCommandDetails(
   root: Node,
   source: string,
-): ParsedCommandDetail[] {
+): { details: ParsedCommandDetail[]; hasRedirectedTrailingArgs: boolean } {
   const stack: Node[] = [root];
   const details: ParsedCommandDetail[] = [];
+  let hasRedirectedTrailingArgs = false;
 
   while (stack.length > 0) {
     const current = stack.pop()!;
+
+    if (current.type === 'file_redirect') {
+      let destinationCount = 0;
+      for (let i = 0; i < current.childCount; i += 1) {
+        if (current.fieldNameForChild(i) === 'destination') {
+          destinationCount += 1;
+        }
+      }
+      if (destinationCount > 1) {
+        hasRedirectedTrailingArgs = true;
+      }
+    } else if (current.type === 'heredoc_redirect') {
+      for (let i = 0; i < current.childCount; i += 1) {
+        if (current.fieldNameForChild(i) === 'argument') {
+          hasRedirectedTrailingArgs = true;
+          break;
+        }
+      }
+    }
 
     const name = extractNameFromNode(current);
     if (name) {
@@ -446,15 +471,36 @@ function collectCommandDetails(
       if (current.type === 'command') {
         const args: string[] = [];
         const nameNode = current.childForFieldName('name');
+        if (nameNode) {
+          // Slice directly through nameNode.endIndex without trimming so quotes,
+          // leading variable assignments, and trailing escaped blanks stay intact.
+          const prefix = source.slice(current.startIndex, nameNode.endIndex);
+          if (prefix && prefix !== name) {
+            detail.prefix = prefix;
+          }
+        }
+        let hasEnvAssignment = false;
         for (let i = 0; i < current.childCount; i += 1) {
           const child = current.child(i);
+          if (!child) {
+            continue;
+          }
           if (
-            child &&
+            child.type === 'variable_assignment' &&
+            nameNode &&
+            child.startIndex < nameNode.startIndex
+          ) {
+            hasEnvAssignment = true;
+          }
+          if (
             child.type === 'word' &&
             child.startIndex !== nameNode?.startIndex
           ) {
             args.push(child.text);
           }
+        }
+        if (hasEnvAssignment) {
+          detail.hasEnvAssignment = true;
         }
         if (args.length > 0) {
           detail.args = args;
@@ -473,7 +519,7 @@ function collectCommandDetails(
     }
   }
 
-  return details;
+  return { details, hasRedirectedTrailingArgs };
 }
 
 function hasPromptCommandTransform(root: Node): boolean {
@@ -534,7 +580,10 @@ export function parseBashCommandDetails(
   }
 
   try {
-    const details = collectCommandDetails(tree.rootNode, command);
+    const { details, hasRedirectedTrailingArgs } = collectCommandDetails(
+      tree.rootNode,
+      command,
+    );
 
     const hasError =
       tree.rootNode.hasError ||
@@ -568,6 +617,7 @@ export function parseBashCommandDetails(
     return {
       details: details.sort((a, b) => a.startIndex - b.startIndex),
       hasError,
+      ...(hasRedirectedTrailingArgs ? { hasRedirectedTrailingArgs: true } : {}),
     };
   } finally {
     tree.delete();
@@ -578,6 +628,7 @@ interface RawPowerShellCommand {
   name?: unknown;
   text?: unknown;
   startIndex?: unknown;
+  prefixEndIndex?: unknown;
   args?: unknown;
 }
 
@@ -596,6 +647,86 @@ function isRawPowerShellParsePayload(
   value: unknown,
 ): value is RawPowerShellParsePayload {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Checks whether a PowerShell command contains U+FEFF outside plain quoted
+ * strings. PowerShell treats U+FEFF as a regular token character rather than
+ * whitespace, whereas JavaScript `String.prototype.trim()` and `\s` treat it as
+ * whitespace.
+ */
+function hasUnquotedPowerShellBom(command: string): boolean {
+  if (!command.includes('\uFEFF')) {
+    return false;
+  }
+  if (command.includes('--%')) {
+    return true;
+  }
+  let inSingleQuote = false;
+  let inDoubleQuote = false;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (inSingleQuote) {
+      if (isPowerShellSingleQuote(ch)) {
+        if (isPowerShellSingleQuote(command[i + 1])) {
+          i += 1;
+        } else {
+          inSingleQuote = false;
+        }
+      }
+      continue;
+    }
+    if (inDoubleQuote) {
+      if (ch === '`' && i + 1 < command.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '$' && command[i + 1] === '(') {
+        return true;
+      }
+      if (isPowerShellDoubleQuote(ch)) {
+        if (isPowerShellDoubleQuote(command[i + 1])) {
+          i += 1;
+        } else {
+          inDoubleQuote = false;
+        }
+      }
+      continue;
+    }
+    if (ch === '\uFEFF') {
+      return true;
+    }
+    if (ch === '`' && i + 1 < command.length) {
+      if (command[i + 1] === '\uFEFF') {
+        return true;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '<' && command[i + 1] === '#') {
+      return true;
+    }
+    if (
+      ch === '@' &&
+      (isPowerShellSingleQuote(command[i + 1]) ||
+        isPowerShellDoubleQuote(command[i + 1]))
+    ) {
+      return true;
+    }
+    const atTokenStart = i === 0 || ' \t\r\n;|&(){},'.includes(command[i - 1]);
+    if (atTokenStart && ch === '#') {
+      while (i + 1 < command.length && !isPowerShellNewline(command[i + 1])) {
+        i += 1;
+      }
+      continue;
+    }
+    if (atTokenStart && isPowerShellSingleQuote(ch)) {
+      inSingleQuote = true;
+    } else if (atTokenStart && isPowerShellDoubleQuote(ch)) {
+      inDoubleQuote = true;
+    }
+  }
+  return inSingleQuote || inDoubleQuote;
 }
 
 function parsePowerShellParserOutput(
@@ -644,16 +775,39 @@ function parsePowerShellParserOutput(
           : originalCommand;
       const rawArgs = commandDetail.args;
 
+      const startIndex =
+        typeof commandDetail.startIndex === 'number'
+          ? commandDetail.startIndex
+          : 0;
+      const prefixEndIndex = commandDetail.prefixEndIndex;
+      let prefix: string | undefined;
+      if (
+        typeof commandDetail.startIndex === 'number' &&
+        Number.isInteger(commandDetail.startIndex) &&
+        typeof prefixEndIndex === 'number' &&
+        Number.isInteger(prefixEndIndex) &&
+        commandDetail.startIndex >= 0 &&
+        prefixEndIndex > commandDetail.startIndex &&
+        prefixEndIndex <= originalCommand.length
+      ) {
+        // Slice originalCommand using UTF-16 AST offsets to preserve invocation
+        // operators, quotes, non-ASCII text, and trailing backtick-escaped spaces.
+        const rawPrefix = originalCommand
+          .slice(commandDetail.startIndex, prefixEndIndex)
+          .replace(/^[ \t\r\n]+/, '');
+        if (rawPrefix && rawPrefix !== name) {
+          prefix = rawPrefix;
+        }
+      }
+
       return {
         name,
         text,
-        startIndex:
-          typeof commandDetail.startIndex === 'number'
-            ? commandDetail.startIndex
-            : 0,
+        startIndex,
         args: Array.isArray(rawArgs)
           ? rawArgs.filter((arg): arg is string => typeof arg === 'string')
           : undefined,
+        ...(prefix !== undefined ? { prefix } : {}),
       };
     })
     .filter((detail): detail is ParsedCommandDetail => detail !== null)
@@ -661,7 +815,7 @@ function parsePowerShellParserOutput(
 
   return {
     details,
-    hasError: details.length === 0,
+    hasError: details.length === 0 || hasUnquotedPowerShellBom(originalCommand),
     hasRedirection:
       typeof parsedUnknown.hasRedirection === 'boolean'
         ? parsedUnknown.hasRedirection
@@ -878,7 +1032,10 @@ export function parseCommandDetails(
       // is detected, because Bash and PowerShell have incompatible quoting,
       // escaping, and subexpression grammars (e.g. @(...), bare (...)
       // subexpressions, backtick escapes, and Unicode quotes).
-      if (detectPowerShellSubstitution(command)) {
+      if (
+        detectPowerShellSubstitution(command) ||
+        hasUnquotedPowerShellBom(command)
+      ) {
         return result ?? { details: [], hasError: true };
       }
       // Fallback to bash parser which is usually good enough for simple commands
@@ -920,7 +1077,10 @@ export async function parseCommandDetailsAsync(
       return null;
     }
     if (!result || result.hasError) {
-      if (detectPowerShellSubstitution(command)) {
+      if (
+        detectPowerShellSubstitution(command) ||
+        hasUnquotedPowerShellBom(command)
+      ) {
         return result ?? { details: [], hasError: true };
       }
       await initializeShellParsers();
@@ -1348,7 +1508,14 @@ function trimBashBlanks(text: string): string {
   while (start < end && WHITESPACE.test(text[start])) {
     start += 1;
   }
-  while (end > start && WHITESPACE.test(text[end - 1])) {
+  while (
+    end > start &&
+    WHITESPACE.test(text[end - 1]) &&
+    !(
+      (text[end - 1] === ' ' || text[end - 1] === '\t') &&
+      isEscapedAt(text, end - 1)
+    )
+  ) {
     end -= 1;
   }
   return text.slice(start, end);
@@ -1359,7 +1526,7 @@ function trimBashBlanks(text: string): string {
  * feed, a vertical tab, or a carriage return inside a word, so only bash
  * blanks are removed from bash commands.
  */
-function trimShellCommand(
+export function trimShellCommand(
   command: string,
   shell: ShellType = isWindows() ? 'powershell' : 'bash',
 ): string {
@@ -1546,6 +1713,83 @@ function isInLiteralText(root: Node, index: number): boolean {
   return false;
 }
 
+const BASH_WORD_DELIMITERS: ReadonlySet<string> = new Set([
+  ' ',
+  '\t',
+  '\n',
+  ';',
+  '&',
+  '|',
+  '(',
+  ')',
+  '<',
+  '>',
+  '`',
+]);
+
+/**
+ * Checks whether a parsed `command_name` node ends or starts mid-word compared
+ * to bash tokenization (for example across `\<char>` after quotes or `\<newline>`
+ * continuations), or represents an unquoted `IO_NUMBER` immediately before `<`
+ * or `>` (such as `0` in `0</dev/null cmd`).
+ */
+function hasCommandNameBoundaryMismatch(
+  root: Node,
+  nameNode: Node,
+  command: string,
+): boolean {
+  const isCommentNewline = (index: number): boolean =>
+    command[index] === '\n' &&
+    index > 0 &&
+    root.descendantForIndex(index - 1, index)?.type === 'comment';
+
+  let before = nameNode.startIndex - 1;
+  while (
+    before >= 1 &&
+    command[before] === '\n' &&
+    !isCommentNewline(before) &&
+    command[before - 1] === '\\' &&
+    !isEscapedAt(command, before - 1)
+  ) {
+    before -= 2;
+  }
+  if (
+    before >= 0 &&
+    (!BASH_WORD_DELIMITERS.has(command[before]) ||
+      (!isCommentNewline(before) && isEscapedAt(command, before)))
+  ) {
+    return true;
+  }
+
+  let after = nameNode.endIndex;
+  while (
+    after + 1 < command.length &&
+    command[after] === '\\' &&
+    command[after + 1] === '\n' &&
+    !isEscapedAt(command, after)
+  ) {
+    after += 2;
+  }
+  if (
+    after < command.length &&
+    (!BASH_WORD_DELIMITERS.has(command[after]) || isEscapedAt(command, after))
+  ) {
+    return true;
+  }
+
+  if (
+    after < command.length &&
+    (command[after] === '<' || command[after] === '>') &&
+    nameNode.childCount === 1 &&
+    nameNode.firstChild?.type === 'number' &&
+    /^\d+$/.test(nameNode.text)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 /**
  * Checks whether tree-sitter-bash and bash disagree on where a word or a
  * comment starts, or where a command ends, so the parsed commands don't match
@@ -1570,41 +1814,47 @@ function isInLiteralText(root: Node, index: number): boolean {
  *   `hasUnparsedCommandSubstitution()`.
  * - Bash ends a heredoc at its delimiter without quotes, while tree-sitter-bash
  *   keeps quotes that don't wrap the whole delimiter.
+ * - Bash joins adjacent command-name fragments and treats unquoted digits before
+ *   `<` or `>` as an `IO_NUMBER`: see `hasCommandNameBoundaryMismatch()`.
  */
 function hasBashBoundaryMismatch(root: Node, command: string): boolean {
   const hasHash = command.includes('#');
   const hasSubstitution = command.includes('`') || command.includes('$(');
   const hasHeredoc = command.includes('<<');
-  if (hasHash || hasSubstitution || hasHeredoc) {
-    const stack: Node[] = [root];
-    while (stack.length > 0) {
-      const current = stack.pop();
-      if (!current) {
-        continue;
-      }
-      if (
-        hasHash &&
-        current.type === 'comment' &&
-        current.startIndex > 0 &&
-        !isBashCommentPrefix(root, command, current.startIndex - 1)
-      ) {
+  const stack: Node[] = [root];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current) {
+      continue;
+    }
+    if (current.type === 'command') {
+      const nameNode = current.childForFieldName('name');
+      if (nameNode && hasCommandNameBoundaryMismatch(root, nameNode, command)) {
         return true;
       }
-      if (hasSubstitution && hasUnparsedCommandSubstitution(current)) {
-        return true;
-      }
-      if (
-        hasHeredoc &&
-        current.type === 'heredoc_start' &&
-        isPartiallyQuotedHeredocDelimiter(current.text)
-      ) {
-        return true;
-      }
-      for (let i = current.childCount - 1; i >= 0; i -= 1) {
-        const child = current.child(i);
-        if (child) {
-          stack.push(child);
-        }
+    }
+    if (
+      hasHash &&
+      current.type === 'comment' &&
+      current.startIndex > 0 &&
+      !isBashCommentPrefix(root, command, current.startIndex - 1)
+    ) {
+      return true;
+    }
+    if (hasSubstitution && hasUnparsedCommandSubstitution(current)) {
+      return true;
+    }
+    if (
+      hasHeredoc &&
+      current.type === 'heredoc_start' &&
+      isPartiallyQuotedHeredocDelimiter(current.text)
+    ) {
+      return true;
+    }
+    for (let i = current.childCount - 1; i >= 0; i -= 1) {
+      const child = current.child(i);
+      if (child) {
+        stack.push(child);
       }
     }
   }
@@ -1876,6 +2126,51 @@ export async function getCommandRootsAsync(
     .map((detail) => detail.name)
     .filter((name) => !REDIRECTION_NAMES.has(name))
     .filter(Boolean);
+}
+
+/**
+ * Extracts the exact leading invocation prefix (through the command name token)
+ * for each command in `command`, preserving quotes, inline variable assignments,
+ * leading redirections, and PowerShell invocation operators so generated
+ * `commandPrefix` policy rules match the raw command string.
+ */
+export function getCommandPrefixes(
+  command: string,
+  cache?: CommandParseCache,
+): string[] {
+  if (!command) {
+    return [];
+  }
+
+  const parsed = parseCommandDetails(command, cache);
+  if (!parsed || parsed.hasError) {
+    return [];
+  }
+
+  return parsed.details
+    .filter((detail) => !REDIRECTION_NAMES.has(detail.name))
+    .map((detail) => detail.prefix ?? detail.name)
+    .filter(Boolean);
+}
+
+/**
+ * Returns true if any parsed command in `command` has an inline variable
+ * assignment preceding its command name (for example, `FOO=1 cmd`).
+ */
+export function hasLeadingEnvAssignment(
+  command: string,
+  cache?: CommandParseCache,
+): boolean {
+  if (!command) {
+    return false;
+  }
+
+  const parsed = parseCommandDetails(command, cache);
+  if (!parsed || parsed.hasError) {
+    return false;
+  }
+
+  return parsed.details.some((detail) => detail.hasEnvAssignment === true);
 }
 
 const defaultHasRedirectionRef = hasRedirection;

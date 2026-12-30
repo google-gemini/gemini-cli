@@ -35,8 +35,10 @@ import {
 import { formatBytes } from '../utils/formatters.js';
 import type { AnsiOutput } from '../utils/terminalSerializer.js';
 import {
+  getCommandPrefixes,
   getCommandRoots,
   getCommandRootsAsync,
+  hasLeadingEnvAssignment,
   isDefaultGetCommandRoots,
   getShellConfiguration,
   initializeShellParsers,
@@ -398,19 +400,23 @@ export class ShellToolInvocation extends BaseToolInvocation<
         if (this.hasTaintedOrBuildFileRisk()) {
           return undefined;
         }
-        const rootCommands = [...new Set(getCommandRoots(command))];
+        const commandPrefixes = [...new Set(getCommandPrefixes(command))];
         const allowRedirection = hasRedirection(command) ? true : undefined;
         const allowCommandSubstitution = detectCommandSubstitution(command)
           ? true
           : undefined;
+        const sessionOnly =
+          outcome === ToolConfirmationOutcome.ProceedAlwaysAndSave &&
+          hasLeadingEnvAssignment(command);
 
-        if (rootCommands.length > 0) {
+        if (commandPrefixes.length > 0) {
           return {
-            commandPrefix: rootCommands,
+            commandPrefix: commandPrefixes,
             allowRedirection,
             ...(allowCommandSubstitution !== undefined
               ? { allowCommandSubstitution }
               : {}),
+            ...(sessionOnly ? { persist: false } : {}),
           };
         }
         return {

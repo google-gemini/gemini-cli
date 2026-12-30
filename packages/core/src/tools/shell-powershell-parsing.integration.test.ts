@@ -47,7 +47,10 @@ import { Scheduler } from '../scheduler/scheduler.js';
 import { CoreToolCallStatus, ROOT_SCHEDULER_ID } from '../scheduler/types.js';
 import { ShellExecutionService } from '../services/shellExecutionService.js';
 import { makeFakeConfig } from '../test-utils/config.js';
-import { initializeShellParsers } from '../utils/shell-utils.js';
+import {
+  getCommandPrefixes,
+  initializeShellParsers,
+} from '../utils/shell-utils.js';
 import { ShellTool } from './shell.js';
 import { SHELL_TOOL_NAME } from './tool-names.js';
 import { ToolRegistry } from './tool-registry.js';
@@ -697,4 +700,23 @@ describe('PowerShell command parsing event-loop responsiveness (#30249)', () => 
       JSON.stringify('echo ok'),
     ]);
   });
+
+  it.runIf(process.platform === 'win32')(
+    'extracts exact command prefixes via the PowerShell AST parser',
+    () => {
+      expect(
+        getCommandPrefixes('& "C:\\Program Files\\App\\tool.exe" foo'),
+      ).toEqual(['& "C:\\Program Files\\App\\tool.exe"']);
+      expect(getCommandPrefixes("& '.\\tools\\my script.ps1' foo")).toEqual([
+        "& '.\\tools\\my script.ps1'",
+      ]);
+      expect(getCommandPrefixes('. .\\tools\\script.ps1 foo')).toEqual([
+        '. .\\tools\\script.ps1',
+      ]);
+      expect(getCommandPrefixes('.\\tools\\my`  foo')).toEqual([
+        '.\\tools\\my` ',
+      ]);
+    },
+    20_000,
+  );
 });

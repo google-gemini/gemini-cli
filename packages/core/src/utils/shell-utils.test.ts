@@ -15,8 +15,10 @@ import {
 } from 'vitest';
 import {
   escapeShellArg,
+  getCommandPrefixes,
   getCommandRoots,
   getShellConfiguration,
+  hasLeadingEnvAssignment,
   initializeShellParsers,
   parseCommandDetails,
   splitCommands,
@@ -1444,6 +1446,134 @@ describe('detectCommandSubstitution & extractWrappedShellCommands (wrapper bypas
       expect(
         commandInvokesExecutable("pwsh -c 'echo ‘$(git diff)’'", gitTargets),
       ).toBe(false);
+    });
+  });
+
+  describe('getCommandPrefixes and hasLeadingEnvAssignment', () => {
+    beforeEach(() => {
+      mockPlatform.mockReturnValue('linux');
+    });
+
+    it('preserves quotes, inline variable assignments, leading redirections, and escaped trailing blanks', () => {
+      expect(getCommandPrefixes('tools/autotest.py foo')).toEqual([
+        'tools/autotest.py',
+      ]);
+      expect(getCommandPrefixes('./tools/autotest.py foo')).toEqual([
+        './tools/autotest.py',
+      ]);
+      expect(getCommandPrefixes('/abs/tools/autotest.py foo')).toEqual([
+        '/abs/tools/autotest.py',
+      ]);
+      expect(getCommandPrefixes('"tools/my script.py" foo')).toEqual([
+        '"tools/my script.py"',
+      ]);
+      expect(getCommandPrefixes("'tools/my script.py' foo")).toEqual([
+        "'tools/my script.py'",
+      ]);
+      expect(getCommandPrefixes('"tools/dir"/"my script.py" foo')).toEqual([
+        '"tools/dir"/"my script.py"',
+      ]);
+      expect(getCommandPrefixes('""tools/autotest.py"" foo')).toEqual([
+        '""tools/autotest.py""',
+      ]);
+      expect(getCommandPrefixes("$'tools/my script.py' foo")).toEqual([
+        "$'tools/my script.py'",
+      ]);
+      expect(getCommandPrefixes('FOO=1 tools/autotest.py foo')).toEqual([
+        'FOO=1 tools/autotest.py',
+      ]);
+      expect(
+        getCommandPrefixes('FOO=1 BAR="a b" "tools/my script.py" foo'),
+      ).toEqual(['FOO=1 BAR="a b" "tools/my script.py"']);
+      expect(getCommandPrefixes('> out.txt tools/x foo')).toEqual([
+        '> out.txt tools/x',
+      ]);
+      expect(getCommandPrefixes('tools/my\\  foo')).toEqual(['tools/my\\ ']);
+      expect(getCommandPrefixes('tools/my\\ ')).toEqual(['tools/my\\ ']);
+      expect(getCommandPrefixes('FOO=😀 "tools/日本語 script.py" foo')).toEqual(
+        ['FOO=😀 "tools/日本語 script.py"'],
+      );
+    });
+
+    it('keeps getCommandRoots unquoted and without inline variable assignments', () => {
+      expect(getCommandRoots('"tools/my script.py" foo')).toEqual([
+        'tools/my script.py',
+      ]);
+      expect(getCommandRoots('FOO=1 tools/x foo')).toEqual(['tools/x']);
+    });
+
+    it('detects leading inline variable assignments', () => {
+      expect(hasLeadingEnvAssignment('')).toBe(false);
+      expect(hasLeadingEnvAssignment('tools/x FOO=1')).toBe(false);
+      expect(hasLeadingEnvAssignment('FOO=1 tools/x foo')).toBe(true);
+      expect(hasLeadingEnvAssignment('echo ok && FOO=1 tools/x')).toBe(true);
+      expect(hasLeadingEnvAssignment('FOO=1 BAR=2 "tools/my script.py"')).toBe(
+        true,
+      );
+    });
+
+    it('marks bash command-name boundary mismatches as parse errors', () => {
+      const mismatched = [
+        'FOO="a"\\b tools/x',
+        'FOO=1\\\n2 tools/x',
+        '>"/dev/nul"\\l tools/x',
+        '<<<"a"\\b tools/x',
+        '"tools/run"\\-extra.sh',
+        "'rm'\\dir",
+        'rm\\\ndir',
+        'echo hi && ""\\ls',
+        '0</dev/null tools/x',
+        '0\\\n</dev/null tools/x',
+        '0<<EOF tools/x\nhi\nEOF',
+        '0<<<hi tools/x',
+      ];
+      for (const cmd of mismatched) {
+        expect(
+          parseCommandDetails(cmd)?.hasError,
+          `Expected hasError=true for: ${JSON.stringify(cmd)}`,
+        ).toBe(true);
+        expect(getCommandPrefixes(cmd)).toEqual([]);
+      }
+    });
+
+    it('accepts valid bash command-name boundaries', () => {
+      const valid = [
+        '# comment\\\ntools/x',
+        'FOO=1 \\\ntools/x',
+        'tools/x\\\n foo',
+        '"0"</dev/null',
+        '\\0</dev/null',
+        '0 foo',
+        'tools/x\\\\ foo',
+        'echo $(tools/x)',
+        'echo `tools/x`',
+      ];
+      for (const cmd of valid) {
+        expect(
+          parseCommandDetails(cmd)?.hasError,
+          `Expected hasError=false for: ${JSON.stringify(cmd)}`,
+        ).toBe(false);
+      }
+    });
+
+    it('flags redirection nodes that capture trailing argument tokens', () => {
+      expect(
+        parseCommandDetails('git>out.txt push')?.hasRedirectedTrailingArgs,
+      ).toBe(true);
+      expect(
+        parseCommandDetails('git<<EOF push\nhi\nEOF')
+          ?.hasRedirectedTrailingArgs,
+      ).toBe(true);
+      expect(
+        parseCommandDetails('git >/dev/null 2>&1')?.hasRedirectedTrailingArgs,
+      ).toBeUndefined();
+      expect(
+        parseCommandDetails('cat <<EOF >out.txt\nhi\nEOF')
+          ?.hasRedirectedTrailingArgs,
+      ).toBeUndefined();
+      expect(
+        parseCommandDetails('tools/x>out.txt')?.hasRedirectedTrailingArgs,
+      ).toBeUndefined();
     });
   });
 });

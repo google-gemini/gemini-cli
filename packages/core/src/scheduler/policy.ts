@@ -26,6 +26,7 @@ import {
 } from '../tools/tools.js';
 import { buildFilePathArgsPattern } from '../policy/utils.js';
 import { makeRelative } from '../utils/paths.js';
+import { coreEvents } from '../utils/events.js';
 import { DiscoveredMCPTool, formatMcpToolName } from '../tools/mcp-tool.js';
 import { EDIT_TOOL_NAMES } from '../tools/tool-names.js';
 import type { ValidatingToolCall } from './types.js';
@@ -238,13 +239,26 @@ async function handleStandardPolicyUpdate(
       options.argsPattern = buildFilePathArgsPattern(filePath);
     }
 
+    const persist =
+      outcome === ToolConfirmationOutcome.ProceedAlwaysAndSave &&
+      options.persist !== false;
+    if (
+      outcome === ToolConfirmationOutcome.ProceedAlwaysAndSave &&
+      options.persist === false
+    ) {
+      coreEvents.emitFeedback(
+        'info',
+        'Commands with inline environment variable assignments are allowed for this session only and are not saved to the policy file.',
+      );
+    }
+
     await messageBus.publish({
       type: MessageBusType.UPDATE_POLICY,
       toolName: tool.name,
-      persist: outcome === ToolConfirmationOutcome.ProceedAlwaysAndSave,
-      persistScope,
       modes,
       ...options,
+      persist,
+      persistScope: persist ? persistScope : undefined,
     });
   }
 }

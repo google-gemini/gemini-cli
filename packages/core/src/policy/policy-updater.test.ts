@@ -26,7 +26,9 @@ import { coreEvents } from '../utils/events.js';
 vi.mock('node:fs/promises');
 vi.mock('../config/storage.js');
 vi.mock('../utils/shell-utils.js', () => ({
+  getCommandPrefixes: vi.fn(),
   getCommandRoots: vi.fn(),
+  hasLeadingEnvAssignment: vi.fn(),
   stripShellWrapper: vi.fn(),
   hasRedirection: vi.fn(),
   detectCommandSubstitution: vi.fn(),
@@ -275,6 +277,90 @@ describe('createPolicyUpdater', () => {
       ),
     );
   });
+
+  it('should skip adding or persisting when commandPrefix is an empty array', async () => {
+    createPolicyUpdater(policyEngine, messageBus, mockStorage);
+
+    await messageBus.publish({
+      type: MessageBusType.UPDATE_POLICY,
+      toolName: 'run_shell_command',
+      commandPrefix: [],
+      persist: true,
+    });
+
+    await Promise.resolve();
+    expect(policyEngine.addRule).not.toHaveBeenCalled();
+    expect(fs.mkdir).not.toHaveBeenCalled();
+    expect(fs.open).not.toHaveBeenCalled();
+  });
+
+  it('should emit error feedback and skip an oversized commandPrefix', async () => {
+    createPolicyUpdater(policyEngine, messageBus, mockStorage);
+    const emitFeedback = vi.spyOn(coreEvents, 'emitFeedback');
+    const oversizedPrefix = 'C:\\' + 'a\\'.repeat(500);
+
+    await messageBus.publish({
+      type: MessageBusType.UPDATE_POLICY,
+      toolName: 'run_shell_command',
+      commandPrefix: oversizedPrefix,
+      persist: true,
+    });
+
+    await Promise.resolve();
+    expect(policyEngine.addRule).not.toHaveBeenCalled();
+    expect(fs.open).not.toHaveBeenCalled();
+    expect(emitFeedback).toHaveBeenCalledWith(
+      'error',
+      expect.stringContaining(
+        'Could not add command prefix policy for tool run_shell_command',
+      ),
+    );
+  });
+
+  it('should add and persist only valid entries from a mixed commandPrefix array', async () => {
+    createPolicyUpdater(policyEngine, messageBus, mockStorage);
+    const emitFeedback = vi.spyOn(coreEvents, 'emitFeedback');
+    vi.mocked(fs.readFile).mockRejectedValue(
+      Object.assign(new Error('ENOENT: no such file or directory'), {
+        code: 'ENOENT',
+      }),
+    );
+    vi.mocked(fs.mkdir).mockResolvedValue(undefined);
+    const mockFileHandle = {
+      writeFile: vi.fn().mockResolvedValue(undefined),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+    vi.mocked(fs.open).mockResolvedValue(
+      mockFileHandle as unknown as fs.FileHandle,
+    );
+    vi.mocked(fs.rename).mockResolvedValue(undefined);
+
+    const oversizedPrefix = 'C:\\' + 'a\\'.repeat(500);
+    await messageBus.publish({
+      type: MessageBusType.UPDATE_POLICY,
+      toolName: 'run_shell_command',
+      commandPrefix: ['tools/autotest.py', oversizedPrefix],
+      persist: true,
+    });
+
+    expect(policyEngine.addRule).toHaveBeenCalledTimes(1);
+    expect(emitFeedback).toHaveBeenCalledWith(
+      'error',
+      expect.stringContaining(
+        'Could not add command prefix policy for tool run_shell_command',
+      ),
+    );
+    await vi.waitFor(() => {
+      expect(mockFileHandle.writeFile).toHaveBeenCalled();
+    });
+    const [content] = mockFileHandle.writeFile.mock.calls[0] as [
+      string,
+      string,
+    ];
+    const parsed = toml.parse(content) as unknown as ParsedPolicy;
+    expect(parsed.rule).toHaveLength(1);
+    expect(parsed.rule![0].commandPrefix).toEqual(['tools/autotest.py']);
+  });
 });
 
 describe('ShellToolInvocation Policy Update', () => {
@@ -289,12 +375,14 @@ describe('ShellToolInvocation Policy Update', () => {
     vi.mocked(shellUtils.stripShellWrapper).mockImplementation(
       (c: string) => c,
     );
+    vi.mocked(shellUtils.getCommandRoots).mockReturnValue([]);
     vi.mocked(shellUtils.hasRedirection).mockReturnValue(false);
     vi.mocked(shellUtils.detectCommandSubstitution).mockReturnValue(false);
+    vi.mocked(shellUtils.hasLeadingEnvAssignment).mockReturnValue(false);
   });
 
-  it('should extract multiple root commands for chained commands', () => {
-    vi.mocked(shellUtils.getCommandRoots).mockReturnValue(['git', 'npm']);
+  it('should extract multiple command prefixes for chained commands', () => {
+    vi.mocked(shellUtils.getCommandPrefixes).mockReturnValue(['git', 'npm']);
 
     const invocation = new ShellToolInvocation(
       mockConfig,
@@ -309,13 +397,13 @@ describe('ShellToolInvocation Policy Update', () => {
       invocation as unknown as TestableShellToolInvocation
     ).getPolicyUpdateOptions(ToolConfirmationOutcome.ProceedAlways);
     expect(options!.commandPrefix).toEqual(['git', 'npm']);
-    expect(shellUtils.getCommandRoots).toHaveBeenCalledWith(
+    expect(shellUtils.getCommandPrefixes).toHaveBeenCalledWith(
       'git status && npm test',
     );
   });
 
-  it('should extract a single root command', () => {
-    vi.mocked(shellUtils.getCommandRoots).mockReturnValue(['ls']);
+  it('should extract a single command prefix', () => {
+    vi.mocked(shellUtils.getCommandPrefixes).mockReturnValue(['ls']);
 
     const invocation = new ShellToolInvocation(
       mockConfig,
@@ -330,11 +418,11 @@ describe('ShellToolInvocation Policy Update', () => {
       invocation as unknown as TestableShellToolInvocation
     ).getPolicyUpdateOptions(ToolConfirmationOutcome.ProceedAlways);
     expect(options!.commandPrefix).toEqual(['ls']);
-    expect(shellUtils.getCommandRoots).toHaveBeenCalledWith('ls -la /tmp');
+    expect(shellUtils.getCommandPrefixes).toHaveBeenCalledWith('ls -la /tmp');
   });
 
   it('should include allowRedirection if command has redirection', () => {
-    vi.mocked(shellUtils.getCommandRoots).mockReturnValue(['echo']);
+    vi.mocked(shellUtils.getCommandPrefixes).mockReturnValue(['echo']);
     vi.mocked(shellUtils.hasRedirection).mockReturnValue(true);
 
     const invocation = new ShellToolInvocation(
@@ -356,7 +444,7 @@ describe('ShellToolInvocation Policy Update', () => {
   });
 
   it('should include allowCommandSubstitution if command has command substitution', () => {
-    vi.mocked(shellUtils.getCommandRoots).mockReturnValue(['echo', 'git']);
+    vi.mocked(shellUtils.getCommandPrefixes).mockReturnValue(['echo', 'git']);
     vi.mocked(shellUtils.detectCommandSubstitution).mockReturnValue(true);
 
     const invocation = new ShellToolInvocation(
@@ -375,5 +463,32 @@ describe('ShellToolInvocation Policy Update', () => {
     expect(shellUtils.detectCommandSubstitution).toHaveBeenCalledWith(
       'echo $(git status)',
     );
+  });
+
+  it('should set persist to false on ProceedAlwaysAndSave when command has a leading env assignment', () => {
+    vi.mocked(shellUtils.getCommandPrefixes).mockReturnValue([
+      'FOO=1 tools/autotest.py',
+    ]);
+    vi.mocked(shellUtils.hasLeadingEnvAssignment).mockReturnValue(true);
+
+    const invocation = new ShellToolInvocation(
+      mockConfig,
+      { command: 'FOO=1 tools/autotest.py foo' },
+      mockMessageBus,
+      'run_shell_command',
+      'Shell',
+    );
+
+    const saveOptions = (
+      invocation as unknown as TestableShellToolInvocation
+    ).getPolicyUpdateOptions(ToolConfirmationOutcome.ProceedAlwaysAndSave);
+    expect(saveOptions!.commandPrefix).toEqual(['FOO=1 tools/autotest.py']);
+    expect(saveOptions!.persist).toBe(false);
+
+    const sessionOptions = (
+      invocation as unknown as TestableShellToolInvocation
+    ).getPolicyUpdateOptions(ToolConfirmationOutcome.ProceedAlways);
+    expect(sessionOptions!.commandPrefix).toEqual(['FOO=1 tools/autotest.py']);
+    expect(sessionOptions!.persist).toBeUndefined();
   });
 });

@@ -293,13 +293,24 @@ describe('SafeRegExp', () => {
       // switch to the linear-time engine.
       const legacyEscape = (text: string) =>
         text.replace(/[-[\]{}()*+?.,\\^$|#\s"]/g, '\\$&');
+      const endsWithUnescapedBlank = (prefix: string) => {
+        const last = prefix[prefix.length - 1];
+        if (last !== ' ' && last !== '\t') {
+          return false;
+        }
+        const trailingSlashes =
+          prefix.slice(0, -1).match(/\\+$/)?.[0].length ?? 0;
+        const trailingTicks = prefix.slice(0, -1).match(/`+$/)?.[0].length ?? 0;
+        return trailingSlashes % 2 === 0 && trailingTicks % 2 === 0;
+      };
       const legacyPrefixPattern = (prefix: string) => {
         const encoded = JSON.stringify(prefix);
         const openQuotePrefix = encoded.substring(0, encoded.length - 1);
+        const boundary = endsWithUnescapedBlank(prefix)
+          ? '(?:[\\s"]|\\\\t|\\\\")'
+          : '(?:[\\s"]|\\\\t)';
         return new RegExp(
-          '\\x00' +
-            legacyEscape(`"command":${openQuotePrefix}`) +
-            '(?:[\\s"]|\\\\")',
+          '\\x00' + legacyEscape(`"command":${openQuotePrefix}`) + boundary,
         );
       };
 
@@ -308,7 +319,10 @@ describe('SafeRegExp', () => {
         'git status',
         'rm',
         'rm -rf',
+        'echo ',
         'echo "hi"',
+        '"tools/my script.py"',
+        'tools/my\\ ',
         'git log *.txt',
         'echo $HOME',
         'c:\\tools\\x.exe',
