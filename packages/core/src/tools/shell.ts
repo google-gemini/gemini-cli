@@ -365,13 +365,26 @@ export class ShellToolInvocation extends BaseToolInvocation<
         resolvedProjectTempDir = undefined;
       }
     }
+    const realPathCache = new Map<string, string | null>();
     const untrustedFlags = findUntrustedFlags(command, untrustedContext, {
       cwd: this.params.dir_path
         ? path.resolve(targetDir, this.params.dir_path)
         : targetDir,
       isPathWithinWorkspace: (absolutePath) => {
+        let realPath = realPathCache.get(absolutePath);
+        if (realPath === undefined) {
+          try {
+            realPath = resolveToRealPath(absolutePath);
+            realPathCache.set(absolutePath, realPath);
+          } catch {
+            realPathCache.set(absolutePath, null);
+            return false;
+          }
+        }
+        if (realPath === null) {
+          return false;
+        }
         try {
-          const realPath = resolveToRealPath(absolutePath);
           return (
             workspaceContext.isPathWithinWorkspace(realPath) ||
             (resolvedProjectTempDir !== undefined &&
