@@ -12,6 +12,7 @@ import * as path from 'node:path';
 import { marked } from 'marked';
 import { processImports, validateImportPath } from './memoryImportProcessor.js';
 import { debugLogger } from './debugLogger.js';
+import { readFileWithEncoding } from './fileUtils.js';
 
 // Helper function to create platform-agnostic test paths
 function testPath(...segments: string[]): string {
@@ -34,6 +35,19 @@ function testPath(...segments: string[]): string {
 
 vi.mock('fs/promises');
 const mockedFs = vi.mocked(fs);
+
+const hoistedFileUtils = vi.hoisted(() => ({
+  readFileWithEncoding: undefined as typeof readFileWithEncoding | undefined,
+}));
+
+vi.mock('./fileUtils.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./fileUtils.js')>();
+  hoistedFileUtils.readFileWithEncoding = actual.readFileWithEncoding;
+  return {
+    ...actual,
+    readFileWithEncoding: vi.fn(),
+  };
+});
 
 // Helper functions using marked for parsing and validation
 const parseMarkdown = (content: string) => marked.lexer(content);
@@ -91,6 +105,9 @@ const findCodeBlocks = (
 describe('memoryImportProcessor', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(readFileWithEncoding).mockImplementation((...args) =>
+      hoistedFileUtils.readFileWithEncoding!(...args),
+    );
     // Mock console methods
     vi.spyOn(debugLogger, 'warn').mockImplementation(() => {});
     vi.spyOn(debugLogger, 'error').mockImplementation(() => {});
@@ -108,7 +125,7 @@ describe('memoryImportProcessor', () => {
       const importedContent = '# Imported Content\nThis is imported.';
 
       mockedFs.access.mockResolvedValue(undefined);
-      mockedFs.readFile.mockResolvedValue(importedContent);
+      vi.mocked(readFileWithEncoding).mockResolvedValue(importedContent);
 
       const result = await processImports(content, basePath, true);
 
@@ -129,9 +146,8 @@ describe('memoryImportProcessor', () => {
       expect(tokens).toBeDefined();
       expect(tokens.length).toBeGreaterThan(0);
 
-      expect(mockedFs.readFile).toHaveBeenCalledWith(
+      expect(readFileWithEncoding).toHaveBeenCalledWith(
         path.resolve(basePath, './test.md'),
-        'utf-8',
       );
     });
 
@@ -142,7 +158,7 @@ describe('memoryImportProcessor', () => {
         '# Instructions\nThis is a text file with markdown.';
 
       mockedFs.access.mockResolvedValue(undefined);
-      mockedFs.readFile.mockResolvedValue(importedContent);
+      vi.mocked(readFileWithEncoding).mockResolvedValue(importedContent);
 
       const result = await processImports(content, basePath, true);
 
@@ -169,9 +185,8 @@ describe('memoryImportProcessor', () => {
       // Verify the imported content is present
       expect(result.content).toContain(importedContent);
       expect(debugLogger.warn).not.toHaveBeenCalled();
-      expect(mockedFs.readFile).toHaveBeenCalledWith(
+      expect(readFileWithEncoding).toHaveBeenCalledWith(
         path.resolve(basePath, './instructions.txt'),
-        'utf-8',
       );
     });
 
@@ -181,7 +196,7 @@ describe('memoryImportProcessor', () => {
       const circularContent = 'Circular @./main.md content';
 
       mockedFs.access.mockResolvedValue(undefined);
-      mockedFs.readFile.mockResolvedValue(circularContent);
+      vi.mocked(readFileWithEncoding).mockResolvedValue(circularContent);
 
       // Set up the import state to simulate we're already processing main.md
       const importState = {
@@ -222,7 +237,7 @@ describe('memoryImportProcessor', () => {
       const deepContent = 'Deep @./deeper.md content';
 
       mockedFs.access.mockResolvedValue(undefined);
-      mockedFs.readFile.mockResolvedValue(deepContent);
+      vi.mocked(readFileWithEncoding).mockResolvedValue(deepContent);
 
       const importState = {
         processedFiles: new Set<string>(),
@@ -246,7 +261,7 @@ describe('memoryImportProcessor', () => {
       const innerContent = 'Inner content';
 
       mockedFs.access.mockResolvedValue(undefined);
-      mockedFs.readFile
+      vi.mocked(readFileWithEncoding)
         .mockResolvedValueOnce(nestedContent)
         .mockResolvedValueOnce(innerContent);
 
@@ -263,7 +278,7 @@ describe('memoryImportProcessor', () => {
       const importedContent = 'Absolute path content';
 
       mockedFs.access.mockResolvedValue(undefined);
-      mockedFs.readFile.mockResolvedValue(importedContent);
+      vi.mocked(readFileWithEncoding).mockResolvedValue(importedContent);
 
       const result = await processImports(content, basePath, true);
 
@@ -279,7 +294,7 @@ describe('memoryImportProcessor', () => {
       const secondContent = 'Second content';
 
       mockedFs.access.mockResolvedValue(undefined);
-      mockedFs.readFile
+      vi.mocked(readFileWithEncoding)
         .mockResolvedValueOnce(firstContent)
         .mockResolvedValueOnce(secondContent);
 
@@ -305,7 +320,7 @@ describe('memoryImportProcessor', () => {
       const importedContent2 = 'Imported 2';
       // Only the imports outside code blocks should be processed
       mockedFs.access.mockResolvedValue(undefined);
-      mockedFs.readFile
+      vi.mocked(readFileWithEncoding)
         .mockResolvedValueOnce(importedContent1)
         .mockResolvedValueOnce(importedContent2);
       const result = await processImports(
@@ -345,7 +360,7 @@ describe('memoryImportProcessor', () => {
       const importedContent1 = 'Imported 1';
       const importedContent2 = 'Imported 2';
       mockedFs.access.mockResolvedValue(undefined);
-      mockedFs.readFile
+      vi.mocked(readFileWithEncoding)
         .mockResolvedValueOnce(importedContent1)
         .mockResolvedValueOnce(importedContent2);
       const result = await processImports(
@@ -394,7 +409,7 @@ describe('memoryImportProcessor', () => {
       const importedContent1 = 'Imported 1';
       const importedContent2 = 'Imported 2';
       mockedFs.access.mockResolvedValue(undefined);
-      mockedFs.readFile
+      vi.mocked(readFileWithEncoding)
         .mockResolvedValueOnce(importedContent1)
         .mockResolvedValueOnce(importedContent2);
       const result = await processImports(
@@ -451,7 +466,7 @@ describe('memoryImportProcessor', () => {
       const importedParent = 'Parent file content';
       const importedSub = 'Subdir file content';
       mockedFs.access.mockResolvedValue(undefined);
-      mockedFs.readFile
+      vi.mocked(readFileWithEncoding)
         .mockResolvedValueOnce(importedParent)
         .mockResolvedValueOnce(importedSub);
       const result = await processImports(
@@ -490,7 +505,7 @@ describe('memoryImportProcessor', () => {
       const innerContent = 'Inner content';
 
       mockedFs.access.mockResolvedValue(undefined);
-      mockedFs.readFile
+      vi.mocked(readFileWithEncoding)
         .mockResolvedValueOnce(nestedContent)
         .mockResolvedValueOnce(simpleContent)
         .mockResolvedValueOnce(innerContent);
@@ -555,7 +570,7 @@ describe('memoryImportProcessor', () => {
       const innerContent = 'Inner content';
 
       mockedFs.access.mockResolvedValue(undefined);
-      mockedFs.readFile
+      vi.mocked(readFileWithEncoding)
         .mockResolvedValueOnce(nestedContent)
         .mockResolvedValueOnce(simpleContent)
         .mockResolvedValueOnce(innerContent);
@@ -630,11 +645,11 @@ describe('memoryImportProcessor', () => {
 
       // Reset mocks
       mockedFs.access.mockReset();
-      mockedFs.readFile.mockReset();
+      vi.mocked(readFileWithEncoding).mockReset();
 
       // Set up mocks
       mockedFs.access.mockResolvedValue(undefined);
-      mockedFs.readFile.mockResolvedValue(dupContent);
+      vi.mocked(readFileWithEncoding).mockResolvedValue(dupContent);
 
       const result = await processImports(
         content,
@@ -645,8 +660,8 @@ describe('memoryImportProcessor', () => {
         'flat', // outputFormat
       );
 
-      // Verify readFile was called only once for dup.md
-      expect(mockedFs.readFile).toHaveBeenCalledTimes(1);
+      // Verify readFileWithEncoding was called only once for dup.md
+      expect(readFileWithEncoding).toHaveBeenCalledTimes(1);
 
       // Check that the content contains the file content only once
       const contentStr = result.content;
@@ -664,7 +679,7 @@ describe('memoryImportProcessor', () => {
       const bContent = 'B content';
 
       mockedFs.access.mockResolvedValue(undefined);
-      mockedFs.readFile
+      vi.mocked(readFileWithEncoding)
         .mockResolvedValueOnce(aContent)
         .mockResolvedValueOnce(bContent);
 

@@ -112,6 +112,98 @@ describe('memoryDiscovery', () => {
     });
   });
 
+  describe('readGeminiMdFiles encoding support', () => {
+    function encodeUtf16BE(text: string): Buffer {
+      const bytes: number[] = [0xfe, 0xff];
+      for (const char of Array.from(text)) {
+        const code = char.codePointAt(0)!;
+        if (code > 0xffff) {
+          const s1 = 0xd800 + ((code - 0x10000) >> 10);
+          const s2 = 0xdc00 + ((code - 0x10000) & 0x3ff);
+          bytes.push((s1 >> 8) & 0xff, s1 & 0xff, (s2 >> 8) & 0xff, s2 & 0xff);
+        } else {
+          bytes.push((code >> 8) & 0xff, code & 0xff);
+        }
+      }
+      return Buffer.from(bytes);
+    }
+
+    it('reads UTF-16 LE BOM, UTF-16 BE BOM, and UTF-8 BOM GEMINI.md files cleanly', async () => {
+      await createEmptyDir(path.join(projectRoot, '.git'));
+      const utf16LePath = path.join(projectRoot, 'utf16le.md');
+      const utf16BePath = path.join(projectRoot, 'utf16be.md');
+      const utf8BomPath = path.join(projectRoot, 'utf8bom.md');
+
+      await fsPromises.writeFile(
+        utf16LePath,
+        Buffer.concat([
+          Buffer.from([0xff, 0xfe]),
+          Buffer.from('# LE Rules\nBe concise.', 'utf16le'),
+        ]),
+      );
+      await fsPromises.writeFile(
+        utf16BePath,
+        encodeUtf16BE('# BE Rules\nTest carefully.'),
+      );
+      await fsPromises.writeFile(
+        utf8BomPath,
+        Buffer.concat([
+          Buffer.from([0xef, 0xbb, 0xbf]),
+          Buffer.from('# UTF8 BOM Rules', 'utf8'),
+        ]),
+      );
+
+      const results = await readGeminiMdFiles([
+        utf16LePath,
+        utf16BePath,
+        utf8BomPath,
+      ]);
+
+      expect(results).toEqual([
+        { filePath: utf16LePath, content: '# LE Rules\nBe concise.' },
+        { filePath: utf16BePath, content: '# BE Rules\nTest carefully.' },
+        { filePath: utf8BomPath, content: '# UTF8 BOM Rules' },
+      ]);
+    });
+
+    it('decodes UTF-16 BOM imported files in both tree and flat import formats', async () => {
+      await createEmptyDir(path.join(projectRoot, '.git'));
+      const mainPath = path.join(projectRoot, DEFAULT_CONTEXT_FILENAME);
+      const subLePath = path.join(projectRoot, 'sub-le.md');
+      const subBePath = path.join(projectRoot, 'sub-be.md');
+
+      await fsPromises.writeFile(
+        subLePath,
+        Buffer.concat([
+          Buffer.from([0xff, 0xfe]),
+          Buffer.from('Imported LE rule', 'utf16le'),
+        ]),
+      );
+      await fsPromises.writeFile(subBePath, encodeUtf16BE('Imported BE rule'));
+      await fsPromises.writeFile(
+        mainPath,
+        Buffer.concat([
+          Buffer.from([0xff, 0xfe]),
+          Buffer.from('Main header\n@./sub-le.md\n@./sub-be.md', 'utf16le'),
+        ]),
+      );
+
+      const [treeResult] = await readGeminiMdFiles([mainPath], 'tree');
+      expect(treeResult.content).toContain('Main header');
+      expect(treeResult.content).toContain('Imported LE rule');
+      expect(treeResult.content).toContain('Imported BE rule');
+      expect(treeResult.content).not.toContain('\u0000');
+      expect(treeResult.content).not.toContain('\uFFFD');
+
+      const [flatResult] = await readGeminiMdFiles([mainPath], 'flat');
+      expect(flatResult.content).toContain('Main header');
+      expect(flatResult.content).toContain('Imported LE rule');
+      expect(flatResult.content).toContain('Imported BE rule');
+      expect(flatResult.content).not.toContain('\u0000');
+      expect(flatResult.content).not.toContain('\uFFFD');
+    });
+  });
+
   describe('getGlobalMemoryPaths', () => {
     it('should find global memory file if it exists', async () => {
       const globalMemoryFile = await createTestFile(

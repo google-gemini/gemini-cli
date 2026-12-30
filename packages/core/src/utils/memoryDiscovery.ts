@@ -12,6 +12,7 @@ import {
   PROJECT_MEMORY_INDEX_FILENAME,
 } from '../tools/memoryTool.js';
 import { processImports } from './memoryImportProcessor.js';
+import { readFileWithEncoding } from './fileUtils.js';
 import {
   GEMINI_DIR,
   homedir,
@@ -220,7 +221,7 @@ export async function readGeminiMdFiles(
     const batchPromises = batch.map(
       async (filePath): Promise<GeminiFileContent> => {
         try {
-          const content = await fs.readFile(filePath, 'utf-8');
+          const content = await readFileWithEncoding(filePath);
 
           // Process imports in the content
           const processedResult = await processImports(
