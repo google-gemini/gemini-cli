@@ -4,10 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useMemo } from 'react';
+import { useContext, useMemo } from 'react';
 import { useUIState } from '../contexts/UIStateContext.js';
 import { useQuotaState } from '../contexts/QuotaContext.js';
 import { useSettings } from '../contexts/SettingsContext.js';
+import { InputContext } from '../contexts/InputContext.js';
 import { CoreToolCallStatus, ApprovalMode } from '@google/gemini-cli-core';
 import { type HistoryItemToolGroup, StreamingState } from '../types.js';
 import { INTERACTIVE_SHELL_WAITING_PHRASE } from './usePhraseCycler.js';
@@ -21,6 +22,8 @@ export const useComposerStatus = () => {
   const uiState = useUIState();
   const quotaState = useQuotaState();
   const settings = useSettings();
+  const inputState = useContext(InputContext);
+  const isShellMode = inputState?.shellModeActive ?? false;
 
   const hasPendingToolConfirmation = useMemo(
     () =>
@@ -51,6 +54,7 @@ export const useComposerStatus = () => {
   );
 
   const showLoadingIndicator =
+    !isShellMode &&
     (!uiState.embeddedShellFocused || uiState.isBackgroundTaskVisible) &&
     uiState.streamingState === StreamingState.Responding &&
     !hasPendingActionRequired;

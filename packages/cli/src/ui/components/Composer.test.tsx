@@ -583,6 +583,28 @@ describe('Composer', () => {
       const output = lastFrame();
       expect(output).not.toContain('LoadingIndicator');
     });
+
+    it('does NOT render LoadingIndicator when shell is unfocused in shell mode (reproducing issue #30940: unnecessary thinking indicator)', async () => {
+      const uiState = createMockUIState({
+        streamingState: StreamingState.Responding,
+        embeddedShellFocused: false,
+        isBackgroundTaskVisible: false,
+        thought: null,
+      });
+
+      const { lastFrame } = await renderComposer(
+        uiState,
+        undefined,
+        undefined,
+        undefined,
+        { shellModeActive: true },
+      );
+
+      const output = lastFrame();
+      // Bug in issue #30940: Unfocusing the shell during shell mode displays LoadingIndicator ("Thinking...")
+      // even though the model is not executing or thinking.
+      expect(output).not.toContain('LoadingIndicator');
+    });
   });
 
   describe('Message Queue Display', () => {

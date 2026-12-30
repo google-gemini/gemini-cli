@@ -2414,6 +2414,26 @@ describe('AppContainer State Management', () => {
         unmount();
       });
 
+      it('should NOT unfocus shell input on Tab when already focused (reproducing issue #30940: Tab is redundant with Shift+Tab)', async () => {
+        await setupKeypressTest();
+
+        // Focus first with Tab
+        pressKey('\t');
+        expect(capturedUIState.embeddedShellFocused).toBe(true);
+
+        // Press Tab again while already focused (e.g. inside less file or shell completion)
+        pressKey('\t');
+
+        // Advance timers past the 150ms timeout heuristic
+        await act(async () => {
+          vi.advanceTimersByTime(200);
+        });
+
+        // Tab should NOT unfocus the shell (Shift+Tab is the only unfocus shortcut)
+        expect(capturedUIState.embeddedShellFocused).toBe(true);
+        unmount();
+      });
+
       it('should auto-unfocus when activePtyId becomes null', async () => {
         // Start with active pty and focused
         mockedUseGeminiStream.mockReturnValue({
