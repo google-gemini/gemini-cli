@@ -122,8 +122,8 @@ export async function cleanupExpiredSessions(
 
     // Validate retention configuration
     const validationErrorMessage = validateRetentionConfig(
-      config,
       retentionConfig,
+      config.getDebugMode(),
     );
     if (validationErrorMessage) {
       // Log validation errors to console for visibility
@@ -412,8 +412,8 @@ function parseRetentionPeriod(period: string): number {
  * Validates retention configuration
  */
 function validateRetentionConfig(
-  config: Config,
   retentionConfig: SessionRetentionSettings,
+  debugMode: boolean,
 ): string | null {
   if (!retentionConfig.enabled) {
     return 'Retention not enabled';
@@ -436,7 +436,7 @@ function validateRetentionConfig(
       minRetentionMs = parseRetentionPeriod(minRetention);
     } catch (error) {
       // If minRetention format is invalid, fall back to default
-      if (config.getDebugMode()) {
+      if (debugMode) {
         debugLogger.warn(`Failed to parse minRetention: ${error}`);
       }
       minRetentionMs = parseRetentionPeriod(DEFAULT_MIN_RETENTION);
@@ -495,6 +495,20 @@ export async function cleanupToolOutputFiles(
     }
 
     const retentionConfig = settings.general.sessionRetention;
+
+    // Apply the same safety checks as session cleanup (minRetention floor,
+    // minimum maxCount) so an invalid config does not delete tool outputs.
+    const validationErrorMessage = validateRetentionConfig(
+      retentionConfig,
+      debugMode,
+    );
+    if (validationErrorMessage) {
+      debugLogger.debug(
+        `Tool output cleanup disabled: ${validationErrorMessage}`,
+      );
+      return { ...result, disabled: true };
+    }
+
     let tempDir = projectTempDir;
     if (!tempDir) {
       const storage = new Storage(process.cwd());

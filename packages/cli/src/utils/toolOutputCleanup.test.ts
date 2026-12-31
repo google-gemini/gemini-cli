@@ -250,6 +250,59 @@ describe('Tool Output Cleanup', () => {
       expect(remainingFiles).not.toContain('shell_5.txt');
     });
 
+    it('should not delete anything when maxAge is shorter than minRetention', async () => {
+      const settings: Settings = {
+        general: {
+          sessionRetention: {
+            enabled: true,
+            maxAge: '1h',
+          },
+        },
+      };
+
+      const toolOutputDir = path.join(testTempDir, TOOL_OUTPUTS_DIR);
+      await fs.mkdir(toolOutputDir, { recursive: true });
+
+      const twoHoursAgo = (Date.now() - 2 * 60 * 60 * 1000) / 1000;
+      const oldFile = path.join(toolOutputDir, 'shell_old.txt');
+      await fs.writeFile(oldFile, 'old content');
+      await fs.utimes(oldFile, twoHoursAgo, twoHoursAgo);
+      const sessionDir = path.join(toolOutputDir, 'session-abc123');
+      await fs.mkdir(sessionDir);
+      await fs.utimes(sessionDir, twoHoursAgo, twoHoursAgo);
+
+      const result = await cleanupToolOutputFiles(settings, false, testTempDir);
+
+      expect(result.disabled).toBe(true);
+      expect(result.deleted).toBe(0);
+      const remainingFiles = await fs.readdir(toolOutputDir);
+      expect(remainingFiles).toContain('shell_old.txt');
+      expect(remainingFiles).toContain('session-abc123');
+    });
+
+    it('should not delete anything when maxCount is below the minimum', async () => {
+      const settings: Settings = {
+        general: {
+          sessionRetention: {
+            enabled: true,
+            maxCount: 0,
+          },
+        },
+      };
+
+      const toolOutputDir = path.join(testTempDir, TOOL_OUTPUTS_DIR);
+      await fs.mkdir(toolOutputDir, { recursive: true });
+      await fs.writeFile(path.join(toolOutputDir, 'shell_1.txt'), 'content 1');
+      await fs.writeFile(path.join(toolOutputDir, 'shell_2.txt'), 'content 2');
+
+      const result = await cleanupToolOutputFiles(settings, false, testTempDir);
+
+      expect(result.disabled).toBe(true);
+      expect(result.deleted).toBe(0);
+      const remainingFiles = await fs.readdir(toolOutputDir);
+      expect(remainingFiles).toHaveLength(2);
+    });
+
     it('should log debug information when enabled', async () => {
       const settings: Settings = {
         general: {
