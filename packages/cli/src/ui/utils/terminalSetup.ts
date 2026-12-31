@@ -29,6 +29,10 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { exec } from 'node:child_process';
 import { promisify } from 'node:util';
+import {
+  parse as parseJsonWithComments,
+  stringify as stringifyJsonWithComments,
+} from 'comment-json';
 import { terminalCapabilityManager } from './terminalCapabilityManager.js';
 
 import { debugLogger, homedir } from '@google/gemini-cli-core';
@@ -43,15 +47,6 @@ type AddItemFn = UseHistoryManagerReturn['addItem'];
 export const VSCODE_SHIFT_ENTER_SEQUENCE = '\\\r\n';
 
 const execAsync = promisify(exec);
-
-/**
- * Removes single-line JSON comments (// ...) from a string to allow parsing
- * VS Code style JSON files that may contain comments.
- */
-function stripJsonComments(content: string): string {
-  // Remove single-line comments (// ...)
-  return content.replace(/^\s*\/\/.*$/gm, '');
-}
 
 export interface TerminalSetupResult {
   success: boolean;
@@ -235,9 +230,7 @@ async function configureVSCodeStyle(
       const content = await fs.readFile(keybindingsFile, 'utf8');
       await backupFile(keybindingsFile);
       try {
-        const cleanContent = stripJsonComments(content);
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-        const parsedContent = JSON.parse(cleanContent);
+        const parsedContent: unknown = parseJsonWithComments(content);
         if (!Array.isArray(parsedContent)) {
           return {
             success: false,
@@ -349,7 +342,11 @@ async function configureVSCodeStyle(
       }
     }
 
-    await fs.writeFile(keybindingsFile, JSON.stringify(keybindings, null, 4));
+    const content = stringifyJsonWithComments(keybindings, null, 4).replace(
+      /(?![\t\r\n])\p{Cc}/gu,
+      (character) => JSON.stringify(character).slice(1, -1),
+    );
+    await fs.writeFile(keybindingsFile, content);
     return {
       success: true,
       message: `Added ${targetBindings
@@ -401,8 +398,7 @@ export async function shouldPromptForTerminalSetup(): Promise<boolean> {
 
   try {
     const content = await fs.readFile(keybindingsFile, 'utf8');
-    const cleanContent = stripJsonComments(content);
-    const parsedContent: unknown = JSON.parse(cleanContent) as unknown;
+    const parsedContent: unknown = parseJsonWithComments(content);
 
     if (!Array.isArray(parsedContent)) {
       return true;
