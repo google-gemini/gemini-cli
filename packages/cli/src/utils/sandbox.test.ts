@@ -17,6 +17,7 @@ import {
   IDE_BRIDGE_SOCKET_PATH,
 } from './ideBridgeHelper.js';
 import {
+  debugLogger,
   FatalSandboxError,
   homedir,
   writeToStderr,
@@ -2820,6 +2821,321 @@ describe('sandbox', () => {
       const spawnArgs = vi.mocked(spawn).mock.calls[0]?.[1] as string[];
       expect(mockedPodmanExecFile).not.toHaveBeenCalled();
       expect(spawnArgs).not.toContain('--userns=keep-id');
+    });
+  });
+
+  describe('DEBUG environment variable handling', () => {
+    const dockerConfig = (): SandboxConfig =>
+      createMockSandboxConfig({
+        command: 'docker',
+        image: 'gemini-cli-sandbox',
+      });
+
+    const seatbeltConfig = (): SandboxConfig =>
+      createMockSandboxConfig({
+        command: 'sandbox-exec',
+        image: 'some-image',
+      });
+
+    function createDebugConfig(debugMode: boolean): Config {
+      return {
+        getDebugMode: vi.fn().mockReturnValue(debugMode),
+        getTargetDir: vi.fn().mockReturnValue(''),
+        getWorkspaceContext: vi.fn().mockReturnValue({
+          getDirectories: vi.fn().mockReturnValue([]),
+        }),
+        isTrustedFolder: vi.fn().mockReturnValue(false),
+      } as unknown as Config;
+    }
+
+    function mockSeatbeltSpawn(onSpawn?: () => void) {
+      vi.mocked(os.platform).mockReturnValue('darwin');
+      vi.mocked(spawn).mockImplementationOnce(() => {
+        onSpawn?.();
+        const proc = new EventEmitter() as EventEmitter & {
+          stdout: EventEmitter;
+          stderr: EventEmitter;
+        };
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        setTimeout(() => proc.emit('close', 0), 10);
+        return proc as unknown as ReturnType<typeof spawn>;
+      });
+    }
+
+    function mockDockerPullAndRun(pullStdout: string, onRunSpawn?: () => void) {
+      interface MockProcessWithStreams extends EventEmitter {
+        stdout: EventEmitter;
+        stderr: EventEmitter;
+      }
+
+      // 1. Initial image check returns empty (missing locally)
+      vi.mocked(spawn).mockImplementationOnce(() => {
+        const proc = new EventEmitter() as MockProcessWithStreams;
+        proc.stdout = new EventEmitter();
+        setTimeout(() => proc.emit('close', 0), 1);
+        return proc as unknown as ReturnType<typeof spawn>;
+      });
+
+      // 2. Pull emits stdout progress and succeeds
+      vi.mocked(spawn).mockImplementationOnce(() => {
+        const proc = new EventEmitter() as MockProcessWithStreams;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        setTimeout(() => {
+          proc.stdout.emit('data', Buffer.from(pullStdout));
+          proc.emit('close', 0);
+        }, 1);
+        return proc as unknown as ReturnType<typeof spawn>;
+      });
+
+      // 3. Second image check finds pulled image
+      vi.mocked(spawn).mockImplementationOnce(() => {
+        const proc = new EventEmitter() as MockProcessWithStreams;
+        proc.stdout = new EventEmitter();
+        setTimeout(() => {
+          proc.stdout.emit('data', Buffer.from('pulled-image-id'));
+          proc.emit('close', 0);
+        }, 1);
+        return proc as unknown as ReturnType<typeof spawn>;
+      });
+
+      // 4. Container run
+      vi.mocked(spawn).mockImplementationOnce(() => {
+        onRunSpawn?.();
+        const child = new EventEmitter() as unknown as ReturnType<typeof spawn>;
+        child.on = vi.fn().mockImplementation((event, cb) => {
+          if (event === 'close') {
+            setTimeout(() => cb(0), 10);
+          }
+          return child;
+        });
+        return child;
+      });
+    }
+
+    beforeEach(() => {
+      vi.stubEnv('DEBUG', undefined);
+      vi.stubEnv('DEBUG_PORT', undefined);
+      vi.stubEnv('SANDBOX_PORTS', undefined);
+    });
+
+    it.each(['false', '0', '', 'no', 'express:*'])(
+      'does not publish the debug port for Docker when DEBUG=%s',
+      async (debugValue) => {
+        vi.stubEnv('DEBUG', debugValue);
+        mockContainerSpawn();
+
+        await expect(
+          start_sandbox(dockerConfig(), [], createDebugConfig(false), CLI_ARGV),
+        ).resolves.toBe(0);
+
+        const args = findSpawnArgs('docker', 'run');
+        expect(args).not.toContain('--publish');
+        expect(args).not.toContain('9229:9229');
+      },
+    );
+
+    it('does not publish the debug port for Docker when DEBUG is unset', async () => {
+      mockContainerSpawn();
+
+      await expect(
+        start_sandbox(dockerConfig(), [], createDebugConfig(false), CLI_ARGV),
+      ).resolves.toBe(0);
+
+      const args = findSpawnArgs('docker', 'run');
+      expect(args).not.toContain('--publish');
+      expect(args).not.toContain('9229:9229');
+    });
+
+    it.each(['true', '1'])(
+      'publishes the debug port for Docker when DEBUG=%s',
+      async (debugValue) => {
+        vi.stubEnv('DEBUG', debugValue);
+        mockContainerSpawn();
+
+        await expect(
+          start_sandbox(dockerConfig(), [], createDebugConfig(false), CLI_ARGV),
+        ).resolves.toBe(0);
+
+        const args = findSpawnArgs('docker', 'run');
+        const publishIndex = args.indexOf('--publish');
+        expect(publishIndex).toBeGreaterThan(-1);
+        expect(args[publishIndex + 1]).toBe('9229:9229');
+      },
+    );
+
+    it.each(['false', '0', '', 'no', 'express:*'])(
+      'does not inject --inspect-brk for macOS Seatbelt when DEBUG=%s',
+      async (debugValue) => {
+        vi.stubEnv('DEBUG', debugValue);
+        mockSeatbeltSpawn();
+
+        await expect(
+          start_sandbox(
+            seatbeltConfig(),
+            [],
+            createDebugConfig(false),
+            CLI_ARGV,
+          ),
+        ).resolves.toBe(0);
+
+        const spawnArgs = vi.mocked(spawn).mock.calls[0]?.[1] as string[];
+        const shCommand = spawnArgs[spawnArgs.indexOf('sh') + 2];
+        expect(shCommand).not.toContain('--inspect-brk');
+      },
+    );
+
+    it.each(['true', '1'])(
+      'injects --inspect-brk for macOS Seatbelt when DEBUG=%s',
+      async (debugValue) => {
+        vi.stubEnv('DEBUG', debugValue);
+        mockSeatbeltSpawn();
+
+        await expect(
+          start_sandbox(
+            seatbeltConfig(),
+            [],
+            createDebugConfig(false),
+            CLI_ARGV,
+          ),
+        ).resolves.toBe(0);
+
+        const spawnArgs = vi.mocked(spawn).mock.calls[0]?.[1] as string[];
+        const shCommand = spawnArgs[spawnArgs.indexOf('sh') + 2];
+        expect(shCommand).toContain('--inspect-brk');
+      },
+    );
+
+    it.each(['false', '0', ''])(
+      'suppresses console.debug in ConsolePatcher when DEBUG=%s and cliConfig debugMode is false',
+      async (debugValue) => {
+        vi.stubEnv('DEBUG', debugValue);
+        const consoleErrorSpy = vi
+          .spyOn(console, 'error')
+          .mockImplementation(() => {});
+        try {
+          mockSeatbeltSpawn(() => {
+            // eslint-disable-next-line no-console
+            console.debug('sandbox-debug-probe');
+          });
+
+          await expect(
+            start_sandbox(
+              seatbeltConfig(),
+              [],
+              createDebugConfig(false),
+              CLI_ARGV,
+            ),
+          ).resolves.toBe(0);
+
+          expect(consoleErrorSpy).not.toHaveBeenCalledWith(
+            'sandbox-debug-probe',
+          );
+        } finally {
+          consoleErrorSpy.mockRestore();
+        }
+      },
+    );
+
+    it.each(['true', '1'])(
+      'forwards console.debug in ConsolePatcher when DEBUG=%s',
+      async (debugValue) => {
+        vi.stubEnv('DEBUG', debugValue);
+        const consoleErrorSpy = vi
+          .spyOn(console, 'error')
+          .mockImplementation(() => {});
+        try {
+          mockSeatbeltSpawn(() => {
+            // eslint-disable-next-line no-console
+            console.debug('sandbox-debug-probe');
+          });
+
+          await expect(
+            start_sandbox(
+              seatbeltConfig(),
+              [],
+              createDebugConfig(false),
+              CLI_ARGV,
+            ),
+          ).resolves.toBe(0);
+
+          expect(consoleErrorSpy).toHaveBeenCalledWith('sandbox-debug-probe');
+        } finally {
+          consoleErrorSpy.mockRestore();
+        }
+      },
+    );
+
+    it.each(['false', '0', ''])(
+      'does not log image pull stdout when DEBUG=%s and cliConfig debugMode is false',
+      async (debugValue) => {
+        vi.stubEnv('DEBUG', debugValue);
+        const pullConfig = createMockSandboxConfig({
+          command: 'docker',
+          image: 'missing-image',
+        });
+        mockDockerPullAndRun('Status: Downloaded newer image\n');
+
+        await expect(
+          start_sandbox(pullConfig, [], createDebugConfig(false), CLI_ARGV),
+        ).resolves.toBe(0);
+
+        expect(debugLogger.log).not.toHaveBeenCalledWith(
+          'Status: Downloaded newer image',
+        );
+      },
+    );
+
+    it.each(['true', '1'])(
+      'logs image pull stdout when DEBUG=%s',
+      async (debugValue) => {
+        vi.stubEnv('DEBUG', debugValue);
+        const pullConfig = createMockSandboxConfig({
+          command: 'docker',
+          image: 'missing-image',
+        });
+        mockDockerPullAndRun('Status: Downloaded newer image\n');
+
+        await expect(
+          start_sandbox(pullConfig, [], createDebugConfig(false), CLI_ARGV),
+        ).resolves.toBe(0);
+
+        expect(debugLogger.log).toHaveBeenCalledWith(
+          'Status: Downloaded newer image',
+        );
+      },
+    );
+
+    it('keeps ConsolePatcher and pull logging enabled without publishing debug port when cliConfig.getDebugMode() is true and DEBUG=false', async () => {
+      vi.stubEnv('DEBUG', 'false');
+      const consoleErrorSpy = vi
+        .spyOn(console, 'error')
+        .mockImplementation(() => {});
+      try {
+        const pullConfig = createMockSandboxConfig({
+          command: 'docker',
+          image: 'missing-image',
+        });
+        mockDockerPullAndRun('Status: Downloaded newer image\n', () => {
+          // eslint-disable-next-line no-console
+          console.debug('sandbox-debug-probe');
+        });
+
+        await expect(
+          start_sandbox(pullConfig, [], createDebugConfig(true), CLI_ARGV),
+        ).resolves.toBe(0);
+
+        expect(consoleErrorSpy).toHaveBeenCalledWith('sandbox-debug-probe');
+        expect(debugLogger.log).toHaveBeenCalledWith(
+          'Status: Downloaded newer image',
+        );
+        const args = findSpawnArgs('docker', 'run');
+        expect(args).not.toContain('--publish');
+        expect(args).not.toContain('9229:9229');
+      } finally {
+        consoleErrorSpy.mockRestore();
+      }
     });
   });
 });

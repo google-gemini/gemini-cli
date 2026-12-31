@@ -15,6 +15,7 @@ import {
   parseImageName,
   ports,
   entrypoint,
+  isDebugEnvEnabled,
   shouldUseCurrentUserInSandbox,
   isSensitiveHostPath,
   sanitizeSettingsForSandbox,
@@ -59,6 +60,7 @@ describe('sandboxUtils', () => {
 
   afterEach(() => {
     process.env = originalEnv;
+    vi.unstubAllEnvs();
   });
 
   describe('getContainerPath', () => {
@@ -189,6 +191,49 @@ describe('sandboxUtils', () => {
       process.env['NODE_ENV'] = 'development';
       const args = entrypoint('/work', ['node', 'gemini', 'arg1']);
       expect(args[2]).toContain('npm rebuild && npm run start --');
+    });
+
+    it.each(['false', '0', '', 'no', 'express:*'])(
+      'should not enable inspector when DEBUG=%s',
+      (debugValue) => {
+        vi.stubEnv('DEBUG', debugValue);
+        const args = entrypoint('/work', ['node', 'gemini', 'arg1']);
+        expect(args[2]).toBe('gemini arg1');
+      },
+    );
+
+    it.each(['true', '1'])(
+      'should enable inspector when DEBUG=%s',
+      (debugValue) => {
+        vi.stubEnv('DEBUG', debugValue);
+        const args = entrypoint('/work', ['node', 'gemini', 'arg1']);
+        expect(args[2]).toBe(
+          'node --inspect-brk=0.0.0.0:9229 $(which gemini) arg1',
+        );
+      },
+    );
+  });
+
+  describe('isDebugEnvEnabled', () => {
+    it.each(['true', '1'])('returns true when DEBUG=%s', (debugValue) => {
+      expect(isDebugEnvEnabled({ DEBUG: debugValue })).toBe(true);
+      vi.stubEnv('DEBUG', debugValue);
+      expect(isDebugEnvEnabled()).toBe(true);
+    });
+
+    it.each(['false', '0', '', 'TRUE', 'no', 'express:*'])(
+      'returns false when DEBUG=%s',
+      (debugValue) => {
+        expect(isDebugEnvEnabled({ DEBUG: debugValue })).toBe(false);
+        vi.stubEnv('DEBUG', debugValue);
+        expect(isDebugEnvEnabled()).toBe(false);
+      },
+    );
+
+    it('returns false when DEBUG is unset', () => {
+      expect(isDebugEnvEnabled({})).toBe(false);
+      vi.stubEnv('DEBUG', undefined);
+      expect(isDebugEnvEnabled()).toBe(false);
     });
   });
 
