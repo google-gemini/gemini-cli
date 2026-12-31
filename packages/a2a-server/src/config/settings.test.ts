@@ -10,6 +10,7 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import {
   loadSettings,
+  settingsZodSchema,
   USER_SETTINGS_PATH,
   resolveEnvVarsInString,
 } from './settings.js';
@@ -516,6 +517,37 @@ describe('loadSettings', () => {
         resolveEnvVarsInString('${A2A_UNSET_VAR:-http://localhost:8080}'),
       ).toBe('http://localhost:8080');
       expect(resolveEnvVarsInString('${A2A_EMPTY_VAR}')).toBe('');
+    });
+
+    it('should reject non-finite numeric settings in settingsZodSchema', () => {
+      for (const bad of [
+        'Infinity',
+        '-Infinity',
+        Infinity,
+        -Infinity,
+        'NaN',
+        NaN,
+      ]) {
+        expect(
+          settingsZodSchema.safeParse({
+            model: { maxSessionTurns: bad },
+          }).success,
+        ).toBe(false);
+        expect(
+          settingsZodSchema.safeParse({
+            tools: { shell: { inactivityTimeout: bad } },
+          }).success,
+        ).toBe(false);
+      }
+
+      const valid = settingsZodSchema.safeParse({
+        model: { maxSessionTurns: '42', compressionThreshold: '0.75' },
+      });
+      expect(valid.success).toBe(true);
+      if (valid.success) {
+        expect(valid.data.model?.maxSessionTurns).toBe(42);
+        expect(valid.data.model?.compressionThreshold).toBe(0.75);
+      }
     });
   });
 });
