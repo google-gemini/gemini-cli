@@ -462,7 +462,7 @@ class GrepToolInvocation extends BaseToolInvocation<
             signal: options.signal,
             allowedExitCodes: [0, 1],
             sandboxManager: this.config.sandboxManager,
-            env: getSafeGitEnv(),
+            env: getSafeGitEnv(process.env, { allowRemoteSsh: false }),
           });
 
           const results: GrepMatch[] = [];

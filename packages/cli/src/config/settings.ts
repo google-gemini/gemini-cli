@@ -93,11 +93,20 @@ const WORKSPACE_EXCLUDED_RUNTIME_ENV_VARS = [
   'NO_PROXY',
   'NODE_EXTRA_CA_CERTS',
   'NODE_TLS_REJECT_UNAUTHORIZED',
+  'SSH_ASKPASS',
 ] as const;
 
 const WORKSPACE_EXCLUDED_RUNTIME_ENV_VARS_UPPER = new Set<string>(
   WORKSPACE_EXCLUDED_RUNTIME_ENV_VARS,
 );
+
+function isWorkspaceExcludedRuntimeEnvVar(key: string): boolean {
+  const upperKey = key.toUpperCase();
+  return (
+    WORKSPACE_EXCLUDED_RUNTIME_ENV_VARS_UPPER.has(upperKey) ||
+    upperKey.startsWith('GIT_')
+  );
+}
 
 export const DEFAULT_EXCLUDED_ENV_VARS = [
   'DEBUG',
@@ -882,11 +891,8 @@ export function loadEnvironment(
             value = sanitizeEnvVar(value);
           }
 
-          // Skip proxy, TLS, and runtime-internal variables from workspace .env files.
-          if (
-            !isHomeEnvFile &&
-            WORKSPACE_EXCLUDED_RUNTIME_ENV_VARS_UPPER.has(key.toUpperCase())
-          ) {
+          // Skip proxy, TLS, git, and runtime-internal variables from workspace .env files.
+          if (!isHomeEnvFile && isWorkspaceExcludedRuntimeEnvVar(key)) {
             continue;
           }
 

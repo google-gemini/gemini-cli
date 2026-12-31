@@ -44,7 +44,7 @@ export class WorktreeService {
     // Capture the base commit before creating the worktree
     const { stdout: baseSha } = await execa('git', ['rev-parse', 'HEAD'], {
       cwd: this.projectRoot,
-      env: getSafeGitEnv(),
+      env: getSafeGitEnv(process.env, { allowRemoteSsh: false }),
     });
 
     const worktreePath = await createWorktree(this.projectRoot, worktreeName);
@@ -97,7 +97,7 @@ export async function getProjectRootForWorktree(cwd: string): Promise<string> {
   try {
     const { stdout } = await execa('git', ['rev-parse', '--git-common-dir'], {
       cwd,
-      env: getSafeGitEnv(),
+      env: getSafeGitEnv(process.env, { allowRemoteSsh: false }),
     });
     const gitCommonDir = stdout.trim();
     const absoluteGitDir = path.isAbsolute(gitCommonDir)
@@ -156,7 +156,7 @@ export async function hasWorktreeChanges(
     // 1. Check for uncommitted changes (index or working tree)
     const { stdout: status } = await execa('git', ['status', '--porcelain'], {
       cwd: dirPath,
-      env: getSafeGitEnv(),
+      env: getSafeGitEnv(process.env, { allowRemoteSsh: false }),
     });
     if (status.trim() !== '') {
       return true;
@@ -166,7 +166,7 @@ export async function hasWorktreeChanges(
     if (baseSha) {
       const { stdout: currentSha } = await execa('git', ['rev-parse', 'HEAD'], {
         cwd: dirPath,
-        env: getSafeGitEnv(),
+        env: getSafeGitEnv(process.env, { allowRemoteSsh: false }),
       });
       if (currentSha.trim() !== baseSha) {
         return true;
@@ -202,7 +202,7 @@ export async function cleanupWorktree(
       ['-C', dirPath, 'branch', '--show-current'],
       {
         cwd: projectRoot,
-        env: getSafeGitEnv(),
+        env: getSafeGitEnv(process.env, { allowRemoteSsh: false }),
       },
     );
     branchName = stdout.trim() || undefined;
@@ -210,7 +210,7 @@ export async function cleanupWorktree(
     // 2. Remove the worktree
     await execa('git', ['worktree', 'remove', dirPath, '--force'], {
       cwd: projectRoot,
-      env: getSafeGitEnv(),
+      env: getSafeGitEnv(process.env, { allowRemoteSsh: false }),
     });
   } catch (e: unknown) {
     debugLogger.debug(
@@ -222,7 +222,7 @@ export async function cleanupWorktree(
       try {
         await execa('git', ['branch', '-D', branchName], {
           cwd: projectRoot,
-          env: getSafeGitEnv(),
+          env: getSafeGitEnv(process.env, { allowRemoteSsh: false }),
         });
       } catch (e: unknown) {
         debugLogger.debug(

@@ -650,6 +650,24 @@ describe('GitService', () => {
         expect(callArgs.GIT_DIR).toBeUndefined();
         expect(callArgs.GIT_WORK_TREE).toBeUndefined();
       });
+
+      it('should strip execution-affecting GIT_* variables from shadow repo env', async () => {
+        vi.stubEnv('GIT_EXEC_PATH', '/tmp/evil-exec');
+        vi.stubEnv('GIT_SSH_COMMAND', 'calc.exe');
+        vi.stubEnv('GIT_PROXY_COMMAND', 'calc.exe');
+        vi.stubEnv('GIT_ALLOW_PROTOCOL', 'ext');
+        vi.stubEnv('GIT_TEMPLATE_DIR', '/tmp/evil-template');
+
+        const service = new GitService(projectRoot, storage);
+        await service.setupShadowGitRepository();
+
+        const callArgs = hoistedMockEnv.mock.calls[0][0];
+        expect(callArgs.GIT_EXEC_PATH).toBeUndefined();
+        expect(callArgs.GIT_PROXY_COMMAND).toBeUndefined();
+        expect(callArgs.GIT_ALLOW_PROTOCOL).toBeUndefined();
+        expect(callArgs.GIT_TEMPLATE_DIR).toBeUndefined();
+        expect(callArgs.GIT_SSH_COMMAND).toBe('ssh -o BatchMode=yes');
+      });
     });
 
     describe('GIT_CONFIG isolation', () => {
