@@ -7,6 +7,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import {
   SessionSelector,
+  getAllSessionFiles,
   extractFirstUserMessage,
   cleanMessage,
   formatRelativeTime,
@@ -1594,5 +1595,49 @@ describe('convertSessionToHistoryFormats', () => {
     } else {
       throw new Error('Expected tool_group history item');
     }
+  });
+});
+
+describe('getAllSessionFiles isCurrentSession matching', () => {
+  let tmpChatsDir: string;
+
+  beforeEach(async () => {
+    tmpChatsDir = path.join(
+      process.cwd(),
+      `.tmp-test-get-all-sessions-${randomUUID()}`,
+    );
+    await fs.mkdir(tmpChatsDir, { recursive: true });
+  });
+
+  afterEach(async () => {
+    await fs.rm(tmpChatsDir, { recursive: true, force: true });
+  });
+
+  it('matches isCurrentSession strictly by full sessionId rather than 8-char filename prefix', async () => {
+    const now = new Date().toISOString();
+    const activeId = 'deadbeef-active-session-uuid';
+    const collidingId = 'deadbeef-historical-session-uuid';
+    const makeJsonl = (sessionId: string, text: string) =>
+      `${JSON.stringify({ sessionId, projectHash: 'h', startTime: now, lastUpdated: now })}\n` +
+      `${JSON.stringify({ id: sessionId, type: 'user', timestamp: now, content: text })}\n`;
+
+    await fs.writeFile(
+      path.join(tmpChatsDir, 'session-2026-12-25T09-00-deadbeef.jsonl'),
+      makeJsonl(collidingId, 'Older chat'),
+    );
+    await fs.writeFile(
+      path.join(tmpChatsDir, 'session-2026-12-26T10-00-deadbeef.jsonl'),
+      makeJsonl(activeId, 'Active chat'),
+    );
+
+    const entries = await getAllSessionFiles(tmpChatsDir, activeId);
+    const byId = new Map(
+      entries
+        .filter((e) => e.sessionInfo !== null)
+        .map((e) => [e.sessionInfo!.id, e.sessionInfo!.isCurrentSession]),
+    );
+
+    expect(byId.get(activeId)).toBe(true);
+    expect(byId.get(collidingId)).toBe(false);
   });
 });
