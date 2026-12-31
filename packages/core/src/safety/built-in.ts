@@ -12,6 +12,7 @@ import {
 } from './protocol.js';
 import type { AllowedPathConfig } from '../policy/types.js';
 import {
+  isSubpath,
   resolveToRealPath,
   hasBlockedPathSegment,
   trimTrailingSpacesAndDots,
@@ -161,13 +162,7 @@ export class AllowedPathChecker implements InProcessChecker {
   }
 
   private isPathAllowed(targetPath: string, allowedDir: string): boolean {
-    const relative = path.relative(allowedDir, targetPath);
-    return (
-      relative === '' ||
-      (relative !== '..' &&
-        !relative.startsWith(`..${path.sep}`) &&
-        !path.isAbsolute(relative))
-    );
+    return isSubpath(allowedDir, targetPath);
   }
 
   private isPathArgName(
