@@ -265,7 +265,11 @@ function extractPluckedTurn(
   };
 }
 
-async function listJsonlRecordingFiles(chatsDir: string): Promise<string[]> {
+function isRecordingFileName(name: string): boolean {
+  return name.endsWith('.jsonl') || name.endsWith('.json');
+}
+
+async function listRecordingFiles(chatsDir: string): Promise<string[]> {
   let entries: fs.Dirent[];
   try {
     entries = await fs.promises.readdir(chatsDir, { withFileTypes: true });
@@ -273,20 +277,21 @@ async function listJsonlRecordingFiles(chatsDir: string): Promise<string[]> {
     return [];
   }
 
-  const jsonlFiles: string[] = [];
+  const recordingFiles: string[] = [];
   for (const entry of entries) {
-    if (entry.isFile() && entry.name.endsWith('.jsonl')) {
-      jsonlFiles.push(path.join(chatsDir, entry.name));
+    if (entry.isFile() && isRecordingFileName(entry.name)) {
+      recordingFiles.push(path.join(chatsDir, entry.name));
     } else if (entry.isDirectory()) {
-      // Subagent recordings live one directory level under chats/<parentSessionId>/*.jsonl.
+      // Subagent recordings live one directory level under
+      // chats/<parentSessionId>/*.{jsonl,json}.
       const subDir = path.join(chatsDir, entry.name);
       try {
         const subEntries = await fs.promises.readdir(subDir, {
           withFileTypes: true,
         });
         for (const subEntry of subEntries) {
-          if (subEntry.isFile() && subEntry.name.endsWith('.jsonl')) {
-            jsonlFiles.push(path.join(subDir, subEntry.name));
+          if (subEntry.isFile() && isRecordingFileName(subEntry.name)) {
+            recordingFiles.push(path.join(subDir, subEntry.name));
           }
         }
       } catch {
@@ -295,15 +300,92 @@ async function listJsonlRecordingFiles(chatsDir: string): Promise<string[]> {
     }
   }
 
-  jsonlFiles.sort();
-  return jsonlFiles;
+  recordingFiles.sort();
+  return recordingFiles;
+}
+
+interface FileTurnUsage {
+  /** Message id, or a file-scoped key for messages without an id. */
+  key: string;
+  usage: PluckedTurnUsage;
+}
+
+function isLegacyJsonRecording(filePath: string): boolean {
+  return filePath.endsWith('.json') && !filePath.endsWith('.jsonl');
+}
+
+/**
+ * Anonymous keys (messages without an id) are per-file counters, so they are
+ * scoped by file path to keep them from colliding with another file's
+ * `__anon_N` when turns are deduplicated across files.
+ */
+function scopedAnonKey(filePath: string, key: string): string {
+  return key.startsWith('__anon_') ? `${filePath}#${key}` : key;
+}
+
+/**
+ * Reads a legacy whole-file `.json` ConversationRecord and returns its turns.
+ * Returns an empty list for unreadable or malformed files so a single corrupt
+ * legacy recording never aborts the aggregation.
+ */
+async function collectLegacyJsonTurnUsages(
+  filePath: string,
+): Promise<{ sessionKey: string; turns: FileTurnUsage[] }> {
+  const turns: FileTurnUsage[] = [];
+  let detectedSessionId: string | undefined;
+  let anonCounter = 0;
+  const nextAnonKey = () => `__anon_${anonCounter++}`;
+
+  try {
+    const raw = await fs.promises.readFile(filePath, 'utf-8');
+    const parsed: unknown = JSON.parse(raw);
+    if (isPlainRecord(parsed)) {
+      const fields: RawRecordFields = parsed;
+      if (
+        typeof fields.sessionId === 'string' &&
+        fields.sessionId.trim().length > 0
+      ) {
+        detectedSessionId = fields.sessionId.trim();
+      }
+      if (Array.isArray(fields.messages)) {
+        for (const msg of fields.messages) {
+          const extracted = extractPluckedTurn(msg, nextAnonKey);
+          if (extracted) {
+            turns.push({
+              key: scopedAnonKey(filePath, extracted.key),
+              usage: extracted.usage,
+            });
+          }
+        }
+      } else {
+        const extracted = extractPluckedTurn(parsed, nextAnonKey);
+        if (extracted) {
+          turns.push({
+            key: scopedAnonKey(filePath, extracted.key),
+            usage: extracted.usage,
+          });
+        }
+      }
+    }
+  } catch {
+    // Corrupt or unreadable legacy files contribute nothing.
+  }
+
+  return {
+    sessionKey: detectedSessionId ?? filePath,
+    turns,
+  };
 }
 
 async function collectFileTurnUsages(filePath: string): Promise<{
   sessionKey: string;
-  turns: Iterable<PluckedTurnUsage>;
+  turns: FileTurnUsage[];
 }> {
-  const perFileTurns = new Map<string, PluckedTurnUsage>();
+  if (isLegacyJsonRecording(filePath)) {
+    return collectLegacyJsonTurnUsages(filePath);
+  }
+
+  const perFileTurns = new Map<string, FileTurnUsage>();
   let detectedSessionId: string | undefined;
   let anonCounter = 0;
   const nextAnonKey = () => `__anon_${anonCounter++}`;
@@ -345,7 +427,10 @@ async function collectFileTurnUsages(filePath: string): Promise<{
             for (const msg of setFields.messages) {
               const extracted = extractPluckedTurn(msg, nextAnonKey);
               if (extracted) {
-                perFileTurns.set(extracted.key, extracted.usage);
+                perFileTurns.set(extracted.key, {
+                  key: scopedAnonKey(filePath, extracted.key),
+                  usage: extracted.usage,
+                });
               }
             }
           }
@@ -356,7 +441,10 @@ async function collectFileTurnUsages(filePath: string): Promise<{
           for (const msg of fields.messages) {
             const extracted = extractPluckedTurn(msg, nextAnonKey);
             if (extracted) {
-              perFileTurns.set(extracted.key, extracted.usage);
+              perFileTurns.set(extracted.key, {
+                key: scopedAnonKey(filePath, extracted.key),
+                usage: extracted.usage,
+              });
             }
           }
           continue;
@@ -364,7 +452,10 @@ async function collectFileTurnUsages(filePath: string): Promise<{
 
         const extracted = extractPluckedTurn(parsed, nextAnonKey);
         if (extracted) {
-          perFileTurns.set(extracted.key, extracted.usage);
+          perFileTurns.set(extracted.key, {
+            key: scopedAnonKey(filePath, extracted.key),
+            usage: extracted.usage,
+          });
         }
       } catch {
         // Skip corrupt or incomplete JSONL lines gracefully.
@@ -380,7 +471,7 @@ async function collectFileTurnUsages(filePath: string): Promise<{
 
   return {
     sessionKey: detectedSessionId ?? filePath,
-    turns: perFileTurns.values(),
+    turns: [...perFileTurns.values()],
   };
 }
 
@@ -458,8 +549,11 @@ function computeHeatmapMetrics(
 }
 
 /**
- * Streams `.jsonl` chat recordings under `chatsDir` asynchronously to compute
- * daily token usage summaries, rolling window totals, and usage streaks.
+ * Streams `.jsonl` and legacy `.json` chat recordings under `chatsDir`
+ * asynchronously to compute daily token usage summaries, rolling window
+ * totals, and usage streaks. When the same session exists in both formats
+ * (legacy `.json` plus its migrated `.jsonl`), each message id is counted
+ * once.
  */
 export async function aggregateUsageFromRecordings(
   chatsDir: string,
@@ -478,12 +572,21 @@ export async function aggregateUsageFromRecordings(
     };
   }
 
-  const files = await listJsonlRecordingFiles(chatsDir);
+  const files = await listRecordingFiles(chatsDir);
   const sessionsByDate = new Map<string, Set<string>>();
+  // Message ids are stable across the legacy `.json` -> `.jsonl` migration,
+  // so a session present in both formats must not be counted twice.
+  const seenTurns = new Set<string>();
 
   for (const filePath of files) {
     const { sessionKey, turns } = await collectFileTurnUsages(filePath);
-    for (const turn of turns) {
+    for (const { key: turnKey, usage: turn } of turns) {
+      const dedupeKey = `${sessionKey}::${turnKey}`;
+      if (seenTurns.has(dedupeKey)) {
+        continue;
+      }
+      seenTurns.add(dedupeKey);
+
       const entry = usageMap.get(turn.dateKey) ?? {
         date: turn.dateKey,
         totalTokens: 0,
