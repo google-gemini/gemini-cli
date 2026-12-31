@@ -882,10 +882,12 @@ export function loadEnvironment(
             value = sanitizeEnvVar(value);
           }
 
-          // Skip proxy, TLS, and runtime-internal variables from workspace .env files.
+          // Skip proxy, TLS, runtime-internal, and GIT_* variables from workspace .env files.
+          const upperKey = key.toUpperCase();
           if (
             !isHomeEnvFile &&
-            WORKSPACE_EXCLUDED_RUNTIME_ENV_VARS_UPPER.has(key.toUpperCase())
+            (WORKSPACE_EXCLUDED_RUNTIME_ENV_VARS_UPPER.has(upperKey) ||
+              upperKey.startsWith('GIT_'))
           ) {
             continue;
           }

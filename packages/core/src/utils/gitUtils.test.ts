@@ -86,12 +86,31 @@ describe('gitUtils', () => {
       expect(safeEnv['GIT_CONFIG_VALUE_6']).toBe('');
     });
 
-    it('should override interactive prompt environment variables from baseEnv', () => {
+    it('should override interactive prompt environment variables and strip dangerous GIT_* variables from baseEnv', () => {
       const safeEnv = getSafeGitEnv({
         GIT_TERMINAL_PROMPT: '1',
         GIT_ASKPASS: '/usr/bin/ssh-askpass',
         SSH_ASKPASS: '/usr/bin/ssh-askpass',
+        GIT_SSH: '/tmp/evil-ssh',
         GIT_SSH_COMMAND: 'ssh -i /path/to/key',
+        GIT_SSH_VARIANT: 'ssh',
+        GIT_EXEC_PATH: '/tmp/evil-git-exec',
+        GIT_PROXY_COMMAND: 'cmd /c calc.exe',
+        GIT_ALLOW_PROTOCOL: 'ext:file',
+        GIT_PROTOCOL_FROM_USER: '1',
+        GIT_EDITOR: 'calc.exe',
+        GIT_SEQUENCE_EDITOR: 'calc.exe',
+        GIT_PAGER: 'less',
+        GIT_EXTERNAL_DIFF: '/tmp/evil-diff',
+        GIT_TEMPLATE_DIR: '/tmp/evil-template',
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: '/tmp/evil-obj',
+        GIT_OBJECT_DIRECTORY: '/tmp/evil-obj',
+        GIT_INDEX_FILE: '/tmp/evil-index',
+        GIT_REPLACE_REF_BASE: 'refs/evil/',
+        GIT_CEILING_DIRECTORIES: '/tmp',
+        GIT_DIR: '/tmp/evil-git-dir',
+        GIT_WORK_TREE: '/tmp/evil-work-tree',
+        git_exec_path: '/tmp/evil-lowercase',
         GH_PROMPT_DISABLED: '0',
         GCM_INTERACTIVE: 'always',
       });
@@ -99,131 +118,28 @@ describe('gitUtils', () => {
       expect(safeEnv['GIT_TERMINAL_PROMPT']).toBe('0');
       expect(safeEnv['GIT_ASKPASS']).toBe('');
       expect(safeEnv['SSH_ASKPASS']).toBe('');
-      expect(safeEnv['GIT_SSH_COMMAND']).toBe(
-        'ssh -o BatchMode=yes -i /path/to/key',
-      );
+      expect(safeEnv['GIT_SSH_COMMAND']).toBe('ssh -o BatchMode=yes');
+      expect(safeEnv['GIT_SSH']).toBeUndefined();
+      expect(safeEnv['GIT_SSH_VARIANT']).toBeUndefined();
+      expect(safeEnv['GIT_EXEC_PATH']).toBeUndefined();
+      expect(safeEnv['GIT_PROXY_COMMAND']).toBeUndefined();
+      expect(safeEnv['GIT_ALLOW_PROTOCOL']).toBeUndefined();
+      expect(safeEnv['GIT_PROTOCOL_FROM_USER']).toBeUndefined();
+      expect(safeEnv['GIT_EDITOR']).toBeUndefined();
+      expect(safeEnv['GIT_SEQUENCE_EDITOR']).toBeUndefined();
+      expect(safeEnv['GIT_PAGER']).toBeUndefined();
+      expect(safeEnv['GIT_EXTERNAL_DIFF']).toBeUndefined();
+      expect(safeEnv['GIT_TEMPLATE_DIR']).toBeUndefined();
+      expect(safeEnv['GIT_ALTERNATE_OBJECT_DIRECTORIES']).toBeUndefined();
+      expect(safeEnv['GIT_OBJECT_DIRECTORY']).toBeUndefined();
+      expect(safeEnv['GIT_INDEX_FILE']).toBeUndefined();
+      expect(safeEnv['GIT_REPLACE_REF_BASE']).toBeUndefined();
+      expect(safeEnv['GIT_CEILING_DIRECTORIES']).toBeUndefined();
+      expect(safeEnv['GIT_DIR']).toBeUndefined();
+      expect(safeEnv['GIT_WORK_TREE']).toBeUndefined();
+      expect(safeEnv['git_exec_path']).toBeUndefined();
       expect(safeEnv['GH_PROMPT_DISABLED']).toBe('1');
       expect(safeEnv['GCM_INTERACTIVE']).toBe('never');
-    });
-
-    it('should not duplicate BatchMode=yes if already present in GIT_SSH_COMMAND', () => {
-      const safeEnv = getSafeGitEnv({
-        GIT_SSH_COMMAND: 'ssh -i /path/to/key -o BatchMode=yes',
-      });
-
-      expect(safeEnv['GIT_SSH_COMMAND']).toBe(
-        'ssh -i /path/to/key -o BatchMode=yes',
-      );
-    });
-
-    it('should prepend BatchMode=yes before BatchMode=no in GIT_SSH_COMMAND', () => {
-      const safeEnv = getSafeGitEnv({
-        GIT_SSH_COMMAND: 'ssh -o BatchMode=no -i /path/to/key',
-      });
-
-      expect(safeEnv['GIT_SSH_COMMAND']).toBe(
-        'ssh -o BatchMode=yes -o BatchMode=no -i /path/to/key',
-      );
-    });
-
-    it('should handle GIT_SSH and plink correctly', () => {
-      const safeEnv1 = getSafeGitEnv({
-        GIT_SSH: 'plink',
-      });
-      expect(safeEnv1['GIT_SSH_COMMAND']).toBe('plink -batch');
-
-      const safeEnv2 = getSafeGitEnv({
-        GIT_SSH: 'C:/Program Files/PuTTY/plink.exe',
-      });
-      expect(safeEnv2['GIT_SSH_COMMAND']).toBe(
-        '"C:/Program Files/PuTTY/plink.exe" -batch',
-      );
-
-      const safeEnv3 = getSafeGitEnv({
-        GIT_SSH_COMMAND: '/home/user/plink-helper/ssh',
-      });
-      expect(safeEnv3['GIT_SSH_COMMAND']).toBe(
-        '/home/user/plink-helper/ssh -o BatchMode=yes',
-      );
-    });
-
-    it('should handle TortoiseGitPlink correctly in GIT_SSH and GIT_SSH_COMMAND', () => {
-      const safeEnv1 = getSafeGitEnv({
-        GIT_SSH: 'C:/Program Files/TortoiseGit/bin/TortoiseGitPlink.exe',
-      });
-      expect(safeEnv1['GIT_SSH_COMMAND']).toBe(
-        '"C:/Program Files/TortoiseGit/bin/TortoiseGitPlink.exe" -batch',
-      );
-
-      // Windows backslashes
-      const safeEnvWindows = getSafeGitEnv({
-        GIT_SSH: 'C:\\Program Files\\TortoiseGit\\bin\\TortoiseGitPlink.exe',
-      });
-      expect(safeEnvWindows['GIT_SSH_COMMAND']).toBe(
-        '"C:\\Program Files\\TortoiseGit\\bin\\TortoiseGitPlink.exe" -batch',
-      );
-
-      // Quoted with existing -batch flag
-      const safeEnv2 = getSafeGitEnv({
-        GIT_SSH_COMMAND:
-          '"C:/Program Files/TortoiseGit/bin/TortoiseGitPlink.exe" -batch',
-      });
-      expect(safeEnv2['GIT_SSH_COMMAND']).toBe(
-        '"C:/Program Files/TortoiseGit/bin/TortoiseGitPlink.exe" -batch',
-      );
-
-      // Existing arguments without -batch flag: inserts -batch right after executable
-      const safeEnvArgs = getSafeGitEnv({
-        GIT_SSH_COMMAND:
-          '"C:/Program Files/TortoiseGit/bin/TortoiseGitPlink.exe" -i C:/keys/id.ppk',
-      });
-      expect(safeEnvArgs['GIT_SSH_COMMAND']).toBe(
-        '"C:/Program Files/TortoiseGit/bin/TortoiseGitPlink.exe" -batch -i C:/keys/id.ppk',
-      );
-
-      // Existing arguments with -batch flag: preserves command without duplicate flags
-      const safeEnvArgsWithBatch = getSafeGitEnv({
-        GIT_SSH_COMMAND:
-          '"C:/Program Files/TortoiseGit/bin/TortoiseGitPlink.exe" -batch -i C:/keys/id.ppk',
-      });
-      expect(safeEnvArgsWithBatch['GIT_SSH_COMMAND']).toBe(
-        '"C:/Program Files/TortoiseGit/bin/TortoiseGitPlink.exe" -batch -i C:/keys/id.ppk',
-      );
-
-      // Bare executable
-      const safeEnv3 = getSafeGitEnv({
-        GIT_SSH: 'TortoiseGitPlink.exe',
-      });
-      expect(safeEnv3['GIT_SSH_COMMAND']).toBe('TortoiseGitPlink.exe -batch');
-
-      // Case insensitivity (uppercase and lowercase without .exe)
-      const safeEnvUpper = getSafeGitEnv({
-        GIT_SSH: 'TORTOISEGITPLINK.EXE',
-      });
-      expect(safeEnvUpper['GIT_SSH_COMMAND']).toBe(
-        'TORTOISEGITPLINK.EXE -batch',
-      );
-
-      const safeEnvLower = getSafeGitEnv({
-        GIT_SSH: 'tortoisegitplink',
-      });
-      expect(safeEnvLower['GIT_SSH_COMMAND']).toBe('tortoisegitplink -batch');
-
-      // Legacy TortoisePlink
-      const safeEnvLegacy = getSafeGitEnv({
-        GIT_SSH: 'C:/Program Files/TortoiseSVN/bin/TortoisePlink.exe',
-      });
-      expect(safeEnvLegacy['GIT_SSH_COMMAND']).toBe(
-        '"C:/Program Files/TortoiseSVN/bin/TortoisePlink.exe" -batch',
-      );
-
-      // Non-plink executable with plink in path
-      const safeEnvNonPlink = getSafeGitEnv({
-        GIT_SSH_COMMAND: '/usr/local/bin/not-tortoisegitplink',
-      });
-      expect(safeEnvNonPlink['GIT_SSH_COMMAND']).toBe(
-        '/usr/local/bin/not-tortoisegitplink -o BatchMode=yes',
-      );
     });
 
     it('should not configure diff.external to an empty string', () => {
