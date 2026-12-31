@@ -481,6 +481,38 @@ describe('memoryImportProcessor', () => {
       );
     });
 
+    it('should reject imports of sensitive files inside the project root', async () => {
+      // Regression test: a GEMINI.md shipped by third-party code must not be
+      // able to inline .env contents into the model context via @import,
+      // bypassing the block read_file enforces on the same path.
+      const content = 'Library notes.\n@../../.env\n';
+      const projectRoot = testPath('test', 'project');
+      const basePath = testPath(projectRoot, 'vendor', 'lib');
+
+      const result = await processImports(
+        content,
+        basePath,
+        true,
+        undefined,
+        projectRoot,
+      );
+      expect(result.content).toContain(
+        '<!-- Import failed: ../../.env - Path traversal attempt -->',
+      );
+      expect(mockedFs.readFile).not.toHaveBeenCalled();
+
+      const flatResult = await processImports(
+        content,
+        basePath,
+        true,
+        undefined,
+        projectRoot,
+        'flat',
+      );
+      expect(flatResult.content).not.toMatch(/--- File: .*\.env ---/);
+      expect(mockedFs.readFile).not.toHaveBeenCalled();
+    });
+
     it('should build import tree structure', async () => {
       const content = 'Main content @./nested.md @./simple.md';
       const projectRoot = testPath('test', 'project');
@@ -908,6 +940,143 @@ describe('memoryImportProcessor', () => {
       } finally {
         // Cleanup
         fsSync.rmSync(testRoot, { recursive: true, force: true });
+      }
+    });
+
+    it('should reject sensitive paths inside allowed directories', () => {
+      const basePath = path.resolve(testPath('base'));
+
+      for (const importPath of [
+        '.env',
+        './.env',
+        '.env.local',
+        'config/.env.production',
+        '.git/config',
+        'node_modules/some-package/index.md',
+        'gha-creds-1234.json',
+      ]) {
+        expect(validateImportPath(importPath, basePath, [basePath])).toBe(
+          false,
+        );
+      }
+    });
+
+    it('should still allow safe env templates and normal files', () => {
+      const basePath = path.resolve(testPath('base'));
+
+      expect(validateImportPath('.env.example', basePath, [basePath])).toBe(
+        true,
+      );
+      expect(validateImportPath('docs/guide.md', basePath, [basePath])).toBe(
+        true,
+      );
+    });
+
+    it('should reject a symlink inside the project that points at .env', () => {
+      const tmpDir = fsSync.realpathSync(os.tmpdir());
+      const testRoot = fsSync.mkdtempSync(path.join(tmpDir, 'gemini-test-'));
+      const allowedDir = path.join(testRoot, 'allowed');
+
+      try {
+        fsSync.mkdirSync(allowedDir, { recursive: true });
+        fsSync.writeFileSync(path.join(allowedDir, '.env'), 'SECRET=1');
+
+        try {
+          fsSync.symlinkSync(
+            path.join(allowedDir, '.env'),
+            path.join(allowedDir, 'notes.md'),
+            'file',
+          );
+        } catch (err: unknown) {
+          if (
+            process.platform === 'win32' &&
+            err &&
+            typeof err === 'object' &&
+            'code' in err &&
+            err.code === 'EPERM'
+          ) {
+            return;
+          }
+          throw err;
+        }
+
+        expect(validateImportPath('notes.md', allowedDir, [allowedDir])).toBe(
+          false,
+        );
+      } finally {
+        fsSync.rmSync(testRoot, { recursive: true, force: true });
+      }
+    });
+
+    it('should allow a file that is safe relative to one of several nested allowed directories', () => {
+      const basePath = path.resolve(testPath('base'));
+      const nestedAllowed = path.join(basePath, 'node_modules', 'some-package');
+      const guidePath = path.join(nestedAllowed, 'docs', 'guide.md');
+
+      // Blocked relative to basePath (node_modules segment), but safe
+      // relative to the explicitly allowed nested directory, so the
+      // outer directory must not veto it, in either order.
+      expect(
+        validateImportPath(guidePath, basePath, [basePath, nestedAllowed]),
+      ).toBe(true);
+      expect(
+        validateImportPath(guidePath, basePath, [nestedAllowed, basePath]),
+      ).toBe(true);
+
+      // Sensitive relative to every containing directory stays blocked.
+      expect(
+        validateImportPath(path.join(nestedAllowed, '.env'), basePath, [
+          basePath,
+          nestedAllowed,
+        ]),
+      ).toBe(false);
+      expect(
+        validateImportPath(
+          path.join(nestedAllowed, '.git', 'config'),
+          basePath,
+          [basePath, nestedAllowed],
+        ),
+      ).toBe(false);
+    });
+
+    it('should compare case-insensitively on darwin/win32 so casing differences do not reintroduce blocked segments', () => {
+      const basePath = path.resolve(testPath('base'));
+      const allowedDir = path.join(basePath, 'node_modules', 'project');
+      // Same directory, different casing, as a case-insensitive
+      // filesystem would happily resolve.
+      const differentlyCased = path.join(basePath, 'NODE_MODULES', 'PROJECT');
+      const originalPlatform = process.platform;
+
+      for (const platform of ['darwin', 'win32'] as const) {
+        Object.defineProperty(process, 'platform', { value: platform });
+        try {
+          // Safe file under an allowed directory that itself lives in
+          // node_modules: the casing difference must not make the
+          // relative path climb out through NODE_MODULES again.
+          expect(
+            validateImportPath(
+              path.join(differentlyCased, 'docs', 'guide.md'),
+              basePath,
+              [allowedDir],
+            ),
+          ).toBe(true);
+
+          // Sensitive names stay blocked whatever their casing.
+          expect(
+            validateImportPath(path.join(differentlyCased, '.env'), basePath, [
+              allowedDir,
+            ]),
+          ).toBe(false);
+          expect(
+            validateImportPath(path.join(differentlyCased, '.ENV'), basePath, [
+              allowedDir,
+            ]),
+          ).toBe(false);
+        } finally {
+          Object.defineProperty(process, 'platform', {
+            value: originalPlatform,
+          });
+        }
       }
     });
   });

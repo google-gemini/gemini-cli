@@ -6,7 +6,11 @@
 
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { isSubpath, resolveToRealPath } from './paths.js';
+import {
+  hasBlockedPathSegment,
+  isSubpath,
+  resolveToRealPath,
+} from './paths.js';
 import { debugLogger } from './debugLogger.js';
 
 // Simple console logger for import processing
@@ -418,7 +422,39 @@ export function validateImportPath(
     })
     .filter((dir): dir is string => dir !== null);
 
-  return realAllowedDirs.some((realAllowedDir) =>
+  const containingDirs = realAllowedDirs.filter((realAllowedDir) =>
     isSubpath(realAllowedDir, resolvedPath),
   );
+  if (containingDirs.length === 0) {
+    return false;
+  }
+
+  // Imports inline file contents into the model context, so they must not
+  // bypass the sensitive-path block that read_file enforces via
+  // isPathWithinWorkspace. Check the path relative to each containing
+  // allowed directory so a project that itself lives under e.g.
+  // node_modules is not rejected wholesale, while @./.env,
+  // @./.git/config and similar are. With nested allowed directories the
+  // import is allowed when it is safe relative to at least one of them:
+  // an explicitly allowed directory inside node_modules must not be
+  // vetoed by the outer directory, while a path that is sensitive
+  // relative to every containing directory (e.g. .env inside both) is
+  // still rejected.
+  const isCaseInsensitiveFs =
+    process.platform === 'win32' || process.platform === 'darwin';
+  return containingDirs.some((realAllowedDir) => {
+    // path.relative is case-sensitive on POSIX, so on case-insensitive
+    // filesystems (macOS/Windows) a casing difference between the allowed
+    // directory and the resolved path would make the relative path climb
+    // out and back in (e.g. ../../NODE_MODULES/project/docs/guide.md),
+    // reintroducing blocked segments that actually sit above the allowed
+    // directory. Compare lowercased copies there, mirroring isSubpath.
+    // hasBlockedPathSegment already lowercases each segment, so this
+    // cannot unblock a sensitive name such as .ENV.
+    const from = isCaseInsensitiveFs
+      ? realAllowedDir.toLowerCase()
+      : realAllowedDir;
+    const to = isCaseInsensitiveFs ? resolvedPath.toLowerCase() : resolvedPath;
+    return !hasBlockedPathSegment(path.relative(from, to));
+  });
 }
