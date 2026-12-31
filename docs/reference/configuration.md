@@ -3095,9 +3095,16 @@ file modifications) within a sandboxed environment to protect your system.
 
 Sandboxing is disabled by default, but you can enable it in a few ways:
 
-- Using `--sandbox` or `-s` flag.
-- Setting `GEMINI_SANDBOX` environment variable.
-- Sandbox is enabled when using `--yolo` or `--approval-mode=yolo` by default.
+- Using the `--sandbox` or `-s` flag.
+- Setting the `GEMINI_SANDBOX` environment variable.
+- Setting `"tools": { "sandbox": true }` (or a specific sandbox backend) in
+  `settings.json`.
+
+<!-- prettier-ignore -->
+> [!NOTE]
+> Passing `--yolo` or `--approval-mode=yolo` does **not** enable sandboxing
+> automatically. Combine it with `--sandbox` / `-s`, `GEMINI_SANDBOX`, or
+> `tools.sandbox` if you want tool calls isolated.
 
 By default, it uses a pre-built `gemini-cli-sandbox` Docker image.
 
