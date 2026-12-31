@@ -1213,11 +1213,14 @@ export class Task {
       }
     }
     if (parts.length > 0) {
-      // eslint-disable-next-line @typescript-eslint/no-floating-promises
-      this.geminiClient.addHistory({
-        role: 'user',
-        parts,
-      });
+      void this.geminiClient
+        .addHistory({ role: 'user', parts })
+        .catch((error: unknown) => {
+          logger.error(
+            `[Task] Failed to add tool responses to history for task ${this.id}`,
+            error,
+          );
+        });
     }
   }
 

@@ -17,6 +17,7 @@ import {
   MessageBusType,
 } from '@google/gemini-cli-core';
 import { createMockConfig } from '../utils/testing_utils.js';
+import { logger } from '../utils/logger.js';
 import type { ExecutionEventBus, RequestContext } from '@a2a-js/sdk/server';
 import { CoderAgentEvent } from '../types.js';
 
@@ -681,6 +682,35 @@ describe('Task', () => {
       expect(task.promptCount).toBe(2);
       expect(task.currentPromptId).toBe(expectedPromptId2);
     });
+  });
+
+  it('logs a rejected history update when recording tool responses', async () => {
+    const config = createMockConfig() as Config;
+    const error = new Error('Chat not initialized');
+    const addHistory = vi
+      .spyOn(config.geminiClient, 'addHistory')
+      .mockRejectedValueOnce(error);
+    const task = await Task.create('task-id', 'context-id', config);
+    const logError = vi.spyOn(logger, 'error').mockReturnThis();
+    try {
+      const parts = [{ text: 'Tool cancelled' }];
+      task.addToolResponsesToHistory([
+        { response: { responseParts: parts } } as CompletedToolCall,
+      ]);
+
+      expect(addHistory).toHaveBeenCalledExactlyOnceWith({
+        role: 'user',
+        parts,
+      });
+      await vi.waitFor(() =>
+        expect(logError).toHaveBeenCalledWith(
+          expect.stringContaining('task-id'),
+          error,
+        ),
+      );
+    } finally {
+      logError.mockRestore();
+    }
   });
 
   describe('Race Condition Fix', () => {
