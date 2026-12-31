@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   ShellExecutionService,
   type BackgroundProcessRecord,
@@ -182,6 +182,49 @@ describe('Background Tools', () => {
     },
   );
 
+  describe('read_background_output cancellation', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.spyOn(ShellExecutionService, 'listBackgroundProcesses');
+      vi.spyOn(ShellExecutionService, 'getLogFilePath');
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    });
+
+    it.each([
+      { when: 'before an immediate read', delay_ms: 0, elapsed: 0 },
+      { when: 'before a delayed read', delay_ms: 300, elapsed: 0 },
+      { when: 'during the delay', delay_ms: 300, elapsed: 20 },
+      { when: 'as the delay expires', delay_ms: 300, elapsed: 300 },
+    ])(
+      'skips process and log lookup when cancelled $when',
+      async ({ delay_ms, elapsed }) => {
+        const controller = new AbortController();
+        const invocation = readTool.build({ pid: 123, delay_ms });
+        if (!elapsed) {
+          controller.abort();
+        }
+        const result = invocation.execute({ abortSignal: controller.signal });
+
+        if (elapsed) {
+          // Advance synchronously so we can abort before execute resumes.
+          vi.advanceTimersByTime(elapsed);
+          controller.abort();
+        }
+
+        expect(vi.getTimerCount()).toBe(0);
+        await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+        expect(
+          ShellExecutionService.listBackgroundProcesses,
+        ).not.toHaveBeenCalled();
+        expect(ShellExecutionService.getLogFilePath).not.toHaveBeenCalled();
+      },
+    );
+  });
+
   it('read_background_output should return error if log file does not exist', async () => {
     const pid = 12345 + Math.floor(Math.random() * 1000);
     const history = new Map();
@@ -231,18 +274,24 @@ describe('Background Tools', () => {
     // Write mock log
     fs.writeFileSync(logPath, 'line 1\nline 2\nline 3\n');
 
-    const invocation = readTool.build({ pid, lines: 2 });
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (invocation as any).context = { config: { getSessionId: () => 'default' } };
-    const result = await invocation.execute({
-      abortSignal: new AbortController().signal,
-    });
-
-    expect(result.llmContent).toContain('Showing last 2 of 3 lines');
-    expect(result.llmContent).toContain('line 2\nline 3');
-
-    // Cleanup
-    fs.unlinkSync(logPath);
+    const invocation = readTool.build({ pid, lines: 2, delay_ms: 300 });
+    const lookup = vi.spyOn(ShellExecutionService, 'listBackgroundProcesses');
+    vi.useFakeTimers();
+    try {
+      const pending = invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+      await vi.advanceTimersByTimeAsync(299);
+      expect(lookup).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      const result = await pending;
+      expect(result.llmContent).toContain('Showing last 2 of 3 lines');
+      expect(result.llmContent).toContain('line 2\nline 3');
+    } finally {
+      vi.useRealTimers();
+      lookup.mockRestore();
+      fs.unlinkSync(logPath);
+    }
   });
 
   it('read_background_output should return Access Denied for processes in other sessions', async () => {
