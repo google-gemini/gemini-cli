@@ -1105,9 +1105,25 @@ export class GeminiChat {
         useLatestFlashLite,
       );
 
-      // If the active model has changed (e.g. due to a fallback updating the config),
-      // we switch to the new active model.
-      if (this.context.config.getActiveModel() !== initialActiveModel) {
+      // If a runtime fallback override was registered for the failed model
+      // (e.g. a subagent/utility model falling back to the already-active model),
+      // apply it immediately on retry even if activeModel itself did not change.
+      const fallbackOverride = !firstAttempt
+        ? this.context.config.getFallbackOverride?.(modelToUse)
+        : undefined;
+      if (fallbackOverride && fallbackOverride !== modelToUse) {
+        initialActiveModel = this.context.config.getActiveModel();
+        modelToUse = resolveModel(
+          fallbackOverride,
+          useGemini3_1,
+          useCustomToolModel,
+          hasAccessToPreview,
+          this.context.config,
+          useLatestFlash,
+          useLatestFlashLite,
+        );
+        currentAvailabilityMaxAttempts = undefined;
+      } else if (this.context.config.getActiveModel() !== initialActiveModel) {
         initialActiveModel = this.context.config.getActiveModel();
         modelToUse = resolveModel(
           initialActiveModel,

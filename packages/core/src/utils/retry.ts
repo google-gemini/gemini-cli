@@ -322,8 +322,10 @@ export async function retryWithBackoff<T>(
   let attempt = 0;
   let capacityAttempts = 0;
   let validationAttempts = 0;
+  let fallbackAttempts = 0;
   const MAX_SILENT_CAPACITY_ATTEMPTS = 3;
   const MAX_VALIDATION_ATTEMPTS = 3;
+  const MAX_FALLBACK_ATTEMPTS = 5;
   let currentDelay = initialDelayMs;
   const throwIfAborted = () => {
     if (signal?.aborted) {
@@ -443,7 +445,8 @@ export async function retryWithBackoff<T>(
           }
           classifiedError = retryable;
         } else {
-          if (onPersistent429) {
+          if (onPersistent429 && fallbackAttempts < MAX_FALLBACK_ATTEMPTS) {
+            fallbackAttempts++;
             try {
               const fallbackModel = await onPersistent429(
                 authType,
@@ -502,7 +505,8 @@ export async function retryWithBackoff<T>(
           debugLogger.warn(
             `Attempt ${attempt} failed${errorMessage ? `: ${errorMessage}` : ''}. Max attempts reached`,
           );
-          if (onPersistent429) {
+          if (onPersistent429 && fallbackAttempts < MAX_FALLBACK_ATTEMPTS) {
+            fallbackAttempts++;
             try {
               const fallbackModel = await onPersistent429(
                 authType,

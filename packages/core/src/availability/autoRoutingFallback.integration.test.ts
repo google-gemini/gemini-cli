@@ -13,6 +13,8 @@ import {
   TerminalQuotaError,
 } from '../utils/googleQuotaErrors.js';
 import {
+  DEFAULT_GEMINI_FLASH_MODEL,
+  DEFAULT_GEMINI_MODEL,
   PREVIEW_GEMINI_3_1_CUSTOM_TOOLS_MODEL,
   PREVIEW_GEMINI_MODEL,
   PREVIEW_GEMINI_FLASH_MODEL,
@@ -717,6 +719,79 @@ describe('Auto Routing Fallback Integration', () => {
 
     expect(result2.candidates?.[0]?.content?.parts?.[0]?.text).toBe(
       'Pro 3.1 customtools restored',
+    );
+  });
+
+  it('should switch to activeModel via runtime fallback override on retry when subagent/utility model differs from activeModel', async () => {
+    // Active model is already Flash, while a subagent/utility call targets Pro.
+    // When Pro exhausts capacity, handleFallback registers a Pro -> Flash runtime
+    // override without changing activeModel. The retry must switch to Flash instead
+    // of re-attempting Pro in a tight loop.
+    config = new Config({
+      sessionId: 'test-session-fallback-override',
+      targetDir: '/test',
+      debugMode: false,
+      cwd: '/test',
+      model: DEFAULT_GEMINI_FLASH_MODEL,
+    });
+    vi.spyOn(config, 'isInteractive').mockReturnValue(true);
+
+    client = new BaseLlmClient(fakeGenerator, config, AuthType.USE_GEMINI);
+
+    let proAttempts = 0;
+    let flashAttempts = 0;
+
+    vi.spyOn(fakeGenerator, 'generateContent').mockImplementation(
+      async (params) => {
+        const modelId = normalizeModelId(params.model ?? '');
+        if (modelId === DEFAULT_GEMINI_MODEL) {
+          proAttempts++;
+          throw new TerminalQuotaError(
+            'No capacity available',
+            {
+              code: 429,
+              message: 'MODEL_CAPACITY_EXHAUSTED',
+              details: [],
+            },
+            undefined,
+            'MODEL_CAPACITY_EXHAUSTED',
+          );
+        }
+        if (modelId === DEFAULT_GEMINI_FLASH_MODEL) {
+          flashAttempts++;
+          return {
+            candidates: [
+              {
+                content: {
+                  role: 'model',
+                  parts: [{ text: 'Fallback override to Flash succeeded' }],
+                },
+              },
+            ],
+          } as unknown as GenerateContentResponse;
+        }
+        throw new Error(`Unexpected model: ${params.model}`);
+      },
+    );
+
+    const promise = client.generateContent({
+      modelConfigKey: { model: DEFAULT_GEMINI_MODEL },
+      contents: [{ role: 'user', parts: [{ text: 'subagent task' }] }],
+      abortSignal: new AbortController().signal,
+      promptId: 'prompt-override',
+      role: LlmRole.SUBAGENT,
+    });
+
+    await vi.runAllTimersAsync();
+    const result = await promise;
+
+    expect(result.candidates?.[0]?.content?.parts?.[0]?.text).toBe(
+      'Fallback override to Flash succeeded',
+    );
+    expect(proAttempts).toBe(3);
+    expect(flashAttempts).toBe(1);
+    expect(config.getFallbackOverride(DEFAULT_GEMINI_MODEL)).toBe(
+      DEFAULT_GEMINI_FLASH_MODEL,
     );
   });
 });

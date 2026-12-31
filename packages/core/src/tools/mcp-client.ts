@@ -173,6 +173,7 @@ export class McpClient implements McpProgressReporter {
   private pendingPromptRefresh: boolean = false;
 
   private readonly registeredRegistries = new Set<RegistrySet>();
+  private readonly registryRefCounts = new Map<RegistrySet, number>();
   private readonly activeDiscoveryAbortControllers = new Set<AbortController>();
 
   private abortActiveDiscoveries(reason?: unknown): void {
@@ -272,7 +273,17 @@ export class McpClient implements McpProgressReporter {
     registries: RegistrySet,
   ): Promise<void> {
     this.assertConnected();
-    this.registeredRegistries.add(registries);
+    let canonical = Array.from(this.registeredRegistries).find((registered) =>
+      this.isSameRegistrySet(registered, registries),
+    );
+    if (!canonical) {
+      this.registeredRegistries.add(registries);
+      canonical = registries;
+    }
+    this.registryRefCounts.set(
+      canonical,
+      (this.registryRefCounts.get(canonical) ?? 0) + 1,
+    );
 
     const abortController = new AbortController();
     this.activeDiscoveryAbortControllers.add(abortController);
@@ -330,12 +341,31 @@ export class McpClient implements McpProgressReporter {
     }
   }
 
+  private isSameRegistrySet(a: RegistrySet, b: RegistrySet): boolean {
+    return (
+      a === b ||
+      (a.toolRegistry === b.toolRegistry &&
+        a.promptRegistry === b.promptRegistry &&
+        a.resourceRegistry === b.resourceRegistry)
+    );
+  }
+
   /**
    * Unregisters registries so this client will no longer update them when it receives
    * list_changed notifications from the server.
    */
   removeRegistries(registries: RegistrySet): void {
-    this.registeredRegistries.delete(registries);
+    for (const registered of this.registeredRegistries) {
+      if (this.isSameRegistrySet(registered, registries)) {
+        const count = this.registryRefCounts.get(registered) ?? 0;
+        if (count <= 1) {
+          this.registryRefCounts.delete(registered);
+          this.registeredRegistries.delete(registered);
+        } else {
+          this.registryRefCounts.set(registered, count - 1);
+        }
+      }
+    }
   }
 
   /**
@@ -360,6 +390,7 @@ export class McpClient implements McpProgressReporter {
 
     const registriesToClean = Array.from(this.registeredRegistries);
     this.registeredRegistries.clear();
+    this.registryRefCounts.clear();
     for (const registries of registriesToClean) {
       registries.toolRegistry.removeMcpToolsByServer(this.serverName);
       registries.promptRegistry.removePromptsByServer(this.serverName);

@@ -216,9 +216,13 @@ export function useQuotaAndFallback({
       }
 
       // In low verbosity mode, auto-retry transient capacity failures
-      // without interrupting with a dialog.
+      // without interrupting with a dialog when a distinct fallback model
+      // is available. When failedModel === fallbackModel there is no model
+      // to switch to, so returning 'retry_once' would reset retry attempts
+      // on the same failing model in an unbounded loop.
       if (
         errorVerbosity === 'low' &&
+        failedModel !== fallbackModel &&
         (!isTerminalQuotaError || isCapacityExceeded) &&
         !isModelNotFoundError
       ) {
