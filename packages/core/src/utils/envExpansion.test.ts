@@ -121,6 +121,255 @@ describe('expandEnvVars', () => {
       expect(callerEnv).toEqual(snapshot);
       expect('__GCLI_EXPAND_TARGET_0__' in callerEnv).toBe(false);
     });
+
+    it.each([
+      [
+        '$VAR with $ in host value (database URL)',
+        '$DATABASE_URL',
+        { DATABASE_URL: 'postgres://app:pa$word@db/prod' },
+        'postgres://app:pa$word@db/prod',
+      ],
+      [
+        '${VAR} with $ in host value (database URL)',
+        '${DATABASE_URL}',
+        { DATABASE_URL: 'postgres://app:pa$word@db/prod' },
+        'postgres://app:pa$word@db/prod',
+      ],
+      [
+        'host value containing another $VAR reference (no rescanning)',
+        '$A',
+        { A: '$B', B: 'x' },
+        '$B',
+      ],
+      [
+        'host value containing ${VAR} reference (no rescanning)',
+        '${A}',
+        { A: '${USER}', USER: 'morty' },
+        '${USER}',
+      ],
+      [
+        'host value containing $$ replacement pattern',
+        '$P2',
+        { P2: 'pa$$w0rd' },
+        'pa$$w0rd',
+      ],
+      [
+        'host value containing $& replacement pattern',
+        '$P3',
+        { P3: 'pa$&w0rd' },
+        'pa$&w0rd',
+      ],
+      [
+        "host value containing $' replacement pattern",
+        '$P4',
+        { P4: "pa$'w0rd" },
+        "pa$'w0rd",
+      ],
+      [
+        'host value containing $` replacement pattern',
+        '$P5',
+        { P5: 'pa$`w0rd' },
+        'pa$`w0rd',
+      ],
+      [
+        'host value containing escaped dollar sequence \\$',
+        '$ESC',
+        { ESC: 'a\\$b' },
+        'a\\$b',
+      ],
+      [
+        'non-Windows leaves %VAR% literal even when value contains $',
+        '%DATABASE_URL%',
+        { DATABASE_URL: 'postgres://app:pa$word@db/prod' },
+        '%DATABASE_URL%',
+      ],
+    ])(
+      'should preserve $ in substituted values: %s',
+      (_, input, env, expected) => {
+        expect(expandEnvVars(input, env)).toBe(expected);
+      },
+    );
+
+    it.each([
+      ['${VAR:-default} when set', '${USER:-fallback}', defaultEnv, 'morty'],
+      [
+        '${VAR:-default} when empty',
+        '${EMPTY:-fallback}',
+        defaultEnv,
+        'fallback',
+      ],
+      [
+        '${VAR:-default} when unset',
+        '${MISSING:-fallback}',
+        defaultEnv,
+        'fallback',
+      ],
+      [
+        '${VAR:-default} when explicitly undefined',
+        '${UNDEF:-fallback}',
+        { UNDEF: undefined },
+        'fallback',
+      ],
+      ['${VAR-default} when set', '${USER-fallback}', defaultEnv, 'morty'],
+      [
+        '${VAR-default} when empty stays empty',
+        '${EMPTY-fallback}',
+        defaultEnv,
+        '',
+      ],
+      [
+        '${VAR-default} when unset',
+        '${MISSING-fallback}',
+        defaultEnv,
+        'fallback',
+      ],
+      [
+        '${VAR-default} when explicitly undefined',
+        '${UNDEF-fallback}',
+        { UNDEF: undefined },
+        'fallback',
+      ],
+      [
+        '${VAR:+alt} when set',
+        '${USER:+Bearer }${USER}',
+        defaultEnv,
+        'Bearer morty',
+      ],
+      ['${VAR:+alt} when empty', '${EMPTY:+alt}', defaultEnv, ''],
+      ['${VAR:+alt} when unset', '${MISSING:+alt}', defaultEnv, ''],
+      ['${VAR+alt} when set', '${USER+alt}', defaultEnv, 'alt'],
+      ['${VAR+alt} when empty returns alt', '${EMPTY+alt}', defaultEnv, 'alt'],
+      ['${VAR+alt} when unset', '${MISSING+alt}', defaultEnv, ''],
+      [
+        '${VAR+alt} when explicitly undefined',
+        '${UNDEF+alt}',
+        { UNDEF: undefined },
+        '',
+      ],
+      ['escaped \\$VAR', '\\$USER', defaultEnv, '$USER'],
+      ['escaped \\${VAR}', '\\${USER}', defaultEnv, '${USER}'],
+      ['double backslash before $VAR', '\\\\$USER', defaultEnv, '\\$USER'],
+      [
+        'escaped \\$ inside default word',
+        '${MISSING:-\\$USER}',
+        defaultEnv,
+        '$USER',
+      ],
+      [
+        'escaped \\${VAR} inside default word',
+        '${MISSING:-\\${USER}}',
+        defaultEnv,
+        '${USER}',
+      ],
+      [
+        'nested unbraced fallback ${MISSING:-$FALLBACK}',
+        '${MISSING:-$FALLBACK}',
+        { FALLBACK: 'fb' },
+        'fb',
+      ],
+      [
+        'nested braced fallback ${MISSING:-${FALLBACK}}',
+        '${MISSING:-${FALLBACK}}',
+        { FALLBACK: 'fb' },
+        'fb',
+      ],
+      [
+        'deeply nested fallback',
+        '${MISSING:-${ALSO_MISSING:-deep}}',
+        defaultEnv,
+        'deep',
+      ],
+      [
+        'nested fallback whose host value contains $',
+        '${MISSING:-$DATABASE_URL}',
+        { DATABASE_URL: 'postgres://app:pa$word@db/prod' },
+        'postgres://app:pa$word@db/prod',
+      ],
+      [
+        'nested braced fallback whose host value contains $',
+        '${MISSING:-${DATABASE_URL}}',
+        { DATABASE_URL: 'postgres://app:pa$word@db/prod' },
+        'postgres://app:pa$word@db/prod',
+      ],
+      [
+        'alternate word referencing host value containing $',
+        '${TOKEN:+Bearer $TOKEN}',
+        { TOKEN: 'tok$en' },
+        'Bearer tok$en',
+      ],
+      [
+        'fallback host value containing closing brace }',
+        '${MISSING:-${VAL}}',
+        { VAL: 'a}b' },
+        'a}b',
+      ],
+      [
+        'balanced literal braces inside default word',
+        '${MISSING:-{"user":"$USER"}}',
+        defaultEnv,
+        '{"user":"morty"}',
+      ],
+      [
+        'default value containing operator characters',
+        '${MISSING:-a:b-c+d}',
+        defaultEnv,
+        'a:b-c+d',
+      ],
+      ['bare $ at end of string', 'cost $', defaultEnv, 'cost $'],
+      ['bare $ followed by space', '$ foo', defaultEnv, '$ foo'],
+      ['bare $ followed by digit', '$1', defaultEnv, '$1'],
+      ['literal $ before $VAR', '$$USER', defaultEnv, '$morty'],
+      ['empty braces ${}', '${}', defaultEnv, '${}'],
+      ['unclosed ${VAR', '${UNCLOSED', defaultEnv, '${UNCLOSED'],
+      [
+        'unclosed outer brace with valid $VAR after',
+        '${UNCLOSED $USER',
+        defaultEnv,
+        '${UNCLOSED morty',
+      ],
+    ])('should handle POSIX syntax: %s', (_, input, env, expected) => {
+      expect(expandEnvVars(input, env)).toBe(expected);
+    });
+
+    it('should not leak Object.prototype or inherited properties', () => {
+      const inheritedEnv = Object.create({ INHERITED: 'leak' }) as Record<
+        string,
+        string | undefined
+      >;
+      inheritedEnv['OWN'] = 'safe';
+
+      expect(expandEnvVars('$toString', {})).toBe('');
+      expect(expandEnvVars('${toString}', {})).toBe('');
+      expect(expandEnvVars('$valueOf', {})).toBe('');
+      expect(expandEnvVars('${hasOwnProperty}', {})).toBe('');
+      expect(expandEnvVars('$INHERITED', inheritedEnv)).toBe('');
+      expect(expandEnvVars('${INHERITED}', inheritedEnv)).toBe('');
+      expect(expandEnvVars('$OWN', inheritedEnv)).toBe('safe');
+
+      const nullProtoEnv = Object.assign(Object.create(null), {
+        USER: 'morty',
+      }) as Record<string, string | undefined>;
+      expect(expandEnvVars('$USER', nullProtoEnv)).toBe('morty');
+    });
+
+    it('should expand deeply nested braced defaults without overflowing the call stack', () => {
+      const depth = 6000;
+      const simpleNested = `${'${A:-'.repeat(depth)}x${'}'.repeat(depth)}`;
+      expect(expandEnvVars(simpleNested, {})).toBe('x');
+
+      const framedNested = `${'<${A:-'.repeat(depth)}x${'>}'.repeat(depth)}`;
+      expect(expandEnvVars(framedNested, {})).toBe(
+        `${'<'.repeat(depth)}x${'>'.repeat(depth)}`,
+      );
+    });
+
+    it('should preserve large unmatched and invalid braced sequences', () => {
+      const unmatched = `${'${'.repeat(20000)}}`;
+      expect(expandEnvVars(unmatched, {})).toBe(unmatched);
+
+      const invalidMatched = `${'${1:'.repeat(10000)}${'}'.repeat(10000)}`;
+      expect(expandEnvVars(invalidMatched, {})).toBe(invalidMatched);
+    });
   });
 
   describe('Windows behavior', () => {
@@ -170,8 +419,49 @@ describe('expandEnvVars', () => {
         { ...defaultEnv, __GCLI_EXPAND_TARGET__: 'win-target' },
         'Target is win-target',
       ],
+      [
+        '%VAR% with $ in host value (no second-pass stripping)',
+        '%DATABASE_URL%',
+        { DATABASE_URL: 'postgres://app:pa$word@db/prod' },
+        'postgres://app:pa$word@db/prod',
+      ],
+      [
+        '%VAR% with $$, $&, and \\$ in host values',
+        '%P2% %P3% %ESC%',
+        { P2: 'pa$$w0rd', P3: 'pa$&w0rd', ESC: 'a\\$b' },
+        'pa$$w0rd pa$&w0rd a\\$b',
+      ],
+      [
+        '$VAR whose value looks like %TEMP% is not rescanned',
+        '$WIN_LIKE',
+        { ...defaultEnv, WIN_LIKE: '%TEMP%' },
+        '%TEMP%',
+      ],
+      [
+        'Windows path separator immediately before %VAR%',
+        'C:\\Users\\%USER%',
+        defaultEnv,
+        'C:\\Users\\morty',
+      ],
+      [
+        'POSIX fallback referencing %VAR% whose value contains $',
+        '${MISSING:-%DATABASE_URL%}',
+        { DATABASE_URL: 'postgres://app:pa$word@db/prod' },
+        'postgres://app:pa$word@db/prod',
+      ],
     ])('should handle %s', (_, input, env, expected) => {
       expect(expandEnvVars(input, env)).toBe(expected);
+    });
+
+    it('should not leak prototype properties through %VAR% on Windows', () => {
+      const inheritedEnv = Object.create({ INHERITED: 'leak' }) as Record<
+        string,
+        string | undefined
+      >;
+
+      expect(expandEnvVars('%toString%', {})).toBe('');
+      expect(expandEnvVars('%constructor%', {})).toBe('');
+      expect(expandEnvVars('%INHERITED%', inheritedEnv)).toBe('');
     });
   });
 });
