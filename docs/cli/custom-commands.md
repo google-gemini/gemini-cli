@@ -68,8 +68,9 @@ The behavior of this injection depends on where it is used:
 
 **A. Raw injection (outside shell commands)**
 
-When used in the main body of the prompt, the arguments are injected exactly as
-the user typed them.
+In the main body of the prompt, Gemini CLI preserves spaces, tabs, and line
+breaks within your arguments. It trims whitespace before the first argument and
+after the last one.
 
 **Example (`git/fix.toml`):**
 
