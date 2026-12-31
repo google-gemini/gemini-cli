@@ -169,6 +169,41 @@ describe('GitIgnoreParser', () => {
       expect(parser.isIgnored('bar', false)).toBe(true);
       expect(parser.isIgnored('bar ', false)).toBe(false);
     });
+
+    it('should treat leading spaces as part of the pattern', async () => {
+      await createTestFile('.gitignore', ' foo\n build/**');
+
+      expect(parser.isIgnored(' foo', false)).toBe(true);
+      expect(parser.isIgnored('foo', false)).toBe(false);
+      expect(parser.isIgnored(' build', true)).toBe(true);
+      expect(parser.isIgnored(' build/out.js', false)).toBe(true);
+      expect(parser.isIgnored('build/out.js', false)).toBe(false);
+    });
+
+    it('should not treat a pattern with leading spaces as a comment', async () => {
+      await createTestFile('.gitignore', ' #not-a-comment');
+
+      expect(parser.isIgnored(' #not-a-comment', false)).toBe(true);
+      expect(parser.isIgnored('#not-a-comment', false)).toBe(false);
+    });
+  });
+
+  describe('Leading whitespace in nested .gitignore files', () => {
+    beforeEach(async () => {
+      await setupGitRepo();
+    });
+
+    it('should keep leading spaces in nested patterns', async () => {
+      await createTestFile('sub/.gitignore', ' x');
+      expect(parser.isIgnored('sub/ x', false)).toBe(true);
+      expect(parser.isIgnored('sub/x', false)).toBe(false);
+    });
+
+    it('should ignore whitespace-only lines', async () => {
+      await createTestFile('sub/.gitignore', '   ');
+      expect(parser.isIgnored('sub/anything', true)).toBe(false);
+      expect(parser.isIgnored('sub/anything.txt', false)).toBe(false);
+    });
   });
 
   describe('Extra Patterns (Constructor-passed)', () => {
