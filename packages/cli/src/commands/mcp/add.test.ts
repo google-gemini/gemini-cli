@@ -107,6 +107,38 @@ describe('mcp add command', () => {
     );
   });
 
+  it('keeps empty values, spaces and additional equals signs in env entries', async () => {
+    await parser.parseAsync([
+      'add',
+      '-e',
+      'TOKEN=abc=def==',
+      '-e',
+      'EMPTY=',
+      '-e',
+      ' KEY = value ',
+      '-e',
+      'MISSING',
+      '-e',
+      ' =invalid',
+      '-e',
+      '__proto__=invalid',
+      'my-server',
+      '/path/to/server',
+    ]);
+
+    expect(mockSetValue).toHaveBeenCalledWith(
+      SettingScope.Workspace,
+      'mcpServers',
+      {
+        'my-server': {
+          command: '/path/to/server',
+          args: [],
+          env: { TOKEN: 'abc=def==', EMPTY: '', KEY: ' value ' },
+        },
+      },
+    );
+  });
+
   it('should add an sse server to user settings', async () => {
     await parser.parseAsync(
       'add --transport sse --scope user -H "X-API-Key: your-key" sse-server https://example.com/sse-endpoint',
