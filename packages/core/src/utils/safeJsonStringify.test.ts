@@ -60,6 +60,14 @@ describe('safeJsonStringify', () => {
     expect(result).toBe('[{"id":1,"parent":"[Circular]"}]');
   });
 
+  it('should serialize shared (non-circular) references each time', () => {
+    const shared = { x: 1 };
+    expect(safeJsonStringify({ a: shared, b: shared })).toBe(
+      '{"a":{"x":1},"b":{"x":1}}',
+    );
+    expect(safeJsonStringify([shared, shared])).toBe('[{"x":1},{"x":1}]');
+  });
+
   it('should handle null and undefined values', () => {
     expect(safeJsonStringify(null)).toBe('null');
     expect(safeJsonStringify(undefined)).toBe(undefined);
