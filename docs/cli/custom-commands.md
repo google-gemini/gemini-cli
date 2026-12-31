@@ -7,7 +7,7 @@ all your projects, streamlining your workflow and ensuring consistency.
 
 ## File locations and precedence
 
-Gemini CLI discovers commands from two locations, loaded in a specific order:
+Gemini CLI discovers custom commands from two locations, loaded in order:
 
 1.  **User commands (global):** Located in `~/.gemini/commands/`. These commands
     are available in any project you are working on.
@@ -17,8 +17,16 @@ Gemini CLI discovers commands from two locations, loaded in a specific order:
     your team.
 
 If a command in the project directory has the same name as a command in the user
-directory, the **project command will always be used.** This allows projects to
-override global commands with project-specific versions.
+directory, **both commands are renamed with a source prefix** so neither
+silently overwrites the other:
+
+- The user command becomes `/user.<name>`
+- The project command becomes `/workspace.<name>`
+
+For example, if both directories define `deploy.toml`, `/deploy` is replaced by
+`/user.deploy` and `/workspace.deploy`. Built-in commands always keep their
+original name, so a user or project command with the same name as a built-in
+command is prefixed (`user.` or `workspace.`).
 
 ## Naming and namespacing
 
