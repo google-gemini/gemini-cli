@@ -75,30 +75,13 @@ export class LLMJudge {
     let other = 0;
 
     for (const res of rawResults) {
-      // Remove any punctuation the model might have appended
-      const cleanRes = res.replace(/[^A-Z ]/g, '');
-      if (
-        cleanRes.includes('THE ANSWER IS YES') ||
-        cleanRes.includes('ANSWER IS YES') ||
-        cleanRes.endsWith('YES')
-      ) {
+      const verdict = parseJudgeVerdict(res);
+      if (verdict === 'YES') {
         yes++;
-      } else if (
-        cleanRes.includes('THE ANSWER IS NO') ||
-        cleanRes.includes('ANSWER IS NO') ||
-        cleanRes.endsWith('NO')
-      ) {
-        no++;
-      } else if (cleanRes.trim() === 'YES') {
-        yes++;
-      } else if (cleanRes.trim() === 'NO') {
+      } else if (verdict === 'NO') {
         no++;
       } else {
-        // Fallback: look for YES or NO as standalone words or at the end
-        const words = cleanRes.split(/\s+/);
-        if (words.includes('YES')) yes++;
-        else if (words.includes('NO')) no++;
-        else other++;
+        other++;
       }
     }
 
@@ -111,4 +94,43 @@ export class LLMJudge {
       votes: { yes, no, other },
     };
   }
+}
+
+export function parseJudgeVerdict(raw: string): 'YES' | 'NO' | 'OTHER' {
+  const upper = raw.trim().toUpperCase();
+  if (!upper || upper.startsWith('ERROR')) {
+    return 'OTHER';
+  }
+
+  const clean = upper
+    .replace(/[^A-Z ]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (clean === 'YES') {
+    return 'YES';
+  }
+  if (clean === 'NO') {
+    return 'NO';
+  }
+
+  const leadingMatch = clean.match(/^(YES|NO)\b/);
+  if (leadingMatch) {
+    return leadingMatch[1] as 'YES' | 'NO';
+  }
+
+  const phraseMatch = clean.match(/\b(?:THE\s+)?ANSWER\s+IS\s+(YES|NO)\b/);
+  if (phraseMatch) {
+    return phraseMatch[1] as 'YES' | 'NO';
+  }
+
+  const words = new Set(clean.split(' '));
+  const hasYes = words.has('YES') && !/\bNOT\s+YES\b/.test(clean);
+  const hasNo = words.has('NO') && !/\bNOT\s+NO\b/.test(clean);
+  if (hasYes && !hasNo) {
+    return 'YES';
+  }
+  if (hasNo && !hasYes) {
+    return 'NO';
+  }
+  return 'OTHER';
 }
