@@ -366,7 +366,16 @@ describe('memoryService', () => {
       expect(files).toEqual(['.extraction.lock']);
     });
 
-    it.each(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV', 'EMLINK'])(
+    it.each([
+      'EPERM',
+      'EACCES',
+      'EBUSY',
+      'ENOTSUP',
+      'EOPNOTSUPP',
+      'ENOSYS',
+      'EXDEV',
+      'EMLINK',
+    ])(
       'falls back to exclusive create when fs.link fails with %s',
       async (code) => {
         vi.resetModules();
@@ -431,6 +440,46 @@ describe('memoryService', () => {
         await expect(tryAcquireLock(lockPath)).rejects.toThrow('disk full');
         const files = await fs.readdir(tmpDir);
         expect(files).toEqual([]);
+      } finally {
+        vi.doUnmock('node:fs/promises');
+        vi.resetModules();
+      }
+    });
+
+    it('returns false when unlinking a stale lock hits contention', async () => {
+      const lockPath = path.join(tmpDir, '.extraction.lock');
+      await fs.writeFile(
+        lockPath,
+        JSON.stringify({
+          pid: 2147483646,
+          startedAt: new Date().toISOString(),
+        }),
+      );
+
+      vi.resetModules();
+      vi.doMock('node:fs/promises', async () => {
+        const actual =
+          await vi.importActual<typeof import('node:fs/promises')>(
+            'node:fs/promises',
+          );
+        return {
+          ...actual,
+          unlink: vi.fn((filePath: Parameters<typeof actual.unlink>[0]) => {
+            if (filePath === lockPath) {
+              return Promise.reject(
+                Object.assign(new Error('resource busy'), { code: 'EBUSY' }),
+              );
+            }
+            return actual.unlink(filePath);
+          }),
+        };
+      });
+
+      try {
+        const { tryAcquireLock } = await import('./memoryService.js');
+        expect(await tryAcquireLock(lockPath)).toBe(false);
+        const files = await fs.readdir(tmpDir);
+        expect(files).toEqual(['.extraction.lock']);
       } finally {
         vi.doUnmock('node:fs/promises');
         vi.resetModules();
@@ -571,6 +620,39 @@ describe('memoryService', () => {
 
       const lockPath = path.join(tmpDir, '.extraction.lock');
       expect(await tryAcquireLock(lockPath)).toBe(true);
+
+      const otherOwner = {
+        pid: process.pid,
+        startedAt: new Date().toISOString(),
+        token: 'other-owner-token',
+      };
+      await fs.writeFile(lockPath, JSON.stringify(otherOwner));
+
+      await releaseLock(lockPath);
+
+      const remaining = JSON.parse(await fs.readFile(lockPath, 'utf-8'));
+      expect(remaining).toEqual(otherOwner);
+    });
+
+    it('retains owner token when release is skipped while reclaim lock is busy', async () => {
+      const { tryAcquireLock, releaseLock } = await import(
+        './memoryService.js'
+      );
+
+      const lockPath = path.join(tmpDir, '.extraction.lock');
+      const reclaimPath = `${lockPath}.reclaim`;
+      expect(await tryAcquireLock(lockPath)).toBe(true);
+
+      await fs.writeFile(
+        reclaimPath,
+        JSON.stringify({
+          pid: process.pid,
+          startedAt: new Date().toISOString(),
+          token: 'busy-reclaim-token',
+        }),
+      );
+      await releaseLock(lockPath);
+      await fs.unlink(reclaimPath);
 
       const otherOwner = {
         pid: process.pid,

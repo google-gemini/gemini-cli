@@ -707,7 +707,17 @@ async function acquireLock(
     }
     if (currentState.state === 'stale') {
       debugLogger.debug('[MemoryService] Cleaning up stale lock file');
-      await unlinkIgnoreNotFound(lockPath);
+      try {
+        await unlinkIgnoreNotFound(lockPath);
+      } catch (error: unknown) {
+        if (isContentionError(error)) {
+          debugLogger.debug(
+            '[MemoryService] Stale lock file is busy, skipping',
+          );
+          return null;
+        }
+        throw error;
+      }
     }
     if (await publishFileExclusive(lockPath, content)) {
       heldLockTokens.set(resolvedPath, token);
@@ -750,6 +760,7 @@ export async function releaseLock(
   const reclaimPath = `${lockPath}.reclaim`;
 
   let reclaimToken: string | null = null;
+  let releaseCompleted = false;
   try {
     for (let attempt = 0; attempt < RECLAIM_WAIT_ATTEMPTS; attempt++) {
       reclaimToken = await tryAcquireReclaimLock(reclaimPath);
@@ -767,8 +778,10 @@ export async function releaseLock(
       return;
     }
     await releaseOwnedFile(lockPath, ownerToken);
+    releaseCompleted = true;
   } catch (error: unknown) {
     if (isNodeError(error) && error.code === 'ENOENT') {
+      releaseCompleted = true;
       return; // Already removed
     }
     debugLogger.warn(
@@ -779,6 +792,7 @@ export async function releaseLock(
       await releaseReclaimLock(reclaimPath, reclaimToken);
     }
     if (
+      releaseCompleted &&
       ownerToken !== undefined &&
       heldLockTokens.get(resolvedPath) === ownerToken
     ) {
