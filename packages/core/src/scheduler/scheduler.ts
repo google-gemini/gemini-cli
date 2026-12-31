@@ -180,6 +180,8 @@ export class Scheduler {
 
   private isProcessing = false;
   private isCancelling = false;
+  // Set when the active batch is cancelled and queued batches must not run.
+  private cancelQueuedBatches = false;
   private readonly requestQueue: SchedulerQueueItem[] = [];
 
   constructor(options: SchedulerOptions) {
@@ -332,10 +334,7 @@ export class Scheduler {
     this.isCancelling = true;
 
     // Clear scheduler request queue
-    while (this.requestQueue.length > 0) {
-      const next = this.requestQueue.shift();
-      next?.reject(new Error('Operation cancelled by user'));
-    }
+    this._rejectQueuedRequests('Operation cancelled by user');
 
     // Cancel active calls
     const activeCalls = this.state.allActiveCalls;
@@ -422,7 +421,16 @@ export class Scheduler {
     } finally {
       this.isProcessing = false;
       this.state.clearBatch();
-      this._processNextInRequestQueue();
+      if (
+        this.cancelAllQueuedOnCancel &&
+        (signal.aborted || this.cancelQueuedBatches)
+      ) {
+        // The batch was cancelled: queued batches must not execute either.
+        this._rejectQueuedRequests('Operation cancelled');
+      } else {
+        this._processNextInRequestQueue();
+      }
+      this.cancelQueuedBatches = false;
     }
   }
 
@@ -802,6 +810,7 @@ export class Scheduler {
         );
         if (this.cancelAllQueuedOnCancel) {
           this.state.cancelAllQueued('User cancelled operation');
+          this.cancelQueuedBatches = true;
         }
         return; // Skip execution
       }
@@ -1046,6 +1055,13 @@ export class Scheduler {
       );
     }
     return false;
+  }
+
+  private _rejectQueuedRequests(message: string) {
+    while (this.requestQueue.length > 0) {
+      const next = this.requestQueue.shift();
+      next?.reject(new Error(message));
+    }
   }
 
   private _processNextInRequestQueue() {
