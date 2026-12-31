@@ -414,7 +414,10 @@ export class GitService {
 
   async restoreProjectFromSnapshot(commitHash: string): Promise<void> {
     const repo = this.shadowGitRepository;
-    await repo.raw(['restore', '--source', commitHash, '.']);
+    // Restore both index and worktree: a worktree-only restore resurrects
+    // files deleted after the snapshot as untracked, and the clean below
+    // would immediately delete them again.
+    await repo.raw(['restore', '--staged', '--worktree', '--source', commitHash, '.']);
     // Removes any untracked files that were introduced post snapshot.
     await repo.clean('f', ['-d']);
   }

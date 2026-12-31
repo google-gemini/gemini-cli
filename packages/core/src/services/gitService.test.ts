@@ -37,6 +37,7 @@ const hoistedMockRaw = vi.hoisted(() => vi.fn());
 const hoistedMockAdd = vi.hoisted(() => vi.fn());
 const hoistedMockCommit = vi.hoisted(() => vi.fn());
 const hoistedMockStatus = vi.hoisted(() => vi.fn());
+const hoistedMockClean = vi.hoisted(() => vi.fn());
 vi.mock('simple-git', () => ({
   simpleGit: hoistedMockSimpleGit.mockImplementation(() => ({
     checkIsRepo: hoistedMockCheckIsRepo,
@@ -45,6 +46,7 @@ vi.mock('simple-git', () => ({
     add: hoistedMockAdd,
     commit: hoistedMockCommit,
     status: hoistedMockStatus,
+    clean: hoistedMockClean,
     env: hoistedMockEnv,
   })),
   CheckRepoActions: { IS_REPO_ROOT: 'is-repo-root' },
@@ -122,6 +124,7 @@ describe('GitService', () => {
       add: hoistedMockAdd,
       commit: hoistedMockCommit,
       status: hoistedMockStatus,
+      clean: hoistedMockClean,
     }));
     hoistedMockSimpleGit.mockImplementation(() => ({
       checkIsRepo: hoistedMockCheckIsRepo,
@@ -130,12 +133,14 @@ describe('GitService', () => {
       add: hoistedMockAdd,
       commit: hoistedMockCommit,
       status: hoistedMockStatus,
+      clean: hoistedMockClean,
       env: hoistedMockEnv,
     }));
     hoistedMockCheckIsRepo.mockResolvedValue(false);
     hoistedMockInit.mockResolvedValue(undefined);
     hoistedMockRaw.mockResolvedValue('');
     hoistedMockAdd.mockResolvedValue(undefined);
+    hoistedMockClean.mockResolvedValue(undefined);
     hoistedMockCommit.mockResolvedValue({
       commit: 'initial',
     });
@@ -147,6 +152,22 @@ describe('GitService', () => {
     if (testRootDir) {
       await fs.rm(testRootDir, { recursive: true, force: true });
     }
+  });
+
+  describe('restoreProjectFromSnapshot', () => {
+    it('restores index and worktree so clean cannot delete resurrected files', async () => {
+      const service = new GitService(projectRoot, storage);
+      await service.restoreProjectFromSnapshot('abc123');
+      expect(hoistedMockRaw).toHaveBeenCalledWith([
+        'restore',
+        '--staged',
+        '--worktree',
+        '--source',
+        'abc123',
+        '.',
+      ]);
+      expect(hoistedMockClean).toHaveBeenCalledWith('f', ['-d']);
+    });
   });
 
   describe('constructor', () => {
