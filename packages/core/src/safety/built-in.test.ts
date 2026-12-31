@@ -241,6 +241,59 @@ describe('AllowedPathChecker', () => {
     expect(result.decision).toBe(SafetyCheckDecision.ALLOW);
   });
 
+  it('should validate string elements inside array path arguments', async () => {
+    const outsidePath = path.join(testRootDir, 'etc', 'passwd');
+    await fs.mkdir(path.dirname(outsidePath), { recursive: true });
+    await fs.writeFile(outsidePath, 'secret');
+    const insidePath = path.join(mockCwd, 'ok.txt');
+    await fs.writeFile(insidePath, 'ok');
+
+    const input = createInput({
+      paths: [insidePath, outsidePath],
+    });
+    const result = await checker.check(input);
+    expect(result.decision).toBe(SafetyCheckDecision.DENY);
+    expect(result.reason).toContain(outsidePath);
+    expect(result.reason).toContain('paths.1');
+  });
+
+  it('should validate sensitive paths inside array file arguments', async () => {
+    const input = createInput({
+      files: [path.join(mockCwd, '.env')],
+    });
+    const result = await checker.check(input);
+    expect(result.decision).toBe(SafetyCheckDecision.DENY);
+    expect(result.reason).toContain('Access to sensitive path');
+  });
+
+  it('should validate array arguments explicitly listed in included_args', async () => {
+    const outsidePath = path.join(testRootDir, 'etc', 'passwd');
+    await fs.mkdir(path.dirname(outsidePath), { recursive: true });
+    await fs.writeFile(outsidePath, 'secret');
+    const input = createInput(
+      { targets: [outsidePath] },
+      { included_args: ['targets'] },
+    );
+    const result = await checker.check(input);
+    expect(result.decision).toBe(SafetyCheckDecision.DENY);
+    expect(result.reason).toContain('targets.0');
+  });
+
+  it('should allow workspace files whose name starts with two dots', async () => {
+    const dotDotFile = path.join(mockCwd, '..notes.txt');
+    await fs.writeFile(dotDotFile, 'legitimate file');
+    const input = createInput({ path: dotDotFile });
+    const result = await checker.check(input);
+    expect(result.decision).toBe(SafetyCheckDecision.ALLOW);
+  });
+
+  it('should deny the parent directory itself (..)', async () => {
+    const input = createInput({ path: path.join(mockCwd, '..') });
+    const result = await checker.check(input);
+    expect(result.decision).toBe(SafetyCheckDecision.DENY);
+    expect(result.reason).toContain('outside of the allowed workspace');
+  });
+
   describe('Security Regression: Case-Insensitive Blocklist & .vscode HITL', () => {
     it('should deny sensitive paths specified via NTFS 8.3 short names (SFNs), including standard and collision-based SFN formats.', async () => {
       const sfnPaths = [

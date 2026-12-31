@@ -164,8 +164,71 @@ export class AllowedPathChecker implements InProcessChecker {
     const relative = path.relative(allowedDir, targetPath);
     return (
       relative === '' ||
-      (!relative.startsWith('..') && !path.isAbsolute(relative))
+      (relative !== '..' &&
+        !relative.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(relative))
     );
+  }
+
+  private isPathArgName(
+    key: string,
+    fullKey: string,
+    includedArgs: string[],
+  ): boolean {
+    return (
+      includedArgs.includes(fullKey) ||
+      key.includes('path') ||
+      key.includes('directory') ||
+      key.includes('file') ||
+      key === 'source' ||
+      key === 'destination'
+    );
+  }
+
+  private collectFromArray(
+    items: unknown[],
+    isPathArray: boolean,
+    includedArgs: string[],
+    excludedArgs: string[],
+    prefix: string,
+  ): Array<{ path: string; argName: string }> {
+    const paths: Array<{ path: string; argName: string }> = [];
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const itemKey = `${prefix}.${i}`;
+
+      if (excludedArgs.includes(itemKey)) {
+        continue;
+      }
+
+      if (typeof item === 'string') {
+        if (isPathArray || includedArgs.includes(itemKey)) {
+          paths.push({ path: item, argName: itemKey });
+        }
+      } else if (Array.isArray(item)) {
+        paths.push(
+          ...this.collectFromArray(
+            item,
+            isPathArray || includedArgs.includes(itemKey),
+            includedArgs,
+            excludedArgs,
+            itemKey,
+          ),
+        );
+      } else if (typeof item === 'object' && item !== null) {
+        paths.push(
+          ...this.collectPathsToCheck(
+            item,
+            includedArgs,
+            excludedArgs,
+            itemKey,
+          ),
+        );
+      }
+    }
+
+    return paths;
   }
 
   private collectPathsToCheck(
@@ -188,17 +251,20 @@ export class AllowedPathChecker implements InProcessChecker {
       }
 
       if (typeof value === 'string') {
-        if (
-          includedArgs.includes(fullKey) ||
-          key.includes('path') ||
-          key.includes('directory') ||
-          key.includes('file') ||
-          key === 'source' ||
-          key === 'destination'
-        ) {
+        if (this.isPathArgName(key, fullKey, includedArgs)) {
           paths.push({ path: value, argName: fullKey });
         }
-      } else if (typeof value === 'object') {
+      } else if (Array.isArray(value)) {
+        paths.push(
+          ...this.collectFromArray(
+            value,
+            this.isPathArgName(key, fullKey, includedArgs),
+            includedArgs,
+            excludedArgs,
+            fullKey,
+          ),
+        );
+      } else if (typeof value === 'object' && value !== null) {
         paths.push(
           ...this.collectPathsToCheck(
             value,
