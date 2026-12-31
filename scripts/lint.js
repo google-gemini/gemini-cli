@@ -6,7 +6,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import {
   mkdirSync,
   rmSync,
@@ -98,9 +98,11 @@ const shellcheckInstaller = isWindows
       tar -xf "${TEMP_DIR}/.shellcheck.txz" -C "${TEMP_DIR}/shellcheck" --strip-components=1
     `;
 
-const yamllintCheck = isWindows
-  ? `"${PYTHON_VENV_PATH}\\Scripts\\yamllint.exe" --version`
-  : `"${PYTHON_VENV_PATH}/bin/yamllint" --version`;
+const yamllintPath = join(
+  PYTHON_VENV_PATH,
+  isWindows ? 'Scripts' : 'bin',
+  isWindows ? 'yamllint.exe' : 'yamllint',
+);
 
 const yamllintInstaller = isWindows
   ? `python -m venv --clear "${PYTHON_VENV_PATH}" && ` +
@@ -152,9 +154,9 @@ const LINTERS = {
     `,
   },
   yamllint: {
-    check: yamllintCheck,
+    check: `"${yamllintPath}" --version`,
     installer: yamllintInstaller,
-    run: "git ls-files | grep -E '\\.(yaml|yml)' | xargs yamllint --format github",
+    run: yamllintPath,
   },
 };
 
@@ -227,7 +229,29 @@ export function runShellcheck() {
 
 export function runYamllint() {
   console.log('\nRunning yamllint...');
-  if (!runCommand(LINTERS.yamllint.run)) {
+  let files;
+  try {
+    files = execFileSync('git', ['ls-files', '-z', '--', '*.yaml', '*.yml'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'inherit'],
+    })
+      .split('\0')
+      .filter(Boolean);
+  } catch (error) {
+    console.error('Failed to list tracked YAML files:', error.message);
+    process.exit(1);
+  }
+
+  if (!files.length) return;
+
+  try {
+    execFileSync(LINTERS.yamllint.run, ['--format', 'github', '--', ...files], {
+      stdio: 'inherit',
+      env: { ...process.env, PYTHONUTF8: '1' },
+    });
+  } catch (error) {
+    // yamllint already printed diagnostics. Avoid repeating the entire file list.
+    if (error.status == null) console.error(error.message);
     process.exit(1);
   }
 }
