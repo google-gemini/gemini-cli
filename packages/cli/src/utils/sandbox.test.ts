@@ -2915,9 +2915,9 @@ describe('sandbox', () => {
     }
 
     beforeEach(() => {
-      vi.stubEnv('DEBUG', undefined);
-      vi.stubEnv('DEBUG_PORT', undefined);
-      vi.stubEnv('SANDBOX_PORTS', undefined);
+      vi.stubEnv('DEBUG', '');
+      vi.stubEnv('DEBUG_PORT', '');
+      vi.stubEnv('SANDBOX_PORTS', '');
     });
 
     it.each(['false', '0', '', 'no', 'express:*'])(

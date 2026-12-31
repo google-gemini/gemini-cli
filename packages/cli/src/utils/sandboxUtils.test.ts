@@ -232,7 +232,7 @@ describe('sandboxUtils', () => {
 
     it('returns false when DEBUG is unset', () => {
       expect(isDebugEnvEnabled({})).toBe(false);
-      vi.stubEnv('DEBUG', undefined);
+      vi.stubEnv('DEBUG', '');
       expect(isDebugEnvEnabled()).toBe(false);
     });
   });
