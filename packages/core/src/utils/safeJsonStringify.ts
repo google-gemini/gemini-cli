@@ -17,15 +17,20 @@ export function safeJsonStringify(
   obj: unknown,
   space?: string | number,
 ): string {
-  const seen = new WeakSet();
+  // Track ancestors only, so shared (non-circular) references serialize
+  // normally each time they appear.
+  const stack: unknown[] = [];
   return JSON.stringify(
     obj,
-    (key, value) => {
+    function (key, value) {
       if (typeof value === 'object' && value !== null) {
-        if (seen.has(value)) {
+        while (stack.length > 0 && stack[stack.length - 1] !== this) {
+          stack.pop();
+        }
+        if (stack.includes(value)) {
           return '[Circular]';
         }
-        seen.add(value);
+        stack.push(value);
       }
       return value as unknown;
     },
