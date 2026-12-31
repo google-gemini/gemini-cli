@@ -379,6 +379,17 @@ export interface EntrypointOptions {
   isWorkspaceTrusted?: boolean;
 }
 
+/**
+ * Returns true when `DEBUG` is explicitly enabled (`'true'` or `'1'`),
+ * matching `isDebugMode` and `isCliDebugEnabled`.
+ */
+export function isDebugEnvEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const value = env['DEBUG'];
+  return value === 'true' || value === '1';
+}
+
 export function entrypoint(
   workdir: string,
   cliArgs: string[],
@@ -437,8 +448,7 @@ export function entrypoint(
   );
 
   const quotedCliArgs = cliArgs.slice(2).map((arg) => quote([arg]));
-  const isDebugMode =
-    process.env['DEBUG'] === 'true' || process.env['DEBUG'] === '1';
+  const isDebugMode = isDebugEnvEnabled();
   const cliCmd =
     process.env['NODE_ENV'] === 'development'
       ? isDebugMode
