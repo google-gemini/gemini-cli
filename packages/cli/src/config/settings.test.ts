@@ -295,6 +295,7 @@ describe('Settings Loading and Merging', () => {
       expect(settings.merged.security.auth.selectedType).toBe(
         AuthType.LOGIN_WITH_GOOGLE,
       );
+      expect(settings.authOverride).toBe(AuthType.LOGIN_WITH_GOOGLE);
       expect(process.env['GEMINI_CLI_AUTH_OVERRIDE']).toBeUndefined();
     });
 

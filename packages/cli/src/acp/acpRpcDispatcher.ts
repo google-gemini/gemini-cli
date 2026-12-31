@@ -19,6 +19,7 @@ import { AcpSessionManager, type AuthDetails } from './acpSessionManager.js';
 import { hasMeta } from './acpUtils.js';
 
 export class GeminiAgent {
+  private authMethod: AuthType | undefined;
   private apiKey: string | undefined;
   private baseUrl: string | undefined;
   private customHeaders: Record<string, string> | undefined;
@@ -30,6 +31,7 @@ export class GeminiAgent {
     argv: CliArgs,
     connection: acp.AgentSideConnection,
   ) {
+    this.authMethod = settings.authOverride;
     this.sessionManager = new AcpSessionManager(settings, argv, connection);
   }
 
@@ -159,6 +161,7 @@ export class GeminiAgent {
         baseUrl,
         headers,
       );
+      this.authMethod = method;
     } catch (e) {
       throw new acp.RequestError(-32000, getAcpErrorMessage(e));
     }
@@ -171,6 +174,7 @@ export class GeminiAgent {
 
   private getAuthDetails(): AuthDetails {
     return {
+      authType: this.authMethod,
       apiKey: this.apiKey,
       baseUrl: this.baseUrl,
       customHeaders: this.customHeaders,
