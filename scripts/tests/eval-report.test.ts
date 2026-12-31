@@ -350,8 +350,9 @@ describe('eval-report utility', () => {
       const skippedCase = json.models[0].cases.find(
         (c: { name: string }) => c.name === 'skipped case',
       );
-      expect(skippedCase.skipped).toBe(1);
-      expect(skippedCase.total).toBe(0);
+      expect(skippedCase).toBeDefined();
+      expect(skippedCase!.skipped).toBe(1);
+      expect(skippedCase!.total).toBe(0);
     });
 
     it('computes pass rate from executed runs when passed, failed, and skipped coexist', async () => {
