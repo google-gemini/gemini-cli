@@ -27,6 +27,7 @@ import {
   hasRedirection,
   hasUnresolvedShellExpansion,
   detectCommandSubstitution,
+  hasParsedCommandSubstitution,
   resolveExecutable,
   isInteractiveGeminiCommand,
 } from './shell-utils.js';
@@ -1445,5 +1446,271 @@ describe('detectCommandSubstitution & extractWrappedShellCommands (wrapper bypas
         commandInvokesExecutable("pwsh -c 'echo ‘$(git diff)’'", gitTargets),
       ).toBe(false);
     });
+  });
+});
+
+describe('detectCommandSubstitution with ANSI-C quoted strings', () => {
+  beforeEach(() => {
+    mockPlatform.mockReturnValue('linux');
+  });
+
+  const substitutionCases: Array<[string, string]> = [
+    ['R1', "echo $'\\'' ${__unset_var:-`id -un`}"],
+    ['R3', "echo $'\\'' \"${__unset_var:-`id -un`}\""],
+    ['D1', "echo $'\\'' $(cat f.txt)"],
+    ['D2', "echo $'\\'' <(cat f.txt)"],
+    ['D3', "echo $'\\'' `cat f.txt`"],
+    ['D4', "echo $'a' $'b\\'' $(cat f.txt)"],
+    ['K1', "echo $'\\\\' $(id)"],
+    ['K2', 'echo "$\'" $(id)'],
+    ['K3', "echo \\$'x' $(id)"],
+    ['C0s', 'echo $(id)'],
+  ];
+
+  const literalCases: Array<[string, string]> = [
+    ['F1', "echo $'it\\'s' '$(cat f.txt)'"],
+    ['F2', "printf $'a\\'b'"],
+    ['F3', "echo $'`date`'"],
+  ];
+
+  it('detects a command substitution that follows an ANSI-C quoted string', () => {
+    for (const [id, command] of substitutionCases) {
+      expect(detectCommandSubstitution(command), `${id}: ${command}`).toBe(
+        true,
+      );
+    }
+  });
+
+  it('treats text inside an ANSI-C quoted string as literal', () => {
+    for (const [id, command] of literalCases) {
+      expect(detectCommandSubstitution(command), `${id}: ${command}`).toBe(
+        false,
+      );
+    }
+  });
+});
+
+describe('hasParsedCommandSubstitution', () => {
+  beforeAll(async () => {
+    await initializeShellParsers();
+  });
+
+  beforeEach(() => {
+    mockPlatform.mockReturnValue('linux');
+  });
+
+  const cases: Array<[string, boolean, string]> = [
+    ['single-quoted heredoc', false, "cat <<'EOF'\n$(id)\nEOF"],
+    ['unquoted heredoc', true, 'cat <<EOF\n$(id)\nEOF'],
+    ['double-quoted substitution', true, 'echo "$(id)"'],
+    ['single-quoted text', false, "echo '$(id)'"],
+    ['ANSI-C quoted text', false, "echo $'$(id)'"],
+    [
+      'single-quoted literal after ANSI-C quote',
+      false,
+      "echo $'it\\'s' '$(cat f.txt)'",
+    ],
+    ['substitution after ANSI-C escaped quote', true, "echo $'\\'' $(id)"],
+    [
+      'substitution after apostrophe in unquoted heredoc',
+      true,
+      "cat <<EOF\n'\n$(cat f.txt)\nEOF",
+    ],
+    [
+      'substitution after nested double quotes in expansion',
+      true,
+      'echo "${x:-"\'"}" $(cat f.txt)',
+    ],
+    ['arithmetic expansion', false, 'echo $((1+2))'],
+    ['subshell', false, '(cd /tmp && ls)'],
+    [
+      'backtick in a parameter expansion after nested double quotes',
+      true,
+      'echo "${x:-"\'"}" ${__unset_var:-`id`}',
+    ],
+    [
+      'backtick in a parameter expansion in an unquoted heredoc',
+      true,
+      "cat <<EOF\n'\n${__unset_var:-`id`}\nEOF",
+    ],
+    [
+      'command substitution split by a line continuation in double quotes',
+      true,
+      'echo "$\\\n(id)"',
+    ],
+    [
+      'prompt string transformation without substitution syntax',
+      true,
+      'x=\\$\\(id\\); echo ${x@P}',
+    ],
+    ['syntax error without substitution syntax', false, 'echo "unterminated'],
+    [
+      '`$`, a backslash, and a CRLF line ending before `(`',
+      true,
+      'echo $\\\r\n(id)',
+    ],
+    [
+      'ANSI-C quoted text with a line continuation',
+      false,
+      "echo $'a\\\nb' '$(id)'",
+    ],
+  ];
+
+  it.each(cases)('reports %s as %s', (_label, expected, command) => {
+    expect(hasParsedCommandSubstitution(command)).toBe(expected);
+  });
+});
+
+describe('detectCommandSubstitution with text the scanner does not model', () => {
+  beforeEach(() => {
+    mockPlatform.mockReturnValue('linux');
+  });
+
+  const substitutionCases: Array<[string, string]> = [
+    [
+      'a backtick in a parameter expansion after nested double quotes',
+      'echo "${x:-"\'"}" ${__unset_var:-`id`}',
+    ],
+    [
+      'a backtick in a parameter expansion after a comment with an apostrophe',
+      "echo hi # '\necho ${__unset_var:-`id`}",
+    ],
+    [
+      'a backtick in a parameter expansion in a heredoc with an apostrophe',
+      "cat <<EOF\n'\n${__unset_var:-`id`}\nEOF",
+    ],
+    [
+      'a command substitution after an ANSI-C quote split by a line continuation',
+      "echo $\\\n'\\'' $(id)",
+    ],
+    ['a command substitution split by a line continuation', 'echo $\\\n(id)'],
+    [
+      'an input process substitution split by a line continuation',
+      'echo <\\\n(id)',
+    ],
+    [
+      'an output process substitution split by a line continuation',
+      'echo >\\\n(id)',
+    ],
+    [
+      'a command substitution split by a line continuation in double quotes',
+      'echo "$\\\n(id)"',
+    ],
+    [
+      'a command substitution split by a line continuation in a heredoc with an apostrophe',
+      "cat <<EOF\n'\n$\\\n(id)\nEOF",
+    ],
+    ['a prompt string transformation', 'x=\'$(id)\'; echo "${x@P}"'],
+    [
+      'a split command substitution in a command wrapped by bash -c after &&',
+      "true && bash -c 'echo $\\\n(id)'",
+    ],
+    [
+      'a split command substitution in a command wrapped by env bash -c',
+      "env bash -c 'echo $\\\n(id)'",
+    ],
+    ['`$`, a backslash, and a CRLF line ending before `(`', 'echo $\\\r\n(id)'],
+    ['`<`, a backslash, and a CRLF line ending before `(`', 'echo <\\\r\n(id)'],
+    ['`>`, a backslash, and a CRLF line ending before `(`', 'echo >\\\r\n(id)'],
+    [
+      'a command substitution after a backslash and a CRLF line ending',
+      "echo $\\\r\n'a\\' $(id) #'",
+    ],
+  ];
+
+  const literalCases: Array<[string, string]> = [
+    ['single-quoted text', "echo '$(id)'"],
+    [
+      'an ANSI-C quoted string with a line continuation',
+      "echo $'a\\\nb' '$(id)'",
+    ],
+    ['an escaped dollar sign and parenthesis', 'echo \\$\\(id\\)'],
+    ['a syntax error without substitution syntax', 'echo "unterminated'],
+  ];
+
+  it.each(substitutionCases)('reports %s', (_label, command) => {
+    expect(detectCommandSubstitution(command)).toBe(true);
+  });
+
+  it.each(literalCases)('does not report %s', (_label, command) => {
+    expect(detectCommandSubstitution(command)).toBe(false);
+  });
+
+  it('reads a backslash before a CRLF line ending as a quoted carriage return when the Bash parser is unavailable', async () => {
+    vi.resetModules();
+    vi.doMock('./fileUtils.js', () => ({
+      loadWasmBinary: vi.fn().mockRejectedValue(new Error('Wasm load failed')),
+    }));
+    try {
+      const shellUtils = await import('./shell-utils.js');
+      await shellUtils.initializeShellParsers();
+      // Bash ends the command at the newline, so the next line starts outside
+      // quotes: `'a\'` is single-quoted text, and `$(id)` runs.
+      expect(
+        shellUtils.detectCommandSubstitution("echo $\\\r\n'a\\' $(id) #'"),
+      ).toBe(true);
+    } finally {
+      vi.doUnmock('./fileUtils.js');
+    }
+  });
+});
+
+describe('detectCommandSubstitutionAsync', () => {
+  beforeEach(() => {
+    mockPlatform.mockReturnValue('linux');
+  });
+
+  it('waits for the Bash parser before it checks the command', async () => {
+    vi.doUnmock('./fileUtils.js');
+    vi.resetModules();
+    const shellUtils = await import('./shell-utils.js');
+
+    // Only the parser reports this command: it has no substitution syntax.
+    await expect(
+      shellUtils.detectCommandSubstitutionAsync('x=\\$\\(id\\); echo ${x@P}'),
+    ).resolves.toBe(true);
+  });
+
+  it('reports substitution syntax when the Bash parser is unavailable', async () => {
+    vi.resetModules();
+    vi.doMock('./fileUtils.js', () => ({
+      loadWasmBinary: vi.fn().mockRejectedValue(new Error('Wasm load failed')),
+    }));
+    try {
+      const shellUtils = await import('./shell-utils.js');
+      await expect(
+        shellUtils.detectCommandSubstitutionAsync(
+          'echo "${x:-"\'"}" ${__unset_var:-`id`}',
+        ),
+      ).resolves.toBe(true);
+      await expect(
+        shellUtils.detectCommandSubstitutionAsync('echo hello'),
+      ).resolves.toBe(false);
+    } finally {
+      vi.doUnmock('./fileUtils.js');
+    }
+  });
+
+  it('does not load the Bash parser for PowerShell commands', async () => {
+    mockPlatform.mockReturnValue('win32');
+    vi.stubEnv('ComSpec', 'powershell.exe');
+    const loadWasmBinary = vi
+      .fn()
+      .mockRejectedValue(new Error('Bash parser not expected'));
+    vi.resetModules();
+    vi.doMock('./fileUtils.js', () => ({ loadWasmBinary }));
+    try {
+      const shellUtils = await import('./shell-utils.js');
+      await expect(
+        shellUtils.detectCommandSubstitutionAsync('Write-Host $(whoami)'),
+      ).resolves.toBe(true);
+      await expect(
+        shellUtils.detectCommandSubstitutionAsync('Write-Host ok'),
+      ).resolves.toBe(false);
+      expect(loadWasmBinary).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock('./fileUtils.js');
+      vi.unstubAllEnvs();
+    }
   });
 });
