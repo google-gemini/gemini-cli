@@ -238,6 +238,27 @@ describe('getUserStartupWarnings', () => {
   });
 
   describe('compatibility warnings', () => {
+    it('keeps directory warnings but skips terminal warnings in headless mode', async () => {
+      vi.mocked(getCompatibilityWarnings).mockReturnValue([
+        {
+          id: '256-color',
+          message: 'Warning: 256-color support not detected.',
+          priority: WarningPriority.High,
+        },
+      ]);
+
+      const warnings = await getUserStartupWarnings({}, homeDir, {
+        isInteractive: false,
+      });
+
+      expect(warnings.map((warning) => warning.id)).toEqual(['home-directory']);
+
+      const interactive = await getUserStartupWarnings({}, homeDir, {
+        isInteractive: true,
+      });
+      expect(interactive.map((warning) => warning.id)).toContain('256-color');
+    });
+
     it('should include compatibility warnings by default', async () => {
       const compWarning = {
         id: 'comp-1',

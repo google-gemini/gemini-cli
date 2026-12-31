@@ -949,6 +949,7 @@ export async function main() {
         priority: WarningPriority.High,
       })),
       ...(await getUserStartupWarnings(settings.merged, undefined, {
+        isInteractive: config.isInteractive(),
         isAlternateBuffer: useAlternateBuffer,
       })),
     ];
