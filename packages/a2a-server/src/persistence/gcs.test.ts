@@ -351,6 +351,7 @@ describe('GCSTaskStore', () => {
 
       expect(task).toBeDefined();
       expect(task?.id).toBe('task1');
+      expect(task?.contextId).toBe('ctx1');
       expect(mockBucket.file).toHaveBeenCalledWith(
         'tasks/task1/metadata.tar.gz',
       );
@@ -359,6 +360,25 @@ describe('GCSTaskStore', () => {
       );
       expect(mockTar.x).toHaveBeenCalledTimes(1);
       expect(mockFse.remove).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects non-object metadata before reading persisted state', async () => {
+      mockGunzipSync.mockReturnValue(Buffer.from('[]'));
+      const store = new GCSTaskStore(bucketName);
+
+      await expect(store.load('task1')).rejects.toThrow(
+        'Loaded metadata for task task1 must be an object.',
+      );
+      expect(mockGetPersistedState).not.toHaveBeenCalled();
+    });
+
+    it('generates a context ID when the stored ID is not a string', async () => {
+      mockGunzipSync.mockReturnValue(Buffer.from('{"_contextId":42}'));
+      const store = new GCSTaskStore(bucketName);
+
+      const task = await store.load('task1');
+
+      expect(task?.contextId).toBe('test-uuid');
     });
 
     it('should return undefined if metadata not found', async () => {
