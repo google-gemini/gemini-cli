@@ -6,12 +6,15 @@
 
 import type {
   ConversationRecord,
+  FileDiff,
   MessageRecord,
+  ToolCallRecord,
 } from '@google/gemini-cli-core';
 import fs from 'node:fs/promises';
 import * as Diff from 'diff';
 import {
   coreEvents,
+  CoreToolCallStatus,
   debugLogger,
   getFileDiffFromResultDisplay,
   computeModelAddedAndRemovedLines,
@@ -27,6 +30,12 @@ export interface FileChangeStats {
   removedLines: number;
   fileCount: number;
   details?: FileChangeDetail[];
+}
+
+function getAppliedFileDiff(toolCall: ToolCallRecord): FileDiff | undefined {
+  // Rejected edits also carry a diff for display in chat.
+  if (toolCall.status !== CoreToolCallStatus.Success) return undefined;
+  return getFileDiffFromResultDisplay(toolCall.resultDisplay);
 }
 
 function isPartWithKey(part: unknown, key: string): boolean {
@@ -91,7 +100,7 @@ export function calculateTurnStats(
 
     if (msg.type === 'gemini' && msg.toolCalls) {
       for (const toolCall of msg.toolCalls) {
-        const fileDiff = getFileDiffFromResultDisplay(toolCall.resultDisplay);
+        const fileDiff = getAppliedFileDiff(toolCall);
         if (fileDiff) {
           hasEdits = true;
           const stats = fileDiff.diffStat;
@@ -142,7 +151,7 @@ export function calculateRewindImpact(
 
     if (msg.type === 'gemini' && msg.toolCalls) {
       for (const toolCall of msg.toolCalls) {
-        const fileDiff = getFileDiffFromResultDisplay(toolCall.resultDisplay);
+        const fileDiff = getAppliedFileDiff(toolCall);
         if (fileDiff) {
           hasEdits = true;
           const stats = fileDiff.diffStat;
@@ -199,7 +208,7 @@ export async function revertFileChanges(
     if (msg.type === 'gemini' && msg.toolCalls) {
       for (let j = msg.toolCalls.length - 1; j >= 0; j--) {
         const toolCall = msg.toolCalls[j];
-        const fileDiff = getFileDiffFromResultDisplay(toolCall.resultDisplay);
+        const fileDiff = getAppliedFileDiff(toolCall);
         if (fileDiff) {
           const { filePath, fileName, newContent, originalContent, isNewFile } =
             fileDiff;

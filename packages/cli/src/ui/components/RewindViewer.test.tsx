@@ -9,9 +9,10 @@ import { act } from 'react';
 import { renderWithProviders } from '../../test-utils/render.js';
 import { RewindViewer } from './RewindViewer.js';
 import { waitFor } from '../../test-utils/async.js';
-import type {
-  ConversationRecord,
-  MessageRecord,
+import {
+  CoreToolCallStatus,
+  type ConversationRecord,
+  type MessageRecord,
 } from '@google/gemini-cli-core';
 
 vi.mock('ink', async () => {
@@ -249,6 +250,75 @@ describe('RewindViewer', () => {
   });
 
   describe('Interaction Selection', () => {
+    it('does not offer to revert a rejected edit', async () => {
+      const conversation = createConversation([
+        { type: 'user', content: 'Trim file', id: '1', timestamp: '1' },
+        {
+          type: 'gemini',
+          content: '',
+          id: '2',
+          timestamp: '2',
+          toolCalls: [
+            {
+              id: 'read',
+              name: 'read_file',
+              args: {},
+              status: CoreToolCallStatus.Success,
+              timestamp: '2',
+              resultDisplay: 'line1\nline2\n',
+            },
+            {
+              id: 'edit',
+              name: 'replace',
+              args: {},
+              status: CoreToolCallStatus.Cancelled,
+              timestamp: '3',
+              resultDisplay: {
+                fileName: 'test.ts',
+                filePath: '/abs/path/test.ts',
+                originalContent: 'line1\nline2\n',
+                newContent: 'line1\n',
+                fileDiff: '@@ -1,2 +1 @@\n line1\n-line2\n',
+                diffStat: {
+                  model_added_lines: 0,
+                  model_removed_lines: 1,
+                  model_added_chars: 0,
+                  model_removed_chars: 6,
+                  user_added_lines: 0,
+                  user_removed_lines: 0,
+                  user_added_chars: 0,
+                  user_removed_chars: 0,
+                },
+              },
+            },
+          ],
+        },
+      ]);
+      const { lastFrame, stdin, waitUntilReady, unmount } =
+        await renderWithProviders(
+          <RewindViewer
+            conversation={conversation}
+            onExit={vi.fn()}
+            onRewind={vi.fn()}
+          />,
+        );
+
+      expect(lastFrame()).toContain('No files have been changed');
+      await act(async () => {
+        stdin.write('\x1b[A');
+        stdin.write('\r');
+      });
+      await waitUntilReady();
+
+      await waitFor(() => {
+        expect(lastFrame()).toContain('No code changes to revert.');
+        expect(lastFrame()).not.toContain(
+          'Rewind conversation and revert code changes',
+        );
+      });
+      unmount();
+    });
+
     it.each([
       {
         name: 'confirms on Enter',

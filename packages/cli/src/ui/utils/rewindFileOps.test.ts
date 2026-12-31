@@ -14,7 +14,9 @@ import {
 } from './rewindFileOps.js';
 import {
   coreEvents,
+  CoreToolCallStatus,
   type ConversationRecord,
+  type FileDiff,
   type MessageRecord,
   type ToolCallRecord,
 } from '@google/gemini-cli-core';
@@ -41,15 +43,169 @@ vi.mock('@google/gemini-cli-core', async (importOriginal) => {
       error: vi.fn(),
       debug: vi.fn(),
     },
-    getFileDiffFromResultDisplay: vi.fn(),
-    computeModelAddedAndRemovedLines: vi.fn(),
+    getFileDiffFromResultDisplay: vi.fn(actual.getFileDiffFromResultDisplay),
+    computeModelAddedAndRemovedLines: vi.fn(
+      actual.computeModelAddedAndRemovedLines,
+    ),
   };
 });
 
+function edit(
+  status: CoreToolCallStatus,
+  resultDisplay: FileDiff | string,
+): ToolCallRecord {
+  return {
+    id: `edit-${status}`,
+    name: 'replace',
+    args: {},
+    timestamp: '1',
+    status,
+    resultDisplay,
+  };
+}
+
 describe('rewindFileOps', () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     vi.spyOn(coreEvents, 'emitFeedback');
+  });
+
+  describe('tool call status', () => {
+    const readCall: ToolCallRecord = {
+      id: 'read',
+      name: 'read_file',
+      args: {},
+      timestamp: '1',
+      status: CoreToolCallStatus.Success,
+      resultDisplay: 'line1\nline2\nline3\n',
+    };
+    const removeLastLine = {
+      fileName: 'test.ts',
+      filePath: '/abs/path/test.ts',
+      originalContent: 'line1\nline2\nline3\n',
+      newContent: 'line1\nline2\n',
+      fileDiff: '@@ -1,3 +1,2 @@\n line1\n line2\n-line3\n',
+      diffStat: {
+        model_added_lines: 0,
+        model_removed_lines: 1,
+        model_added_chars: 0,
+        model_removed_chars: 6,
+        user_added_lines: 0,
+        user_removed_lines: 0,
+        user_added_chars: 0,
+        user_removed_chars: 0,
+      },
+    } satisfies FileDiff;
+    const appendLastLine = {
+      ...removeLastLine,
+      originalContent: removeLastLine.newContent,
+      newContent: removeLastLine.originalContent,
+      fileDiff: '@@ -1,2 +1,3 @@\n line1\n line2\n+line3\n',
+      diffStat: {
+        ...removeLastLine.diffStat,
+        model_added_lines: 1,
+        model_removed_lines: 0,
+        model_added_chars: 6,
+        model_removed_chars: 0,
+      },
+    };
+    const applied = edit(CoreToolCallStatus.Success, appendLastLine);
+    const rejectedOtherFile = edit(CoreToolCallStatus.Cancelled, {
+      ...removeLastLine,
+      fileName: 'other.ts',
+      filePath: '/abs/path/other.ts',
+    });
+
+    function conversationWithTurns(
+      ...turns: ToolCallRecord[][]
+    ): ConversationRecord {
+      return {
+        sessionId: 'session',
+        projectHash: 'hash',
+        startTime: '1',
+        lastUpdated: '2',
+        messages: turns.flatMap<MessageRecord>((toolCalls, index) => [
+          {
+            type: 'user',
+            id: `user-${index}`,
+            timestamp: '1',
+            content: 'Edit',
+          },
+          {
+            type: 'gemini',
+            id: `gemini-${index}`,
+            timestamp: '2',
+            content: '',
+            toolCalls,
+          },
+        ]),
+      };
+    }
+
+    it.each([
+      CoreToolCallStatus.Cancelled,
+      CoreToolCallStatus.Error,
+      CoreToolCallStatus.Executing,
+    ])('does not count or revert a %s EOF deletion', async (status) => {
+      const conversation = conversationWithTurns([
+        readCall,
+        edit(status, removeLastLine),
+      ]);
+      const target = conversation.messages[0];
+      vi.mocked(fs.readFile).mockResolvedValue(removeLastLine.originalContent);
+
+      expect(calculateTurnStats(conversation, target)).toBeNull();
+      expect(calculateRewindImpact(conversation, target)).toBeNull();
+      await revertFileChanges(conversation, target.id);
+
+      expect(fs.readFile).not.toHaveBeenCalled();
+      expect(fs.writeFile).not.toHaveBeenCalled();
+      expect(fs.unlink).not.toHaveBeenCalled();
+    });
+
+    it('counts only successful edits within a turn', () => {
+      const conversation = conversationWithTurns([rejectedOtherFile, applied]);
+      const target = conversation.messages[0];
+
+      expect(calculateTurnStats(conversation, target)).toEqual({
+        fileCount: 1,
+        addedLines: 1,
+        removedLines: 0,
+      });
+    });
+
+    it('includes only successful edits in cumulative stats and details', () => {
+      const conversation = conversationWithTurns(
+        [applied],
+        [rejectedOtherFile, edit(CoreToolCallStatus.Error, removeLastLine)],
+      );
+      const target = conversation.messages[0];
+
+      expect(calculateRewindImpact(conversation, target)).toEqual({
+        fileCount: 1,
+        addedLines: 1,
+        removedLines: 0,
+        details: [{ fileName: 'test.ts', diff: appendLastLine.fileDiff }],
+      });
+    });
+
+    it('reverts only the applied edit on the same file', async () => {
+      const conversation = conversationWithTurns(
+        [applied],
+        [edit(CoreToolCallStatus.Cancelled, removeLastLine)],
+      );
+      vi.mocked(fs.readFile).mockResolvedValue(appendLastLine.newContent);
+
+      await revertFileChanges(conversation, conversation.messages[0].id);
+
+      expect(fs.readFile).toHaveBeenCalledTimes(1);
+      expect(fs.writeFile).toHaveBeenCalledTimes(1);
+      expect(fs.writeFile).toHaveBeenCalledWith(
+        appendLastLine.filePath,
+        appendLastLine.originalContent,
+      );
+      expect(fs.unlink).not.toHaveBeenCalled();
+    });
   });
 
   describe('calculateTurnStats', () => {
@@ -100,13 +256,7 @@ describe('rewindFileOps', () => {
           userMsg,
           {
             type: 'gemini',
-            toolCalls: [
-              {
-                name: 'replace',
-                args: {},
-                resultDisplay: 'diff',
-              },
-            ],
+            toolCalls: [edit(CoreToolCallStatus.Success, 'diff')],
           } as unknown as MessageRecord,
         ],
       };
@@ -165,7 +315,7 @@ describe('rewindFileOps', () => {
       const editRound = (file: string) =>
         ({
           type: 'gemini',
-          toolCalls: [{ name: 'replace', args: {}, resultDisplay: file }],
+          toolCalls: [edit(CoreToolCallStatus.Success, file)],
         }) as unknown as MessageRecord;
       const nextUserMsg = {
         type: 'user',
@@ -309,22 +459,14 @@ describe('rewindFileOps', () => {
           userMsg,
           {
             type: 'gemini',
-            toolCalls: [
-              {
-                resultDisplay: 'd1',
-              } as unknown as ToolCallRecord,
-            ],
+            toolCalls: [edit(CoreToolCallStatus.Success, 'd1')],
           } as unknown as MessageRecord,
           {
             type: 'user',
           } as unknown as MessageRecord,
           {
             type: 'gemini',
-            toolCalls: [
-              {
-                resultDisplay: 'd2',
-              } as unknown as ToolCallRecord,
-            ],
+            toolCalls: [edit(CoreToolCallStatus.Success, 'd2')],
           } as unknown as MessageRecord,
         ],
       };
@@ -386,7 +528,7 @@ describe('rewindFileOps', () => {
           userMsg,
           {
             type: 'gemini',
-            toolCalls: [{ resultDisplay: 'diff' } as unknown as ToolCallRecord],
+            toolCalls: [edit(CoreToolCallStatus.Success, 'diff')],
           } as unknown as MessageRecord,
         ],
       };
@@ -436,7 +578,7 @@ describe('rewindFileOps', () => {
           userMsg,
           {
             type: 'gemini',
-            toolCalls: [{ resultDisplay: 'diff' } as unknown as ToolCallRecord],
+            toolCalls: [edit(CoreToolCallStatus.Success, 'diff')],
           } as unknown as MessageRecord,
         ],
       };
@@ -483,7 +625,7 @@ describe('rewindFileOps', () => {
           userMsg,
           {
             type: 'gemini',
-            toolCalls: [{ resultDisplay: 'diff' } as unknown as ToolCallRecord],
+            toolCalls: [edit(CoreToolCallStatus.Success, 'diff')],
           } as unknown as MessageRecord,
         ],
       };
@@ -535,7 +677,7 @@ describe('rewindFileOps', () => {
           userMsg,
           {
             type: 'gemini',
-            toolCalls: [{ resultDisplay: 'diff' } as unknown as ToolCallRecord],
+            toolCalls: [edit(CoreToolCallStatus.Success, 'diff')],
           } as unknown as MessageRecord,
         ],
       };
@@ -587,7 +729,7 @@ describe('rewindFileOps', () => {
           userMsg,
           {
             type: 'gemini',
-            toolCalls: [{ resultDisplay: 'diff' } as unknown as ToolCallRecord],
+            toolCalls: [edit(CoreToolCallStatus.Success, 'diff')],
           } as unknown as MessageRecord,
         ],
       };
