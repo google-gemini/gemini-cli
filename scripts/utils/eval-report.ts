@@ -8,9 +8,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { InventoryResult } from './eval-inventory.js';
 
+const SKIPPED_ASSERTION_STATUSES = new Set([
+  'skipped',
+  'pending',
+  'todo',
+  'disabled',
+]);
+
 export interface ReportCaseSummary {
   name: string;
   passed: number;
+  skipped?: number;
   total: number;
   passRate: number;
   policy: string;
@@ -23,6 +31,7 @@ export interface ModelSummary {
   passedCount: number;
   totalRuns: number;
   passedRuns: number;
+  skippedRuns?: number;
   overallPassRate: number;
   cases: ReportCaseSummary[];
 }
@@ -92,7 +101,13 @@ export async function summarizeReports(
     string,
     Map<
       string,
-      { name: string; passed: number; total: number; filePath: string }
+      {
+        name: string;
+        passed: number;
+        skipped: number;
+        total: number;
+        filePath: string;
+      }
     >
   >();
 
@@ -126,14 +141,19 @@ export async function summarizeReports(
                 testCasesMap.set(compoundKey, {
                   name: testName,
                   passed: 0,
+                  skipped: 0,
                   total: 0,
                   filePath,
                 });
               }
               const stats = testCasesMap.get(compoundKey)!;
-              stats.total += 1;
-              if (assertion.status === 'passed') {
-                stats.passed += 1;
+              if (SKIPPED_ASSERTION_STATUSES.has(assertion.status)) {
+                stats.skipped += 1;
+              } else {
+                stats.total += 1;
+                if (assertion.status === 'passed') {
+                  stats.passed += 1;
+                }
               }
             }
           }
@@ -161,6 +181,7 @@ export async function summarizeReports(
     const cases: ReportCaseSummary[] = [];
     let totalRuns = 0;
     let passedRuns = 0;
+    let skippedRuns = 0;
 
     for (const stats of testCasesMap.values()) {
       const normalizedPath = path.resolve(stats.filePath).replace(/\\/g, '/');
@@ -170,6 +191,7 @@ export async function summarizeReports(
       cases.push({
         name: stats.name,
         passed: stats.passed,
+        skipped: stats.skipped,
         total: stats.total,
         passRate,
         policy,
@@ -177,6 +199,7 @@ export async function summarizeReports(
       });
       totalRuns += stats.total;
       passedRuns += stats.passed;
+      skippedRuns += stats.skipped;
     }
 
     cases.sort((a, b) => a.name.localeCompare(b.name, 'en'));
@@ -184,9 +207,11 @@ export async function summarizeReports(
     models.push({
       modelName,
       totalCases: testCasesMap.size,
-      passedCount: cases.filter((c) => c.passRate === 1.0).length,
+      passedCount: cases.filter((c) => c.total > 0 && c.passRate === 1.0)
+        .length,
       totalRuns,
       passedRuns,
+      skippedRuns,
       overallPassRate: totalRuns > 0 ? passedRuns / totalRuns : 0,
       cases,
     });
@@ -223,10 +248,12 @@ export function formatReportSummary(
     lines.push(`Model: ${model.modelName}`);
     lines.push('───────────────────────');
     lines.push(`  Unique cases: ${model.totalCases}`);
+    const skippedRuns = model.skippedRuns ?? 0;
+    const skippedSuffix = skippedRuns > 0 ? `, Skipped: ${skippedRuns}` : '';
     lines.push(
       `  Total runs:   ${model.totalRuns} (Passed: ${model.passedRuns}, Failed: ${
         model.totalRuns - model.passedRuns
-      })`,
+      }${skippedSuffix})`,
     );
     lines.push(`  Pass rate:    ${(model.overallPassRate * 100).toFixed(1)}%`);
     lines.push('');
@@ -236,13 +263,21 @@ export function formatReportSummary(
         repoRoot && path.isAbsolute(c.filePath)
           ? path.relative(repoRoot, c.filePath).replace(/\\/g, '/')
           : c.filePath;
-      const indicator =
-        c.passRate === 1.0 ? '✓' : c.passRate === 0 ? '✗' : '⚠';
-      lines.push(
-        `    ${indicator} [${c.policy}] ${c.name} — ${(
-          c.passRate * 100
-        ).toFixed(1)}% (${c.passed}/${c.total}) [${relPath}]`,
-      );
+      const skipped = c.skipped ?? 0;
+      if (c.total === 0 && skipped > 0) {
+        lines.push(
+          `    ○ [${c.policy}] ${c.name} — skipped (${skipped} skipped) [${relPath}]`,
+        );
+      } else {
+        const indicator =
+          c.passRate === 1.0 ? '✓' : c.passRate === 0 ? '✗' : '⚠';
+        const caseSkippedSuffix = skipped > 0 ? `, ${skipped} skipped` : '';
+        lines.push(
+          `    ${indicator} [${c.policy}] ${c.name} — ${(
+            c.passRate * 100
+          ).toFixed(1)}% (${c.passed}/${c.total}${caseSkippedSuffix}) [${relPath}]`,
+        );
+      }
     }
     lines.push('');
   }
@@ -272,10 +307,12 @@ export function formatReportSummaryJson(
       passedCount: m.passedCount,
       totalRuns: m.totalRuns,
       passedRuns: m.passedRuns,
+      skippedRuns: m.skippedRuns ?? 0,
       overallPassRate: m.overallPassRate,
       cases: m.cases.map((c) => ({
         name: c.name,
         passed: c.passed,
+        skipped: c.skipped ?? 0,
         total: c.total,
         passRate: c.passRate,
         policy: c.policy,

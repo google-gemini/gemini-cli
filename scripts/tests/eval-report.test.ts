@@ -295,6 +295,102 @@ describe('eval-report utility', () => {
       expect(c2.passed).toBe(0);
       expect(c2.total).toBe(1);
     });
+
+    it('excludes skipped assertions from failures and pass rate calculation', async () => {
+      const modelDir = path.join(tmpDir, 'eval-logs-gemini-2.5-flash-123');
+      fs.mkdirSync(modelDir);
+
+      const reportWithSkips = {
+        testResults: [
+          {
+            name: '/repo/evals/sample.eval.ts',
+            status: 'passed',
+            assertionResults: [
+              { title: 'runs and passes', status: 'passed' },
+              { title: 'skipped case', status: 'skipped' },
+              { title: 'pending case', status: 'pending' },
+              { title: 'todo case', status: 'todo' },
+              { title: 'disabled case', status: 'disabled' },
+            ],
+          },
+        ],
+      };
+
+      fs.writeFileSync(
+        path.join(modelDir, 'report.json'),
+        JSON.stringify(reportWithSkips),
+      );
+
+      const result = await summarizeReports(tmpDir);
+      expect(result.models).toHaveLength(1);
+      const modelSummary = result.models[0];
+      expect(modelSummary.totalRuns).toBe(1);
+      expect(modelSummary.passedRuns).toBe(1);
+      expect(modelSummary.skippedRuns).toBe(4);
+      expect(modelSummary.overallPassRate).toBe(1.0);
+      expect(modelSummary.passedCount).toBe(1);
+
+      const formatted = formatReportSummary(result, '/repo');
+      expect(formatted).toContain(
+        'Total runs:   1 (Passed: 1, Failed: 0, Skipped: 4)',
+      );
+      expect(formatted).toContain('Pass rate:    100.0%');
+      expect(formatted).toContain(
+        '○ [unknown] skipped case — skipped (1 skipped)',
+      );
+
+      const json = JSON.parse(
+        formatReportSummaryJson(
+          result,
+          '/repo',
+          new Date('2026-07-06T00:00:00.000Z'),
+        ),
+      );
+      expect(json.models[0].skippedRuns).toBe(4);
+      const skippedCase = json.models[0].cases.find(
+        (c: { name: string }) => c.name === 'skipped case',
+      );
+      expect(skippedCase).toBeDefined();
+      expect(skippedCase!.skipped).toBe(1);
+      expect(skippedCase!.total).toBe(0);
+    });
+
+    it('computes pass rate from executed runs when passed, failed, and skipped coexist', async () => {
+      const modelDir = path.join(tmpDir, 'eval-logs-gemini-2.5-flash-456');
+      fs.mkdirSync(modelDir);
+
+      const mixedReport = {
+        testResults: [
+          {
+            name: '/repo/evals/mixed.eval.ts',
+            status: 'failed',
+            assertionResults: [
+              { title: 'passes', status: 'passed' },
+              { title: 'fails', status: 'failed' },
+              { title: 'skips', status: 'skipped' },
+            ],
+          },
+        ],
+      };
+
+      fs.writeFileSync(
+        path.join(modelDir, 'report.json'),
+        JSON.stringify(mixedReport),
+      );
+
+      const result = await summarizeReports(tmpDir);
+      const modelSummary = result.models[0];
+      expect(modelSummary.totalRuns).toBe(2);
+      expect(modelSummary.passedRuns).toBe(1);
+      expect(modelSummary.skippedRuns).toBe(1);
+      expect(modelSummary.overallPassRate).toBe(0.5);
+
+      const formatted = formatReportSummary(result, '/repo');
+      expect(formatted).toContain(
+        'Total runs:   2 (Passed: 1, Failed: 1, Skipped: 1)',
+      );
+      expect(formatted).toContain('Pass rate:    50.0%');
+    });
   });
 
   describe('formatReportSummary', () => {
