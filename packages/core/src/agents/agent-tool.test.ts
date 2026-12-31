@@ -5,7 +5,8 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { AgentTool } from './agent-tool.js';
+import { AgentTool, MAX_AGENT_DEPTH } from './agent-tool.js';
+import type { AgentLoopContext } from '../config/agent-loop-context.js';
 import { makeFakeConfig } from '../test-utils/config.js';
 import { createMockMessageBus } from '../test-utils/mock-message-bus.js';
 import type { Config } from '../config/config.js';
@@ -261,6 +262,129 @@ describe('AgentTool', () => {
       expect(BrowserAgentInvocation).toHaveBeenCalled();
       expect(LocalSessionInvocation).not.toHaveBeenCalled();
       expect(RemoteSessionInvocation).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('scoped subagents and recursion depth limits', () => {
+    it('should constrain agent_name schema enum and description when allowedAgents is provided', () => {
+      const scopedTool = new AgentTool(mockConfig, mockMessageBus, undefined, [
+        testLocalDefinition,
+      ]);
+
+      expect(scopedTool.description).toContain(
+        '- TestLocalAgent: A local test agent.',
+      );
+
+      const schema = scopedTool.schema.parametersJsonSchema as {
+        properties: {
+          agent_name: { enum?: string[] };
+        };
+      };
+      expect(schema.properties.agent_name.enum).toEqual(['TestLocalAgent']);
+    });
+
+    it('should reject unpermitted subagents via schema validation and createInvocation', () => {
+      const scopedTool = new AgentTool(mockConfig, mockMessageBus, undefined, [
+        testLocalDefinition,
+      ]);
+
+      expect(() =>
+        scopedTool.build({
+          agent_name: 'TestRemoteAgent',
+          prompt: 'Delegate',
+        }),
+      ).toThrow();
+
+      expect(() =>
+        scopedTool['createInvocation'](
+          { agent_name: 'TestRemoteAgent', prompt: 'Delegate' },
+          mockMessageBus,
+        ),
+      ).toThrow("Subagent 'TestRemoteAgent' is not available to this agent.");
+
+      expect(() =>
+        scopedTool.build({
+          agent_name: 'TestLocalAgent',
+          prompt: 'Delegate',
+        }),
+      ).not.toThrow();
+    });
+
+    it('should omit enum when allowedAgents is empty and reject all invocations', () => {
+      const emptyScopedTool = new AgentTool(
+        mockConfig,
+        mockMessageBus,
+        undefined,
+        [],
+      );
+
+      const schema = emptyScopedTool.schema.parametersJsonSchema as {
+        properties: {
+          agent_name: { enum?: string[] };
+        };
+      };
+      expect(schema.properties.agent_name.enum).toBeUndefined();
+
+      expect(() =>
+        emptyScopedTool['createInvocation'](
+          { agent_name: 'TestLocalAgent', prompt: 'Delegate' },
+          mockMessageBus,
+        ),
+      ).toThrow("Subagent 'TestLocalAgent' is not available to this agent.");
+    });
+
+    it('should allow delegation below MAX_AGENT_DEPTH and reject at or above MAX_AGENT_DEPTH', () => {
+      for (const depth of [undefined, 1, MAX_AGENT_DEPTH - 1]) {
+        const ctx: AgentLoopContext = {
+          config: mockConfig,
+          promptId: 'prompt-1',
+          toolRegistry: mockConfig.toolRegistry,
+          promptRegistry: mockConfig.promptRegistry,
+          resourceRegistry: mockConfig.resourceRegistry,
+          messageBus: mockMessageBus,
+          geminiClient: mockConfig.geminiClient,
+          sandboxManager: mockConfig.sandboxManager,
+          agentDepth: depth,
+        };
+        const depthTool = new AgentTool(ctx, mockMessageBus);
+        expect(() =>
+          depthTool.build({
+            agent_name: 'TestLocalAgent',
+            prompt: 'Allowed depth',
+          }),
+        ).not.toThrow();
+      }
+
+      const maxDepthCtx: AgentLoopContext = {
+        config: mockConfig,
+        promptId: 'prompt-max',
+        toolRegistry: mockConfig.toolRegistry,
+        promptRegistry: mockConfig.promptRegistry,
+        resourceRegistry: mockConfig.resourceRegistry,
+        messageBus: mockMessageBus,
+        geminiClient: mockConfig.geminiClient,
+        sandboxManager: mockConfig.sandboxManager,
+        agentDepth: MAX_AGENT_DEPTH,
+      };
+      const blockedTool = new AgentTool(maxDepthCtx, mockMessageBus);
+      expect(() =>
+        blockedTool.build({
+          agent_name: 'TestLocalAgent',
+          prompt: 'Blocked depth',
+        }),
+      ).toThrow(
+        `Maximum subagent nesting depth (${MAX_AGENT_DEPTH}) reached. Cannot invoke subagent 'TestLocalAgent'.`,
+      );
+    });
+
+    it('should update nested context messageBus when cloned', () => {
+      const derivedBus = createMockMessageBus();
+      const clonedTool = tool.clone(derivedBus);
+
+      expect(clonedTool).not.toBe(tool);
+      expect(clonedTool.messageBus).toBe(derivedBus);
+      expect(clonedTool['context'].messageBus).toBe(derivedBus);
+      expect(tool['context'].messageBus).toBe(mockConfig.messageBus);
     });
   });
 });

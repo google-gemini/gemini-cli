@@ -6,10 +6,11 @@
 
 import { z } from 'zod';
 import type { AgentLoopContext } from '../config/agent-loop-context.js';
-import { getCoreSystemPrompt } from '../core/prompts.js';
+import { PromptProvider } from '../prompts/promptProvider.js';
 import type { LocalAgentDefinition } from './types.js';
 
 import { ApprovalMode } from '../policy/types.js';
+import { AGENT_TOOL_NAME } from '../tools/tool-names.js';
 
 const GeneralistAgentSchema = z.object({
   response: z.string().describe('The final response from the agent.'),
@@ -54,18 +55,25 @@ export const GeneralistAgent = (
     model: 'inherit',
   },
   get toolConfig() {
-    const tools = context.toolRegistry.getAllToolNames();
+    // Exclude invoke_agent by default so generalist stays a leaf worker and
+    // cannot enter unintended self-delegation loops via the core system prompt.
+    const tools = context.toolRegistry
+      .getAllToolNames()
+      .filter((name) => name !== AGENT_TOOL_NAME);
     return {
       tools,
     };
   },
   get promptConfig() {
+    // Suppress subagent delegation instructions to match the excluded
+    // invoke_agent tool so generalist operates as a self-contained worker.
     return {
-      systemPrompt: getCoreSystemPrompt(
-        context.config,
+      systemPrompt: new PromptProvider().getCoreSystemPrompt(
+        context,
         /*userMemory=*/ undefined,
         /*interactiveOverride=*/ false,
         /*topicUpdateNarrationOverride=*/ false,
+        /*disableSubagents=*/ true,
       ),
       query: '${request}',
     };

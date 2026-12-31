@@ -43,4 +43,16 @@ export interface AgentLoopContext {
 
   /** The service used to prepare commands for sandboxed execution. */
   readonly sandboxManager: SandboxManager;
+
+  /**
+   * Current subagent nesting depth (0 or undefined for the main session,
+   * 1 for a top-level subagent, 2 for a subagent invoked by a subagent, etc.).
+   */
+  readonly agentDepth?: number;
+
+  /**
+   * Hierarchical subagent scope path (e.g. "coordinator" at depth 1,
+   * "coordinator/worker" at depth 2), mirroring derived MessageBus scopes.
+   */
+  readonly subagentScope?: string;
 }

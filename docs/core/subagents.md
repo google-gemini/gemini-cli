@@ -359,39 +359,63 @@ it yourself; just report it.
 
 ### Configuration schema
 
-| Field          | Type   | Required | Description                                                                                                                                                                                                   |
-| :------------- | :----- | :------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `name`         | string | Yes      | Unique identifier (slug) used as the tool name for the agent. Only lowercase letters, numbers, hyphens, and underscores.                                                                                      |
-| `description`  | string | Yes      | Short description of what the agent does. This is visible to the main agent to help it decide when to call this subagent.                                                                                     |
-| `kind`         | string | No       | `local` (default) or `remote`.                                                                                                                                                                                |
-| `tools`        | array  | No       | List of tool names this agent can use. Supports wildcards: `*` (all tools), `mcp_*` (all MCP tools), `mcp_server_*` (all tools from a server). **If omitted, it inherits all tools from the parent session.** |
-| `mcpServers`   | object | No       | Configuration for inline Model Context Protocol (MCP) servers isolated to this specific agent.                                                                                                                |
-| `model`        | string | No       | Specific model to use (for example, `gemini-3-preview`). Defaults to `inherit` (uses the main session model).                                                                                                 |
-| `temperature`  | number | No       | Model temperature (0.0 - 2.0). Defaults to `1`.                                                                                                                                                               |
-| `max_turns`    | number | No       | Maximum number of conversation turns allowed for this agent before it must return. Defaults to `30`.                                                                                                          |
-| `timeout_mins` | number | No       | Maximum execution time in minutes. Defaults to `10`.                                                                                                                                                          |
+| Field          | Type   | Required | Description                                                                                                                                                                                                                                                                                 |
+| :------------- | :----- | :------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `name`         | string | Yes      | Unique identifier (slug) used as the tool name for the agent. Only lowercase letters, numbers, hyphens, and underscores.                                                                                                                                                                    |
+| `description`  | string | Yes      | Short description of what the agent does. This is visible to the main agent to help it decide when to call this subagent.                                                                                                                                                                   |
+| `kind`         | string | No       | `local` (default) or `remote`.                                                                                                                                                                                                                                                              |
+| `tools`        | array  | No       | List of tool names, subagent names, or `invoke_agent` (all active subagents) this agent can use. Supports wildcards: `*` (all non-agent tools), `mcp_*` (all MCP tools), `mcp_server_*` (all tools from a server). **If omitted, it inherits all non-agent tools from the parent session.** |
+| `mcpServers`   | object | No       | Configuration for inline Model Context Protocol (MCP) servers isolated to this specific agent.                                                                                                                                                                                              |
+| `model`        | string | No       | Specific model to use (for example, `gemini-3-preview`). Defaults to `inherit` (uses the main session model).                                                                                                                                                                               |
+| `temperature`  | number | No       | Model temperature (0.0 - 2.0). Defaults to `1`.                                                                                                                                                                                                                                             |
+| `max_turns`    | number | No       | Maximum number of conversation turns allowed for this agent before it must return. Defaults to `30`.                                                                                                                                                                                        |
+| `timeout_mins` | number | No       | Maximum execution time in minutes. Defaults to `10`.                                                                                                                                                                                                                                        |
 
 ### Tool wildcards
 
 When defining `tools` for a subagent, you can use wildcards to quickly grant
 access to groups of tools:
 
-- `*`: Grant access to all available built-in and discovered tools.
+- `*`: Grant access to all available built-in and discovered non-agent tools.
 - `mcp_*`: Grant access to all tools from all connected MCP servers.
 - `mcp_my-server_*`: Grant access to all tools from a specific MCP server named
   `my-server`.
 
 ### Isolation and recursion protection
 
-Each subagent runs in its own isolated context loop. This means:
+Each subagent runs in its own isolated context loop with explicit controls over
+tool access and nested delegation.
 
 - **Independent history:** The subagent's conversation history does not bloat
   the main agent's context.
 - **Isolated tools:** The subagent only has access to the tools you explicitly
   grant it.
-- **Recursion protection:** To prevent infinite loops and excessive token usage,
-  subagents **cannot** call other subagents. If a subagent is granted the `*`
-  tool wildcard, it will still be unable to see or invoke other agents.
+- **Opt-in subagent delegation:** By default, subagents cannot call other
+  subagents. Using the `*` wildcard or omitting `tools` grants non-agent tools
+  only. To let a subagent delegate, add specific subagent names (including its
+  own name for recursion) or `invoke_agent` (to grant all active subagents) to
+  its `tools` list:
+
+  ```yaml
+  ---
+  name: coordinator
+  description: Coordinates specialized research and code inspection.
+  tools:
+    - read_file
+    - codebase_investigator
+    - cli_help
+  ---
+  ```
+
+- **Independent callee tool resolution:** A called subagent resolves its own
+  `tools` list independently from the session tool registry. This lets a
+  restricted coordinator delegate to a specialist that holds tools the
+  coordinator itself lacks, while keeping the coordinator's inline MCP servers
+  isolated.
+- **Bounded recursion limit:** To prevent infinite loops and excessive token
+  usage, nested subagent delegation is capped at a limit of 3 subagent levels
+  (main session to level 1, level 2, and level 3), and each invocation enforces
+  its own `max_turns` and `timeout_mins` limits.
 
 ## Subagent tool isolation
 

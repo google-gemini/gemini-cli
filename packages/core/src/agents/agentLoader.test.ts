@@ -114,6 +114,55 @@ System prompt content.`);
       });
     });
 
+    it('should allow subagent names, self-reference, and invoke_agent in tools', async () => {
+      const filePath = await writeAgentMarkdown(`---
+name: coordinator
+description: Coordinates specialists
+tools:
+  - read_file
+  - codebase_investigator
+  - coordinator
+  - invoke_agent
+---
+System prompt content.`);
+
+      const result = await parseAgentMarkdown(filePath);
+      expect(result).toHaveLength(1);
+      expect(result[0]).toMatchObject({
+        name: 'coordinator',
+        tools: [
+          'read_file',
+          'codebase_investigator',
+          'coordinator',
+          'invoke_agent',
+        ],
+      });
+    });
+
+    it('should reject invalid tool names in tools even when agent names are allowed', async () => {
+      for (const badTool of [
+        'mcp__bad',
+        'InvalidUppercase',
+        'has space',
+        'partial*',
+      ]) {
+        const filePath = await writeAgentMarkdown(`---
+name: invalid-tools-agent
+description: Invalid tools test
+tools:
+  - ${badTool}
+---
+Body`);
+        const error = await parseAgentMarkdown(filePath).catch(
+          (e: unknown) => e,
+        );
+        expect(error).toBeInstanceOf(AgentLoadError);
+        expect((error as AgentLoadError).message).toContain(
+          'Invalid tool name',
+        );
+      }
+    });
+
     it('should parse frontmatter with mcp_servers', async () => {
       const filePath = await writeAgentMarkdown(`---
 name: mcp-agent
