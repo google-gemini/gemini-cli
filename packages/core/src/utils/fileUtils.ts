@@ -670,13 +670,22 @@ export async function processSingleFileContent(
         const lines = content.split(/\r?\n/);
         const originalLineCount = lines.length;
 
+        if (startLine !== undefined && startLine > originalLineCount) {
+          return {
+            llmContent: `start_line ${startLine} is past the end of ${relativePathForDisplay}, which has ${originalLineCount} lines.`,
+            returnDisplay: `start_line ${startLine} is past the end of ${relativePathForDisplay} (${originalLineCount} lines)`,
+            isTruncated: false,
+            originalLineCount,
+          };
+        }
+
         let sliceStart = 0;
         let sliceEnd = originalLineCount;
 
         if (startLine !== undefined || endLine !== undefined) {
-          sliceStart = startLine ? startLine - 1 : 0;
+          sliceStart = startLine ? Math.max(startLine - 1, 0) : 0;
           sliceEnd = endLine
-            ? Math.min(endLine, originalLineCount)
+            ? Math.min(Math.max(endLine, sliceStart), originalLineCount)
             : Math.min(
                 sliceStart + DEFAULT_MAX_LINES_TEXT_FILE,
                 originalLineCount,
