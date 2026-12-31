@@ -1756,6 +1756,16 @@ const SETTINGS_SCHEMA = {
         `,
         showInDialog: false,
       },
+      callTimeout: {
+        type: 'number',
+        label: 'Tool Call Timeout',
+        category: 'Tools',
+        requiresRestart: false,
+        default: 0,
+        description:
+          'Maximum duration in seconds for a single tool call before it is timed out (0 = disabled).',
+        showInDialog: false,
+      },
       useRipgrep: {
         type: 'boolean',
         label: 'Use Ripgrep',
