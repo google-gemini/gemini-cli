@@ -365,6 +365,77 @@ describe('memoryService', () => {
       const files = await fs.readdir(tmpDir);
       expect(files).toEqual(['.extraction.lock']);
     });
+
+    it.each(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV', 'EMLINK'])(
+      'falls back to exclusive create when fs.link fails with %s',
+      async (code) => {
+        vi.resetModules();
+        vi.doMock('node:fs/promises', async () => {
+          const actual =
+            await vi.importActual<typeof import('node:fs/promises')>(
+              'node:fs/promises',
+            );
+          return {
+            ...actual,
+            link: vi.fn().mockRejectedValue(
+              Object.assign(new Error(`link unsupported: ${code}`), {
+                code,
+              }),
+            ),
+          };
+        });
+
+        try {
+          const { tryAcquireLock } = await import('./memoryService.js');
+          const lockPath = path.join(tmpDir, '.extraction.lock');
+          expect(await tryAcquireLock(lockPath)).toBe(true);
+          const firstContent = JSON.parse(await fs.readFile(lockPath, 'utf-8'));
+
+          expect(await tryAcquireLock(lockPath)).toBe(false);
+          const secondContent = JSON.parse(
+            await fs.readFile(lockPath, 'utf-8'),
+          );
+
+          expect(firstContent.pid).toBe(process.pid);
+          expect(typeof firstContent.token).toBe('string');
+          expect(secondContent).toEqual(firstContent);
+          const files = await fs.readdir(tmpDir);
+          expect(files).toEqual(['.extraction.lock']);
+        } finally {
+          vi.doUnmock('node:fs/promises');
+          vi.resetModules();
+        }
+      },
+    );
+
+    it('rethrows unexpected fs.link errors', async () => {
+      vi.resetModules();
+      vi.doMock('node:fs/promises', async () => {
+        const actual =
+          await vi.importActual<typeof import('node:fs/promises')>(
+            'node:fs/promises',
+          );
+        return {
+          ...actual,
+          link: vi
+            .fn()
+            .mockRejectedValue(
+              Object.assign(new Error('disk full'), { code: 'ENOSPC' }),
+            ),
+        };
+      });
+
+      try {
+        const { tryAcquireLock } = await import('./memoryService.js');
+        const lockPath = path.join(tmpDir, '.extraction.lock');
+        await expect(tryAcquireLock(lockPath)).rejects.toThrow('disk full');
+        const files = await fs.readdir(tmpDir);
+        expect(files).toEqual([]);
+      } finally {
+        vi.doUnmock('node:fs/promises');
+        vi.resetModules();
+      }
+    });
   });
 
   describe('isLockStale', () => {

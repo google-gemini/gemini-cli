@@ -552,6 +552,49 @@ async function releaseReclaimLock(
   }
 }
 
+function isHardLinkFallbackError(error: unknown): boolean {
+  return (
+    isContentionError(error) ||
+    (isNodeError(error) &&
+      (error.code === 'ENOTSUP' ||
+        error.code === 'EOPNOTSUPP' ||
+        error.code === 'ENOSYS' ||
+        error.code === 'EXDEV' ||
+        error.code === 'EMLINK'))
+  );
+}
+
+async function linkOrCreateExclusive(
+  srcPath: string,
+  targetPath: string,
+  content: string,
+): Promise<boolean> {
+  try {
+    await fs.link(srcPath, targetPath);
+    return true;
+  } catch (error: unknown) {
+    if (isNodeError(error) && error.code === 'EEXIST') {
+      return false;
+    }
+    if (!isHardLinkFallbackError(error)) {
+      throw error;
+    }
+  }
+
+  try {
+    await fs.writeFile(targetPath, content, { flag: 'wx' });
+    return true;
+  } catch (error: unknown) {
+    if (
+      (isNodeError(error) && error.code === 'EEXIST') ||
+      isContentionError(error)
+    ) {
+      return false;
+    }
+    throw error;
+  }
+}
+
 async function publishFileExclusive(
   targetPath: string,
   content: string,
@@ -559,18 +602,7 @@ async function publishFileExclusive(
   const tmpPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
   try {
     await fs.writeFile(tmpPath, content, { flag: 'wx' });
-    try {
-      await fs.link(tmpPath, targetPath);
-      return true;
-    } catch (error: unknown) {
-      if (
-        (isNodeError(error) && error.code === 'EEXIST') ||
-        isContentionError(error)
-      ) {
-        return false;
-      }
-      throw error;
-    }
+    return await linkOrCreateExclusive(tmpPath, targetPath, content);
   } finally {
     await unlinkIgnoreNotFound(tmpPath).catch((error: unknown) => {
       debugLogger.debug(
@@ -600,18 +632,7 @@ async function tryAcquireReclaimLock(
       claimed = true;
       const claimedContent = await fs.readFile(claimPath, 'utf-8');
       if (claimedContent !== staleContent) {
-        try {
-          await fs.link(claimPath, reclaimPath);
-        } catch (error: unknown) {
-          if (
-            !(
-              (isNodeError(error) && error.code === 'EEXIST') ||
-              isContentionError(error)
-            )
-          ) {
-            throw error;
-          }
-        }
+        await linkOrCreateExclusive(claimPath, reclaimPath, claimedContent);
         return null;
       }
     } catch (error: unknown) {
