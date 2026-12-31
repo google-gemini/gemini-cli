@@ -4648,6 +4648,41 @@ describe('LocalAgentExecutor', () => {
   });
 
   describe('MCP Isolation', () => {
+    it('removes the exact registry set shared by both MCP servers after a run', async () => {
+      const { MCPServerConfig } = await import('../config/config.js');
+      const discover = vi.fn().mockResolvedValue(undefined);
+      const remove = vi.fn();
+      vi.spyOn(mockConfig, 'getMcpClientManager').mockReturnValue({
+        maybeDiscoverMcpServer: discover,
+        removeRegistries: remove,
+      } as unknown as ReturnType<typeof mockConfig.getMcpClientManager>);
+      const agent = await LocalAgentExecutor.create(
+        {
+          ...createTestDefinition(),
+          mcpServers: {
+            first: new MCPServerConfig('node', ['first.js']),
+            second: new MCPServerConfig('node', ['second.js']),
+          },
+        },
+        mockConfig,
+      );
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { finalResult: 'done' },
+          id: 'call1',
+        },
+      ]);
+      await agent.run({ goal: 'test' }, signal);
+
+      expect(discover).toHaveBeenCalledTimes(2);
+      expect(remove).toHaveBeenCalledTimes(1);
+      const registered = discover.mock.calls[0][2];
+      expect(registered).toBeDefined();
+      expect(discover.mock.calls[1][2]).toBe(registered);
+      expect(remove.mock.calls[0][0]).toBe(registered);
+    });
+
     it('should initialize McpClientManager when mcpServers are defined', async () => {
       const { MCPServerConfig } = await import('../config/config.js');
       const mcpServers = {

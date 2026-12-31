@@ -510,7 +510,10 @@ export class McpClientManager {
             this.eventEmitter?.emit('mcp-client-update', this.clients);
           } catch (error) {
             try {
-              await client.disconnect();
+              // Another agent may still have tools or calls on this client.
+              if (!client.hasRegisteredRegistries()) {
+                await client.disconnect();
+              }
             } catch (err) {
               debugLogger.error(
                 `Error disconnecting client ${name} after failed discovery:`,
