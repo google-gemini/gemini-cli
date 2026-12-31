@@ -630,15 +630,12 @@ describe('ReadManyFilesTool', () => {
       );
     });
 
-    it('should read files from multiple workspace directories', async () => {
-      const tempDir1 = resolveToRealPath(
-        fs.mkdtempSync(path.join(os.tmpdir(), 'multi-dir-1-')),
-      );
-      const tempDir2 = resolveToRealPath(
-        fs.mkdtempSync(path.join(os.tmpdir(), 'multi-dir-2-')),
-      );
+    const createMultiWorkspaceConfig = (
+      tempDir1: string,
+      tempDir2: string,
+    ): Config => {
       const fileService = new FileDiscoveryService(tempDir1);
-      const mockConfig = {
+      return {
         getFileService: () => fileService,
         getFileSystemService: () => new StandardFileSystemService(),
         getFileFilteringOptions: () => ({
@@ -678,7 +675,19 @@ describe('ReadManyFilesTool', () => {
           return `Path not in workspace: Attempted path "${absolutePath}" resolves outside the allowed workspace directories: ${workspaceDirs.join(', ')} or the project temp directory: ${projectTempDir}`;
         },
       } as unknown as Config;
-      tool = new ReadManyFilesTool(mockConfig, createMockMessageBus());
+    };
+
+    it('should read files from multiple workspace directories', async () => {
+      const tempDir1 = resolveToRealPath(
+        fs.mkdtempSync(path.join(os.tmpdir(), 'multi-dir-1-')),
+      );
+      const tempDir2 = resolveToRealPath(
+        fs.mkdtempSync(path.join(os.tmpdir(), 'multi-dir-2-')),
+      );
+      tool = new ReadManyFilesTool(
+        createMultiWorkspaceConfig(tempDir1, tempDir2),
+        createMockMessageBus(),
+      );
 
       fs.writeFileSync(path.join(tempDir1, 'file1.txt'), 'Content1');
       fs.writeFileSync(path.join(tempDir2, 'file2.txt'), 'Content2');
@@ -711,6 +720,98 @@ describe('ReadManyFilesTool', () => {
 
       fs.rmSync(tempDir1, { recursive: true, force: true });
       fs.rmSync(tempDir2, { recursive: true, force: true });
+    });
+
+    it('should include primary-workspace binary assets requested by exact absolute path including metacharacters (issue #30242)', async () => {
+      const swatchPath = path.join(tempRootDir, 'swatch.png');
+      const bracketPath = path.join(tempRootDir, 'assets', 'logo[1].png');
+      const unrequestedPath = path.join(tempRootDir, 'reports', 'chart.png');
+      fs.mkdirSync(path.dirname(bracketPath), { recursive: true });
+      fs.mkdirSync(path.dirname(unrequestedPath), { recursive: true });
+      const pngHeader = Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      ]);
+      fs.writeFileSync(swatchPath, pngHeader);
+      fs.writeFileSync(bracketPath, pngHeader);
+      fs.writeFileSync(unrequestedPath, pngHeader);
+
+      const invocation = tool.build({
+        include: [swatchPath, bracketPath, 'reports/**'],
+      });
+      const result = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      const inlinedParts = Array.isArray(result.llmContent)
+        ? result.llmContent.filter(
+            (c) => typeof c !== 'string' && 'inlineData' in c,
+          )
+        : [];
+      expect(inlinedParts).toHaveLength(2);
+      const display = result.returnDisplay as ReadManyFilesResult;
+      expect(display.skipped).toHaveLength(1);
+      expect(display.skipped?.[0]?.path).toContain('reports/chart.png');
+    });
+
+    it('should include explicitly requested binary assets from added workspace directories and skip broad globs (issue #30242)', async () => {
+      const tempDir1 = resolveToRealPath(
+        fs.mkdtempSync(path.join(os.tmpdir(), 'multi-asset-1-')),
+      );
+      const tempDir2 = resolveToRealPath(
+        fs.mkdtempSync(path.join(os.tmpdir(), 'multi-asset-2-')),
+      );
+      try {
+        const multiTool = new ReadManyFilesTool(
+          createMultiWorkspaceConfig(tempDir1, tempDir2),
+          createMockMessageBus(),
+        );
+
+        fs.mkdirSync(path.join(tempDir2, 'assets'), { recursive: true });
+        fs.mkdirSync(path.join(tempDir2, 'docs'), { recursive: true });
+        fs.mkdirSync(path.join(tempDir2, 'reports'), { recursive: true });
+        const pngHeader = Buffer.from([
+          0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        ]);
+        const absLogoPath = path.join(tempDir2, 'assets', 'exact.png');
+        fs.writeFileSync(path.join(tempDir2, 'assets', 'logo.png'), pngHeader);
+        fs.writeFileSync(path.join(tempDir2, 'assets', 'Logo2.PNG'), pngHeader);
+        fs.writeFileSync(absLogoPath, pngHeader);
+        fs.writeFileSync(
+          path.join(tempDir2, 'docs', 'manual.pdf'),
+          Buffer.from('%PDF-1.4...'),
+        );
+        fs.writeFileSync(
+          path.join(tempDir2, 'reports', 'report.png'),
+          pngHeader,
+        );
+
+        const invocation = multiTool.build({
+          include: [
+            'assets/logo.png',
+            'docs/*.pdf',
+            'assets/Logo2.*',
+            absLogoPath,
+            'reports/**',
+          ],
+          useDefaultExcludes: false,
+        });
+        const result = await invocation.execute({
+          abortSignal: new AbortController().signal,
+        });
+
+        const inlinedParts = Array.isArray(result.llmContent)
+          ? result.llmContent.filter(
+              (c) => typeof c !== 'string' && 'inlineData' in c,
+            )
+          : [];
+        expect(inlinedParts).toHaveLength(4);
+        const display = result.returnDisplay as ReadManyFilesResult;
+        expect(display.skipped).toHaveLength(1);
+        expect(display.skipped?.[0]?.path).toContain('reports/report.png');
+      } finally {
+        fs.rmSync(tempDir1, { recursive: true, force: true });
+        fs.rmSync(tempDir2, { recursive: true, force: true });
+      }
     });
 
     it('should add a warning for truncated files', async () => {
@@ -1329,6 +1430,51 @@ Content of file[1]
       expect(res2).toBe(false);
       // Size remains 1 because pattern was already compiled and cached
       expect(cache.size).toBe(1);
+    });
+
+    it('should match candidate relative paths, exact absolute paths, and metacharacter filenames while rejecting broad globs (issue #30242)', () => {
+      expect(
+        isAssetExplicitlyRequested(
+          ['assets/logo.png'],
+          ['../ws2/assets/logo.png', 'assets/logo.png'],
+          '/ws2/assets/logo.png',
+        ),
+      ).toBe(true);
+      expect(
+        isAssetExplicitlyRequested(
+          ['/ws1/swatch.png'],
+          'swatch.png',
+          '/ws1/swatch.png',
+        ),
+      ).toBe(true);
+      expect(
+        isAssetExplicitlyRequested(
+          ['D:\\ws2\\docs\\*.pdf'],
+          '../ws2/docs/manual.pdf',
+          'd:\\ws2\\docs\\manual.pdf',
+        ),
+      ).toBe(true);
+      expect(
+        isAssetExplicitlyRequested(
+          ['././assets/./logo.png'],
+          './assets/./logo.png',
+          '/ws2/assets/logo.png',
+        ),
+      ).toBe(true);
+      expect(
+        isAssetExplicitlyRequested(
+          ['assets/logo[1].png'],
+          ['../ws2/assets/logo[1].png', 'assets/logo[1].png'],
+          '/ws2/assets/logo[1].png',
+        ),
+      ).toBe(true);
+      expect(
+        isAssetExplicitlyRequested(
+          ['/ws1/reports/**', 'reports/**'],
+          ['../ws2/reports/report.png', 'reports/report.png'],
+          '/ws1/reports/report.png',
+        ),
+      ).toBe(false);
     });
   });
 });

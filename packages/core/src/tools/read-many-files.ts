@@ -124,6 +124,13 @@ function getDefaultExcludes(config?: Config): string[] {
 const DEFAULT_OUTPUT_SEPARATOR_FORMAT = '--- {filePath} ---';
 const DEFAULT_OUTPUT_TERMINATOR = `\n${REFERENCE_CONTENT_END}`;
 
+function normalizeGlobPath(value: string): string {
+  return value
+    .replace(/\\/g, '/')
+    .replace(/^(\.\/)+/, '')
+    .replace(/\/\.\//g, '/');
+}
+
 /**
  * Determines whether a non-text asset file (image, PDF, audio) was explicitly requested
  * by name or extension in the include patterns, rather than matched by an indiscriminate
@@ -131,18 +138,32 @@ const DEFAULT_OUTPUT_TERMINATOR = `\n${REFERENCE_CONTENT_END}`;
  */
 export function isAssetExplicitlyRequested(
   include: string[],
-  relativePath: string,
+  relativePath: string | readonly string[],
   filePath: string,
   matcherCache?: LRUCache<string, (target: string) => boolean>,
 ): boolean {
-  const normalizedPath = relativePath.replace(/\\/g, '/').replace(/^\.\//, '');
-  const normalizedFilePath = filePath.replace(/\\/g, '/');
+  const rawRelativePaths =
+    typeof relativePath === 'string'
+      ? [relativePath]
+      : Array.isArray(relativePath)
+        ? relativePath
+        : [];
+  const normalizedFilePath = normalizeGlobPath(filePath);
+  const candidatePaths = Array.from(
+    new Set([
+      ...rawRelativePaths.map((p) =>
+        typeof p === 'string' ? normalizeGlobPath(p) : '',
+      ),
+      normalizedFilePath,
+    ]),
+  ).filter(Boolean);
   const fileName = path.posix.basename(normalizedFilePath);
 
   return include.some((pattern) => {
-    const normalizedPattern = pattern.replace(/\\/g, '/').replace(/^\.\//, '');
+    const normalizedPattern = normalizeGlobPath(pattern);
+    const normalizedPatternLower = normalizedPattern.toLowerCase();
 
-    // 1. Check if this pattern matches the file path
+    // 1. Check if this pattern matches any candidate path (relative to a workspace dir or absolute)
     let isMatchPath = matcherCache?.get(normalizedPattern);
     if (!isMatchPath) {
       isMatchPath = picomatch(normalizedPattern, {
@@ -152,9 +173,15 @@ export function isAssetExplicitlyRequested(
       matcherCache?.set(normalizedPattern, isMatchPath);
     }
 
-    let matches = isMatchPath(normalizedPath);
+    let matches = candidatePaths.some(
+      (candidate) =>
+        isMatchPath(candidate) ||
+        candidate.toLowerCase() === normalizedPatternLower,
+    );
     if (!matches && !normalizedPattern.includes('/')) {
-      matches = isMatchPath(fileName);
+      matches =
+        isMatchPath(fileName) ||
+        fileName.toLowerCase() === normalizedPatternLower;
     }
     if (!matches) {
       return false;
@@ -240,16 +267,16 @@ ${finalExclusionPatternsForDescription
     const effectiveExcludes = useDefaultExcludes
       ? [...getDefaultExcludes(this.config), ...exclude]
       : [...exclude];
+    const workspaceDirs = this.config.getWorkspaceContext().getDirectories();
 
     try {
       const allEntries = new Set<string>();
-      const workspaceDirs = this.config.getWorkspaceContext().getDirectories();
 
       for (const dir of workspaceDirs) {
         const processedPatterns = [];
         for (const p of include) {
           const normalizedP = p.replace(/\\/g, '/');
-          const fullPath = path.join(dir, normalizedP);
+          const fullPath = path.resolve(dir, normalizedP);
           let exists = false;
           try {
             const st = await fsPromises.stat(fullPath);
@@ -352,9 +379,22 @@ ${finalExclusionPatternsForDescription
             fileType === 'pdf' ||
             fileType === 'audio'
           ) {
+            const candidateRelativePaths = [relativePathForDisplay];
+            for (const dir of workspaceDirs) {
+              const relToDir = path.relative(dir, filePath);
+              if (
+                relToDir &&
+                relToDir !== '..' &&
+                !relToDir.startsWith(`..${path.sep}`) &&
+                !path.isAbsolute(relToDir)
+              ) {
+                candidateRelativePaths.push(relToDir.replace(/\\/g, '/'));
+              }
+            }
+
             const requestedExplicitly = isAssetExplicitlyRequested(
               include,
-              relativePathForDisplay,
+              candidateRelativePaths,
               filePath,
               matcherCache,
             );
