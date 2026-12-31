@@ -19,6 +19,7 @@ import {
   type FunctionCall,
   type FunctionDeclaration,
 } from '@google/genai';
+import type { RegistrySet } from '../tools/mcp-client.js';
 import { ToolRegistry } from '../tools/tool-registry.js';
 import { PromptRegistry } from '../prompts/prompt-registry.js';
 import { ResourceRegistry } from '../resources/resource-registry.js';
@@ -155,6 +156,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
   private readonly toolRegistry: ToolRegistry;
   private readonly promptRegistry: PromptRegistry;
   private readonly resourceRegistry: ResourceRegistry;
+  private readonly registries: RegistrySet;
   private readonly context: AgentLoopContext;
   private readonly onActivity?: ActivityCallback;
   private readonly compressionService: ChatCompressionService;
@@ -203,18 +205,22 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       context.config,
       subagentMessageBus,
     );
-    const agentPromptRegistry = new PromptRegistry();
-    const agentResourceRegistry = new ResourceRegistry();
+    // MCP clients track registrations by object identity, including during cleanup.
+    const registries: RegistrySet = {
+      toolRegistry: agentToolRegistry,
+      promptRegistry: new PromptRegistry(),
+      resourceRegistry: new ResourceRegistry(),
+    };
 
     if (definition.mcpServers) {
       const globalMcpManager = context.config.getMcpClientManager();
       if (globalMcpManager) {
         for (const [name, config] of Object.entries(definition.mcpServers)) {
-          await globalMcpManager.maybeDiscoverMcpServer(name, config, {
-            toolRegistry: agentToolRegistry,
-            promptRegistry: agentPromptRegistry,
-            resourceRegistry: agentResourceRegistry,
-          });
+          await globalMcpManager.maybeDiscoverMcpServer(
+            name,
+            config,
+            registries,
+          );
         }
       }
     }
@@ -315,9 +321,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
     return new LocalAgentExecutor(
       definition,
       context,
-      agentToolRegistry,
-      agentPromptRegistry,
-      agentResourceRegistry,
+      registries,
       onActivity,
       parentCallId,
     );
@@ -332,17 +336,16 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
   private constructor(
     definition: LocalAgentDefinition<TOutput>,
     context: AgentLoopContext,
-    toolRegistry: ToolRegistry,
-    promptRegistry: PromptRegistry,
-    resourceRegistry: ResourceRegistry,
+    registries: RegistrySet,
     onActivity?: ActivityCallback,
     parentCallId?: string,
   ) {
     this.definition = definition;
     this.context = context;
-    this.toolRegistry = toolRegistry;
-    this.promptRegistry = promptRegistry;
-    this.resourceRegistry = resourceRegistry;
+    this.registries = registries;
+    this.toolRegistry = registries.toolRegistry;
+    this.promptRegistry = registries.promptRegistry;
+    this.resourceRegistry = registries.resourceRegistry;
     this.onActivity = onActivity;
     this.compressionService = new ChatCompressionService();
     this.parentCallId = parentCallId;
@@ -804,11 +807,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
 
         const globalMcpManager = this.context.config.getMcpClientManager();
         if (globalMcpManager) {
-          globalMcpManager.removeRegistries({
-            toolRegistry: this.toolRegistry,
-            promptRegistry: this.promptRegistry,
-            resourceRegistry: this.resourceRegistry,
-          });
+          globalMcpManager.removeRegistries(this.registries);
         }
       }
 
