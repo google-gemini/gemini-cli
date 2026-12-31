@@ -116,8 +116,12 @@ function isArrayOfSimilarObjects(
     return false;
   }
   if (!data.every(isRecord)) return false;
-  const firstKeys = Object.keys(data[0]).sort().join(',');
-  return data.every((item) => Object.keys(item).sort().join(',') === firstKeys);
+  // Compare key arrays, not a joined string: ['a,b'] and ['a', 'b'] would
+  // both join to "a,b" and be mistaken for the same shape.
+  const firstKeys = JSON.stringify(Object.keys(data[0]).sort());
+  return data.every(
+    (item) => JSON.stringify(Object.keys(item).sort()) === firstKeys,
+  );
 }
 
 function renderTable(data: Array<Record<string, unknown>>, indent = 0): string {
