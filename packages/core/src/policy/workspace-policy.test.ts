@@ -12,6 +12,7 @@ import { isDirectorySecure } from '../utils/security.js';
 // Mock dependencies
 vi.mock('../utils/security.js', () => ({
   isDirectorySecure: vi.fn().mockResolvedValue({ secure: true }),
+  isFileAndDirectorySecureSync: vi.fn().mockReturnValue({ secure: true }),
 }));
 
 describe('Workspace-Level Policies', () => {
@@ -122,6 +123,7 @@ priority = 10
       ...actualFs,
       default: {
         ...actualFs,
+        realpath: async (p: string) => p,
         readdir: mockReaddir,
         readFile: mockReadFile,
         stat: mockStat,
