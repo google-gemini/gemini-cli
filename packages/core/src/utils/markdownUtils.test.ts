@@ -84,6 +84,15 @@ describe('markdownUtils', () => {
       expect(result).toContain('- **Something Else**: Item 2');
     });
 
+    it('should not treat comma-containing keys as the same shape', () => {
+      const data = [{ 'a,b': 1 }, { a: 2, b: 3 }];
+      const result = jsonToMarkdown(data);
+      expect(result).not.toContain('undefined');
+      expect(result).toContain('1');
+      expect(result).toContain('2');
+      expect(result).toContain('3');
+    });
+
     it('should properly indent nested tables', () => {
       const data = {
         items: [
