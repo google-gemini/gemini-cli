@@ -10,7 +10,7 @@ import * as net from 'node:net';
 import * as undici from 'undici';
 import ipaddr from 'ipaddr.js';
 import { lookup } from 'node:dns/promises';
-import type { LookupAddress } from 'node:dns';
+import { lookup as dnsLookup, type LookupAddress } from 'node:dns';
 
 export class FetchError extends Error {
   constructor(
@@ -489,12 +489,32 @@ export function createSafeProxyAgent(
     process.env['no_proxy'] ??
     ''
   )?.trim();
+  let proxyHostname: string | undefined;
+  try {
+    const urlString = trimmedProxy.includes('://')
+      ? trimmedProxy
+      : `http://${trimmedProxy}`;
+    proxyHostname = sanitizeHostname(new URL(urlString).hostname).toLowerCase();
+  } catch {
+    proxyHostname = undefined;
+  }
+  const proxyAwareLookup: typeof safeLookup = (hostname, options, callback) => {
+    if (
+      proxyHostname &&
+      sanitizeHostname(hostname).toLowerCase() === proxyHostname
+    ) {
+      dnsLookup(hostname, options, callback);
+      return;
+    }
+    safeLookup(hostname, options, callback);
+  };
   return new undici.EnvHttpProxyAgent({
     httpProxy: trimmedProxy,
     httpsProxy: trimmedProxy,
     noProxy,
     headersTimeout: defaultHeadersTimeout,
     bodyTimeout: defaultBodyTimeout,
+    connect: { lookup: proxyAwareLookup },
   });
 }
 
@@ -574,18 +594,5 @@ export function setGlobalProxy(proxy: string) {
     );
     return;
   }
-  const noProxy = (
-    process.env['NO_PROXY'] ??
-    process.env['no_proxy'] ??
-    ''
-  )?.trim();
-  undici.setGlobalDispatcher(
-    new undici.EnvHttpProxyAgent({
-      httpProxy: trimmedProxy,
-      httpsProxy: trimmedProxy,
-      noProxy,
-      headersTimeout: defaultHeadersTimeout,
-      bodyTimeout: defaultBodyTimeout,
-    }),
-  );
+  undici.setGlobalDispatcher(createSafeProxyAgent(trimmedProxy));
 }
