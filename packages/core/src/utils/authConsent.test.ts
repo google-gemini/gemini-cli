@@ -125,6 +125,18 @@ describe('getConsentForOauth', () => {
       );
     });
 
+    it('releases its input reader when the requesting connection is cancelled', async () => {
+      const reader = { on: vi.fn(), close: vi.fn() };
+      vi.mocked(readline.createInterface).mockReturnValue(
+        reader as unknown as readline.Interface,
+      );
+      const controller = new AbortController();
+      const pending = getConsentForOauth('Retiring server', controller.signal);
+      controller.abort();
+      await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+      expect(reader.close).toHaveBeenCalledOnce();
+    });
+
     it('should accept empty response as "yes"', async () => {
       const mockReadline = {
         on: vi.fn((event, callback) => {

@@ -363,12 +363,8 @@ export class McpClientManager {
   }
 
   private async finishDisconnect(clientKey: string, client: McpClient) {
-    const pending = this.pendingConnections.get(clientKey);
     this.pendingConnections.delete(clientKey);
-    if (pending) {
-      // The transport is not available to disconnect until connect settles.
-      await pending.catch(() => {});
-    }
+    // The retired client owns (and closes) its transport even during initialize.
     await client.disconnect();
   }
 

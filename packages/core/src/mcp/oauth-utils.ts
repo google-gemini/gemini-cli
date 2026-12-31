@@ -379,6 +379,7 @@ export class OAuthUtils {
       allowLoopback?: boolean;
       expectedOrigin?: string;
       allowPrivateNetwork?: boolean;
+      signal?: AbortSignal;
     },
   ): Promise<OAuthProtectedResourceMetadata | null> {
     try {
@@ -388,13 +389,16 @@ export class OAuthUtils {
         allowPrivateNetwork: options?.allowPrivateNetwork,
       });
 
-      const response = await fetch(validatedUrl);
+      const response = options?.signal
+        ? await fetch(validatedUrl, { signal: options.signal })
+        : await fetch(validatedUrl);
       if (!response.ok) {
         return null;
       }
       // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
       return (await response.json()) as OAuthProtectedResourceMetadata;
     } catch (error) {
+      options?.signal?.throwIfAborted();
       if (error instanceof OAuthSecurityError) {
         throw error;
       }
@@ -414,7 +418,11 @@ export class OAuthUtils {
    */
   static async fetchAuthorizationServerMetadata(
     authServerMetadataUrl: string,
-    options?: { allowLoopback?: boolean; allowPrivateNetwork?: boolean },
+    options?: {
+      allowLoopback?: boolean;
+      allowPrivateNetwork?: boolean;
+      signal?: AbortSignal;
+    },
   ): Promise<OAuthAuthorizationServerMetadata | null> {
     try {
       const validatedUrl = await validateOAuthEndpointUrl(
@@ -425,13 +433,16 @@ export class OAuthUtils {
         },
       );
 
-      const response = await fetch(validatedUrl);
+      const response = options?.signal
+        ? await fetch(validatedUrl, { signal: options.signal })
+        : await fetch(validatedUrl);
       if (!response.ok) {
         return null;
       }
       // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
       return (await response.json()) as OAuthAuthorizationServerMetadata;
     } catch (error) {
+      options?.signal?.throwIfAborted();
       if (error instanceof OAuthSecurityError) {
         throw error;
       }
@@ -512,7 +523,11 @@ export class OAuthUtils {
    */
   static async discoverAuthorizationServerMetadata(
     authServerUrl: string,
-    options?: { allowLoopback?: boolean; allowPrivateNetwork?: boolean },
+    options?: {
+      allowLoopback?: boolean;
+      allowPrivateNetwork?: boolean;
+      signal?: AbortSignal;
+    },
   ): Promise<OAuthAuthorizationServerMetadata | null> {
     const validatedBaseUrl = await validateOAuthEndpointUrl(authServerUrl, {
       allowLoopback: options?.allowLoopback,
@@ -659,7 +674,7 @@ export class OAuthUtils {
    */
   static async discoverOAuthConfig(
     serverUrl: string,
-    options?: { allowPrivateNetwork?: boolean },
+    options?: { allowPrivateNetwork?: boolean; signal?: AbortSignal },
   ): Promise<MCPOAuthConfig | null> {
     try {
       const allowLoopback = isLoopbackUrl(serverUrl);
@@ -671,7 +686,12 @@ export class OAuthUtils {
       const wellKnownUrls = this.buildWellKnownUrls(serverUrl);
       let resourceMetadata = await this.fetchProtectedResourceMetadata(
         wellKnownUrls.protectedResource,
-        { allowLoopback, expectedOrigin, allowPrivateNetwork },
+        {
+          allowLoopback,
+          expectedOrigin,
+          allowPrivateNetwork,
+          signal: options?.signal,
+        },
       );
 
       // Fallback: If path-based discovery fails and we have a path, try root-based discovery
@@ -682,7 +702,12 @@ export class OAuthUtils {
           const rootBasedUrls = this.buildWellKnownUrls(serverUrl, true);
           resourceMetadata = await this.fetchProtectedResourceMetadata(
             rootBasedUrls.protectedResource,
-            { allowLoopback, expectedOrigin, allowPrivateNetwork },
+            {
+              allowLoopback,
+              expectedOrigin,
+              allowPrivateNetwork,
+              signal: options?.signal,
+            },
           );
         }
       }
@@ -707,6 +732,7 @@ export class OAuthUtils {
       const authServerDiscoveryOptions = {
         allowLoopback,
         ...(allowPrivateNetwork !== undefined ? { allowPrivateNetwork } : {}),
+        ...(options?.signal && { signal: options.signal }),
       };
 
       if (resourceMetadata?.authorization_servers?.length) {
@@ -761,6 +787,7 @@ export class OAuthUtils {
 
       return null;
     } catch (error) {
+      options?.signal?.throwIfAborted();
       if (
         error instanceof ResourceMismatchError ||
         error instanceof OAuthSecurityError
@@ -799,7 +826,7 @@ export class OAuthUtils {
   static async discoverOAuthFromWWWAuthenticate(
     wwwAuthenticate: string,
     mcpServerUrl?: string,
-    options?: { allowPrivateNetwork?: boolean },
+    options?: { allowPrivateNetwork?: boolean; signal?: AbortSignal },
   ): Promise<MCPOAuthConfig | null> {
     const resourceMetadataUri =
       this.parseWWWAuthenticateHeader(wwwAuthenticate);
@@ -830,6 +857,7 @@ export class OAuthUtils {
         allowLoopback,
         expectedOrigin,
         allowPrivateNetwork,
+        signal: options?.signal,
       },
     );
 
@@ -858,6 +886,7 @@ export class OAuthUtils {
       {
         allowLoopback,
         ...(allowPrivateNetwork !== undefined ? { allowPrivateNetwork } : {}),
+        ...(options?.signal && { signal: options.signal }),
       },
     );
 

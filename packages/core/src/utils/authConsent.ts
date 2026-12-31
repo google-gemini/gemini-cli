@@ -9,20 +9,26 @@ import { CoreEvent, coreEvents } from './events.js';
 import { FatalAuthenticationError } from './errors.js';
 import { createWorkingStdio, writeToStdout } from './stdio.js';
 import { isHeadlessMode } from './headless.js';
+import { abortable } from './abortable.js';
 
 /**
  * Requests consent from the user for OAuth login.
  * Handles both interactive and non-interactive (headless) modes.
  */
-export async function getConsentForOauth(prompt: string): Promise<boolean> {
+export async function getConsentForOauth(
+  prompt: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  signal?.throwIfAborted();
   const finalPrompt =
     (prompt ? prompt + ' ' : '') +
     'Opening authentication page in your browser. ';
 
   if (isHeadlessMode()) {
-    return getOauthConsentNonInteractive(finalPrompt);
+    return getOauthConsentNonInteractive(finalPrompt, signal);
   } else if (coreEvents.listenerCount(CoreEvent.ConsentRequest) > 0) {
-    return getOauthConsentInteractive(finalPrompt);
+    const consent = getOauthConsentInteractive(finalPrompt);
+    return signal ? abortable(consent, signal) : consent;
   }
   throw new FatalAuthenticationError(
     'Authentication consent could not be obtained.\n' +
@@ -31,7 +37,10 @@ export async function getConsentForOauth(prompt: string): Promise<boolean> {
   );
 }
 
-async function getOauthConsentNonInteractive(prompt: string) {
+async function getOauthConsentNonInteractive(
+  prompt: string,
+  signal?: AbortSignal,
+) {
   const rl = readline.createInterface({
     input: process.stdin,
     output: createWorkingStdio().stdout,
@@ -41,8 +50,14 @@ async function getOauthConsentNonInteractive(prompt: string) {
   const fullPrompt = prompt + 'Do you want to continue? [Y/n]: ';
   writeToStdout(`\n${fullPrompt}`);
 
-  return new Promise<boolean>((resolve) => {
+  return new Promise<boolean>((resolve, reject) => {
+    const cancel = () => {
+      rl.close();
+      reject(signal?.reason);
+    };
+    signal?.addEventListener('abort', cancel, { once: true });
     rl.on('line', (answer) => {
+      signal?.removeEventListener('abort', cancel);
       rl.close();
       resolve(['y', ''].includes(answer.trim().toLowerCase()));
     });

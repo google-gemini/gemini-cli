@@ -26,6 +26,8 @@ import type { ToolRegistry } from './tool-registry.js';
 import type { PromptRegistry } from '../prompts/prompt-registry.js';
 import type { ResourceRegistry } from '../resources/resource-registry.js';
 import { WorkspaceContext } from '../utils/workspaceContext.js';
+import { MCPOAuthTokenStorage } from '../mcp/oauth-token-storage.js';
+import { MCPOAuthProvider } from '../mcp/oauth-provider.js';
 
 vi.mock('@modelcontextprotocol/sdk/client/stdio.js');
 
@@ -754,6 +756,181 @@ describe('MCP Discovery Mismatched Response ID & Timeouts (Issue #28355)', () =>
     await client.disconnect();
   });
 
+  it.each(['sse', 'http'] as const)(
+    'cancels SDK OAuth metadata during a pending %s handshake',
+    async (type) => {
+      vi.useRealTimers();
+      const token = { accessToken: 'test', tokenType: 'Bearer' };
+      vi.spyOn(
+        MCPOAuthTokenStorage.prototype,
+        'getCredentials',
+      ).mockResolvedValue({ serverName: 'auth', token, updatedAt: 0 });
+      vi.spyOn(
+        MCPOAuthProvider.prototype,
+        'getValidTokenWithMetadata',
+      ).mockResolvedValue(token);
+      const url = 'https://mcp.example.test/mcp';
+      let received!: () => void;
+      let release!: () => void;
+      const started = new Promise<void>((resolve) => {
+        received = resolve;
+      });
+      let metadataSignal: AbortSignal | null | undefined;
+      const fetch = vi.fn(
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (String(input) === url)
+            return new Response(null, {
+              status: 401,
+              headers: { 'WWW-Authenticate': 'Bearer realm="test"' },
+            });
+          metadataSignal = init?.signal;
+          received();
+          return new Promise<Response>((resolve, reject) => {
+            release = () => resolve(new Response(null, { status: 404 }));
+            metadataSignal?.addEventListener(
+              'abort',
+              () => reject(new DOMException('Aborted', 'AbortError')),
+              { once: true },
+            );
+          });
+        },
+      );
+      vi.stubGlobal('fetch', fetch);
+      const client = new McpClient(
+        'auth',
+        { url, type },
+        workspaceContext,
+        mockContext,
+        false,
+        'test',
+      );
+      try {
+        const outcome = client.connect().catch((error: unknown) => error);
+        await started;
+        const calls = fetch.mock.calls.length;
+        await client.disconnect();
+        await expect(outcome).resolves.toMatchObject({ name: 'AbortError' });
+        expect(metadataSignal?.aborted).toBe(true);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(fetch).toHaveBeenCalledTimes(calls);
+      } finally {
+        release?.();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it.each(['save', 'delete'] as const)(
+    'waits for an already-started OAuth %s during disconnect',
+    async (kind) => {
+      vi.useRealTimers();
+      const url = 'https://mcp.example.test/mcp';
+      vi.spyOn(
+        MCPOAuthTokenStorage.prototype,
+        'getCredentials',
+      ).mockResolvedValue({
+        serverName: 'auth',
+        token: {
+          accessToken: 'expired',
+          refreshToken: 'fixture',
+          tokenType: 'Bearer',
+          expiresAt: 1,
+        },
+        tokenUrl: 'https://mcp.example.test/token',
+        clientId: 'fixture-client',
+        updatedAt: 0,
+      });
+      const refresh = vi.spyOn(
+        MCPOAuthProvider.prototype,
+        'refreshAccessToken',
+      );
+      if (kind === 'save') {
+        refresh.mockResolvedValue({
+          access_token: 'refreshed',
+          token_type: 'Bearer',
+        });
+      } else {
+        refresh.mockRejectedValue(new Error('fixture refresh failure'));
+      }
+      let entered!: () => void;
+      const started = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      let release!: () => void;
+      const commit = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const hold = () => {
+        entered();
+        return commit;
+      };
+      if (kind === 'save') {
+        vi.spyOn(
+          MCPOAuthTokenStorage.prototype,
+          'saveToken',
+        ).mockImplementation(hold);
+      } else {
+        vi.spyOn(
+          MCPOAuthTokenStorage.prototype,
+          'deleteCredentials',
+        ).mockImplementation(hold);
+      }
+      const fetch = vi
+        .fn()
+        .mockRejectedValue(new Error('retired connection must not send'));
+      vi.stubGlobal('fetch', fetch);
+      const client = new McpClient(
+        'auth',
+        { url, type: 'http' },
+        workspaceContext,
+        mockContext,
+        false,
+        'test',
+      );
+      try {
+        const outcome = client.connect().catch((error: unknown) => error);
+        await started;
+        let disconnected = false;
+        const stopping = client.disconnect().then(() => {
+          disconnected = true;
+        });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(disconnected).toBe(false);
+        release();
+        await stopping;
+        await expect(outcome).resolves.toMatchObject({ name: 'AbortError' });
+        expect(fetch).not.toHaveBeenCalled();
+      } finally {
+        release();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it('releases an SDK transport start that never returns, before initialize has even been sent', async () => {
+    const transport = createMockTransport();
+    vi.mocked(transport.start).mockReturnValue(new Promise<void>(() => {}));
+    vi.spyOn(SdkClientStdioLib, 'StdioClientTransport').mockReturnValue(
+      transport as unknown as SdkClientStdioLib.StdioClientTransport,
+    );
+    const client = new McpClient(
+      'unresponsive',
+      { command: 'peer', timeout: 60000 },
+      workspaceContext,
+      mockContext,
+      false,
+      'test',
+    );
+    const cancelled = client.connect().catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(transport.start).toHaveBeenCalledOnce();
+    await client.disconnect();
+    await expect(cancelled).resolves.toMatchObject({ name: 'AbortError' });
+    expect(transport.close).toHaveBeenCalledOnce();
+    expect(transport.send).not.toHaveBeenCalled();
+    expect(client.getStatus()).toBe(MCPServerStatus.DISCONNECTED);
+  });
+
   it('transitions status to DISCONNECTED when disconnect() is called while in CONNECTING state', async () => {
     mockTransport = createMockTransport();
     vi.spyOn(SdkClientStdioLib, 'StdioClientTransport').mockReturnValue(
@@ -769,13 +946,12 @@ describe('MCP Discovery Mismatched Response ID & Timeouts (Issue #28355)', () =>
       '1.0.0',
     );
 
-    const connectPromise = client.connect();
+    const cancelled = client.connect().catch((error: unknown) => error);
     expect(client.getStatus()).toBe(MCPServerStatus.CONNECTING);
 
     await client.disconnect();
-    expect(client.getStatus()).toBe(MCPServerStatus.DISCONNECTED);
-
+    await expect(cancelled).resolves.toMatchObject({ name: 'AbortError' });
     await vi.advanceTimersByTimeAsync(50);
-    await connectPromise.catch(() => {});
+    expect(client.getStatus()).toBe(MCPServerStatus.DISCONNECTED);
   });
 });

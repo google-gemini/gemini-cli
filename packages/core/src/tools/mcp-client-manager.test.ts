@@ -176,8 +176,12 @@ describe('McpClientManager', () => {
       );
       await setImmediate();
       const stopped = manager.stop();
+      await setImmediate();
+      const disconnectedBeforeHandshake =
+        mockedMcpClient.disconnect.mock.calls.length;
       release();
       await Promise.all([discovery, stopped]);
+      expect(disconnectedBeforeHandshake).toBe(1);
 
       expect(mockedMcpClient.disconnect).toHaveBeenCalledOnce();
       expect(mockedMcpClient.discoverInto).not.toHaveBeenCalled();
