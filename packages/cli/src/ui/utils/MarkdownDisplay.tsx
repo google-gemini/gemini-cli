@@ -28,6 +28,35 @@ const CODE_BLOCK_PREFIX_PADDING = 1;
 const LIST_ITEM_PREFIX_PADDING = 1;
 const LIST_ITEM_TEXT_FLEX_GROW = 1;
 
+export function parseTableRow(line: string): string[] | null {
+  const row = line.trim();
+  if (row.length < 3 || !row.startsWith('|') || !row.endsWith('|')) {
+    return null;
+  }
+
+  const cells: string[] = [];
+  let cell = '';
+  for (let i = 1; i < row.length; i++) {
+    const char = row[i];
+    // Preserve backslash pairs so only an odd leftover backslash escapes a pipe.
+    if (char === '\\' && row[i + 1] === '\\') {
+      cell += '\\\\';
+      i++;
+    } else if (char === '\\' && row[i + 1] === '|') {
+      cell += '|';
+      i++;
+    } else if (char === '|') {
+      cells.push(cell.trim());
+      cell = '';
+    } else {
+      cell += char;
+    }
+  }
+
+  // An escaped final pipe leaves the last cell open.
+  return cell === '' ? cells : null;
+}
+
 const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
   text,
   isPending,
@@ -65,7 +94,6 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
   const ulItemRegex = /^([ \t]*)([-*+]) +(.*)/;
   const olItemRegex = /^([ \t]*)(\d+)\. +(.*)/;
   const hrRegex = /^ *([-*_] *){3,} *$/;
-  const tableRowRegex = /^\s*\|(.+)\|\s*$/;
   const tableSeparatorRegex = /^\s*\|?\s*(:?-+:?)\s*(\|\s*(:?-+:?)\s*)+\|?\s*$/;
 
   const contentBlocks: React.ReactNode[] = [];
@@ -122,21 +150,21 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
     const ulMatch = line.match(ulItemRegex);
     const olMatch = line.match(olItemRegex);
     const hrMatch = line.match(hrRegex);
-    const tableRowMatch = line.match(tableRowRegex);
+    const cells = parseTableRow(line);
     const tableSeparatorMatch = line.match(tableSeparatorRegex);
 
     if (codeFenceMatch) {
       inCodeBlock = true;
       codeBlockFence = codeFenceMatch[1];
       codeBlockLang = codeFenceMatch[2] || null;
-    } else if (tableRowMatch && !inTable) {
+    } else if (cells && !inTable) {
       // Potential table start - check if next line is separator
       if (
         index + 1 < lines.length &&
         lines[index + 1].match(tableSeparatorRegex)
       ) {
         inTable = true;
-        tableHeaders = tableRowMatch[1].split('|').map((cell) => cell.trim());
+        tableHeaders = cells;
         tableRows = [];
       } else {
         // Not a table, treat as regular text
@@ -150,9 +178,7 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
       }
     } else if (inTable && tableSeparatorMatch) {
       // Skip separator line - already handled
-    } else if (inTable && tableRowMatch) {
-      // Add table row
-      const cells = tableRowMatch[1].split('|').map((cell) => cell.trim());
+    } else if (inTable && cells) {
       // Ensure row has same column count as headers
       while (cells.length < tableHeaders.length) {
         cells.push('');
@@ -161,7 +187,7 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
         cells.length = tableHeaders.length;
       }
       tableRows.push(cells);
-    } else if (inTable && !tableRowMatch) {
+    } else if (inTable && !cells) {
       // End of table
       if (tableHeaders.length > 0 && tableRows.length > 0) {
         addContentBlock(
