@@ -6,7 +6,12 @@
 
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { isSubpath, resolveToRealPath } from './paths.js';
+import {
+  hasBlockedPathSegment,
+  isSubpath,
+  normalizePath,
+  resolveToRealPath,
+} from './paths.js';
 import { debugLogger } from './debugLogger.js';
 
 // Simple console logger for import processing
@@ -418,7 +423,14 @@ export function validateImportPath(
     })
     .filter((dir): dir is string => dir !== null);
 
-  return realAllowedDirs.some((realAllowedDir) =>
-    isSubpath(realAllowedDir, resolvedPath),
-  );
+  return realAllowedDirs.some((realAllowedDir) => {
+    if (!isSubpath(realAllowedDir, resolvedPath)) return false;
+
+    // Match isSubpath's case handling so ancestors of the root stay out of the check.
+    const relative = path.relative(
+      normalizePath(realAllowedDir),
+      normalizePath(resolvedPath),
+    );
+    return !hasBlockedPathSegment(relative);
+  });
 }
