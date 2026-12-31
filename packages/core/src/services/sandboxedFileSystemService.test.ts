@@ -22,7 +22,7 @@ import type {
 } from './sandboxManager.js';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import type { Writable } from 'node:stream';
+import { PassThrough, type Writable } from 'node:stream';
 import path from 'node:path';
 
 vi.mock('node:child_process', () => ({
@@ -80,8 +80,8 @@ describe('SandboxedFileSystemService', () => {
   it('should read a file through the sandbox', async () => {
     const mockChild = new EventEmitter() as unknown as ChildProcess;
     Object.assign(mockChild, {
-      stdout: new EventEmitter(),
-      stderr: new EventEmitter(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
     });
 
     vi.mocked(spawn).mockReturnValue(mockChild);
@@ -113,6 +113,40 @@ describe('SandboxedFileSystemService', () => {
     );
   });
 
+  it.each(['read', 'read error', 'write error'])(
+    'preserves UTF-8 characters split across chunks during a %s',
+    async (operation) => {
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const child = new EventEmitter() as ChildProcess;
+      Object.assign(child, { stdout, stderr });
+      vi.mocked(spawn).mockReturnValue(child);
+
+      const file = path.join(cwd, 'file.txt');
+      const result =
+        operation === 'write error'
+          ? service.writeTextFile(file, 'content')
+          : service.readTextFile(file);
+      const text = 'café 東京 🚀';
+      const success = operation === 'read';
+
+      setImmediate(() => {
+        const stream = success ? stdout : stderr;
+        for (const byte of Buffer.from(text)) {
+          stream.write(Buffer.from([byte]));
+        }
+        stream.end();
+        child.emit('close', success ? 0 : 1);
+      });
+
+      if (success) {
+        await expect(result).resolves.toBe(text);
+      } else {
+        await expect(result).rejects.toThrow(`Details: ${text}`);
+      }
+    },
+  );
+
   it('should write a file through the sandbox', async () => {
     const mockChild = new EventEmitter() as unknown as ChildProcess;
     const mockStdin = new EventEmitter();
@@ -122,7 +156,7 @@ describe('SandboxedFileSystemService', () => {
     });
     Object.assign(mockChild, {
       stdin: mockStdin as unknown as Writable,
-      stderr: new EventEmitter(),
+      stderr: new PassThrough(),
     });
 
     vi.mocked(spawn).mockReturnValue(mockChild);
@@ -163,8 +197,8 @@ describe('SandboxedFileSystemService', () => {
   it('should reject if sandbox command fails', async () => {
     const mockChild = new EventEmitter() as unknown as ChildProcess;
     Object.assign(mockChild, {
-      stdout: new EventEmitter(),
-      stderr: new EventEmitter(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
     });
 
     vi.mocked(spawn).mockReturnValue(mockChild);
@@ -185,8 +219,8 @@ describe('SandboxedFileSystemService', () => {
   it('should set ENOENT code when file does not exist', async () => {
     const mockChild = new EventEmitter() as unknown as ChildProcess;
     Object.assign(mockChild, {
-      stdout: new EventEmitter(),
-      stderr: new EventEmitter(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
     });
 
     vi.mocked(spawn).mockReturnValue(mockChild);
@@ -213,8 +247,8 @@ describe('SandboxedFileSystemService', () => {
   it('should set ENOENT code when file does not exist on Windows', async () => {
     const mockChild = new EventEmitter() as unknown as ChildProcess;
     Object.assign(mockChild, {
-      stdout: new EventEmitter(),
-      stderr: new EventEmitter(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
     });
 
     vi.mocked(spawn).mockReturnValue(mockChild);
