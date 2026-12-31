@@ -598,6 +598,37 @@ describe('Scheduler (Orchestrator)', () => {
       ]);
     });
 
+    it('should not execute a queued batch after the active batch is aborted', async () => {
+      let finishFirstBatch: (value: unknown) => void;
+      const firstBatchPromise = new Promise((resolve) => {
+        finishFirstBatch = resolve;
+      });
+
+      mockExecutor.execute.mockImplementationOnce(async () => {
+        await firstBatchPromise;
+        return {
+          status: CoreToolCallStatus.Success,
+        } as unknown as SuccessfulToolCall;
+      });
+
+      const promise1 = scheduler.schedule(req1, signal);
+      // Batch 2 carries its own signal, so aborting Batch 1 does not
+      // remove it from the request queue by itself.
+      const batch2Controller = new AbortController();
+      const promise2 = scheduler.schedule(req2, batch2Controller.signal);
+      const promise2Rejection = expect(promise2).rejects.toThrow(
+        'Operation cancelled',
+      );
+
+      await new Promise((r) => setTimeout(r, 0));
+      abortController.abort();
+      finishFirstBatch!({});
+
+      await promise1;
+      await promise2Rejection;
+      expect(mockExecutor.execute).toHaveBeenCalledTimes(1);
+    });
+
     it('should cancel all queues if AbortSignal is triggered during loop', async () => {
       Object.defineProperty(mockStateManager, 'queueLength', {
         get: vi.fn().mockReturnValue(1),
