@@ -1085,15 +1085,15 @@ export async function loadCliConfig(
           : settings.mcp?.excluded
       : undefined,
     blockedEnvironmentVariables: [
-      ...(settings.security?.environmentVariableRedaction?.blocked ?? []),
-      ...(settings.security?.blockedEnvironmentVariables ?? []),
+      ...settings.security.environmentVariableRedaction.blocked,
+      ...settings.security.blockedEnvironmentVariables,
     ],
     allowedEnvironmentVariables: [
-      ...(settings.security?.environmentVariableRedaction?.allowed ?? []),
-      ...(settings.security?.allowedEnvironmentVariables ?? []),
+      ...settings.security.environmentVariableRedaction.allowed,
+      ...settings.security.allowedEnvironmentVariables,
     ],
     enableEnvironmentVariableRedaction:
-      settings.security?.environmentVariableRedaction?.enabled,
+      settings.security.environmentVariableRedaction.enabled,
     approvalMode,
     disableYoloMode:
       settings.security?.disableYoloMode || settings.admin?.secureModeEnabled,
