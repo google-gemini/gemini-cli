@@ -1941,6 +1941,28 @@ const SETTINGS_SCHEMA = {
           },
         },
       },
+      blockedEnvironmentVariables: {
+        type: 'array',
+        label: 'Blocked Environment Variables',
+        category: 'Security',
+        requiresRestart: true,
+        default: [] as string[],
+        description:
+          'Environment variables to always redact, even if they do not match sensitive patterns.',
+        showInDialog: false,
+        items: { type: 'string' },
+      },
+      allowedEnvironmentVariables: {
+        type: 'array',
+        label: 'Allowed Environment Variables',
+        category: 'Security',
+        requiresRestart: true,
+        default: [] as string[],
+        description:
+          'Environment variables to never redact, even if they match sensitive patterns.',
+        showInDialog: false,
+        items: { type: 'string' },
+      },
       environmentVariableRedaction: {
         type: 'object',
         label: 'Environment Variable Redaction',

@@ -883,6 +883,106 @@ describe('loadCliConfig', () => {
     });
   });
 
+  describe('Environment variable redaction settings', () => {
+    const argv = {
+      query: undefined,
+      model: undefined,
+      sandbox: undefined,
+      debug: false,
+      prompt: undefined,
+      promptInteractive: undefined,
+      yolo: undefined,
+      approvalMode: undefined,
+      policy: undefined,
+      adminPolicy: undefined,
+      allowedMcpServerNames: undefined,
+      allowedTools: undefined,
+      extensions: undefined,
+      listExtensions: false,
+      listSessions: false,
+      deleteSession: undefined,
+      screenReader: undefined,
+      isCommand: false,
+      rawOutput: false,
+      acceptRawOutputRisk: false,
+      startupMessages: [],
+      resume: undefined,
+      includeDirectories: [],
+      useWriteTodos: false,
+      outputFormat: undefined,
+      fakeResponses: undefined,
+      recordResponses: undefined,
+      skipTrust: false,
+    };
+
+    it('maps the documented security.blockedEnvironmentVariables path', async () => {
+      const settings = createTestMergedSettings({
+        security: {
+          blockedEnvironmentVariables: ['POC_SECRET_VALUE'],
+        },
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      } as any);
+
+      const config = await loadCliConfig(
+        settings,
+        'test-session',
+        argv as unknown as CliArgs,
+        {
+          cwd: process.cwd(),
+        },
+      );
+
+      expect(config.sanitizationConfig.blockedEnvironmentVariables).toContain(
+        'POC_SECRET_VALUE',
+      );
+    });
+
+    it('maps the documented security.allowedEnvironmentVariables path', async () => {
+      const settings = createTestMergedSettings({
+        security: {
+          allowedEnvironmentVariables: ['MY_PUBLIC_KEY'],
+        },
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      } as any);
+
+      const config = await loadCliConfig(
+        settings,
+        'test-session',
+        argv as unknown as CliArgs,
+        {
+          cwd: process.cwd(),
+        },
+      );
+
+      expect(
+        config.sanitizationConfig.allowedEnvironmentVariables,
+      ).toContain('MY_PUBLIC_KEY');
+    });
+
+    it('keeps the nested environmentVariableRedaction path working', async () => {
+      const settings = createTestMergedSettings({
+        security: {
+          environmentVariableRedaction: {
+            blocked: ['POC_SECRET_VALUE'],
+          },
+        },
+      });
+
+      const config = await loadCliConfig(
+        settings,
+        'test-session',
+        argv as unknown as CliArgs,
+        {
+          cwd: process.cwd(),
+        },
+      );
+
+      expect(config.sanitizationConfig.blockedEnvironmentVariables).toContain(
+        'POC_SECRET_VALUE',
+      );
+    });
+  });
+
   describe('Proxy configuration', () => {
     const proxyEnvVars = [
       'HTTP_PROXY',
