@@ -121,37 +121,53 @@ export function parsePosixSandboxDenials(
   const filePaths = new Set<string>();
 
   // Extract denied paths (POSIX absolute paths or home-relative paths starting with ~)
+  const quotedPath = /(?:'[/~][^'\r\n]*'|"[/~][^"\r\n]*"|‘[/~][^’\r\n]*’)/
+    .source;
+  // Stop at diagnostic separators like "bash: line 1:", but allow colons in timestamps.
+  const barePath = /[/~](?:[^:\r\n,'"‘’[\]]|:(?!\s))*?/.source;
+  const pathEnd = /(?=[ \t]*$|:(?=\s)|[,\]'"’])/.source;
+  const trailingPath = `(${quotedPath}|${barePath}${pathEnd})`;
   const regexes = [
-    // format: /path: operation not permitted
-    /(?:^|\s)['"]?((?:\/|~)(?:[\w.\-/:~]*[\w.\-/~])?)['"]?[\s:,'"[\]]*operation not permitted/gi,
-    // format: operation not permitted, open '/path'
-    /operation not permitted[\s:,'"[\]]*open[\s:,'"[\]]*['"]?((?:\/|~)(?:[\w.\-/:~]*[\w.\-/~])?)['"]?/gi,
-    // format: permission denied, open '/path'
-    /permission denied[\s:,'"[\]]*open[\s:,'"[\]]*['"]?((?:\/|~)(?:[\w.\-/:~]*[\w.\-/~])?)['"]?/gi,
+    // format: tool: /path: permission denied
+    new RegExp(
+      String.raw`(?:^|[ \t])(${quotedPath}|${barePath})[ \t:,'"[\]]*(?:operation not permitted|permission denied|read-only file system)`,
+      'gim',
+    ),
+    // format: operation not permitted, open '/path' or EACCES: permission denied, mkdir '/path'
+    new RegExp(
+      String.raw`(?:(?:operation not permitted|permission denied)[ \t:,\[\]]*open|eacces[ \t:,\[\]]*permission denied[ \t:,\[\]]*\w+)[ \t:,\[\]]*${trailingPath}`,
+      'gim',
+    ),
     // format: npm error path /path or npm ERR! path /path
-    /npm[\s!]*[A-Za-z]*err[A-Za-z!]*[\s!]+path[\s!]*((?:\/|~)(?:[\w.\-/:~]*[\w.\-/~])?)/gi,
-    // format: eacces: permission denied, mkdir '/path'
-    /eacces[\s:,'"[\]]*permission denied[\s:,'"[\]]*\w+[\s:,'"[\]]*['"]?((?:\/|~)[\w.\-/:~]*[\w.\-/~])?/gi,
-    // format: PermissionError: [Errno 13] Permission denied: '/path'
-    /permissionerror[\s:,'"[\]]*(?:[^'"]*)['"]((?:\/|~)[\w.\-/:~]*[\w.\-/~])?['"]/gi,
-    // format: FileNotFoundError: [Errno 2] No such file or directory: '/path' (sometimes returned in sandbox denials if directory is hidden)
-    /filenotfounderror[\s:,'"[\]]*(?:[^'"]*)['"]((?:\/|~)[\w.\-/:~]*[\w.\-/~])?['"]/gi,
-    // format: Error: EACCES: permission denied, open '/path'
-    /error[\s:,'"[\]]*eacces[\s:,'"[\]]*permission denied[\s:,'"[\]]*(?:[^'"]*)['"]((?:\/|~)[\w.\-/:~]*[\w.\-/~])?['"]/gi,
+    new RegExp(
+      String.raw`npm[ \t!]*[a-z]*err[a-z!]*[ \t!]+path[ \t!]*${trailingPath}`,
+      'gim',
+    ),
+    // Python exceptions and Node errors with a quoted path after the diagnostic
+    new RegExp(
+      String.raw`(?:permissionerror|filenotfounderror|error:[ \t]*eacces:[ \t]*permission denied)[^'"‘\r\n]*(${quotedPath})`,
+      'gi',
+    ),
   ];
 
+  let matchedPath = false;
   for (const regex of regexes) {
     let match;
     while ((match = regex.exec(fullText)) !== null) {
-      const sanitized = sanitizeExtractedPath(match[1]);
+      matchedPath = true;
+      const value = match[1];
+      const sanitized = sanitizeExtractedPath(
+        /^['"‘]/.test(value) ? value.slice(1, -1) : value,
+      );
       if (sanitized) filePaths.add(sanitized);
     }
   }
 
   // Fallback heuristic: look for any absolute path in the output if it was a file denial
-  if (isFileDenial && filePaths.size === 0) {
+  // Never retry a rejected path as a shorter prefix.
+  if (isFileDenial && !matchedPath) {
     const fallbackRegex =
-      /(?:^|[\s"'[\]])(\/[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)+)(?:$|[\s"'[\]:])/gi;
+      /(?:^|[\s"'[\]])(\/[\p{L}\p{M}\p{N}_.-]+(?:\/[\p{L}\p{M}\p{N}_.-]+)+)(?:$|[\s"'[\]:])/giu;
     let m;
     while ((m = fallbackRegex.exec(fullText)) !== null) {
       const sanitized = sanitizeExtractedPath(m[1]);
