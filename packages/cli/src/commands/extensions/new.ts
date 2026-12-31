@@ -9,6 +9,7 @@ import { join, dirname, basename } from 'node:path';
 import type { CommandModule } from 'yargs';
 import { fileURLToPath } from 'node:url';
 import { debugLogger } from '@google/gemini-cli-core';
+import { validateName } from '../../config/extension-manager.js';
 import { exitCli } from '../utils.js';
 
 interface NewArgs {
@@ -56,8 +57,9 @@ async function handleNew(args: NewArgs) {
       `Successfully created new extension from template "${args.template}" at ${args.path}.`,
     );
   } else {
-    await createDirectory(args.path);
     const extensionName = basename(args.path);
+    validateName(extensionName);
+    await createDirectory(args.path);
     const manifest = {
       name: extensionName,
       version: '1.0.0',

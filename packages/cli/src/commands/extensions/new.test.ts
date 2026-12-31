@@ -91,4 +91,16 @@ describe('extensions new command', () => {
     expect(mockedFs.mkdir).not.toHaveBeenCalled();
     expect(mockedFs.cp).not.toHaveBeenCalled();
   });
+
+  it('should throw an error if the directory name is not a valid extension name', async () => {
+    mockedFs.access.mockRejectedValue(new Error('ENOENT'));
+    const parser = yargs([]).command(newCommand).fail(false);
+
+    await expect(parser.parseAsync('new /some/my_ext')).rejects.toThrow(
+      'Invalid extension name: "my_ext"',
+    );
+
+    expect(mockedFs.mkdir).not.toHaveBeenCalled();
+    expect(mockedFs.writeFile).not.toHaveBeenCalled();
+  });
 });
