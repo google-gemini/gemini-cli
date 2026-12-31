@@ -989,6 +989,50 @@ describe('runNonInteractive', () => {
     );
   });
 
+  it.each([OutputFormat.TEXT, OutputFormat.JSON, OutputFormat.STREAM_JSON])(
+    'reports a blocked context overflow in %s output',
+    async (format) => {
+      vi.mocked(mockConfig.getOutputFormat).mockReturnValue(format);
+      vi.spyOn(uiTelemetryService, 'getMetrics').mockReturnValue(
+        MOCK_SESSION_METRICS,
+      );
+      mockGeminiClient.sendMessageStream.mockReturnValue(
+        createStreamFromEvents([
+          {
+            type: GeminiEventType.ContextWindowWillOverflow,
+            value: { estimatedRequestTokenCount: 120, remainingTokenCount: 80 },
+          },
+        ]),
+      );
+      const message =
+        'The request was not sent because it needs about 120 tokens and only 80 remain in the context window. Try a shorter request or start a new session.';
+      const run = runNonInteractive({
+        config: mockConfig,
+        settings: mockSettings,
+        input: 'test overflow',
+        prompt_id: 'prompt-id-overflow',
+      });
+
+      if (format === OutputFormat.TEXT) {
+        await expect(run).rejects.toThrow(message);
+        expect(getWrittenOutput()).toBe('');
+        return;
+      }
+
+      await expect(run).rejects.toThrow('process.exit(1) called');
+      if (format === OutputFormat.JSON) {
+        expect(mockCoreEvents.emitFeedback).toHaveBeenCalledWith(
+          'error',
+          expect.stringContaining(message),
+        );
+      } else {
+        expect(getWrittenOutput()).toContain('"status":"error"');
+        expect(getWrittenOutput()).toContain(message);
+        expect(getWrittenOutput()).not.toContain('"status":"success"');
+      }
+    },
+  );
+
   it('should handle errors in JSON format', async () => {
     vi.mocked(mockConfig.getOutputFormat).mockReturnValue(OutputFormat.JSON);
     const testError = new Error('Invalid input provided');

@@ -431,6 +431,12 @@ export async function runNonInteractive(
               });
             }
             warnings.push(message);
+          } else if (event.type === GeminiEventType.ContextWindowWillOverflow) {
+            const { estimatedRequestTokenCount, remainingTokenCount } =
+              event.value;
+            throw new Error(
+              `The request was not sent because it needs about ${estimatedRequestTokenCount.toLocaleString()} tokens and only ${remainingTokenCount.toLocaleString()} remain in the context window. Try a shorter request or start a new session.`,
+            );
           } else if (event.type === GeminiEventType.Error) {
             const normalized = normalizeError(event.value?.error);
             const code =
