@@ -1194,7 +1194,7 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       if (payload.promptId !== promptId) {
         return;
       }
-      const delaySec = Math.max(1, Math.round(payload.delayMs / 1000));
+      const delaySec = Math.max(1, Math.round((payload.delayMs ?? 0) / 1000));
       const reason =
         payload.status === 429
           ? 'Rate limited'
@@ -1717,13 +1717,14 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       const dirContext = await getDirectoryContextString(this.context.config);
       finalPrompt += `\n\n# Environment Context\n${dirContext}`;
     } else {
-      const workspaceDirectories = this.context.config
-        .getWorkspaceContext()
-        .getDirectories();
-      const dirList = workspaceDirectories
-        .map((dir) => `  - ${dir}`)
-        .join('\n');
-      finalPrompt += `\n\n# Environment Context\n- **Workspace Directories:**\n${dirList}`;
+      const workspaceDirectories =
+        this.context.config.getWorkspaceContext?.()?.getDirectories() ?? [];
+      if (workspaceDirectories.length > 0) {
+        const dirList = workspaceDirectories
+          .map((dir) => `  - ${dir}`)
+          .join('\n');
+        finalPrompt += `\n\n# Environment Context\n- **Workspace Directories:**\n${dirList}`;
+      }
     }
 
     const approvalMode = this.context.config.getApprovalMode();

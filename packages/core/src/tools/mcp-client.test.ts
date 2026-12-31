@@ -1452,6 +1452,87 @@ describe('mcp-client', () => {
       expect(promptRegistry.removePromptsByServer).toHaveBeenCalledTimes(1);
       expect(resourceRegistry.removeResourcesByServer).toHaveBeenCalledTimes(1);
     });
+
+    it('should reference-count shared registry sets so removing once keeps them registered until the final removal', async () => {
+      const mockedClient = {
+        connect: vi.fn(),
+        close: vi.fn(),
+        registerCapabilities: vi.fn(),
+        setRequestHandler: vi.fn(),
+        setNotificationHandler: vi.fn(),
+        getServerCapabilities: vi.fn().mockReturnValue({ tools: {} }),
+        listTools: vi.fn().mockResolvedValue({
+          tools: [
+            {
+              name: 'testTool',
+              inputSchema: { type: 'object', properties: {} },
+            },
+          ],
+        }),
+        listPrompts: vi.fn().mockResolvedValue({ prompts: [] }),
+        listResources: vi.fn().mockResolvedValue({ resources: [] }),
+      };
+      vi.mocked(ClientLib.Client).mockReturnValue(
+        mockedClient as unknown as ClientLib.Client,
+      );
+      vi.spyOn(SdkClientStdioLib, 'StdioClientTransport').mockReturnValue(
+        {} as SdkClientStdioLib.StdioClientTransport,
+      );
+
+      const createRegistries = () => ({
+        toolRegistry: {
+          registerTool: vi.fn(),
+          sortTools: vi.fn(),
+          getToolsByServer: vi.fn().mockReturnValue([]),
+          removeMcpToolsByServer: vi.fn(),
+          getMessageBus: vi.fn().mockReturnValue(undefined),
+        } as unknown as ToolRegistry,
+        promptRegistry: {
+          registerPrompt: vi.fn(),
+          getPromptsByServer: vi.fn().mockReturnValue([]),
+          removePromptsByServer: vi.fn(),
+        } as unknown as PromptRegistry,
+        resourceRegistry: {
+          setResourcesForServer: vi.fn(),
+          removeResourcesByServer: vi.fn(),
+        } as unknown as ResourceRegistry,
+      });
+
+      const shared = createRegistries();
+      const fullyRemoved = createRegistries();
+
+      const client = new McpClient(
+        'test-server',
+        { command: 'test-command' },
+        workspaceContext,
+        MOCK_CONTEXT,
+        false,
+        '0.0.1',
+      );
+      await client.connect();
+
+      // Register `shared` twice (e.g. main agent + shared-registry consumer)
+      await client.discoverInto(MOCK_CONTEXT, { ...shared });
+      await client.discoverInto(MOCK_CONTEXT, { ...shared });
+      // Register `fullyRemoved` twice as well
+      await client.discoverInto(MOCK_CONTEXT, { ...fullyRemoved });
+      await client.discoverInto(MOCK_CONTEXT, { ...fullyRemoved });
+
+      // One removal on `shared` decrements refcount 2 -> 1 (must stay registered)
+      client.removeRegistries({ ...shared });
+      // Two removals on `fullyRemoved` decrements refcount 2 -> 1 -> 0 (unregistered)
+      client.removeRegistries({ ...fullyRemoved });
+      client.removeRegistries({ ...fullyRemoved });
+
+      await client.disconnect();
+
+      expect(shared.toolRegistry.removeMcpToolsByServer).toHaveBeenCalledTimes(
+        1,
+      );
+      expect(
+        fullyRemoved.toolRegistry.removeMcpToolsByServer,
+      ).not.toHaveBeenCalled();
+    });
   });
 
   describe('Dynamic Tool Updates', () => {

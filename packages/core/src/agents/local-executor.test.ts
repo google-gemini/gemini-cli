@@ -5265,6 +5265,33 @@ describe('LocalAgentExecutor', () => {
       const systemInstruction = MockedGeminiChat.mock.calls[0]?.[1];
       expect(systemInstruction).toContain('Mocked Environment Context');
     });
+
+    it('should not throw when includeDirectoryTree is false and workspaceContext is undefined', async () => {
+      vi.spyOn(mockConfig, 'getIncludeDirectoryTree').mockReturnValue(false);
+      vi.spyOn(mockConfig, 'getWorkspaceContext').mockReturnValue(
+        undefined as unknown as ReturnType<Config['getWorkspaceContext']>,
+      );
+      const definition = createTestDefinition();
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { finalResult: 'done' },
+          id: 'call1',
+        },
+      ]);
+
+      await executor.run({ goal: 'test' }, signal);
+
+      expect(mockedGetDirectoryContextString).not.toHaveBeenCalled();
+      const systemInstruction = MockedGeminiChat.mock.calls[0]?.[1];
+      expect(systemInstruction).not.toContain('- **Workspace Directories:**');
+    });
   });
 
   describe('Retry Progress Activity', () => {
@@ -5318,6 +5345,16 @@ describe('LocalAgentExecutor', () => {
               role: LlmRole.SUBAGENT,
               promptId: callPromptId,
             });
+            // Missing/undefined delayMs must default cleanly instead of NaNs
+            coreEvents.emitRetryAttempt({
+              attempt: 4,
+              maxAttempts: 10,
+              delayMs: undefined as unknown as number,
+              model: 'gemini-test-model',
+              status: 429,
+              role: LlmRole.SUBAGENT,
+              promptId: callPromptId,
+            });
             yield {
               type: StreamEventType.CHUNK,
               value: createMockResponseChunk(
@@ -5344,6 +5381,7 @@ describe('LocalAgentExecutor', () => {
         'Rate limited; retrying (1/10) in 5s...',
         'Server error (503); retrying (2/10) in 10s...',
         'Transient error; retrying (3/10) in 1s...',
+        'Rate limited; retrying (4/10) in 1s...',
       ]);
 
       // Listener must be detached after callModel completes
