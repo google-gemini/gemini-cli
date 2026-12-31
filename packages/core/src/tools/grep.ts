@@ -84,6 +84,107 @@ export interface GrepToolParams {
   total_max_matches?: number;
 }
 
+/**
+ * Expands `{a,b}` brace alternatives in a glob pattern, recursively.
+ * Braces without a top-level comma are treated as literal text.
+ */
+function expandBraces(pattern: string): string[] {
+  const start = pattern.indexOf('{');
+  if (start === -1) {
+    return [pattern];
+  }
+  let depth = 0;
+  let end = -1;
+  const commas: number[] = [];
+  for (let i = start; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        end = i;
+        break;
+      }
+    } else if (ch === ',' && depth === 1) {
+      commas.push(i);
+    }
+  }
+  if (end === -1 || commas.length === 0) {
+    return [pattern];
+  }
+  const prefix = pattern.slice(0, start);
+  const suffix = pattern.slice(end + 1);
+  const alternatives: string[] = [];
+  let prev = start + 1;
+  for (const boundary of [...commas, end]) {
+    alternatives.push(pattern.slice(prev, boundary));
+    prev = boundary + 1;
+  }
+  const expanded: string[] = [];
+  for (const alt of alternatives) {
+    expanded.push(...expandBraces(prefix + alt + suffix));
+  }
+  return expanded;
+}
+
+/**
+ * Converts a glob pattern to a RegExp with ripgrep-style semantics:
+ * `*` and `?` do not cross `/`, a `**` path segment matches zero or
+ * more directories, and a trailing `/**` matches everything below.
+ */
+function globToRegExp(pattern: string): RegExp {
+  let src = '^';
+  let i = 0;
+  while (i < pattern.length) {
+    if (pattern.startsWith('/**', i) && i + 3 === pattern.length) {
+      src += '(?:/.*)?';
+      i += 3;
+      continue;
+    }
+    if (pattern.startsWith('**/', i)) {
+      src += '(?:.*/)?';
+      i += 3;
+      continue;
+    }
+    const ch = pattern[i];
+    if (ch === '*') {
+      src += '[^/]*';
+      while (pattern[i] === '*') {
+        i++;
+      }
+      continue;
+    }
+    if (ch === '?') {
+      src += '[^/]';
+    } else if ('+|()^${}.[]\\'.includes(ch)) {
+      src += '\\' + ch;
+    } else {
+      src += ch;
+    }
+    i++;
+  }
+  src += '$';
+  return new RegExp(src);
+}
+
+/**
+ * Tests a workspace-relative path against an `include_pattern` glob
+ * the way ripgrep would: patterns without a `/` match the basename
+ * at any depth, otherwise the whole relative path must match.
+ */
+function matchesIncludePattern(
+  filePath: string,
+  includePattern: string,
+): boolean {
+  const posixPath = filePath.split(path.sep).join('/');
+  const baseName = posixPath.split('/').pop() ?? posixPath;
+  return expandBraces(includePattern).some((pattern) => {
+    const target = pattern.includes('/') ? posixPath : baseName;
+    return globToRegExp(pattern).test(target);
+  });
+}
+
 class GrepToolInvocation extends BaseToolInvocation<
   GrepToolParams,
   ToolResult
@@ -452,9 +553,8 @@ class GrepToolInvocation extends BaseToolInvocation<
         if (max_matches_per_file) {
           gitArgs.push('--max-count', max_matches_per_file.toString());
         }
-        if (include_pattern) {
-          gitArgs.push('--', include_pattern);
-        }
+        // include_pattern is applied in JS below: `git grep` pathspecs do
+        // not support brace expansion, and '**/' requires a directory level.
 
         try {
           const generator = execStreaming('git', gitArgs, {
@@ -470,6 +570,12 @@ class GrepToolInvocation extends BaseToolInvocation<
             const match = this.parseGrepLine(line, absolutePath);
             if (match) {
               if (excludeRegex && excludeRegex.test(match.line)) {
+                continue;
+              }
+              if (
+                include_pattern &&
+                !matchesIncludePattern(match.filePath, include_pattern)
+              ) {
                 continue;
               }
               results.push(match);
@@ -522,9 +628,9 @@ class GrepToolInvocation extends BaseToolInvocation<
         if (max_matches_per_file) {
           grepArgs.push('--max-count', max_matches_per_file.toString());
         }
-        if (include_pattern) {
-          grepArgs.push(`--include=${include_pattern}`);
-        }
+        // include_pattern is applied in JS below: grep's --include only
+        // matches basenames, so path patterns like 'src/**/*.ts' would
+        // silently miss matches.
         grepArgs.push(pattern);
         grepArgs.push('.');
 
@@ -541,6 +647,12 @@ class GrepToolInvocation extends BaseToolInvocation<
             const match = this.parseGrepLine(line, absolutePath);
             if (match) {
               if (excludeRegex && excludeRegex.test(match.line)) {
+                continue;
+              }
+              if (
+                include_pattern &&
+                !matchesIncludePattern(match.filePath, include_pattern)
+              ) {
                 continue;
               }
               results.push(match);
@@ -570,7 +682,13 @@ class GrepToolInvocation extends BaseToolInvocation<
         'GrepLogic: Falling back to JavaScript grep implementation.',
       );
       strategyUsed = 'javascript fallback';
-      const globPattern = include_pattern ? include_pattern : '**/*';
+      // Slash-less patterns match basenames at any depth (ripgrep semantics),
+      // so prefix them the same way matchesIncludePattern interprets them.
+      const globPattern = include_pattern
+        ? include_pattern.includes('/')
+          ? include_pattern
+          : `**/${include_pattern}`
+        : '**/*';
       const ignorePatterns = this.fileExclusions.getGlobExcludes();
 
       const filesStream = globStream(globPattern, {

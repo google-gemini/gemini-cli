@@ -221,6 +221,119 @@ describe('GrepTool', () => {
       expect(result.llmContent).not.toContain('secret.txt');
     });
 
+    it('should filter git grep results by brace include_pattern', async () => {
+      await fs.mkdir(path.join(tempRootDir, '.git'), { recursive: true });
+      await fs.mkdir(path.join(tempRootDir, 'src', 'ui'), { recursive: true });
+      await fs.writeFile(path.join(tempRootDir, 'app.ts'), 'needle\n');
+      await fs.writeFile(path.join(tempRootDir, 'src', 'a.ts'), 'needle\n');
+      await fs.writeFile(path.join(tempRootDir, 'src', 'b.tsx'), 'needle\n');
+      await fs.writeFile(path.join(tempRootDir, 'src', 'ui', 'c.tsx'), 'needle\n');
+      await fs.writeFile(path.join(tempRootDir, 'notes.txt'), 'needle\n');
+
+      const params: GrepToolParams = {
+        pattern: 'needle',
+        include_pattern: '*.{ts,tsx}',
+      };
+      const invocation = grepTool.build(params) as unknown as {
+        isCommandAvailable: (command: string) => Promise<boolean>;
+        execute: (options: ExecuteOptions) => Promise<ToolResult>;
+      };
+      invocation.isCommandAvailable = vi.fn(
+        async (command: string) => command === 'git',
+      );
+      vi.mocked(execStreaming).mockImplementationOnce(() =>
+        createLineGenerator([
+          'app.ts:1:needle',
+          'src/a.ts:1:needle',
+          'src/b.tsx:1:needle',
+          'src/ui/c.tsx:1:needle',
+          'notes.txt:1:needle',
+        ]),
+      );
+
+      const result = await invocation.execute({ abortSignal });
+      expect(result.llmContent).toContain('File: app.ts');
+      expect(result.llmContent).toContain(`File: src${path.sep}a.ts`);
+      expect(result.llmContent).toContain(`File: src${path.sep}b.tsx`);
+      expect(result.llmContent).toContain(`File: src${path.sep}ui${path.sep}c.tsx`);
+      expect(result.llmContent).not.toContain('notes.txt');
+    });
+
+    it('should honor root-level globstar include_pattern with git grep', async () => {
+      await fs.mkdir(path.join(tempRootDir, '.git'), { recursive: true });
+      await fs.mkdir(path.join(tempRootDir, 'src', 'ui'), { recursive: true });
+      await fs.writeFile(path.join(tempRootDir, 'app.ts'), 'needle\n');
+      await fs.writeFile(path.join(tempRootDir, 'src', 'a.ts'), 'needle\n');
+      await fs.writeFile(path.join(tempRootDir, 'src', 'b.tsx'), 'needle\n');
+      await fs.writeFile(path.join(tempRootDir, 'src', 'ui', 'c.tsx'), 'needle\n');
+      await fs.writeFile(path.join(tempRootDir, 'notes.txt'), 'needle\n');
+
+      const params: GrepToolParams = {
+        pattern: 'needle',
+        include_pattern: '**/*.ts',
+      };
+      const invocation = grepTool.build(params) as unknown as {
+        isCommandAvailable: (command: string) => Promise<boolean>;
+        execute: (options: ExecuteOptions) => Promise<ToolResult>;
+      };
+      invocation.isCommandAvailable = vi.fn(
+        async (command: string) => command === 'git',
+      );
+      vi.mocked(execStreaming).mockImplementationOnce(() =>
+        createLineGenerator([
+          'app.ts:1:needle',
+          'src/a.ts:1:needle',
+          'src/b.tsx:1:needle',
+          'src/ui/c.tsx:1:needle',
+          'notes.txt:1:needle',
+        ]),
+      );
+
+      const result = await invocation.execute({ abortSignal });
+      expect(result.llmContent).toContain('File: app.ts');
+      expect(result.llmContent).toContain(`File: src${path.sep}a.ts`);
+      expect(result.llmContent).not.toContain(`src${path.sep}b.tsx`);
+      expect(result.llmContent).not.toContain(`src${path.sep}ui${path.sep}c.tsx`);
+      expect(result.llmContent).not.toContain('notes.txt');
+    });
+
+    it('should filter system grep results by path include_pattern', async () => {
+      await fs.mkdir(path.join(tempRootDir, 'src', 'ui'), { recursive: true });
+      await fs.writeFile(path.join(tempRootDir, 'app.ts'), 'needle\n');
+      await fs.writeFile(path.join(tempRootDir, 'src', 'a.ts'), 'needle\n');
+      await fs.writeFile(path.join(tempRootDir, 'src', 'b.tsx'), 'needle\n');
+      await fs.writeFile(path.join(tempRootDir, 'src', 'ui', 'c.tsx'), 'needle\n');
+      await fs.writeFile(path.join(tempRootDir, 'notes.txt'), 'needle\n');
+
+      const params: GrepToolParams = {
+        pattern: 'needle',
+        include_pattern: 'src/**/*.ts',
+      };
+      const invocation = grepTool.build(params) as unknown as {
+        isCommandAvailable: (command: string) => Promise<boolean>;
+        execute: (options: ExecuteOptions) => Promise<ToolResult>;
+      };
+      invocation.isCommandAvailable = vi.fn(
+        async (command: string) => command === 'grep',
+      );
+      vi.mocked(execStreaming).mockImplementationOnce(() =>
+        createLineGenerator([
+          'app.ts:1:needle',
+          'src/a.ts:1:needle',
+          'src/b.tsx:1:needle',
+          'src/ui/c.tsx:1:needle',
+          'notes.txt:1:needle',
+        ]),
+      );
+
+      const result = await invocation.execute({ abortSignal });
+      expect(result.llmContent).toContain(`File: src${path.sep}a.ts`);
+      expect(result.llmContent).not.toContain('app.ts');
+      expect(result.llmContent).not.toContain(`src${path.sep}b.tsx`);
+      expect(result.llmContent).not.toContain(`src${path.sep}ui${path.sep}c.tsx`);
+      expect(result.llmContent).not.toContain('notes.txt');
+    });
+
     it('should find matches in a specific path', async () => {
       const params: GrepToolParams = { pattern: 'world', dir_path: 'sub' };
       const invocation = grepTool.build(params);
