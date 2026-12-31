@@ -138,23 +138,49 @@ export async function maybePromptForSettings(
   await fs.writeFile(envFilePath, envContent);
 }
 
+// Characters that force quoting: dotenv reads '#' as a comment start, trims
+// whitespace and treats quotes and backslashes specially.
+const UNSAFE_UNQUOTED_ENV_VALUE = /[^A-Za-z0-9_\-./:@+,%]/;
+
+// Quotes a value so that dotenv.parse reads back exactly what was written.
+// dotenv treats single-quoted and backtick-quoted values literally, so they
+// need no escaping. Double quotes are preferred while the value holds no quote
+// or backslash, since dotenv expands "\n" and "\r" inside them and unescapes
+// nothing else.
+function formatEnvValue(key: string, value: string): string {
+  if (value.includes('\n') || value.includes('\r')) {
+    throw new Error(
+      `Invalid environment variable value for "${key}". Values cannot contain newlines.`,
+    );
+  }
+  if (value !== '' && !UNSAFE_UNQUOTED_ENV_VALUE.test(value)) {
+    return value;
+  }
+  if (!value.includes('"') && !value.includes('\\')) {
+    return `"${value}"`;
+  }
+  if (!value.includes("'")) {
+    return `'${value}'`;
+  }
+  if (!value.includes('`')) {
+    return `\`${value}\``;
+  }
+  throw new Error(
+    `Invalid environment variable value for "${key}". Values cannot contain single quotes, backticks and double quotes together.`,
+  );
+}
+
+const ENV_VAR_NAME_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+
 function formatEnvContent(settings: Record<string, string>): string {
   let envContent = '';
   for (const [key, value] of Object.entries(settings)) {
-    if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(key)) {
+    if (!ENV_VAR_NAME_PATTERN.test(key)) {
       throw new Error(
         `Invalid environment variable name: "${key}". Must contain only alphanumeric characters and underscores.`,
       );
     }
-    if (value.includes('\n') || value.includes('\r')) {
-      throw new Error(
-        `Invalid environment variable value for "${key}". Values cannot contain newlines.`,
-      );
-    }
-    const formattedValue = value.includes(' ')
-      ? `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
-      : value;
-    envContent += `${key}=${formattedValue}\n`;
+    envContent += `${key}=${formatEnvValue(key, value)}\n`;
   }
   return envContent;
 }
@@ -272,6 +298,12 @@ export async function updateSetting(
     return;
   }
 
+  if (!ENV_VAR_NAME_PATTERN.test(settingToUpdate.envVar)) {
+    throw new Error(
+      `Invalid environment variable name: "${settingToUpdate.envVar}". Must contain only alphanumeric characters and underscores.`,
+    );
+  }
+
   // For non-sensitive settings, we need to read the existing .env file,
   // update the value, and write it back, preserving any other values.
   const envFilePath = getEnvFilePath(extensionName, scope, workspaceDir);
@@ -286,26 +318,64 @@ export async function updateSetting(
     envContent = await fs.readFile(envFilePath, 'utf-8');
   }
 
-  const parsedEnv = dotenv.parse(envContent);
-  if (!newValue) {
-    delete parsedEnv[settingToUpdate.envVar];
-  } else {
-    parsedEnv[settingToUpdate.envVar] = newValue;
-  }
-
-  // We only want to write back the variables that are not sensitive.
-  const nonSensitiveSettings: Record<string, string> = {};
+  // Only the updated setting's line is rewritten, so unrelated variables,
+  // comments and quoting already in the file stay exactly as the user wrote
+  // them. Sensitive settings are never written to the .env file.
   const sensitiveEnvVars = new Set(
     settings.filter((s) => s.sensitive).map((s) => s.envVar),
   );
-  for (const [key, value] of Object.entries(parsedEnv)) {
-    if (!sensitiveEnvVars.has(key)) {
-      nonSensitiveSettings[key] = value;
-    }
+  const newEnvContent = upsertEnvVariable(
+    envContent,
+    settingToUpdate.envVar,
+    newValue,
+    sensitiveEnvVars,
+  );
+  await fs.writeFile(envFilePath, newEnvContent);
+}
+
+const ENV_LINE_PATTERN = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/;
+
+function getEnvLineKey(line: string): string | undefined {
+  const match = ENV_LINE_PATTERN.exec(line);
+  return match ? match[1] : undefined;
+}
+
+// Sets `key` to `value` by rewriting only the line that defines it. Every other
+// line is preserved verbatim. An empty value removes the key, and lines for
+// sensitive settings are dropped since those values live in the keychain.
+function upsertEnvVariable(
+  envContent: string,
+  key: string,
+  value: string | undefined,
+  sensitiveEnvVars: ReadonlySet<string>,
+): string {
+  const eol = envContent.includes('\r\n') ? '\r\n' : '\n';
+  const lines = envContent.split(/\r?\n/);
+  if (lines.length > 0 && lines[lines.length - 1] === '') {
+    lines.pop();
   }
 
-  const newEnvContent = formatEnvContent(nonSensitiveSettings);
-  await fs.writeFile(envFilePath, newEnvContent);
+  const result: string[] = [];
+  let written = false;
+  for (const line of lines) {
+    const lineKey = getEnvLineKey(line);
+    if (lineKey !== undefined && sensitiveEnvVars.has(lineKey)) {
+      continue;
+    }
+    if (lineKey === key) {
+      if (!written && value) {
+        result.push(`${key}=${formatEnvValue(key, value)}`);
+      }
+      written = true;
+      continue;
+    }
+    result.push(line);
+  }
+  if (!written && value) {
+    result.push(`${key}=${formatEnvValue(key, value)}`);
+  }
+
+  return result.length === 0 ? '' : `${result.join(eol)}${eol}`;
 }
 
 interface settingsChanges {

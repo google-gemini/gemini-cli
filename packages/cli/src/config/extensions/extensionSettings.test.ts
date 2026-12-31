@@ -7,6 +7,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import * as dotenv from 'dotenv';
 import {
   getEnvContents,
   maybePromptForSettings,
@@ -931,7 +932,84 @@ describe('extensionSettings', () => {
 
       const expectedEnvPath = path.join(extensionDir, '.env');
       const actualContent = await fsPromises.readFile(expectedEnvPath, 'utf-8');
-      expect(actualContent).toContain('VAR1="value with \\"quotes\\""');
+      expect(dotenv.parse(actualContent)['VAR1']).toBe('value with "quotes"');
+    });
+
+    it('should leave unmanaged lines and values in the workspace .env untouched', async () => {
+      const workspaceEnvPath = path.join(tempWorkspaceDir, '.env');
+      await fsPromises.writeFile(
+        workspaceEnvPath,
+        '# local database\nDB_PASSWORD="abc#123"\n',
+      );
+
+      mockRequestSetting.mockResolvedValue('https://example.com/a');
+      await updateSetting(
+        config,
+        '12345',
+        'VAR1',
+        mockRequestSetting,
+        ExtensionSettingScope.WORKSPACE,
+        tempWorkspaceDir,
+      );
+
+      const actualContent = await fsPromises.readFile(
+        workspaceEnvPath,
+        'utf-8',
+      );
+      expect(actualContent).toContain(
+        '# local database\nDB_PASSWORD="abc#123"',
+      );
+      const parsed = dotenv.parse(actualContent);
+      expect(parsed['DB_PASSWORD']).toBe('abc#123');
+      expect(parsed['VAR1']).toBe('https://example.com/a');
+
+      // Updating again must not strip quotes or truncate the password further.
+      await updateSetting(
+        config,
+        '12345',
+        'VAR1',
+        mockRequestSetting,
+        ExtensionSettingScope.WORKSPACE,
+        tempWorkspaceDir,
+      );
+      const afterSecondUpdate = await fsPromises.readFile(
+        workspaceEnvPath,
+        'utf-8',
+      );
+      expect(afterSecondUpdate).toContain(
+        '# local database\nDB_PASSWORD="abc#123"\n',
+      );
+      expect(dotenv.parse(afterSecondUpdate)['DB_PASSWORD']).toBe('abc#123');
+    });
+
+    it('should write values that dotenv reads back verbatim', async () => {
+      const values = [
+        'https://app.example.com/#/team/7',
+        '#ff8800',
+        'C:\\Program Files\\Git',
+        'C:\\Program Files\\nodejs',
+        'value with spaces',
+        'value with "quotes"',
+        "it's quoted",
+      ];
+      const expectedEnvPath = path.join(extensionDir, '.env');
+
+      for (const value of values) {
+        mockRequestSetting.mockResolvedValue(value);
+        await updateSetting(
+          config,
+          '12345',
+          'VAR1',
+          mockRequestSetting,
+          ExtensionSettingScope.USER,
+          tempWorkspaceDir,
+        );
+        const actualContent = await fsPromises.readFile(
+          expectedEnvPath,
+          'utf-8',
+        );
+        expect(dotenv.parse(actualContent)['VAR1']).toBe(value);
+      }
     });
   });
 });
