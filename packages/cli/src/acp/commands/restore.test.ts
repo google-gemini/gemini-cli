@@ -8,7 +8,6 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { RestoreCommand, ListCheckpointsCommand } from './restore.js';
 import * as fs from 'node:fs/promises';
 import {
-  getCheckpointInfoList,
   getToolCallDataSchema,
   isNodeError,
   performRestore,
@@ -22,7 +21,6 @@ vi.mock('@google/gemini-cli-core', async (importOriginal) => {
     await importOriginal<typeof import('@google/gemini-cli-core')>();
   return {
     ...actual,
-    getCheckpointInfoList: vi.fn(),
     getToolCallDataSchema: vi.fn(),
     isNodeError: vi.fn(),
     performRestore: vi.fn(),
@@ -208,28 +206,61 @@ describe('ListCheckpointsCommand', () => {
     expect(fs.mkdir).toHaveBeenCalled();
   });
 
-  it('formats checkpoint summary output from checkpoint metadata', async () => {
-    mockReaddir.mockResolvedValue(['cp1.json', 'cp2.json']);
-    vi.mocked(getCheckpointInfoList).mockReturnValue([
-      { messageId: 'id1', checkpoint: 'cp1' },
-      { messageId: 'id2', checkpoint: 'cp2' },
+  it('lists the checkpoint names accepted by /restore', async () => {
+    mockReaddir.mockResolvedValue([
+      'file.ts-replace.json',
+      'notes.md-write_file.json',
     ]);
+    vi.mocked(fs.readFile)
+      .mockResolvedValueOnce('{"messageId":"id1"}')
+      .mockResolvedValueOnce('{"messageId":"id2"}');
 
     const response = await listCommand.execute(context);
 
-    expect(response.data).toContain('Available Checkpoints:');
-    // Note: The current implementation of ListCheckpointsCommand incorrectly accesses
-    // fileName, toolName, etc. which don't exist on CheckpointInfo, resulting in 'Unknown'.
-    expect(response.data).toContain('- **Unknown**: Unknown (Status: Unknown)');
+    expect(response.data).toBe(
+      'Available Checkpoints:\n- `file.ts-replace`\n- `notes.md-write_file`',
+    );
   });
 
-  it('handles empty checkpoint info list', async () => {
-    mockReaddir.mockResolvedValue(['some.json']);
-    vi.mocked(getCheckpointInfoList).mockReturnValue([]);
+  it.each(['ENOENT', 'EACCES'])(
+    'keeps listing other checkpoints after a file read fails with %s',
+    async (code) => {
+      mockReaddir.mockResolvedValue([
+        'first.json',
+        'missing.json',
+        'last.json',
+      ]);
+      vi.mocked(fs.readFile)
+        .mockResolvedValueOnce('{"messageId":"id1"}')
+        .mockRejectedValueOnce(Object.assign(new Error(code), { code }))
+        .mockResolvedValueOnce('{"messageId":"id2"}');
+
+      const response = await listCommand.execute(context);
+
+      expect(response.data).toBe('Available Checkpoints:\n- `first`\n- `last`');
+    },
+  );
+
+  it('reports a read failure when no checkpoint can be read', async () => {
+    mockReaddir.mockResolvedValue(['unreadable.json']);
+    vi.mocked(fs.readFile).mockRejectedValue(
+      Object.assign(new Error('Permission denied'), { code: 'EACCES' }),
+    );
 
     const response = await listCommand.execute(context);
 
-    expect(response.data).toBe('Available Checkpoints:\n');
+    expect(response.data).toBe(
+      'An unexpected error occurred while listing checkpoints.',
+    );
+  });
+
+  it('reports no checkpoints when none of the files contain valid metadata', async () => {
+    mockReaddir.mockResolvedValue(['some.json']);
+    vi.mocked(fs.readFile).mockResolvedValue('{}');
+
+    const response = await listCommand.execute(context);
+
+    expect(response.data).toBe('No checkpoints found.');
   });
 
   it('returns generic unexpected error message on failures', async () => {
