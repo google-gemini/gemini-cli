@@ -9,6 +9,7 @@ import { URL } from 'node:url';
 import { openBrowserSecurely } from '../utils/secure-browser-launcher.js';
 import type { OAuthToken } from './token-storage/types.js';
 import { MCPOAuthTokenStorage } from './oauth-token-storage.js';
+import { writeMcpCredential } from './credential-writes.js';
 import { getErrorMessage, FatalCancellationError } from '../utils/errors.js';
 import {
   OAuthUtils,
@@ -94,7 +95,10 @@ export interface OAuthClientRegistrationResponse {
 export class MCPOAuthProvider {
   private readonly tokenStorage: MCPOAuthTokenStorage;
 
-  constructor(tokenStorage: MCPOAuthTokenStorage = new MCPOAuthTokenStorage()) {
+  constructor(
+    tokenStorage: MCPOAuthTokenStorage = new MCPOAuthTokenStorage(),
+    private readonly signal?: AbortSignal,
+  ) {
     this.tokenStorage = tokenStorage;
   }
 
@@ -136,7 +140,9 @@ export class MCPOAuthProvider {
       scope: config.scopes?.join(' ') || '',
     };
 
+    this.signal?.throwIfAborted();
     const response = await fetch(validatedRegistrationUrl, {
+      ...(this.signal && { signal: this.signal }),
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -166,7 +172,10 @@ export class MCPOAuthProvider {
     options?: { allowPrivateNetwork?: boolean },
   ): Promise<MCPOAuthConfig | null> {
     // Use the full URL with path preserved for OAuth discovery
-    return OAuthUtils.discoverOAuthConfig(mcpServerUrl, options);
+    return OAuthUtils.discoverOAuthConfig(
+      mcpServerUrl,
+      this.signal ? { ...options, signal: this.signal } : options,
+    );
   }
 
   private async discoverAuthServerMetadataForRegistration(
@@ -234,6 +243,7 @@ export class MCPOAuthProvider {
         issuerCandidate,
         {
           allowLoopback,
+          ...(this.signal && { signal: this.signal }),
           ...(options?.allowPrivateNetwork !== undefined
             ? { allowPrivateNetwork: options.allowPrivateNetwork }
             : {}),
@@ -327,6 +337,7 @@ export class MCPOAuthProvider {
       tokenUrl,
       this.buildResourceParam(mcpServerUrl),
       {
+        ...(this.signal && { signal: this.signal }),
         allowPrivateNetwork: config.allowPrivateNetwork,
         expectedOrigin,
       },
@@ -409,7 +420,9 @@ export class MCPOAuthProvider {
           ? { Accept: 'text/event-stream' }
           : { Accept: 'application/json' };
 
+        this.signal?.throwIfAborted();
         const response = await fetch(mcpServerUrl, {
+          ...(this.signal && { signal: this.signal }),
           method: 'HEAD',
           headers,
         });
@@ -422,7 +435,10 @@ export class MCPOAuthProvider {
               await OAuthUtils.discoverOAuthFromWWWAuthenticate(
                 wwwAuthenticate,
                 mcpServerUrl,
-                { allowPrivateNetwork: config.allowPrivateNetwork },
+                {
+                  allowPrivateNetwork: config.allowPrivateNetwork,
+                  ...(this.signal && { signal: this.signal }),
+                },
               );
             if (discoveredConfig) {
               config = mergeDiscoveredConfig(config, discoveredConfig);
@@ -531,9 +547,12 @@ export class MCPOAuthProvider {
       tokenOrigin !== authOrigin
         ? `Authorization origin: ${authOrigin}, Token origin: ${tokenOrigin}`
         : `Authorization origin: ${authOrigin}`;
-    const userConsent = await getConsentForOauth(
-      `Authentication required for MCP Server: '${serverName}' (${originDetails}).`,
-    );
+    this.signal?.throwIfAborted();
+    const prompt = `Authentication required for MCP Server: '${serverName}' (${originDetails}).`;
+    const userConsent = this.signal
+      ? await getConsentForOauth(prompt, this.signal)
+      : await getConsentForOauth(prompt);
+    this.signal?.throwIfAborted();
     if (!userConsent) {
       throw new FatalCancellationError('Authentication cancelled by user.');
     }
@@ -562,6 +581,9 @@ export class MCPOAuthProvider {
       requireIssInResponse,
     );
     callbackServer.response.catch(() => {});
+    const cancelCallback = () =>
+      callbackServer.cancel?.(new Error('MCP connection closed'));
+    this.signal?.addEventListener('abort', cancelCallback, { once: true });
 
     let code: string;
     let redirectPort: number;
@@ -572,6 +594,7 @@ export class MCPOAuthProvider {
       // Wait for server to start and get the allocated port
       // We need this port for client registration and auth URL building
       redirectPort = await callbackServer.port;
+      this.signal?.throwIfAborted();
       debugLogger.debug(`Callback server listening on port ${redirectPort}`);
 
       // If no client ID is provided, try dynamic client registration
@@ -659,6 +682,7 @@ ${authUrl}
 ⚠️  Make sure to copy the COMPLETE URL - it may wrap across multiple lines.`);
 
       // Open browser securely (callback server is already running)
+      this.signal?.throwIfAborted();
       try {
         await openBrowserSecurely(authUrl);
       } catch (error) {
@@ -673,7 +697,10 @@ ${authUrl}
     } catch (error) {
       callbackServer.cancel?.(error instanceof Error ? error : undefined);
       throw error;
+    } finally {
+      this.signal?.removeEventListener('abort', cancelCallback);
     }
+    this.signal?.throwIfAborted();
 
     debugLogger.debug(
       '✓ Authorization code received, exchanging for tokens...',
@@ -687,6 +714,7 @@ ${authUrl}
       redirectPort,
       resource,
       {
+        ...(this.signal && { signal: this.signal }),
         allowPrivateNetwork: config.allowPrivateNetwork,
         expectedOrigin: tokenOrigin,
       },
@@ -710,12 +738,14 @@ ${authUrl}
 
     // Save token
     try {
-      await this.tokenStorage.saveToken(
-        serverName,
-        token,
-        config.clientId,
-        config.tokenUrl,
-        mcpServerUrl,
+      await writeMcpCredential(this.signal, () =>
+        this.tokenStorage.saveToken(
+          serverName,
+          token,
+          config.clientId,
+          config.tokenUrl,
+          mcpServerUrl,
+        ),
       );
       debugLogger.debug('✓ Authentication successful! Token saved.');
 
@@ -737,6 +767,7 @@ ${authUrl}
         );
       }
     } catch (saveError) {
+      this.signal?.throwIfAborted();
       debugLogger.error('Failed to save auth token.', saveError);
       throw saveError;
     }
@@ -757,6 +788,7 @@ ${authUrl}
   ): Promise<string | null> {
     debugLogger.debug(`Getting valid token for server: ${serverName}`);
     const credentials = await this.tokenStorage.getCredentials(serverName);
+    this.signal?.throwIfAborted();
 
     if (!credentials) {
       debugLogger.debug(`No credentials found for server: ${serverName}`);
@@ -803,23 +835,28 @@ ${authUrl}
           newToken.expiresAt = Date.now() + newTokenResponse.expires_in * 1000;
         }
 
-        await this.tokenStorage.saveToken(
-          serverName,
-          newToken,
-          clientId,
-          credentials.tokenUrl,
-          credentials.mcpServerUrl,
+        await writeMcpCredential(this.signal, () =>
+          this.tokenStorage.saveToken(
+            serverName,
+            newToken,
+            clientId,
+            credentials.tokenUrl,
+            credentials.mcpServerUrl,
+          ),
         );
 
         return newToken.accessToken;
       } catch (error) {
+        this.signal?.throwIfAborted();
         coreEvents.emitFeedback(
           'error',
           'Failed to refresh auth token.',
           error,
         );
         // Remove invalid token
-        await this.tokenStorage.deleteCredentials(serverName);
+        await writeMcpCredential(this.signal, () =>
+          this.tokenStorage.deleteCredentials(serverName),
+        );
       }
     }
 
@@ -836,6 +873,7 @@ ${authUrl}
     refreshToken?: string;
   } | null> {
     const credentials = await this.tokenStorage.getCredentials(serverName);
+    this.signal?.throwIfAborted();
     if (!credentials) return null;
 
     let current = credentials.token;
@@ -864,22 +902,27 @@ ${authUrl}
               Date.now() + newTokenResponse.expires_in * 1000;
           }
 
-          await this.tokenStorage.saveToken(
-            serverName,
-            refreshed,
-            clientId,
-            credentials.tokenUrl,
-            credentials.mcpServerUrl,
+          await writeMcpCredential(this.signal, () =>
+            this.tokenStorage.saveToken(
+              serverName,
+              refreshed,
+              clientId,
+              credentials.tokenUrl,
+              credentials.mcpServerUrl,
+            ),
           );
 
           current = refreshed;
         } catch (error) {
+          this.signal?.throwIfAborted();
           coreEvents.emitFeedback(
             'error',
             'Failed to refresh auth token.',
             error,
           );
-          await this.tokenStorage.deleteCredentials(serverName);
+          await writeMcpCredential(this.signal, () =>
+            this.tokenStorage.deleteCredentials(serverName),
+          );
           return null;
         }
       } else {

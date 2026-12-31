@@ -22,7 +22,10 @@ import {
   type StreamableHTTPClientTransportOptions,
 } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { EnvHttpProxyAgent } from 'undici';
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import type {
+  FetchLike,
+  Transport,
+} from '@modelcontextprotocol/sdk/shared/transport.js';
 import {
   ListResourcesResultSchema,
   ListRootsRequestSchema,
@@ -82,6 +85,8 @@ import type {
   WorkspaceContext,
 } from '../utils/workspaceContext.js';
 import { getToolCallContext } from '../utils/toolCallContext.js';
+import { abortable } from '../utils/abortable.js';
+import { pendingMcpCredentialWrites } from '../mcp/credential-writes.js';
 import type { ToolRegistry } from './tool-registry.js';
 import { debugLogger } from '../utils/debugLogger.js';
 import { type MessageBus } from '../confirmation-bus/message-bus.js';
@@ -164,6 +169,7 @@ export interface RegistrySet {
  */
 export class McpClient implements McpProgressReporter {
   private client: Client | undefined;
+  private connection?: { client: Client; controller: AbortController };
   private status: MCPServerStatus = MCPServerStatus.DISCONNECTED;
   private isRefreshingTools: boolean = false;
   private pendingToolRefresh: boolean = false;
@@ -172,7 +178,12 @@ export class McpClient implements McpProgressReporter {
   private isRefreshingPrompts: boolean = false;
   private pendingPromptRefresh: boolean = false;
 
-  private readonly registeredRegistries = new Set<RegistrySet>();
+  // Keep a registry subscribed while a discovery is pending or has succeeded.
+  private readonly registeredRegistries = new Map<
+    RegistrySet,
+    { pending: number; ready: boolean }
+  >();
+  private readonly catalogVersions = { tools: 0, prompts: 0, resources: 0 };
   private readonly activeDiscoveryAbortControllers = new Set<AbortController>();
 
   private abortActiveDiscoveries(reason?: unknown): void {
@@ -196,6 +207,7 @@ export class McpClient implements McpProgressReporter {
     private readonly debugMode: boolean,
     private readonly clientVersion: string,
     private readonly onContextUpdated?: (signal?: AbortSignal) => Promise<void>,
+    private readonly shouldPublishStatus?: (status: MCPServerStatus) => boolean,
   ) {}
 
   getServerName(): string {
@@ -211,19 +223,31 @@ export class McpClient implements McpProgressReporter {
         `Can only connect when the client is disconnected, current state is ${this.status}`,
       );
     }
-    if (this.client) {
-      await this.disconnect();
-    }
-    this.updateStatus(MCPServerStatus.CONNECTING);
+    const previous = this.client ? this.disconnect() : undefined;
+    const client = createMcpClient(this.clientVersion);
+    const controller = new AbortController();
+    const { signal } = controller;
+    this.connection = { client, controller };
     try {
-      this.client = await connectToMcpServer(
-        this.clientVersion,
-        this.serverName,
-        this.serverConfig,
-        this.debugMode,
-        this.workspaceContext,
-        this.cliConfig,
+      if (previous) await previous;
+      signal.throwIfAborted();
+      this.updateStatus(MCPServerStatus.CONNECTING);
+      // Some transport starts (e.g. SSE waiting for its endpoint) and OAuth
+      // providers don't settle on close. Release their callers as well.
+      await abortable(
+        connectMcpClient(
+          client,
+          this.serverName,
+          this.serverConfig,
+          this.debugMode,
+          this.workspaceContext,
+          this.cliConfig,
+          signal,
+        ),
+        signal,
       );
+      signal.throwIfAborted();
+      this.client = client;
 
       this.registerNotificationHandlers();
 
@@ -259,8 +283,15 @@ export class McpClient implements McpProgressReporter {
 
       this.updateStatus(MCPServerStatus.CONNECTED);
     } catch (error) {
-      this.updateStatus(MCPServerStatus.DISCONNECTED);
+      if (!signal.aborted) this.updateStatus(MCPServerStatus.DISCONNECTED);
       throw error;
+    } finally {
+      if (
+        this.connection?.controller === controller &&
+        this.client !== client
+      ) {
+        this.connection = undefined;
+      }
     }
   }
 
@@ -272,7 +303,16 @@ export class McpClient implements McpProgressReporter {
     registries: RegistrySet,
   ): Promise<void> {
     this.assertConnected();
-    this.registeredRegistries.add(registries);
+    const registration = this.registeredRegistries.get(registries) ?? {
+      pending: 0,
+      ready: false,
+    };
+    registration.pending++;
+    this.registeredRegistries.set(registries, registration);
+    const initialVersions = registration.ready
+      ? undefined
+      : { ...this.catalogVersions };
+    let applying = false;
 
     const abortController = new AbortController();
     this.activeDiscoveryAbortControllers.add(abortController);
@@ -291,7 +331,8 @@ export class McpClient implements McpProgressReporter {
       const resources = await this.discoverResources({
         signal: abortController.signal,
       });
-      this.updateResourceRegistry(resources, registries.resourceRegistry);
+      abortController.signal.throwIfAborted();
+      if (this.registeredRegistries.get(registries) !== registration) return;
 
       if (
         prompts.length === 0 &&
@@ -301,6 +342,8 @@ export class McpClient implements McpProgressReporter {
         throw new Error('No prompts, tools, or resources found on the server.');
       }
 
+      applying = true;
+      this.updateResourceRegistry(resources, registries.resourceRegistry);
       for (const prompt of prompts) {
         registries.promptRegistry.registerPrompt(prompt);
       }
@@ -308,6 +351,18 @@ export class McpClient implements McpProgressReporter {
         registries.toolRegistry.registerTool(tool);
       }
       registries.toolRegistry.sortTools();
+      const firstSuccess = !registration.ready;
+      registration.ready = true;
+      // A notification during the initial read must not write into an
+      // unready registry. Refresh its catalog once it has actually joined.
+      if (firstSuccess && initialVersions) {
+        if (initialVersions.tools !== this.catalogVersions.tools)
+          void this.refreshTools();
+        if (initialVersions.prompts !== this.catalogVersions.prompts)
+          void this.refreshPrompts();
+        if (initialVersions.resources !== this.catalogVersions.resources)
+          void this.refreshResources();
+      }
 
       // Validate MCP tool names in policy rules against discovered tools
       try {
@@ -327,7 +382,25 @@ export class McpClient implements McpProgressReporter {
       }
     } finally {
       this.activeDiscoveryAbortControllers.delete(abortController);
+      registration.pending--;
+      if (
+        !registration.ready &&
+        this.registeredRegistries.get(registries) === registration
+      ) {
+        if (applying) this.clearRegistry(registries);
+        if (!registration.pending) this.registeredRegistries.delete(registries);
+      }
     }
+  }
+
+  hasDiscoveryConsumers(): boolean {
+    return this.registeredRegistries.size > 0;
+  }
+
+  private clearRegistry(registries: RegistrySet) {
+    registries.toolRegistry.removeMcpToolsByServer(this.serverName);
+    registries.promptRegistry.removePromptsByServer(this.serverName);
+    registries.resourceRegistry.removeResourcesByServer(this.serverName);
   }
 
   /**
@@ -342,6 +415,14 @@ export class McpClient implements McpProgressReporter {
    * Disconnects from the MCP server.
    */
   async disconnect(): Promise<void> {
+    // Protocol.connect binds the transport before start()/initialize. Capture
+    // its actual close promise before aborting the SDK request; the SDK can
+    // otherwise start a fire-and-forget close and discard that promise.
+    const connection = this.connection;
+    this.connection = undefined;
+    const pending = connection && connection.client !== this.client;
+    const closing = pending ? connection.client.close() : undefined;
+    if (pending) connection.controller.abort();
     this.abortActiveDiscoveries(
       new McpError(
         ErrorCode.ConnectionClosed,
@@ -355,15 +436,22 @@ export class McpClient implements McpProgressReporter {
         !this.client &&
         this.registeredRegistries.size === 0)
     ) {
+      connection?.controller.abort();
+      try {
+        await closing;
+      } finally {
+        const writes = pendingMcpCredentialWrites(
+          connection?.controller.signal,
+        );
+        if (writes) await writes;
+      }
       return;
     }
 
-    const registriesToClean = Array.from(this.registeredRegistries);
+    const registriesToClean = Array.from(this.registeredRegistries.keys());
     this.registeredRegistries.clear();
     for (const registries of registriesToClean) {
-      registries.toolRegistry.removeMcpToolsByServer(this.serverName);
-      registries.promptRegistry.removePromptsByServer(this.serverName);
-      registries.resourceRegistry.removeResourcesByServer(this.serverName);
+      this.clearRegistry(registries);
     }
 
     const wasConnected = this.status === MCPServerStatus.CONNECTED;
@@ -374,7 +462,7 @@ export class McpClient implements McpProgressReporter {
     const client = this.client;
     this.client = undefined;
 
-    try {
+    const closeActive = async () => {
       if (client) {
         try {
           await client.close();
@@ -385,7 +473,14 @@ export class McpClient implements McpProgressReporter {
           );
         }
       }
+    };
+    const activeClosing = closeActive();
+    connection?.controller.abort();
+    try {
+      await Promise.all([closing, activeClosing]);
     } finally {
+      const writes = pendingMcpCredentialWrites(connection?.controller.signal);
+      if (writes) await writes;
       if (this.status !== MCPServerStatus.DISCONNECTED) {
         this.updateStatus(MCPServerStatus.DISCONNECTED);
       }
@@ -401,7 +496,9 @@ export class McpClient implements McpProgressReporter {
 
   private updateStatus(status: MCPServerStatus): void {
     this.status = status;
-    updateMCPServerStatus(this.serverName, status);
+    if (this.shouldPublishStatus?.(status) !== false) {
+      updateMCPServerStatus(this.serverName, status);
+    }
   }
 
   private assertConnected(): void {
@@ -521,6 +618,7 @@ export class McpClient implements McpProgressReporter {
           debugLogger.log(
             `🔔 Received tool update notification from '${this.serverName}'`,
           );
+          this.catalogVersions.tools++;
           await this.refreshTools();
         },
       );
@@ -543,6 +641,7 @@ export class McpClient implements McpProgressReporter {
           debugLogger.log(
             `🔔 Received resource update notification from '${this.serverName}'`,
           );
+          this.catalogVersions.resources++;
           await this.refreshResources();
         },
       );
@@ -565,6 +664,7 @@ export class McpClient implements McpProgressReporter {
           debugLogger.log(
             `🔔 Received prompt update notification from '${this.serverName}'`,
           );
+          this.catalogVersions.prompts++;
           await this.refreshPrompts();
         },
       );
@@ -625,7 +725,8 @@ export class McpClient implements McpProgressReporter {
             signal: abortController.signal,
           });
 
-          for (const registries of this.registeredRegistries) {
+          for (const [registries, registration] of this.registeredRegistries) {
+            if (!registration.ready) continue;
             // Verification Retry: If no resources are found or resources didn't change,
             // wait briefly and try one more time. Some servers notify before they're fully ready.
             const currentResources =
@@ -649,6 +750,8 @@ export class McpClient implements McpProgressReporter {
               });
             }
 
+            if (this.registeredRegistries.get(registries) !== registration)
+              continue;
             this.updateResourceRegistry(
               newResources,
               registries.resourceRegistry,
@@ -728,7 +831,8 @@ export class McpClient implements McpProgressReporter {
             signal: abortController.signal,
           });
 
-          for (const registries of this.registeredRegistries) {
+          for (const [registries, registration] of this.registeredRegistries) {
+            if (!registration.ready) continue;
             // Verification Retry: If no prompts are found or prompts didn't change,
             // wait briefly and try one more time. Some servers notify before they're fully ready.
             const currentPrompts =
@@ -751,6 +855,8 @@ export class McpClient implements McpProgressReporter {
               });
             }
 
+            if (this.registeredRegistries.get(registries) !== registration)
+              continue;
             registries.promptRegistry.removePromptsByServer(this.serverName);
             for (const prompt of newPrompts) {
               registries.promptRegistry.registerPrompt(prompt);
@@ -824,7 +930,8 @@ export class McpClient implements McpProgressReporter {
         const timeoutId = setTimeout(() => abortController.abort(), timeoutMs);
 
         try {
-          for (const registries of this.registeredRegistries) {
+          for (const [registries, registration] of this.registeredRegistries) {
+            if (!registration.ready) continue;
             let newTools = await this.discoverTools(
               this.cliConfig,
               registries.toolRegistry.getMessageBus(),
@@ -869,6 +976,8 @@ export class McpClient implements McpProgressReporter {
               );
             }
 
+            if (this.registeredRegistries.get(registries) !== registration)
+              continue;
             registries.toolRegistry.removeMcpToolsByServer(this.serverName);
 
             for (const tool of newTools) {
@@ -1157,6 +1266,7 @@ async function handleAutomaticOAuth(
   mcpServerConfig: MCPServerConfig,
   wwwAuthenticate: string,
   cliConfig: McpContext,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   try {
     debugLogger.log(`🔐 '${mcpServerName}' requires OAuth authentication`);
@@ -1175,6 +1285,7 @@ async function handleAutomaticOAuth(
     } else {
       const discoveryOptions = {
         allowPrivateNetwork: mcpServerConfig.oauth?.allowPrivateNetwork,
+        ...(signal && { signal }),
       };
 
       // Try to discover OAuth config from the WWW-Authenticate header first
@@ -1184,6 +1295,7 @@ async function handleAutomaticOAuth(
         discoveryOptions,
       );
 
+      signal?.throwIfAborted();
       if (!oauthConfig && hasNetworkTransport(mcpServerConfig)) {
         // Fallback: try to discover OAuth config from the base URL
         const baseUrl = OAuthUtils.extractBaseUrl(serverUrl!);
@@ -1193,6 +1305,7 @@ async function handleAutomaticOAuth(
         );
       }
 
+      signal?.throwIfAborted();
       if (!oauthConfig) {
         cliConfig.emitMcpDiagnostic(
           'error',
@@ -1214,7 +1327,11 @@ async function handleAutomaticOAuth(
     debugLogger.log(
       `Starting OAuth authentication for server '${mcpServerName}'...`,
     );
-    const authProvider = new MCPOAuthProvider(new MCPOAuthTokenStorage());
+    const authProvider = new MCPOAuthProvider(
+      new MCPOAuthTokenStorage(),
+      signal,
+    );
+    signal?.throwIfAborted();
     await authProvider.authenticate(mcpServerName, oauthAuthConfig, serverUrl);
 
     debugLogger.log(
@@ -1222,6 +1339,7 @@ async function handleAutomaticOAuth(
     );
     return true;
   } catch (error) {
+    signal?.throwIfAborted();
     cliConfig.emitMcpDiagnostic(
       'error',
       `Failed to handle automatic OAuth for server '${mcpServerName}': ${getErrorMessage(error)}`,
@@ -1295,8 +1413,9 @@ function createAuthProvider(
 function createDynamicOAuthTokenProvider(
   mcpServerName: string,
   mcpServerConfig: MCPServerConfig,
+  signal?: AbortSignal,
 ): McpAuthProvider {
-  return new DynamicStoredOAuthProvider(mcpServerName, mcpServerConfig);
+  return new DynamicStoredOAuthProvider(mcpServerName, mcpServerConfig, signal);
 }
 
 /**
@@ -1313,6 +1432,7 @@ async function createTransportWithOAuth(
   mcpServerConfig: MCPServerConfig,
   accessToken: string,
   cliConfig: McpContext,
+  signal?: AbortSignal,
 ): Promise<Transport | null> {
   try {
     const headers: Record<string, string> = {
@@ -1332,6 +1452,7 @@ async function createTransportWithOAuth(
       mcpServerName,
       mcpServerConfig,
       transportOptions,
+      signal,
     );
     return transport ? new McpComplianceTransport(transport) : null;
   } catch (error) {
@@ -1925,12 +2046,14 @@ export function hasNetworkTransport(config: MCPServerConfig): boolean {
 async function getStoredOAuthToken(
   serverName: string,
   oauthConfig?: MCPOAuthConfig,
+  signal?: AbortSignal,
 ): Promise<string | null> {
   const tokenStorage = new MCPOAuthTokenStorage();
   const credentials = await tokenStorage.getCredentials(serverName);
+  signal?.throwIfAborted();
   if (!credentials) return null;
 
-  const authProvider = new MCPOAuthProvider(tokenStorage);
+  const authProvider = new MCPOAuthProvider(tokenStorage, signal);
   return authProvider.getValidToken(serverName, {
     ...oauthConfig,
     // Pass client ID if available
@@ -1948,6 +2071,7 @@ async function getStoredOAuthToken(
 function createSSETransportWithAuth(
   config: MCPServerConfig,
   accessToken?: string | null,
+  signal?: AbortSignal,
 ): SSEClientTransport {
   const headers = {
     ...config.headers,
@@ -1955,11 +2079,34 @@ function createSSETransportWithAuth(
   };
 
   const options: SSEClientTransportOptions = {};
+  if (signal) options.fetch = withConnectionSignal(globalThis.fetch, signal);
   if (Object.keys(headers).length > 0) {
     options.requestInit = { headers };
   }
 
   return new SSEClientTransport(new URL(config.url!), options);
+}
+
+/**
+ * Bind one transport to this handshake. Teardown and SDK initialize failure
+ * can both close it; both must wait for the same resource to finish closing.
+ */
+function connectTransport(
+  client: Client,
+  transport: Transport,
+  config: MCPServerConfig,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal) {
+    const close = transport.close.bind(transport);
+    let closing: Promise<void> | undefined;
+    transport.close = () => (closing ??= close());
+    signal.throwIfAborted();
+  }
+  return client.connect(transport, {
+    timeout: config.timeout ?? MCP_DEFAULT_CONNECT_TIMEOUT_MSEC,
+    signal,
+  });
 }
 
 /**
@@ -1973,12 +2120,12 @@ async function connectWithSSETransport(
   client: Client,
   config: MCPServerConfig,
   accessToken?: string | null,
+  signal?: AbortSignal,
 ): Promise<void> {
-  const transport = createSSETransportWithAuth(config, accessToken);
+  signal?.throwIfAborted();
+  const transport = createSSETransportWithAuth(config, accessToken, signal);
   try {
-    await client.connect(transport, {
-      timeout: config.timeout ?? MCP_DEFAULT_CONNECT_TIMEOUT_MSEC,
-    });
+    await connectTransport(client, transport, config, signal);
   } catch (error) {
     try {
       await transport.close();
@@ -2000,12 +2147,15 @@ async function showAuthRequiredMessage(
   serverName: string,
   cliConfig: McpContext,
   oauthConfig?: MCPOAuthConfig,
+  signal?: AbortSignal,
 ): Promise<never> {
   const hasRejectedToken = !!(await getStoredOAuthToken(
     serverName,
     oauthConfig,
+    signal,
   ));
 
+  signal?.throwIfAborted();
   const message = hasRejectedToken
     ? `MCP server '${serverName}' rejected stored OAuth token. Please re-authenticate using: /mcp auth ${serverName}`
     : `MCP server '${serverName}' requires authentication using: /mcp auth ${serverName}`;
@@ -2032,13 +2182,15 @@ async function retryWithOAuth(
   accessToken: string,
   httpReturned404: boolean,
   cliConfig: McpContext,
+  signal?: AbortSignal,
 ): Promise<void> {
+  signal?.throwIfAborted();
   if (httpReturned404) {
     // HTTP returned 404, only try SSE
     debugLogger.log(
       `Retrying SSE connection to '${serverName}' with OAuth token...`,
     );
-    await connectWithSSETransport(client, config, accessToken);
+    await connectWithSSETransport(client, config, accessToken, signal);
     debugLogger.log(
       `Successfully connected to '${serverName}' using SSE with OAuth.`,
     );
@@ -2053,6 +2205,7 @@ async function retryWithOAuth(
     config,
     accessToken,
     cliConfig,
+    signal,
   );
   if (!httpTransport) {
     throw new Error(
@@ -2061,14 +2214,13 @@ async function retryWithOAuth(
   }
 
   try {
-    await client.connect(httpTransport, {
-      timeout: config.timeout ?? MCP_DEFAULT_CONNECT_TIMEOUT_MSEC,
-    });
+    await connectTransport(client, httpTransport, config, signal);
     debugLogger.log(
       `Successfully connected to '${serverName}' using HTTP with OAuth.`,
     );
   } catch (httpError) {
     await httpTransport.close();
+    signal?.throwIfAborted();
 
     // If HTTP+OAuth returns 404 and auto-detection enabled, try SSE+OAuth
     if (
@@ -2078,7 +2230,7 @@ async function retryWithOAuth(
       !config.httpUrl
     ) {
       debugLogger.log(`HTTP with OAuth returned 404, trying SSE with OAuth...`);
-      await connectWithSSETransport(client, config, accessToken);
+      await connectWithSSETransport(client, config, accessToken, signal);
       debugLogger.log(
         `Successfully connected to '${serverName}' using SSE with OAuth.`,
       );
@@ -2130,7 +2282,18 @@ export async function connectToMcpServer(
   workspaceContext: WorkspaceContext,
   cliConfig: McpContext,
 ): Promise<Client> {
-  const mcpClient = new Client(
+  return connectMcpClient(
+    createMcpClient(clientVersion),
+    mcpServerName,
+    mcpServerConfig,
+    debugMode,
+    workspaceContext,
+    cliConfig,
+  );
+}
+
+function createMcpClient(clientVersion: string): Client {
+  return new Client(
     {
       name: 'gemini-cli-mcp-client',
       version: clientVersion,
@@ -2140,7 +2303,17 @@ export async function connectToMcpServer(
       jsonSchemaValidator: new LenientJsonSchemaValidator(),
     },
   );
+}
 
+async function connectMcpClient(
+  mcpClient: Client,
+  mcpServerName: string,
+  mcpServerConfig: MCPServerConfig,
+  debugMode: boolean,
+  workspaceContext: WorkspaceContext,
+  cliConfig: McpContext,
+  signal?: AbortSignal,
+): Promise<Client> {
   mcpClient.registerCapabilities({
     roots: {
       listChanged: true,
@@ -2180,10 +2353,15 @@ export async function connectToMcpServer(
   //
   // Be a good steward and don't just bash over onclose.
   const oldOnClose = mcpClient.onclose;
-  mcpClient.onclose = () => {
-    oldOnClose?.();
+  const stopWatching = () => {
     unlistenDirectories?.();
     unlistenDirectories = undefined;
+    signal?.removeEventListener('abort', stopWatching);
+  };
+  signal?.addEventListener('abort', stopWatching, { once: true });
+  mcpClient.onclose = () => {
+    oldOnClose?.();
+    stopWatching();
   };
 
   let firstAttemptError: Error | null = null;
@@ -2196,11 +2374,10 @@ export async function connectToMcpServer(
       mcpServerConfig,
       debugMode,
       cliConfig,
+      signal,
     );
     try {
-      await mcpClient.connect(transport, {
-        timeout: mcpServerConfig.timeout ?? MCP_DEFAULT_CONNECT_TIMEOUT_MSEC,
-      });
+      await connectTransport(mcpClient, transport, mcpServerConfig, signal);
       return mcpClient;
     } catch (error) {
       await transport.close();
@@ -2209,6 +2386,7 @@ export async function connectToMcpServer(
       throw error;
     }
   } catch (initialError) {
+    signal?.throwIfAborted();
     let error = initialError;
 
     // Check if this is a 401 error FIRST (before attempting SSE fallback)
@@ -2236,7 +2414,12 @@ export async function connectToMcpServer(
         await connectWithSSETransport(
           mcpClient,
           mcpServerConfig,
-          await getStoredOAuthToken(mcpServerName, mcpServerConfig.oauth),
+          await getStoredOAuthToken(
+            mcpServerName,
+            mcpServerConfig.oauth,
+            signal,
+          ),
+          signal,
         );
 
         debugLogger.log(
@@ -2244,6 +2427,7 @@ export async function connectToMcpServer(
         );
         return mcpClient;
       } catch (sseFallbackError) {
+        signal?.throwIfAborted();
         // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
         sseError = sseFallbackError as Error;
 
@@ -2278,6 +2462,7 @@ export async function connectToMcpServer(
           mcpServerName,
           cliConfig,
           mcpServerConfig.oauth,
+          signal,
         );
       }
 
@@ -2314,7 +2499,9 @@ export async function connectToMcpServer(
             headers: {
               Accept: acceptHeader,
             },
-            signal: AbortSignal.timeout(5000),
+            signal: signal
+              ? AbortSignal.any([signal, AbortSignal.timeout(5000)])
+              : AbortSignal.timeout(5000),
           });
 
           if (response.status === 401) {
@@ -2334,6 +2521,7 @@ export async function connectToMcpServer(
         }
       }
 
+      signal?.throwIfAborted();
       if (wwwAuthenticate) {
         debugLogger.log(
           `Received 401 with www-authenticate header: ${wwwAuthenticate}`,
@@ -2345,12 +2533,15 @@ export async function connectToMcpServer(
           mcpServerConfig,
           wwwAuthenticate,
           cliConfig,
+          signal,
         );
+        signal?.throwIfAborted();
         if (oauthSuccess) {
           // Retry connection with OAuth token
           const accessToken = await getStoredOAuthToken(
             mcpServerName,
             mcpServerConfig.oauth,
+            signal,
           );
           if (!accessToken) {
             throw new Error(
@@ -2365,6 +2556,7 @@ export async function connectToMcpServer(
             accessToken,
             httpReturned404,
             cliConfig,
+            signal,
           );
           return mcpClient;
         } else {
@@ -2382,6 +2574,7 @@ export async function connectToMcpServer(
             mcpServerName,
             cliConfig,
             mcpServerConfig.oauth,
+            signal,
           );
         }
 
@@ -2408,6 +2601,7 @@ export async function connectToMcpServer(
             const baseUrl = `${serverUrl.protocol}//${serverUrl.host}`;
             const discoveryOptions = {
               allowPrivateNetwork: mcpServerConfig.oauth?.allowPrivateNetwork,
+              ...(signal && { signal }),
             };
 
             // Try to discover OAuth configuration from the base URL
@@ -2426,6 +2620,7 @@ export async function connectToMcpServer(
             }
           }
 
+          signal?.throwIfAborted();
           if (oauthAuthConfig) {
             // Perform OAuth authentication
             // Pass the server URL for proper discovery
@@ -2436,6 +2631,7 @@ export async function connectToMcpServer(
             );
             const authProvider = new MCPOAuthProvider(
               new MCPOAuthTokenStorage(),
+              signal,
             );
             await authProvider.authenticate(
               mcpServerName,
@@ -2443,10 +2639,12 @@ export async function connectToMcpServer(
               authServerUrl,
             );
 
+            signal?.throwIfAborted();
             // Retry connection with OAuth token
             const accessToken = await getStoredOAuthToken(
               mcpServerName,
               mcpServerConfig.oauth,
+              signal,
             );
             if (!accessToken) {
               throw new Error(
@@ -2454,12 +2652,14 @@ export async function connectToMcpServer(
               );
             }
 
+            signal?.throwIfAborted();
             // Create transport with OAuth token
             const oauthTransport = await createTransportWithOAuth(
               mcpServerName,
               mcpServerConfig,
               accessToken,
               cliConfig,
+              signal,
             );
             if (!oauthTransport) {
               throw new Error(
@@ -2468,10 +2668,12 @@ export async function connectToMcpServer(
             }
 
             try {
-              await mcpClient.connect(oauthTransport, {
-                timeout:
-                  mcpServerConfig.timeout ?? MCP_DEFAULT_CONNECT_TIMEOUT_MSEC,
-              });
+              await connectTransport(
+                mcpClient,
+                oauthTransport,
+                mcpServerConfig,
+                signal,
+              );
               // Connection successful with OAuth
               return mcpClient;
             } catch (error) {
@@ -2549,6 +2751,21 @@ export function enhanceMissingSandboxNpmError(
   return enhanced;
 }
 
+// The SDK also fetches OAuth metadata outside the transport's own request.
+// Closing the connection must abort those requests and any later retries.
+function withConnectionSignal(
+  fetch: FetchLike,
+  signal: AbortSignal,
+): FetchLike {
+  return (url, init) => {
+    signal.throwIfAborted();
+    return fetch(url, {
+      ...init,
+      signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
+    });
+  };
+}
+
 /**
  * Helper function to create the appropriate transport based on config
  * This handles the logic for httpUrl/url/type consistently
@@ -2559,6 +2776,7 @@ function createUrlTransport(
   transportOptions:
     | StreamableHTTPClientTransportOptions
     | SSEClientTransportOptions,
+  signal?: AbortSignal,
 ): StreamableHTTPClientTransport | SSEClientTransport {
   // Create a proxy-aware fetcher that respects NO_PROXY for this MCP server
   // This is especially important for local MCP servers (localhost, 127.0.0.1)
@@ -2594,6 +2812,10 @@ function createUrlTransport(
     },
   };
 
+  if (signal) {
+    httpOptions.fetch = withConnectionSignal(httpOptions.fetch!, signal);
+  }
+
   // Priority 1: httpUrl (deprecated)
   if (mcpServerConfig.httpUrl) {
     if (mcpServerConfig.url) {
@@ -2618,7 +2840,12 @@ function createUrlTransport(
     } else if (mcpServerConfig.type === 'sse') {
       return new SSEClientTransport(
         new URL(mcpServerConfig.url),
-        transportOptions,
+        signal
+          ? {
+              ...transportOptions,
+              fetch: withConnectionSignal(baseFetch, signal),
+            }
+          : transportOptions,
       );
     }
   }
@@ -2640,6 +2867,7 @@ export async function createTransport(
   mcpServerConfig: MCPServerConfig,
   debugMode: boolean,
   cliConfig: McpContext,
+  signal?: AbortSignal,
 ): Promise<Transport> {
   const noUrl = !mcpServerConfig.url && !mcpServerConfig.httpUrl;
   if (noUrl) {
@@ -2664,9 +2892,11 @@ export async function createTransport(
     const headers: Record<string, string> =
       (await authProvider?.getRequestHeaders?.()) ?? {};
 
+    signal?.throwIfAborted();
     if (authProvider === undefined) {
       const tokenStorage = new MCPOAuthTokenStorage();
       const credentials = await tokenStorage.getCredentials(mcpServerName);
+      signal?.throwIfAborted();
       const shouldUseDynamicOAuthProvider = !!credentials;
 
       if (!shouldUseDynamicOAuthProvider && mcpServerConfig.oauth?.enabled) {
@@ -2685,6 +2915,7 @@ export async function createTransport(
         authProvider = createDynamicOAuthTokenProvider(
           mcpServerName,
           mcpServerConfig,
+          signal,
         );
       }
     }
@@ -2701,7 +2932,12 @@ export async function createTransport(
     };
 
     return new McpComplianceTransport(
-      createUrlTransport(mcpServerName, mcpServerConfig, transportOptions),
+      createUrlTransport(
+        mcpServerName,
+        mcpServerConfig,
+        transportOptions,
+        signal,
+      ),
     );
   }
 

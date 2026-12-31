@@ -587,7 +587,11 @@ export async function exchangeCodeForToken(
   codeVerifier: string,
   redirectPort: number,
   resource?: string,
-  options?: { allowPrivateNetwork?: boolean; expectedOrigin?: string },
+  options?: {
+    allowPrivateNetwork?: boolean;
+    expectedOrigin?: string;
+    signal?: AbortSignal;
+  },
 ): Promise<OAuthTokenResponse> {
   const redirectUri = getRedirectUri(config, redirectPort);
 
@@ -620,7 +624,9 @@ export async function exchangeCodeForToken(
     expectedOrigin: options?.expectedOrigin,
   });
 
+  options?.signal?.throwIfAborted();
   const response = await fetch(validatedTokenUrl, {
+    ...(options?.signal && { signal: options.signal }),
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
@@ -650,7 +656,11 @@ export async function refreshAccessToken(
   refreshToken: string,
   tokenUrl: string,
   resource?: string,
-  options?: { allowPrivateNetwork?: boolean; expectedOrigin?: string },
+  options?: {
+    allowPrivateNetwork?: boolean;
+    expectedOrigin?: string;
+    signal?: AbortSignal;
+  },
 ): Promise<OAuthTokenResponse> {
   const params = new URLSearchParams({
     grant_type: 'refresh_token',
@@ -683,7 +693,9 @@ export async function refreshAccessToken(
     expectedOrigin: options?.expectedOrigin,
   });
 
+  options?.signal?.throwIfAborted();
   const response = await fetch(validatedTokenUrl, {
+    ...(options?.signal && { signal: options.signal }),
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',

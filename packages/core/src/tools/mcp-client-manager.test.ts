@@ -15,7 +15,8 @@ import {
 } from 'vitest';
 import { McpClientManager } from './mcp-client-manager.js';
 import { McpClient, MCPDiscoveryState, MCPServerStatus } from './mcp-client.js';
-import type { ToolRegistry } from './tool-registry.js';
+import { setImmediate } from 'node:timers/promises';
+import { ToolRegistry } from './tool-registry.js';
 import type { Config, GeminiCLIExtension } from '../config/config.js';
 import { MCPServerConfig } from '../config/config.js';
 import type { PromptRegistry } from '../prompts/prompt-registry.js';
@@ -97,6 +98,95 @@ describe('McpClientManager', () => {
     expect(mockedMcpClient.connect).toHaveBeenCalledOnce();
     expect(mockedMcpClient.discoverInto).toHaveBeenCalledOnce();
     expect(mockConfig.refreshMcpContext).toHaveBeenCalledOnce();
+  });
+
+  describe('concurrent inline MCP servers', () => {
+    const server = { command: 'node' };
+    const registries = () => ({
+      toolRegistry: new ToolRegistry(mockConfig, toolRegistry.getMessageBus()),
+      promptRegistry: mockConfig.getPromptRegistry(),
+      resourceRegistry: mockConfig.getResourceRegistry(),
+    });
+
+    function holdConnection() {
+      let release!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      mockedMcpClient.connect.mockImplementationOnce(async () => {
+        mockedMcpClient.getStatus.mockReturnValue(MCPServerStatus.CONNECTING);
+        await ready;
+        mockedMcpClient.getStatus.mockReturnValue(MCPServerStatus.CONNECTED);
+      });
+      return release;
+    }
+
+    it.each(['same tick', 'during handshake'])(
+      'shares the connection but discovers into both registries: %s',
+      async (timing) => {
+        const manager = new McpClientManager('0.0.1', mockConfig);
+        const [a, b] = [registries(), registries()];
+        const release = holdConnection();
+        const first = manager.maybeDiscoverMcpServer('s', server, a);
+        if (timing === 'during handshake') await setImmediate();
+        const second = manager.maybeDiscoverMcpServer('s', server, b);
+        await setImmediate();
+        const earlyDiscoveries = mockedMcpClient.discoverInto.mock.calls.length;
+        release();
+        await Promise.all([first, second]);
+
+        expect(McpClient).toHaveBeenCalledOnce();
+        expect(mockedMcpClient.connect).toHaveBeenCalledOnce();
+        expect(earlyDiscoveries).toBe(0);
+        const targets = mockedMcpClient.discoverInto.mock.calls.map(
+          ([, target]) => target,
+        );
+        expect(targets).toHaveLength(2);
+        expect(targets).toContain(a);
+        expect(targets).toContain(b);
+        await manager.stop();
+        expect(mockedMcpClient.disconnect).toHaveBeenCalledOnce();
+      },
+    );
+
+    it('retries after a shared connection failure', async () => {
+      const manager = new McpClientManager('0.0.1', mockConfig);
+      mockedMcpClient.connect.mockRejectedValueOnce(new Error('not ready'));
+      await Promise.all([
+        manager.maybeDiscoverMcpServer('s', server, registries()),
+        manager.maybeDiscoverMcpServer('s', server, registries()),
+      ]);
+      expect(mockedMcpClient.connect).toHaveBeenCalledOnce();
+      expect(mockedMcpClient.discoverInto).not.toHaveBeenCalled();
+      expect(mockedMcpClient.disconnect).toHaveBeenCalledOnce();
+      expect(manager.getLastError('s')).toContain('not ready');
+
+      await manager.maybeDiscoverMcpServer('s', server, registries());
+      expect(mockedMcpClient.connect).toHaveBeenCalledTimes(2);
+      expect(mockedMcpClient.discoverInto).toHaveBeenCalledOnce();
+    });
+
+    it('closes a handshake retired by stop without discovering into stale registries', async () => {
+      const manager = new McpClientManager('0.0.1', mockConfig);
+      const release = holdConnection();
+      const discovery = manager.maybeDiscoverMcpServer(
+        's',
+        server,
+        registries(),
+      );
+      await setImmediate();
+      const stopped = manager.stop();
+      await setImmediate();
+      const disconnectedBeforeHandshake =
+        mockedMcpClient.disconnect.mock.calls.length;
+      release();
+      await Promise.all([discovery, stopped]);
+      expect(disconnectedBeforeHandshake).toBe(1);
+
+      expect(mockedMcpClient.disconnect).toHaveBeenCalledOnce();
+      expect(mockedMcpClient.discoverInto).not.toHaveBeenCalled();
+      expect(manager.getMcpServerCount()).toBe(0);
+    });
   });
 
   it('should batch context refresh when starting multiple servers', async () => {

@@ -25,14 +25,17 @@ export class DynamicStoredOAuthProvider implements OAuthClientProvider {
   };
 
   private clientInfo?: OAuthClientInformation;
-  private readonly oauthProvider = new MCPOAuthProvider();
+  private readonly oauthProvider: MCPOAuthProvider;
   private cachedToken?: OAuthTokens;
   private tokenExpiryTime?: number;
 
   constructor(
     private readonly serverName: string,
     private readonly serverConfig: MCPServerConfig,
-  ) {}
+    signal?: AbortSignal,
+  ) {
+    this.oauthProvider = new MCPOAuthProvider(undefined, signal);
+  }
 
   clientInformation(): OAuthClientInformation | undefined {
     return this.clientInfo;

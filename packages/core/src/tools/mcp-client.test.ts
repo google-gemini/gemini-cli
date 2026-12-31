@@ -41,6 +41,7 @@ import {
   populateMcpServerCommand,
   discoverPrompts,
   type McpContext,
+  type RegistrySet,
 } from './mcp-client.js';
 import { McpComplianceTransport } from './mcp-compliance-transport.js';
 import type { ToolRegistry } from './tool-registry.js';
@@ -147,6 +148,69 @@ describe('mcp-client', () => {
   });
 
   describe('McpClient', () => {
+    it.each(['resolves', 'rejects'])(
+      'closes a pending handshake without waiting for a late SDK call that %s',
+      async (outcome) => {
+        let start!: () => void;
+        let finish!: () => void;
+        let fail!: (error: Error) => void;
+        let close!: () => void;
+        const started = new Promise<void>((resolve) => {
+          start = resolve;
+        });
+        const handshake = new Promise<void>((resolve, reject) => {
+          finish = resolve;
+          fail = reject;
+        });
+        const closed = new Promise<void>((resolve) => {
+          close = resolve;
+        });
+        const sdk = {
+          registerCapabilities: vi.fn(),
+          setRequestHandler: vi.fn(),
+          connect: vi.fn(() => {
+            start();
+            return handshake;
+          }),
+          close: vi.fn(() => closed),
+          setNotificationHandler: vi.fn(),
+        };
+        vi.mocked(ClientLib.Client).mockReturnValue(
+          sdk as unknown as ClientLib.Client,
+        );
+        const client = new McpClient(
+          'server',
+          { command: 'peer' },
+          workspaceContext,
+          MOCK_CONTEXT,
+          false,
+          'test',
+        );
+        const connection = client.connect();
+        const settled = vi.fn();
+        void connection.then(settled, settled);
+        await started;
+        const disconnected = vi.fn();
+        const stopping = client.disconnect().then(disconnected);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const closing = sdk.close.mock.calls.length;
+        const stoppedBeforeClose = disconnected.mock.calls.length;
+        close();
+        await stopping;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const released = settled.mock.calls.length;
+        if (outcome === 'resolves') finish();
+        else fail(new Error('late peer failure'));
+        await Promise.allSettled([connection]);
+        expect(closing).toBe(1);
+        expect(stoppedBeforeClose).toBe(0);
+        expect(released).toBe(1);
+        expect(client.getStatus()).toBe('disconnected');
+        expect(sdk.setNotificationHandler).not.toHaveBeenCalled();
+        expect(MOCK_CONTEXT.emitMcpDiagnostic).not.toHaveBeenCalled();
+      },
+    );
+
     it('should discover tools', async () => {
       const mockedClient = {
         connect: vi.fn(),
@@ -1283,6 +1347,14 @@ describe('mcp-client', () => {
   });
 
   describe('Dynamic Tool Updates', () => {
+    // These tests isolate notifications after the initial discovery has succeeded.
+    const registerReady = (client: McpClient, registries: RegistrySet) => {
+      client['registeredRegistries'].set(registries, {
+        pending: 0,
+        ready: true,
+      });
+    };
+
     it('should set up notification handler if server supports tool list changes', async () => {
       const mockedClient = {
         connect: vi.fn(),
@@ -1324,8 +1396,7 @@ describe('mcp-client', () => {
       );
 
       await client.connect();
-      // INJECTED REGISTRIES
-      (client as any).registeredRegistries?.add({
+      registerReady(client, {
         toolRegistry: mockedToolRegistry,
         promptRegistry: {
           getPromptsByServer: vi.fn().mockReturnValue([]),
@@ -1372,8 +1443,7 @@ describe('mcp-client', () => {
       );
 
       await client.connect();
-      // INJECTED REGISTRIES
-      (client as any).registeredRegistries?.add({
+      registerReady(client, {
         toolRegistry: {
           getToolsByServer: vi.fn().mockReturnValue([]),
           registerTool: vi.fn(),
@@ -1426,8 +1496,7 @@ describe('mcp-client', () => {
       );
 
       await client.connect();
-      // INJECTED REGISTRIES
-      (client as any).registeredRegistries?.add({
+      registerReady(client, {
         toolRegistry: {
           getToolsByServer: vi.fn().mockReturnValue([]),
           registerTool: vi.fn(),
@@ -1505,8 +1574,7 @@ describe('mcp-client', () => {
 
       // 1. Connect (sets up listener)
       await client.connect();
-      // INJECTED REGISTRIES
-      (client as any).registeredRegistries?.add({
+      registerReady(client, {
         toolRegistry: mockedToolRegistry,
         promptRegistry: {} as PromptRegistry,
         resourceRegistry: {
@@ -1586,8 +1654,7 @@ describe('mcp-client', () => {
       );
 
       await client.connect();
-      // INJECTED REGISTRIES
-      (client as any).registeredRegistries?.add({
+      registerReady(client, {
         toolRegistry: mockedToolRegistry,
         promptRegistry: {} as PromptRegistry,
         resourceRegistry: {} as ResourceRegistry,
@@ -1675,15 +1742,13 @@ describe('mcp-client', () => {
       );
 
       await clientA.connect();
-      // INJECTED REGISTRIES
-      (clientA as any).registeredRegistries?.add({
+      registerReady(clientA, {
         toolRegistry: mockedToolRegistry,
         promptRegistry: {} as PromptRegistry,
         resourceRegistry: {} as ResourceRegistry,
       });
       await clientB.connect();
-      // INJECTED REGISTRIES
-      (clientB as any).registeredRegistries?.add({
+      registerReady(clientB, {
         toolRegistry: mockedToolRegistry,
         promptRegistry: {} as PromptRegistry,
         resourceRegistry: {} as ResourceRegistry,
@@ -1779,8 +1844,7 @@ describe('mcp-client', () => {
       );
 
       await client.connect();
-      // INJECTED REGISTRIES
-      (client as any).registeredRegistries?.add({
+      registerReady(client, {
         toolRegistry: mockedToolRegistry,
         promptRegistry: {
           getPromptsByServer: vi.fn().mockReturnValue([]),
@@ -1859,8 +1923,7 @@ describe('mcp-client', () => {
       );
 
       await client.connect();
-      // INJECTED REGISTRIES
-      (client as any).registeredRegistries?.add({
+      registerReady(client, {
         toolRegistry: mockedToolRegistry,
         promptRegistry: {
           getPromptsByServer: vi.fn().mockReturnValue([]),
@@ -3170,6 +3233,39 @@ describe('connectToMcpServer with OAuth', () => {
     await cleanupTmpDir(testWorkspace);
     workspaceContext = null as unknown as WorkspaceContext;
     vi.clearAllMocks();
+  });
+
+  it('does not connect or prompt after a retired credential lookup returns', async () => {
+    let release!: () => void;
+    const credentials = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(mockTokenStorage.getCredentials).mockImplementationOnce(
+      async () => {
+        await credentials;
+        return null;
+      },
+    );
+    const context = { ...MOCK_CONTEXT, emitMcpDiagnostic: vi.fn() };
+    const client = new McpClient(
+      'old',
+      { url: 'http://localhost/mcp', oauth: { enabled: true } },
+      workspaceContext,
+      context,
+      false,
+      'test',
+    );
+    const cancelled = client.connect().catch((error: unknown) => error);
+    await vi.waitFor(() =>
+      expect(mockTokenStorage.getCredentials).toHaveBeenCalledOnce(),
+    );
+    await client.disconnect();
+    await expect(cancelled).resolves.toMatchObject({ name: 'AbortError' });
+    release();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(mockedClient.connect).not.toHaveBeenCalled();
+    expect(mockAuthProvider.authenticate).not.toHaveBeenCalled();
+    expect(context.emitMcpDiagnostic).not.toHaveBeenCalled();
   });
 
   it('should handle automatic OAuth flow on 401 with www-authenticate header', async () => {

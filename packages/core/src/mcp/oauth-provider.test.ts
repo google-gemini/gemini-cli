@@ -1276,6 +1276,43 @@ describe('MCPOAuthProvider', () => {
       expect(result).toBeDefined();
     });
 
+    it.each(['success', 'failure'])(
+      'does not save or delete credentials after a retired refresh: %s',
+      async (result) => {
+        const storage = new MCPOAuthTokenStorage();
+        vi.mocked(storage.getCredentials).mockResolvedValue({
+          serverName: 'retired',
+          token: { ...mockToken, expiresAt: 0 },
+          clientId: 'test',
+          tokenUrl: mockConfig.tokenUrl,
+          updatedAt: 0,
+        });
+        vi.mocked(storage.isTokenExpired).mockReturnValue(true);
+        const controller = new AbortController();
+        const provider = new MCPOAuthProvider(storage, controller.signal);
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const refresh = vi
+          .spyOn(provider, 'refreshAccessToken')
+          .mockImplementation(async () => {
+            await gate;
+            if (result === 'failure') throw new Error('late refresh error');
+            return mockTokenResponse;
+          });
+        const outcome = provider
+          .getValidTokenWithMetadata('retired', mockConfig)
+          .catch((error: unknown) => error);
+        await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+        controller.abort();
+        release();
+        await expect(outcome).resolves.toMatchObject({ name: 'AbortError' });
+        expect(storage.saveToken).not.toHaveBeenCalled();
+        expect(storage.deleteCredentials).not.toHaveBeenCalled();
+      },
+    );
+
     it('should return null when token is expired and no refresh token is available', async () => {
       const expiredCredentials = {
         serverName: 'test-server',
@@ -1559,6 +1596,25 @@ describe('MCPOAuthProvider', () => {
       expect(getConsentForOauth).toHaveBeenCalledWith(
         expect.stringContaining('production-server'),
       );
+    });
+
+    it('never starts a callback or opens the browser after consent for a retired connection', async () => {
+      let answer!: (allowed: boolean) => void;
+      const consent = new Promise<boolean>((resolve) => {
+        answer = resolve;
+      });
+      vi.mocked(getConsentForOauth).mockReturnValueOnce(consent);
+      const controller = new AbortController();
+      const provider = new MCPOAuthProvider(undefined, controller.signal);
+      const outcome = provider
+        .authenticate('retired', mockConfig)
+        .catch((error: unknown) => error);
+      await vi.waitFor(() => expect(getConsentForOauth).toHaveBeenCalled());
+      controller.abort();
+      answer(true);
+      await expect(outcome).resolves.toMatchObject({ name: 'AbortError' });
+      expect(http.createServer).not.toHaveBeenCalled();
+      expect(mockOpenBrowserSecurely).not.toHaveBeenCalled();
     });
 
     it('should call openBrowserSecurely when consent is granted', async () => {
