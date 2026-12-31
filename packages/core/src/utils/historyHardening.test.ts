@@ -23,6 +23,31 @@ describe('hardenHistory', () => {
     expect(hardenHistory([])).toEqual([]);
   });
 
+  it('should not mutate the input history when injecting sentinels', () => {
+    const history: HistoryTurn[] = [
+      { id: '1', content: { role: 'user', parts: [{ text: 'do it' }] } },
+      {
+        id: '2',
+        content: {
+          role: 'model',
+          parts: [{ functionCall: { id: 'c1', name: 'myTool', args: {} } }],
+        },
+      },
+      { id: '3', content: { role: 'user', parts: [{ text: 'next' }] } },
+    ];
+    const snapshot = JSON.parse(JSON.stringify(history)) as HistoryTurn[];
+
+    const hardened = hardenHistory(history);
+
+    // The sentinel response exists in the hardened output...
+    const hardenedParts = hardened.flatMap((t) => t.content.parts ?? []);
+    expect(
+      hardenedParts.some((p) => p.functionResponse?.id === 'c1'),
+    ).toBe(true);
+    // ...but the caller's history is untouched.
+    expect(history).toEqual(snapshot);
+  });
+
   it('should coalesce adjacent turns of the same role', () => {
     const history: HistoryTurn[] = [
       { id: '1', content: { role: 'user', parts: [{ text: 'hello' }] } },
