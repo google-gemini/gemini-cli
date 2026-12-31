@@ -40,6 +40,7 @@ const DEFAULT_HOOK_TIMEOUT = 60000;
  */
 const EXIT_CODE_SUCCESS = 0;
 const EXIT_CODE_NON_BLOCKING_ERROR = 1;
+const EXIT_CODE_BLOCKING_ERROR = 2;
 
 /**
  * Hook runner that executes command hooks
@@ -473,6 +474,29 @@ export class HookRunner {
               exitCode || EXIT_CODE_SUCCESS,
             );
             outputFormat = 'text';
+          }
+        }
+
+        // Exit code 2 always blocks, whatever the hook printed
+        if (exitCode === EXIT_CODE_BLOCKING_ERROR) {
+          const fallbackReason = 'Hook blocked execution (exit code 2)';
+          // Empty output, JSON primitives and arrays have no HookOutput fields
+          if (!output || Array.isArray(output)) {
+            output = this.convertPlainTextToHookOutput(
+              stderr.trim() || textToParse || fallbackReason,
+              exitCode,
+            );
+            outputFormat = 'text';
+          } else {
+            output = {
+              ...output,
+              decision: output.decision === 'block' ? 'block' : 'deny',
+              // stderr is a separate reason only when the JSON came from stdout
+              reason:
+                (typeof output.reason === 'string' && output.reason.trim()) ||
+                (stdout.trim() && stderr.trim()) ||
+                fallbackReason,
+            };
           }
         }
 

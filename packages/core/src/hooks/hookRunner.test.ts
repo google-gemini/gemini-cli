@@ -7,6 +7,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { HookRunner } from './hookRunner.js';
+import { HookAggregator } from './hookAggregator.js';
 import {
   HookEventName,
   HookType,
@@ -1018,6 +1019,79 @@ describe('HookRunner', () => {
 
       expect(result.success).toBe(true);
       expect(result.output).toEqual(mockOutput);
+    });
+  });
+
+  describe('exit code 2 (System Block)', () => {
+    const fallback = 'Hook blocked execution (exit code 2)';
+
+    const run = (stdout: string, stderr: string, exitCode: number | null) => {
+      const emit =
+        (name: string, value: unknown) =>
+        (event: string, callback: (arg: unknown) => void) => {
+          if (event === name) {
+            setImmediate(() => callback(value));
+          }
+        };
+      mockSpawn.mockStdoutOn.mockImplementation(emit('data', stdout));
+      mockSpawn.mockStderrOn.mockImplementation(emit('data', stderr));
+      mockSpawn.mockProcessOn.mockImplementation(emit('close', exitCode));
+      return hookRunner.executeHook(
+        { type: HookType.Command, command: './hooks/test.sh' },
+        HookEventName.BeforeTool,
+        mockInput,
+      );
+    };
+
+    it.each([
+      ['', '', 'deny', fallback, 'text'],
+      ['{"reason":"why"}', '', 'deny', 'why', 'json'],
+      ['{"decision":"allow"}', 'why\n', 'deny', 'why', 'json'],
+      ['{"decision":"block"}', 'why', 'block', 'why', 'json'],
+      ['\n', '{"decision":"ask"}', 'deny', fallback, 'json'],
+      ['{"reason":123}', 'why', 'deny', 'why', 'json'],
+      ['{"reason":"  "}', '', 'deny', fallback, 'json'],
+      ['["err"]', '', 'deny', '["err"]', 'text'],
+      ['123', 'why\n', 'deny', 'why', 'text'],
+    ])(
+      'should block with stdout %j and stderr %j',
+      async (stdout, stderr, decision, reason, outputFormat) => {
+        const result = await run(stdout, stderr, 2);
+        expect(result).toMatchObject({ success: false, outputFormat });
+        expect(result.output).toEqual({ decision, reason });
+      },
+    );
+
+    it('should keep continue: false and stopReason', async () => {
+      const stop = { continue: false, stopReason: 'halt' };
+      const { output } = await run(JSON.stringify(stop), '', 2);
+      expect(output).toEqual({ ...stop, decision: 'deny', reason: fallback });
+    });
+
+    it.each([0, 1, 3, null])('should not touch exit %s', async (exitCode) => {
+      const result = await run('', '', exitCode);
+      expect(result.output).toBeUndefined();
+      expect(result.outputFormat).toBeUndefined();
+    });
+
+    it('should block a real command that silently exits 2', async () => {
+      const actual =
+        await vi.importActual<typeof import('node:child_process')>(
+          'node:child_process',
+        );
+      vi.mocked(spawn).mockImplementationOnce(actual.spawn);
+      const result = await hookRunner.executeHook(
+        { type: HookType.Command, command: 'exit 2' },
+        HookEventName.BeforeTool,
+        { ...mockInput, cwd: process.cwd() },
+      );
+      const { finalOutput } = new HookAggregator().aggregateResults(
+        [result],
+        HookEventName.BeforeTool,
+      );
+      const blockingError = finalOutput?.getBlockingError();
+      expect(blockingError?.blocked).toBe(true);
+      expect(blockingError?.reason).toBeTruthy();
     });
   });
 });
