@@ -272,7 +272,12 @@ export class McpClient implements McpProgressReporter {
     registries: RegistrySet,
   ): Promise<void> {
     this.assertConnected();
-    this.registeredRegistries.add(registries);
+    const alreadyRegistered = Array.from(this.registeredRegistries).some(
+      (registered) => this.isSameRegistrySet(registered, registries),
+    );
+    if (!alreadyRegistered) {
+      this.registeredRegistries.add(registries);
+    }
 
     const abortController = new AbortController();
     this.activeDiscoveryAbortControllers.add(abortController);
@@ -330,12 +335,25 @@ export class McpClient implements McpProgressReporter {
     }
   }
 
+  private isSameRegistrySet(a: RegistrySet, b: RegistrySet): boolean {
+    return (
+      a === b ||
+      (a.toolRegistry === b.toolRegistry &&
+        a.promptRegistry === b.promptRegistry &&
+        a.resourceRegistry === b.resourceRegistry)
+    );
+  }
+
   /**
    * Unregisters registries so this client will no longer update them when it receives
    * list_changed notifications from the server.
    */
   removeRegistries(registries: RegistrySet): void {
-    this.registeredRegistries.delete(registries);
+    for (const registered of this.registeredRegistries) {
+      if (this.isSameRegistrySet(registered, registries)) {
+        this.registeredRegistries.delete(registered);
+      }
+    }
   }
 
   /**

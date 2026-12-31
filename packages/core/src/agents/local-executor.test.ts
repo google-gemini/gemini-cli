@@ -51,6 +51,7 @@ vi.mock('../tools/mcp-client-manager.js', () => ({
 }));
 
 import { debugLogger } from '../utils/debugLogger.js';
+import { coreEvents } from '../utils/events.js';
 import { runWithToolCallContext } from '../utils/toolCallContext.js';
 import { LocalAgentExecutor, type ActivityCallback } from './local-executor.js';
 import { makeFakeConfig } from '../test-utils/config.js';
@@ -5211,6 +5212,186 @@ describe('LocalAgentExecutor', () => {
         expect(memoryPart?.text).not.toContain('<extension_context>');
         expect(memoryPart?.text).not.toContain('Extension memory rule');
       });
+    });
+  });
+
+  describe('Environment Context', () => {
+    it('should skip getDirectoryContextString when includeDirectoryTree is false', async () => {
+      vi.spyOn(mockConfig, 'getIncludeDirectoryTree').mockReturnValue(false);
+      const definition = createTestDefinition();
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { finalResult: 'done' },
+          id: 'call1',
+        },
+      ]);
+
+      await executor.run({ goal: 'test' }, signal);
+
+      expect(mockedGetDirectoryContextString).not.toHaveBeenCalled();
+      const systemInstruction = MockedGeminiChat.mock.calls[0]?.[1];
+      expect(systemInstruction).toContain('# Environment Context');
+      expect(systemInstruction).toContain('- **Workspace Directories:**');
+      expect(systemInstruction).not.toContain('Mocked Environment Context');
+    });
+
+    it('should include getDirectoryContextString when includeDirectoryTree is true', async () => {
+      vi.spyOn(mockConfig, 'getIncludeDirectoryTree').mockReturnValue(true);
+      const definition = createTestDefinition();
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      mockModelResponse([
+        {
+          name: COMPLETE_TASK_TOOL_NAME,
+          args: { finalResult: 'done' },
+          id: 'call1',
+        },
+      ]);
+
+      await executor.run({ goal: 'test' }, signal);
+
+      expect(mockedGetDirectoryContextString).toHaveBeenCalledTimes(1);
+      const systemInstruction = MockedGeminiChat.mock.calls[0]?.[1];
+      expect(systemInstruction).toContain('Mocked Environment Context');
+    });
+  });
+
+  describe('Retry Progress Activity', () => {
+    it('should surface matching retry attempts as THOUGHT_CHUNK activity and ignore unrelated promptIds', async () => {
+      const definition = createTestDefinition();
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      mockSendMessageStream.mockImplementationOnce(
+        async (_key, _parts, callPromptId: string) =>
+          (async function* () {
+            // Unrelated promptId (e.g., main agent or sibling subagent) must be ignored
+            coreEvents.emitRetryAttempt({
+              attempt: 1,
+              maxAttempts: 10,
+              delayMs: 5000,
+              model: 'gemini-test-model',
+              status: 429,
+              role: LlmRole.MAIN,
+              promptId: 'other-agent#0',
+            });
+            // Matching 429 rate-limit retry
+            coreEvents.emitRetryAttempt({
+              attempt: 1,
+              maxAttempts: 10,
+              delayMs: 5400,
+              model: 'gemini-test-model',
+              status: 429,
+              role: LlmRole.SUBAGENT,
+              promptId: callPromptId,
+            });
+            // Matching 503 server error retry
+            coreEvents.emitRetryAttempt({
+              attempt: 2,
+              maxAttempts: 10,
+              delayMs: 10000,
+              model: 'gemini-test-model',
+              status: 503,
+              role: LlmRole.SUBAGENT,
+              promptId: callPromptId,
+            });
+            // Matching generic transient error retry
+            coreEvents.emitRetryAttempt({
+              attempt: 3,
+              maxAttempts: 10,
+              delayMs: 200,
+              model: 'gemini-test-model',
+              role: LlmRole.SUBAGENT,
+              promptId: callPromptId,
+            });
+            yield {
+              type: StreamEventType.CHUNK,
+              value: createMockResponseChunk(
+                [],
+                [
+                  {
+                    name: COMPLETE_TASK_TOOL_NAME,
+                    args: { finalResult: 'done' },
+                    id: 'call1',
+                  },
+                ],
+              ),
+            } as StreamEvent;
+          })(),
+      );
+
+      await executor.run({ goal: 'test retries' }, signal);
+
+      const thoughtTexts = activities
+        .filter((a) => a.type === 'THOUGHT_CHUNK')
+        .map((a) => String(a.data['text']));
+
+      expect(thoughtTexts).toEqual([
+        'Rate limited; retrying (1/10) in 5s...',
+        'Server error (503); retrying (2/10) in 10s...',
+        'Transient error; retrying (3/10) in 1s...',
+      ]);
+
+      // Listener must be detached after callModel completes
+      const countBefore = activities.length;
+      const usedPromptId = mockSendMessageStream.mock.calls[0]?.[2] as string;
+      coreEvents.emitRetryAttempt({
+        attempt: 4,
+        maxAttempts: 10,
+        delayMs: 5000,
+        model: 'gemini-test-model',
+        status: 429,
+        role: LlmRole.SUBAGENT,
+        promptId: usedPromptId,
+      });
+      expect(activities.length).toBe(countBefore);
+    });
+
+    it('should detach retry listener when model streaming throws an error', async () => {
+      const definition = createTestDefinition();
+      const executor = await LocalAgentExecutor.create(
+        definition,
+        mockConfig,
+        onActivity,
+      );
+
+      let capturedPromptId = '';
+      mockSendMessageStream.mockImplementationOnce(
+        async (_key, _parts, callPromptId: string) => {
+          capturedPromptId = callPromptId;
+          throw new Error('stream failure');
+        },
+      );
+
+      await expect(executor.run({ goal: 'fail' }, signal)).rejects.toThrow(
+        'stream failure',
+      );
+
+      const countBefore = activities.length;
+      coreEvents.emitRetryAttempt({
+        attempt: 1,
+        maxAttempts: 10,
+        delayMs: 5000,
+        model: 'gemini-test-model',
+        status: 429,
+        role: LlmRole.SUBAGENT,
+        promptId: capturedPromptId,
+      });
+      expect(activities.length).toBe(countBefore);
     });
   });
 });

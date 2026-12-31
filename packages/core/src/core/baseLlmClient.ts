@@ -328,10 +328,23 @@ export class BaseLlmClient {
       const apiCall = () => {
         const firstAttempt = isFirstAttempt;
         isFirstAttempt = false;
-        // Ensure we use the current active model
+        // Ensure we use the current active model or any runtime fallback override
         // in case a fallback occurred in a previous attempt.
         const activeModel = this.config.getActiveModel();
-        if (activeModel !== initialActiveModel) {
+        const fallbackOverride = !firstAttempt
+          ? this.config.getFallbackOverride?.(currentModel)
+          : undefined;
+        if (fallbackOverride && fallbackOverride !== currentModel) {
+          initialActiveModel = activeModel;
+          const { model: resolvedModel, generateContentConfig } =
+            this.config.modelConfigService.getResolvedConfig({
+              ...modelConfigKey,
+              model: fallbackOverride,
+            });
+          currentModel = resolvedModel;
+          currentGenerateContentConfig = generateContentConfig;
+          currentAvailabilityMaxAttempts = undefined;
+        } else if (activeModel !== initialActiveModel) {
           initialActiveModel = activeModel;
           // Re-resolve config if model changed during retry
           const { model: resolvedModel, generateContentConfig } =

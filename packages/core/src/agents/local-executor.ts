@@ -89,6 +89,11 @@ import { LRUCache } from 'mnemonist';
 import { parseThought } from '../utils/thoughtUtils.js';
 import { type z } from 'zod';
 import { debugLogger } from '../utils/debugLogger.js';
+import {
+  coreEvents,
+  CoreEvent,
+  type RetryAttemptPayload,
+} from '../utils/events.js';
 import { getModelConfigAlias } from './registry.js';
 import { getVersion } from '../utils/version.js';
 import { getToolCallContext } from '../utils/toolCallContext.js';
@@ -1179,76 +1184,97 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
 
     const role = LlmRole.SUBAGENT;
 
-    const responseStream = await chat.sendMessageStream(
-      {
-        model: modelToUse,
-        overrideScope: this.definition.name,
-      },
-      message.parts || [],
-      promptId,
-      signal,
-      role,
-    );
-
     const shouldDeduplicateFunctionCalls =
       this.context.config.isContextManagementEnabled?.() ?? false;
     const functionCalls: FunctionCall[] = [];
     const functionCallIndexById = new Map<string, number>();
     let textResponse = '';
 
-    for await (const resp of responseStream) {
-      if (signal.aborted) break;
-
-      if (resp.type === StreamEventType.RETRY) {
-        // Discard partial output and tool calls from the failed stream attempt
-        // before the retry begins so stale calls do not corrupt chat history.
-        functionCalls.length = 0;
-        functionCallIndexById.clear();
-        textResponse = '';
-        continue;
+    const onRetryAttempt = (payload: RetryAttemptPayload) => {
+      if (payload.promptId !== promptId) {
+        return;
       }
+      const delaySec = Math.max(1, Math.round(payload.delayMs / 1000));
+      const reason =
+        payload.status === 429
+          ? 'Rate limited'
+          : payload.status && payload.status >= 500
+            ? `Server error (${payload.status})`
+            : 'Transient error';
+      this.emitActivity('THOUGHT_CHUNK', {
+        text: `${reason}; retrying (${payload.attempt}/${payload.maxAttempts}) in ${delaySec}s...`,
+      });
+    };
 
-      if (resp.type === StreamEventType.CHUNK) {
-        const chunk = resp.value;
-        const parts = chunk.candidates?.[0]?.content?.parts;
+    coreEvents.on(CoreEvent.RetryAttempt, onRetryAttempt);
+    try {
+      const responseStream = await chat.sendMessageStream(
+        {
+          model: modelToUse,
+          overrideScope: this.definition.name,
+        },
+        message.parts || [],
+        promptId,
+        signal,
+        role,
+      );
 
-        // Extract and emit any subject "thought" content from the model.
-        const { subject } = parseThought(
-          parts?.find((p) => p.thought)?.text || '',
-        );
-        if (subject) {
-          this.emitActivity('THOUGHT_CHUNK', { text: subject });
+      for await (const resp of responseStream) {
+        if (signal.aborted) break;
+
+        if (resp.type === StreamEventType.RETRY) {
+          // Discard partial output and tool calls from the failed stream attempt
+          // before the retry begins so stale calls do not corrupt chat history.
+          functionCalls.length = 0;
+          functionCallIndexById.clear();
+          textResponse = '';
+          continue;
         }
 
-        // Collect any function calls requested by the model. When context
-        // management is enabled, GeminiChat deduplicates calls by ID via
-        // finalFunctionCallsMap, so mirror that here; in legacy mode,
-        // GeminiChat retains all streamed calls without deduplication.
-        if (chunk.functionCalls) {
-          for (const fc of chunk.functionCalls) {
-            if (shouldDeduplicateFunctionCalls && fc.id) {
-              const existingIndex = functionCallIndexById.get(fc.id);
-              if (existingIndex !== undefined) {
-                functionCalls[existingIndex] = fc;
-                continue;
+        if (resp.type === StreamEventType.CHUNK) {
+          const chunk = resp.value;
+          const parts = chunk.candidates?.[0]?.content?.parts;
+
+          // Extract and emit any subject "thought" content from the model.
+          const { subject } = parseThought(
+            parts?.find((p) => p.thought)?.text || '',
+          );
+          if (subject) {
+            this.emitActivity('THOUGHT_CHUNK', { text: subject });
+          }
+
+          // Collect any function calls requested by the model. When context
+          // management is enabled, GeminiChat deduplicates calls by ID via
+          // finalFunctionCallsMap, so mirror that here; in legacy mode,
+          // GeminiChat retains all streamed calls without deduplication.
+          if (chunk.functionCalls) {
+            for (const fc of chunk.functionCalls) {
+              if (shouldDeduplicateFunctionCalls && fc.id) {
+                const existingIndex = functionCallIndexById.get(fc.id);
+                if (existingIndex !== undefined) {
+                  functionCalls[existingIndex] = fc;
+                  continue;
+                }
+                functionCallIndexById.set(fc.id, functionCalls.length);
               }
-              functionCallIndexById.set(fc.id, functionCalls.length);
+              functionCalls.push(fc);
             }
-            functionCalls.push(fc);
+          }
+
+          // Handle text response (non-thought text)
+          const text =
+            parts
+              ?.filter((p) => !p.thought && p.text)
+              .map((p) => p.text)
+              .join('') || '';
+
+          if (text) {
+            textResponse += text;
           }
         }
-
-        // Handle text response (non-thought text)
-        const text =
-          parts
-            ?.filter((p) => !p.thought && p.text)
-            .map((p) => p.text)
-            .join('') || '';
-
-        if (text) {
-          textResponse += text;
-        }
       }
+    } finally {
+      coreEvents.off(CoreEvent.RetryAttempt, onRetryAttempt);
     }
 
     return { functionCalls, textResponse, modelToUse };
@@ -1686,9 +1712,19 @@ export class LocalAgentExecutor<TOutput extends z.ZodTypeAny> {
       finalPrompt += `\n\n${renderUserMemory(systemMemory)}`;
     }
 
-    // Append environment context (CWD and folder structure).
-    const dirContext = await getDirectoryContextString(this.context.config);
-    finalPrompt += `\n\n# Environment Context\n${dirContext}`;
+    // Append environment context (CWD and optional folder structure).
+    if (this.context.config.getIncludeDirectoryTree?.() ?? true) {
+      const dirContext = await getDirectoryContextString(this.context.config);
+      finalPrompt += `\n\n# Environment Context\n${dirContext}`;
+    } else {
+      const workspaceDirectories = this.context.config
+        .getWorkspaceContext()
+        .getDirectories();
+      const dirList = workspaceDirectories
+        .map((dir) => `  - ${dir}`)
+        .join('\n');
+      finalPrompt += `\n\n# Environment Context\n- **Workspace Directories:**\n${dirList}`;
+    }
 
     const approvalMode = this.context.config.getApprovalMode();
     if (approvalMode === ApprovalMode.PLAN) {

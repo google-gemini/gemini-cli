@@ -1084,6 +1084,68 @@ describe('retryWithBackoff', () => {
       expect(fn).toHaveBeenCalledTimes(3);
       expect(onPersistent429).toHaveBeenCalledTimes(1);
     });
+
+    it('should bound onPersistent429 retries on capacity exhaustion to prevent an infinite loop', async () => {
+      const capacityError = new TerminalQuotaError(
+        'Resource has been exhausted (e.g. MODEL_CAPACITY_EXHAUSTED).',
+        {
+          code: 429,
+          message: 'MODEL_CAPACITY_EXHAUSTED',
+          details: [
+            {
+              '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+              reason: 'MODEL_CAPACITY_EXHAUSTED',
+            },
+          ],
+        },
+        undefined,
+        'MODEL_CAPACITY_EXHAUSTED',
+      );
+
+      const fn = vi.fn().mockRejectedValue(capacityError);
+      const onPersistent429 = vi.fn().mockResolvedValue(true);
+
+      const promise = retryWithBackoff(fn, {
+        maxAttempts: 5,
+        initialDelayMs: 1,
+        maxDelayMs: 2,
+        onPersistent429,
+      });
+
+      await Promise.all([
+        expect(promise).rejects.toThrow(TerminalQuotaError),
+        vi.runAllTimersAsync(),
+      ]);
+      // 2 silent retries + 1 initial fallback trigger + 5 fallback retries = 8 total calls
+      expect(onPersistent429).toHaveBeenCalledTimes(5);
+      expect(fn).toHaveBeenCalledTimes(8);
+    });
+
+    it('should bound onPersistent429 retries on persistent RetryableQuotaError to prevent an infinite loop', async () => {
+      const retryableError = new RetryableQuotaError(
+        'Rate limit exceeded',
+        { code: 429, message: 'Rate limit exceeded', details: [] },
+        0,
+      );
+
+      const fn = vi.fn().mockRejectedValue(retryableError);
+      const onPersistent429 = vi.fn().mockResolvedValue(true);
+
+      const promise = retryWithBackoff(fn, {
+        maxAttempts: 2,
+        initialDelayMs: 1,
+        maxDelayMs: 2,
+        onPersistent429,
+      });
+
+      await Promise.all([
+        expect(promise).rejects.toThrow(RetryableQuotaError),
+        vi.runAllTimersAsync(),
+      ]);
+      // Initial 2 attempts + 5 fallback cycles of 2 attempts each = 12 total calls
+      expect(onPersistent429).toHaveBeenCalledTimes(5);
+      expect(fn).toHaveBeenCalledTimes(12);
+    });
   });
 
   describe('ValidationRequiredError handling', () => {

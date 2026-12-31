@@ -4341,6 +4341,89 @@ describe('GeminiChat', () => {
       );
     });
 
+    it('switches to fallback override model on retry even when activeModel did not change', async () => {
+      // Active model stays 'model-b' throughout (e.g. main agent is on Flash while
+      // a subagent tries Pro and handleFallback registers Pro -> Flash override).
+      vi.mocked(mockConfig.getActiveModel).mockReturnValue('model-b');
+      let overrideTarget: string | undefined;
+      mockConfig.getFallbackOverride = vi.fn((model: string) =>
+        model === 'model-a' ? overrideTarget : undefined,
+      );
+
+      vi.mocked(
+        mockConfig.modelConfigService.getResolvedConfig,
+      ).mockImplementation((key) => {
+        if (key.model === 'model-b') {
+          return makeResolvedModelConfig('model-b', { temperature: 0.9 });
+        }
+        return makeResolvedModelConfig('model-a', { temperature: 0.1 });
+      });
+
+      mockRetryWithBackoff.mockImplementation(async (apiCall) => {
+        await apiCall(); // first attempt on model-a
+        overrideTarget = 'model-b'; // handleFallback registers runtime override without changing activeModel
+        return apiCall(); // retry must switch to model-b
+      });
+
+      const firstResponse = (async function* () {
+        yield {
+          candidates: [
+            {
+              content: { parts: [{ text: 'first' }], role: 'model' },
+              finishReason: 'STOP',
+            },
+          ],
+        } as unknown as GenerateContentResponse;
+      })();
+      const secondResponse = (async function* () {
+        yield {
+          candidates: [
+            {
+              content: { parts: [{ text: 'second' }], role: 'model' },
+              finishReason: 'STOP',
+            },
+          ],
+        } as unknown as GenerateContentResponse;
+      })();
+      vi.mocked(mockContentGenerator.generateContentStream)
+        .mockResolvedValueOnce(firstResponse)
+        .mockResolvedValueOnce(secondResponse);
+
+      const stream = await chat.sendMessageStream(
+        { model: 'model-a' },
+        'test',
+        'prompt-fallback-override',
+        new AbortController().signal,
+        LlmRole.SUBAGENT,
+      );
+      for await (const _ of stream) {
+        // consume
+      }
+
+      expect(
+        mockContentGenerator.generateContentStream,
+      ).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({
+          model: 'model-a',
+          config: expect.objectContaining({ temperature: 0.1 }),
+        }),
+        expect.any(String),
+        LlmRole.SUBAGENT,
+      );
+      expect(
+        mockContentGenerator.generateContentStream,
+      ).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          model: 'model-b',
+          config: expect.objectContaining({ temperature: 0.9 }),
+        }),
+        expect.any(String),
+        LlmRole.SUBAGENT,
+      );
+    });
+
     it('re-selects fallback model on retry when retry_once marks attempted model unavailable without changing activeModel', async () => {
       let activeModel = 'model-a';
       vi.mocked(mockConfig.getActiveModel).mockImplementation(

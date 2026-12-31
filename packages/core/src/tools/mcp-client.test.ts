@@ -1280,6 +1280,178 @@ describe('mcp-client', () => {
         'test-server',
       );
     });
+
+    it('should remove registries when removeRegistries is called with a different wrapper object holding the same registry instances', async () => {
+      const mockedClient = {
+        connect: vi.fn(),
+        close: vi.fn(),
+        registerCapabilities: vi.fn(),
+        setRequestHandler: vi.fn(),
+        setNotificationHandler: vi.fn(),
+        getServerCapabilities: vi.fn().mockReturnValue({ tools: {} }),
+        listTools: vi.fn().mockResolvedValue({
+          tools: [
+            {
+              name: 'testTool',
+              inputSchema: { type: 'object', properties: {} },
+            },
+          ],
+        }),
+        listPrompts: vi.fn().mockResolvedValue({ prompts: [] }),
+        listResources: vi.fn().mockResolvedValue({ resources: [] }),
+      };
+      vi.mocked(ClientLib.Client).mockReturnValue(
+        mockedClient as unknown as ClientLib.Client,
+      );
+      vi.spyOn(SdkClientStdioLib, 'StdioClientTransport').mockReturnValue(
+        {} as SdkClientStdioLib.StdioClientTransport,
+      );
+
+      const createRegistries = () => ({
+        toolRegistry: {
+          registerTool: vi.fn(),
+          sortTools: vi.fn(),
+          getToolsByServer: vi.fn().mockReturnValue([]),
+          removeMcpToolsByServer: vi.fn(),
+          getMessageBus: vi.fn().mockReturnValue(undefined),
+        } as unknown as ToolRegistry,
+        promptRegistry: {
+          registerPrompt: vi.fn(),
+          getPromptsByServer: vi.fn().mockReturnValue([]),
+          removePromptsByServer: vi.fn(),
+        } as unknown as PromptRegistry,
+        resourceRegistry: {
+          setResourcesForServer: vi.fn(),
+          removeResourcesByServer: vi.fn(),
+        } as unknown as ResourceRegistry,
+      });
+
+      const mainRegistries = createRegistries();
+      const subagentRegistries = createRegistries();
+
+      const client = new McpClient(
+        'test-server',
+        { command: 'test-command' },
+        workspaceContext,
+        MOCK_CONTEXT,
+        false,
+        '0.0.1',
+      );
+      await client.connect();
+
+      await client.discoverInto(MOCK_CONTEXT, {
+        toolRegistry: mainRegistries.toolRegistry,
+        promptRegistry: mainRegistries.promptRegistry,
+        resourceRegistry: mainRegistries.resourceRegistry,
+      });
+      await client.discoverInto(MOCK_CONTEXT, {
+        toolRegistry: subagentRegistries.toolRegistry,
+        promptRegistry: subagentRegistries.promptRegistry,
+        resourceRegistry: subagentRegistries.resourceRegistry,
+      });
+
+      // Remove subagent registries using a freshly constructed object literal
+      client.removeRegistries({
+        toolRegistry: subagentRegistries.toolRegistry,
+        promptRegistry: subagentRegistries.promptRegistry,
+        resourceRegistry: subagentRegistries.resourceRegistry,
+      });
+
+      await client.disconnect();
+
+      // Removed subagent registries must not be retained or touched on disconnect
+      expect(
+        subagentRegistries.toolRegistry.removeMcpToolsByServer,
+      ).not.toHaveBeenCalled();
+      expect(
+        subagentRegistries.promptRegistry.removePromptsByServer,
+      ).not.toHaveBeenCalled();
+      expect(
+        subagentRegistries.resourceRegistry.removeResourcesByServer,
+      ).not.toHaveBeenCalled();
+
+      // Main registries must remain registered and cleaned up on disconnect
+      expect(
+        mainRegistries.toolRegistry.removeMcpToolsByServer,
+      ).toHaveBeenCalledWith('test-server');
+      expect(
+        mainRegistries.promptRegistry.removePromptsByServer,
+      ).toHaveBeenCalledWith('test-server');
+      expect(
+        mainRegistries.resourceRegistry.removeResourcesByServer,
+      ).toHaveBeenCalledWith('test-server');
+    });
+
+    it('should deduplicate repeated discoverInto registrations for the same registry instances', async () => {
+      const mockedClient = {
+        connect: vi.fn(),
+        close: vi.fn(),
+        registerCapabilities: vi.fn(),
+        setRequestHandler: vi.fn(),
+        setNotificationHandler: vi.fn(),
+        getServerCapabilities: vi.fn().mockReturnValue({ tools: {} }),
+        listTools: vi.fn().mockResolvedValue({
+          tools: [
+            {
+              name: 'testTool',
+              inputSchema: { type: 'object', properties: {} },
+            },
+          ],
+        }),
+        listPrompts: vi.fn().mockResolvedValue({ prompts: [] }),
+        listResources: vi.fn().mockResolvedValue({ resources: [] }),
+      };
+      vi.mocked(ClientLib.Client).mockReturnValue(
+        mockedClient as unknown as ClientLib.Client,
+      );
+      vi.spyOn(SdkClientStdioLib, 'StdioClientTransport').mockReturnValue(
+        {} as SdkClientStdioLib.StdioClientTransport,
+      );
+
+      const toolRegistry = {
+        registerTool: vi.fn(),
+        sortTools: vi.fn(),
+        getToolsByServer: vi.fn().mockReturnValue([]),
+        removeMcpToolsByServer: vi.fn(),
+        getMessageBus: vi.fn().mockReturnValue(undefined),
+      } as unknown as ToolRegistry;
+      const promptRegistry = {
+        registerPrompt: vi.fn(),
+        getPromptsByServer: vi.fn().mockReturnValue([]),
+        removePromptsByServer: vi.fn(),
+      } as unknown as PromptRegistry;
+      const resourceRegistry = {
+        setResourcesForServer: vi.fn(),
+        removeResourcesByServer: vi.fn(),
+      } as unknown as ResourceRegistry;
+
+      const client = new McpClient(
+        'test-server',
+        { command: 'test-command' },
+        workspaceContext,
+        MOCK_CONTEXT,
+        false,
+        '0.0.1',
+      );
+      await client.connect();
+
+      await client.discoverInto(MOCK_CONTEXT, {
+        toolRegistry,
+        promptRegistry,
+        resourceRegistry,
+      });
+      await client.discoverInto(MOCK_CONTEXT, {
+        toolRegistry,
+        promptRegistry,
+        resourceRegistry,
+      });
+
+      await client.disconnect();
+
+      expect(toolRegistry.removeMcpToolsByServer).toHaveBeenCalledTimes(1);
+      expect(promptRegistry.removePromptsByServer).toHaveBeenCalledTimes(1);
+      expect(resourceRegistry.removeResourcesByServer).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('Dynamic Tool Updates', () => {

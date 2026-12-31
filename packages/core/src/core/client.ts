@@ -1206,7 +1206,20 @@ export class GeminiClient {
         isFirstAttempt = false;
         // AvailabilityService
         const active = this.config.getActiveModel();
-        if (active !== initialActiveModel) {
+        const fallbackOverride = !firstAttempt
+          ? this.config.getFallbackOverride?.(currentAttemptModel)
+          : undefined;
+        if (fallbackOverride && fallbackOverride !== currentAttemptModel) {
+          initialActiveModel = active;
+          const { model: resolvedModel, generateContentConfig } =
+            this.config.modelConfigService.getResolvedConfig({
+              ...modelConfigKey,
+              model: fallbackOverride,
+            });
+          currentAttemptModel = resolvedModel;
+          currentAttemptGenerateContentConfig = generateContentConfig;
+          currentAvailabilityMaxAttempts = undefined;
+        } else if (active !== initialActiveModel) {
           initialActiveModel = active;
           // Re-resolve config if model changed
           const { model: resolvedModel, generateContentConfig } =

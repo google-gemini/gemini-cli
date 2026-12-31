@@ -305,6 +305,90 @@ describe('useQuotaAndFallback', () => {
       expect(result.current.proQuotaRequest).toBeNull();
     });
 
+    it('should prompt instead of auto-returning retry_once in low verbosity mode when failedModel === fallbackModel for capacity exhaustion', async () => {
+      const { result } = await renderHook(() =>
+        useQuotaAndFallback({
+          config: mockConfig,
+          historyManager: mockHistoryManager,
+          userTier: UserTierId.STANDARD,
+          setModelSwitchedFromQuotaError: mockSetModelSwitchedFromQuotaError,
+          onShowAuthSelection: mockOnShowAuthSelection,
+          paidTier: null,
+          settings: mockSettings,
+          errorVerbosity: 'low',
+        }),
+      );
+
+      const handler = setFallbackHandlerSpy.mock
+        .calls[0][0] as FallbackModelHandler;
+      let promise: Promise<FallbackIntent | null>;
+      act(() => {
+        promise = handler(
+          DEFAULT_GEMINI_FLASH_MODEL,
+          DEFAULT_GEMINI_FLASH_MODEL,
+          new TerminalQuotaError(
+            'flash capacity exhausted',
+            mockGoogleApiError,
+            undefined,
+            'MODEL_CAPACITY_EXHAUSTED',
+          ),
+        );
+      });
+
+      expect(result.current.proQuotaRequest).not.toBeNull();
+      expect(result.current.proQuotaRequest?.failedModel).toBe(
+        DEFAULT_GEMINI_FLASH_MODEL,
+      );
+      expect(result.current.proQuotaRequest?.fallbackModel).toBe(
+        DEFAULT_GEMINI_FLASH_MODEL,
+      );
+      expect(result.current.proQuotaRequest?.isCapacityExceeded).toBe(true);
+
+      act(() => {
+        result.current.handleProQuotaChoice('retry_later');
+      });
+      expect(await promise!).toBe('retry_later');
+    });
+
+    it('should prompt instead of auto-returning retry_once in low verbosity mode when failedModel === fallbackModel for retryable quota error', async () => {
+      const { result } = await renderHook(() =>
+        useQuotaAndFallback({
+          config: mockConfig,
+          historyManager: mockHistoryManager,
+          userTier: UserTierId.STANDARD,
+          setModelSwitchedFromQuotaError: mockSetModelSwitchedFromQuotaError,
+          onShowAuthSelection: mockOnShowAuthSelection,
+          paidTier: null,
+          settings: mockSettings,
+          errorVerbosity: 'low',
+        }),
+      );
+
+      const handler = setFallbackHandlerSpy.mock
+        .calls[0][0] as FallbackModelHandler;
+      let promise: Promise<FallbackIntent | null>;
+      act(() => {
+        promise = handler(
+          DEFAULT_GEMINI_FLASH_MODEL,
+          DEFAULT_GEMINI_FLASH_MODEL,
+          new RetryableQuotaError('retryable quota', mockGoogleApiError, 5),
+        );
+      });
+
+      expect(result.current.proQuotaRequest).not.toBeNull();
+      expect(result.current.proQuotaRequest?.failedModel).toBe(
+        DEFAULT_GEMINI_FLASH_MODEL,
+      );
+      expect(result.current.proQuotaRequest?.fallbackModel).toBe(
+        DEFAULT_GEMINI_FLASH_MODEL,
+      );
+
+      act(() => {
+        result.current.handleProQuotaChoice('retry_later');
+      });
+      expect(await promise!).toBe('retry_later');
+    });
+
     it('should show high demand message for MODEL_CAPACITY_EXHAUSTED', async () => {
       const { result } = await renderHook(() =>
         useQuotaAndFallback({
