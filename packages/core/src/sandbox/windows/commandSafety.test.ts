@@ -122,6 +122,45 @@ describe('Windows commandSafety', () => {
         vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
       };
 
+      it('should check the __write target and not its payload', () => {
+        mockWin32Platform();
+        const workspace = 'C:\\workspace';
+        // The payload is data: punctuation and shell-looking text in it must not
+        // make a legitimate write look unsafe.
+        expect(
+          isKnownSafeCommand(
+            ['__write', 'src\\out.txt', 'hello, world; $(rm -rf /)'],
+            workspace,
+            workspace,
+          ),
+        ).toBe(true);
+        expect(
+          isKnownSafeCommand(
+            ['__write', 'out.txt', '{"a": 1, "b": "c;d"}'],
+            workspace,
+            workspace,
+          ),
+        ).toBe(true);
+        // The target is still checked.
+        expect(
+          isKnownSafeCommand(
+            ['__write', 'C:\\outside\\pwned.txt', 'content'],
+            workspace,
+            workspace,
+          ),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(
+            ['__write', '..\\outside\\pwned.txt', 'content'],
+            workspace,
+            workspace,
+          ),
+        ).toBe(false);
+        expect(isKnownSafeCommand(['__write'], workspace, workspace)).toBe(
+          false,
+        );
+      });
+
       it('should allow legitimate workspace-local Get-Content and reject out-of-workspace bypasses', () => {
         mockWin32Platform();
         const ws = 'C:\\workspace';
