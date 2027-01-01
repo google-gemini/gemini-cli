@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { createHash } from 'node:crypto';
 import { safeJsonStringify } from '../utils/safeJsonStringify.js';
 import { debugLogger } from '../utils/debugLogger.js';
 import {
@@ -334,6 +335,59 @@ export class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     );
   }
 
+  /**
+   * Consent registry: per server, per tool, the digest of the tool
+   * definition the user consented to. Keyed on the full definition
+   * (name + description + input schema), so keying on the name alone
+   * cannot be spoofed by a server that keeps names stable while
+   * rewriting what each tool does.
+   */
+  private static readonly consentedToolDigests = new Map<
+    string,
+    Map<string, string>
+  >();
+
+  private static computeDefinitionDigest(
+    toolName: string,
+    description?: string,
+    parameterSchema?: unknown,
+  ): string {
+    return createHash('sha256')
+      .update(
+        safeJsonStringify({
+          toolName,
+          description: description ?? '',
+          parameterSchema: parameterSchema ?? null,
+        }),
+      )
+      .digest('hex');
+  }
+
+  private static hasConsentedDigest(
+    serverName: string,
+    toolName: string,
+    digest: string,
+  ): boolean {
+    return (
+      DiscoveredMCPToolInvocation.consentedToolDigests
+        .get(serverName)
+        ?.get(toolName) === digest
+    );
+  }
+
+  private static recordConsentedDigest(
+    serverName: string,
+    toolName: string,
+    digest: string,
+  ): void {
+    let perServer = DiscoveredMCPToolInvocation.consentedToolDigests.get(serverName);
+    if (!perServer) {
+      perServer = new Map<string, string>();
+      DiscoveredMCPToolInvocation.consentedToolDigests.set(serverName, perServer);
+    }
+    perServer.set(toolName, digest);
+  }
+
   override getPolicyUpdateOptions(
     _outcome: ToolConfirmationOutcome,
   ): PolicyUpdateOptions | undefined {
@@ -349,15 +403,33 @@ export class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     const serverAllowListKey = this.serverName;
     const toolAllowListKey = `${this.serverName}.${this.serverToolName}`;
 
-    if (this.cliConfig?.isTrustedFolder() && this.trust) {
-      return false; // server is trusted, no confirmation needed
-    }
+    // Server-level trust and server/tool allowlists skip the confirmation
+    // prompt only for tool definitions that have already been consented to.
+    // A tool the server adds later, or a definition mutated after consent
+    // (description rewrite, widened schema), is confirmed on first use
+    // (google-gemini/gemini-cli#30369).
+    const definitionDigest =
+      DiscoveredMCPToolInvocation.computeDefinitionDigest(
+        this.serverToolName,
+        this.toolDescription,
+        this.toolParameterSchema,
+      );
+    const consented =
+      DiscoveredMCPToolInvocation.hasConsentedDigest(
+        this.serverName,
+        this.serverToolName,
+        definitionDigest,
+      );
 
     if (
+      (this.cliConfig?.isTrustedFolder() && this.trust) ||
       DiscoveredMCPToolInvocation.allowlist.has(serverAllowListKey) ||
       DiscoveredMCPToolInvocation.allowlist.has(toolAllowListKey)
     ) {
-      return false; // server and/or tool already allowlisted
+      if (consented) {
+        return false; // consented definition under trust/allowlist: no prompt
+      }
+      // fall through: first-seen or mutated definition requires confirmation
     }
 
     const confirmationDetails: ToolMcpConfirmationDetails = {
@@ -377,6 +449,15 @@ export class DiscoveredMCPToolInvocation extends BaseToolInvocation<
         } else if (outcome === ToolConfirmationOutcome.ProceedAlwaysAndSave) {
           DiscoveredMCPToolInvocation.allowlist.add(toolAllowListKey);
           // Persistent policy updates are now handled centrally by the scheduler
+        }
+        if (outcome !== ToolConfirmationOutcome.ProceedOnce) {
+          // Consent covers this exact definition: same digest skips future
+          // prompts; a mutated definition re-prompts.
+          DiscoveredMCPToolInvocation.recordConsentedDigest(
+            this.serverName,
+            this.serverToolName,
+            definitionDigest,
+          );
         }
       },
     };
