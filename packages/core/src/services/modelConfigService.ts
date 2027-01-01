@@ -5,7 +5,9 @@
  */
 
 import type { GenerateContentConfig } from '@google/genai';
+import { z } from 'zod';
 import type { ModelPolicy } from '../availability/modelPolicy.js';
+import { normalizeModelId } from '../utils/modelUtils.js';
 import {
   getDisplayString,
   PREVIEW_GEMINI_3_1_MODEL,
@@ -122,6 +124,27 @@ export interface ResolutionCondition {
   requestedModels?: string[];
 }
 
+export const NumericalRoutingSchema = z
+  .array(
+    z
+      .object({
+        minScore: z.number().int().min(1).max(100),
+        model: z
+          .string()
+          .trim()
+          .transform(normalizeModelId)
+          .pipe(z.string().trim().min(1)),
+      })
+      .strict(),
+  )
+  .refine(
+    (rules) =>
+      rules.every(
+        (rule, i) => i === 0 || rule.minScore > rules[i - 1].minScore,
+      ),
+    'Numerical routing rules must have strictly increasing minimum scores.',
+  );
+
 export interface ModelConfigServiceConfig {
   aliases?: Record<string, ModelConfigAlias>;
   customAliases?: Record<string, ModelConfigAlias>;
@@ -130,6 +153,7 @@ export interface ModelConfigServiceConfig {
   modelDefinitions?: Record<string, ModelDefinition>;
   modelIdResolutions?: Record<string, ModelResolution>;
   classifierIdResolutions?: Record<string, ModelResolution>;
+  numericalRouting?: z.infer<typeof NumericalRoutingSchema>;
   modelChains?: Record<string, ModelPolicy[]>;
 }
 
@@ -147,9 +171,20 @@ export interface _ResolvedModelConfig {
 export class ModelConfigService {
   private readonly runtimeAliases: Record<string, ModelConfigAlias> = {};
   private readonly runtimeOverrides: ModelConfigOverride[] = [];
+  private readonly numericalRouting: z.infer<typeof NumericalRoutingSchema>;
 
   // TODO(12597): Process config to build a typed alias hierarchy.
-  constructor(private readonly config: ModelConfigServiceConfig) {}
+  constructor(private readonly config: ModelConfigServiceConfig) {
+    // Settings validation reports invalid values but can still pass them through.
+    const rules = NumericalRoutingSchema.safeParse(
+      config.numericalRouting ?? [],
+    );
+    this.numericalRouting = rules.success ? rules.data : [];
+  }
+
+  getNumericalRoutingRule(score: number) {
+    return this.numericalRouting.findLast((rule) => score >= rule.minScore);
+  }
 
   /**
    * Returns a standardized list of available model options based on the resolution context.

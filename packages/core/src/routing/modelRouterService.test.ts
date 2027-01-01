@@ -194,6 +194,17 @@ describe('ModelRouterService', () => {
       );
     });
 
+    it('logs the matched rule threshold instead of the default threshold', async () => {
+      vi.spyOn(mockCompositeStrategy, 'route').mockResolvedValue({
+        ...strategyDecision,
+        metadata: { ...strategyDecision.metadata, classifierThreshold: 30 },
+      });
+
+      await service.route(mockContext);
+
+      expect(vi.mocked(ModelRoutingEvent).mock.calls[0].at(-1)).toBe('30');
+    });
+
     it('should log a telemetry event and return fallback on a failed decision', async () => {
       const testError = new Error('Strategy failed');
       vi.spyOn(mockCompositeStrategy, 'route').mockRejectedValue(testError);

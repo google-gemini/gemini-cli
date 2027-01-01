@@ -103,6 +103,50 @@ describe('settings-validation', () => {
       expect(result.success).toBe(true);
     });
 
+    describe('modelConfigs.numericalRouting', () => {
+      it('accepts inclusive score boundaries and trims model names', () => {
+        const numericalRouting = [
+          { minScore: 1, model: ' flash-lite ' },
+          { minScore: 100, model: 'pro' },
+        ];
+        expect(
+          validateSettings({ modelConfigs: { numericalRouting } }).data,
+        ).toEqual({
+          modelConfigs: {
+            numericalRouting: [
+              { minScore: 1, model: 'flash-lite' },
+              { minScore: 100, model: 'pro' },
+            ],
+          },
+        });
+      });
+
+      it.each([
+        { minScore: 0, model: 'flash' },
+        { minScore: 101, model: 'flash' },
+        { minScore: 2.5, model: 'flash' },
+        { minScore: 1, model: '  ' },
+        { minScore: 1, model: 'models/' },
+        { minScore: 10 },
+        { model: 'pro' },
+      ])('rejects invalid rule %j', (rule) => {
+        expect(
+          validateSettings({ modelConfigs: { numericalRouting: [rule] } })
+            .success,
+        ).toBe(false);
+      });
+
+      it.each([9, 10])('rejects a minimum of %i after 10', (minScore) => {
+        const numericalRouting = [
+          { minScore: 10, model: 'flash' },
+          { minScore, model: 'pro' },
+        ];
+        expect(
+          validateSettings({ modelConfigs: { numericalRouting } }).success,
+        ).toBe(false);
+      });
+    });
+
     it('should enforce minimum constraint on model.requestTimeoutMs', () => {
       expect(
         validateSettings({ model: { requestTimeoutMs: 60000 } }).success,

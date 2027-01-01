@@ -5,6 +5,7 @@
  */
 
 import { z } from 'zod';
+import { NumericalRoutingSchema } from '@google/gemini-cli-core';
 import {
   getSettingsSchema,
   type SettingDefinition,
@@ -158,11 +159,14 @@ function buildPrimitiveSchema(
   }
 }
 
-const REF_SCHEMAS: Record<string, z.ZodTypeAny> = {};
+const REF_SCHEMAS: Record<string, z.ZodTypeAny> = {
+  // Score ordering is a constraint across rules that JSON Schema can't express.
+  NumericalRouting: NumericalRoutingSchema,
+};
 
 // Initialize REF_SCHEMAS
 for (const [name, def] of Object.entries(SETTINGS_SCHEMA_DEFINITIONS)) {
-  REF_SCHEMAS[name] = buildZodSchemaFromJsonSchema(def);
+  REF_SCHEMAS[name] ??= buildZodSchemaFromJsonSchema(def);
 }
 
 /**

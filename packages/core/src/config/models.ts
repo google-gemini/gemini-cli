@@ -375,7 +375,7 @@ function isPromotableFlashLiteModel(model: string): boolean {
  * Resolves the appropriate model based on the classifier's decision.
  *
  * @param requestedModel The current requested model (e.g. auto).
- * @param modelAlias The alias selected by the classifier ('flash' or 'pro').
+ * @param modelAlias The classifier tier or configured model ID.
  * @param useGemini3_1 Whether to use Gemini 3.1 Pro Preview.
  * @param useCustomToolModel Whether to use the custom tool model.
  * @param config Optional config object for dynamic model configuration.
@@ -457,7 +457,7 @@ export function resolveClassifierModel(
   }
 
   return resolveModel(
-    requestedModel,
+    modelAlias === GEMINI_MODEL_ALIAS_PRO ? requestedModel : modelAlias,
     useGemini3_1,
     useCustomToolModel,
     effectiveHasAccessToPreview,

@@ -1421,6 +1421,14 @@ their corresponding top-level category object in your `settings.json` file.
 
   - **Requires restart:** Yes
 
+- **`modelConfigs.numericalRouting`** (array):
+
+  - **Description:** Map complexity scores to models. List rules in increasing
+    order of minScore (1–100). The highest minScore at or below the score wins.
+    Scores below the first rule use the standard Flash/Pro threshold.
+  - **Default:** `undefined`
+  - **Requires restart:** Yes
+
 - **`modelConfigs.modelChains`** (object):
 
   - **Description:** Availability policy chains defining fallback behavior for
