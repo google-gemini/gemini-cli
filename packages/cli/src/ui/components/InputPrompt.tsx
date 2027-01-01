@@ -55,6 +55,7 @@ import {
   ApprovalMode,
   coreEvents,
   debugLogger,
+  escapePath,
   type Config,
 } from '@google/gemini-cli-core';
 import { useVoiceMode } from '../hooks/useVoiceMode.js';
@@ -549,7 +550,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
           const relativePath = path.relative(config.getTargetDir(), imagePath);
 
           // Insert @path reference at cursor position
-          const insertText = `@${relativePath}`;
+          const insertText = `@${escapePath(relativePath)}`;
           const currentText = buffer.text;
           const offset = buffer.getOffset();
 
@@ -568,6 +569,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
 
           // Insert at cursor position
           buffer.replaceRangeByOffset(offset, offset, textToInsert);
+          return;
         }
       }
 

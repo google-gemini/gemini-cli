@@ -4,32 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {
-  describe,
-  it,
-  expect,
-  vi,
-  beforeEach,
-  afterEach,
-  type Mock,
-} from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs/promises';
-import {
-  createWriteStream,
-  existsSync,
-  statSync,
-  type Stats,
-  type WriteStream,
-} from 'node:fs';
-import { spawn, execSync, type ChildProcess } from 'node:child_process';
-import EventEmitter from 'node:events';
-import { Stream } from 'node:stream';
+import { existsSync, statSync, type Stats } from 'node:fs';
+import { execFile, type ChildProcess } from 'node:child_process';
 import * as path from 'node:path';
 
 // Mock dependencies BEFORE imports
 vi.mock('node:fs/promises');
 vi.mock('node:fs', () => ({
-  createWriteStream: vi.fn(),
   existsSync: vi.fn(),
   statSync: vi.fn(),
 }));
@@ -37,8 +20,7 @@ vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
   return {
     ...actual,
-    spawn: vi.fn(),
-    execSync: vi.fn(),
+    execFile: vi.fn(),
   };
 });
 vi.mock('@google/gemini-cli-core', async (importOriginal) => {
@@ -58,10 +40,10 @@ vi.mock('@google/gemini-cli-core', async (importOriginal) => {
   };
 });
 
-import { spawnAsync } from '@google/gemini-cli-core';
-// Keep static imports for stateless functions
 import {
   cleanupOldClipboardImages,
+  clipboardHasImage,
+  saveClipboardImage,
   splitDragAndDropPaths,
   parsePastedPaths,
 } from './clipboardUtils.js';
@@ -77,272 +59,281 @@ const mockPlatform = (platform: string) => {
   );
 };
 
-// Define the type for the module to use in tests
-type ClipboardUtilsModule = typeof import('./clipboardUtils.js');
-
 describe('clipboardUtils', () => {
-  let originalEnv: NodeJS.ProcessEnv;
-  // Dynamic module instance for stateful functions
-  let clipboardUtils: ClipboardUtilsModule;
-
   const MOCK_FILE_STATS = {
     isFile: () => true,
     size: 100,
     mtimeMs: Date.now(),
   } as unknown as Stats;
 
-  beforeEach(async () => {
+  beforeEach(() => {
     vi.resetAllMocks();
-    originalEnv = process.env;
-    process.env = { ...originalEnv };
-
-    // Reset modules to clear internal state (linuxClipboardTool variable)
-    vi.resetModules();
-    // Dynamically import the module to get a fresh instance for each test
-    clipboardUtils = await import('./clipboardUtils.js');
+    vi.stubEnv('XDG_SESSION_TYPE', '');
+    vi.stubEnv('WAYLAND_DISPLAY', '');
+    vi.stubEnv('DISPLAY', '');
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
+  function mockClipboardOutput(output: string | Buffer | Error) {
+    vi.mocked(execFile).mockImplementationOnce(
+      (_tool, _args, _options, callback) => {
+        if (output instanceof Error) {
+          callback?.(output, Buffer.alloc(0), Buffer.alloc(0));
+        } else {
+          callback?.(null, Buffer.from(output), Buffer.alloc(0));
+        }
+        return {} as ChildProcess;
+      },
+    );
+  }
+
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
+    'base64',
+  );
+  // 1x1, bottom-up, 24-bit BMP with a single red pixel and one padding byte.
+  const bmp = Buffer.alloc(58);
+  bmp.write('BM');
+  bmp.writeUInt32LE(bmp.length, 2);
+  bmp.writeUInt32LE(54, 10);
+  bmp.writeUInt32LE(40, 14);
+  bmp.writeInt32LE(1, 18);
+  bmp.writeInt32LE(1, 22);
+  bmp.writeUInt16LE(1, 26);
+  bmp.writeUInt16LE(24, 28);
+  bmp[56] = 255;
+
   describe('clipboardHasImage (Linux)', () => {
-    it('should return true when wl-paste shows image type (Wayland)', async () => {
-      mockPlatform('linux');
-      process.env['XDG_SESSION_TYPE'] = 'wayland';
-      vi.mocked(execSync).mockReturnValue(Buffer.from('')); // command -v succeeds
-      vi.mocked(spawnAsync).mockResolvedValueOnce({
-        stdout: 'image/png\ntext/plain',
-        stderr: '',
-      });
+    beforeEach(() => mockPlatform('linux'));
 
-      const result = await clipboardUtils.clipboardHasImage();
+    it.each([
+      ['wayland', '', '', 'wl-paste'],
+      ['x11', '', '', 'xclip'],
+      ['', 'wayland-0', ':0', 'wl-paste'],
+      ['tty', 'wayland-0', ':0', 'wl-paste'],
+      ['', '', ':0', 'xclip'],
+      ['x11', 'wayland-0', ':0', 'xclip'],
+    ])(
+      'detects images for session %s, Wayland %s, X11 %s',
+      async (session, wayland, display, tool) => {
+        vi.stubEnv('XDG_SESSION_TYPE', session);
+        vi.stubEnv('WAYLAND_DISPLAY', wayland);
+        vi.stubEnv('DISPLAY', display);
+        mockClipboardOutput('image/bmp\ntext/plain');
+        expect(await clipboardHasImage()).toBe(true);
+        expect(execFile).toHaveBeenCalledWith(
+          tool,
+          expect.any(Array),
+          expect.objectContaining({
+            encoding: 'buffer',
+            timeout: 3000,
+            maxBuffer: 65536,
+          }),
+          expect.any(Function),
+        );
+      },
+    );
 
-      expect(result).toBe(true);
-      expect(execSync).toHaveBeenCalledWith(
-        expect.stringContaining('wl-paste'),
-        expect.anything(),
-      );
-      expect(spawnAsync).toHaveBeenCalledWith('wl-paste', ['--list-types']);
-    });
-
-    it('should return true when xclip shows image type (X11)', async () => {
-      mockPlatform('linux');
-      process.env['XDG_SESSION_TYPE'] = 'x11';
-      vi.mocked(execSync).mockReturnValue(Buffer.from('')); // command -v succeeds
-      vi.mocked(spawnAsync).mockResolvedValueOnce({
-        stdout: 'image/png\nTARGETS',
-        stderr: '',
-      });
-
-      const result = await clipboardUtils.clipboardHasImage();
-
-      expect(result).toBe(true);
-      expect(execSync).toHaveBeenCalledWith(
-        expect.stringContaining('xclip'),
-        expect.anything(),
-      );
-      expect(spawnAsync).toHaveBeenCalledWith('xclip', [
-        '-selection',
-        'clipboard',
-        '-t',
-        'TARGETS',
-        '-o',
+    it('tries X11 when the Wayland tool cannot list targets', async () => {
+      vi.stubEnv('WAYLAND_DISPLAY', 'wayland-0');
+      vi.stubEnv('DISPLAY', ':0');
+      mockClipboardOutput(new Error('wl-paste unavailable'));
+      mockClipboardOutput('image/png');
+      expect(await clipboardHasImage()).toBe(true);
+      expect(vi.mocked(execFile).mock.calls.map(([tool]) => tool)).toEqual([
+        'wl-paste',
+        'xclip',
       ]);
     });
 
-    it('should return false if tool fails', async () => {
-      mockPlatform('linux');
-      process.env['XDG_SESSION_TYPE'] = 'wayland';
-      vi.mocked(execSync).mockReturnValue(Buffer.from(''));
-      vi.mocked(spawnAsync).mockRejectedValueOnce(new Error('wl-paste failed'));
-
-      const result = await clipboardUtils.clipboardHasImage();
-
-      expect(result).toBe(false);
+    it('does not try a different display when the preferred clipboard contains text', async () => {
+      vi.stubEnv('WAYLAND_DISPLAY', 'wayland-0');
+      vi.stubEnv('DISPLAY', ':0');
+      mockClipboardOutput('text/plain');
+      expect(await clipboardHasImage()).toBe(false);
+      expect(execFile).toHaveBeenCalledTimes(1);
     });
 
-    it('should return false if no image type is found', async () => {
-      mockPlatform('linux');
-      process.env['XDG_SESSION_TYPE'] = 'wayland';
-      vi.mocked(execSync).mockReturnValue(Buffer.from(''));
-      vi.mocked(spawnAsync).mockResolvedValueOnce({
-        stdout: 'text/plain',
-        stderr: '',
-      });
-
-      const result = await clipboardUtils.clipboardHasImage();
-
-      expect(result).toBe(false);
+    it('returns false if the only tool fails', async () => {
+      vi.stubEnv('XDG_SESSION_TYPE', 'wayland');
+      mockClipboardOutput(new Error('wl-paste unavailable'));
+      expect(await clipboardHasImage()).toBe(false);
     });
 
-    it('should return false if tool not found', async () => {
-      mockPlatform('linux');
-      process.env['XDG_SESSION_TYPE'] = 'wayland';
-      vi.mocked(execSync).mockImplementation(() => {
-        throw new Error('Command not found');
-      });
-
-      const result = await clipboardUtils.clipboardHasImage();
-
-      expect(result).toBe(false);
+    it('does not invoke a clipboard tool in a headless session', async () => {
+      expect(await clipboardHasImage()).toBe(false);
+      expect(execFile).not.toHaveBeenCalled();
     });
   });
 
   describe('saveClipboardImage (Linux)', () => {
     const mockTargetDir = '/tmp/target';
     const mockTempDir = path.join('/tmp/global', 'images');
+    const writeFile = vi.fn();
+    const close = vi.fn();
 
     beforeEach(() => {
       mockPlatform('linux');
+      vi.stubEnv('WAYLAND_DISPLAY', 'wayland-0');
       vi.mocked(fs.mkdir).mockResolvedValue(undefined);
       vi.mocked(fs.unlink).mockResolvedValue(undefined);
+      writeFile.mockResolvedValue(undefined);
+      close.mockResolvedValue(undefined);
+      vi.mocked(fs.open).mockResolvedValue({
+        writeFile,
+        close,
+      } as unknown as fs.FileHandle);
     });
 
-    const createMockChildProcess = (
-      shouldSucceed: boolean,
-      exitCode: number = 0,
-    ) => {
-      const child = new EventEmitter() as EventEmitter & {
-        stdout: Stream & { pipe: Mock };
-      };
-      child.stdout = new Stream() as Stream & { pipe: Mock }; // Dummy stream
-      child.stdout.pipe = vi.fn();
-
-      // Simulate process execution
-      setTimeout(() => {
-        if (!shouldSucceed) {
-          child.emit('error', new Error('Spawn failed'));
-        } else {
-          child.emit('close', exitCode);
-        }
-      }, 10);
-
-      return child;
-    };
-
-    // Helper to prime the internal linuxClipboardTool state
-    const primeClipboardTool = async (
-      type: 'wayland' | 'x11',
-      hasImage = true,
-    ) => {
-      process.env['XDG_SESSION_TYPE'] = type;
-      vi.mocked(execSync).mockReturnValue(Buffer.from(''));
-      vi.mocked(spawnAsync).mockResolvedValueOnce({
-        stdout: hasImage ? 'image/png' : 'text/plain',
-        stderr: '',
-      });
-      await clipboardUtils.clipboardHasImage();
-      vi.mocked(spawnAsync).mockClear();
-      vi.mocked(execSync).mockClear();
-    };
-
-    it('should save image using wl-paste if detected', async () => {
-      await primeClipboardTool('wayland');
-
-      // Mock fs.stat to return size > 0
-      vi.mocked(fs.stat).mockResolvedValue(MOCK_FILE_STATS);
-
-      // Mock spawn to return a successful process for wl-paste
-      const mockChild = createMockChildProcess(true, 0);
-      vi.mocked(spawn).mockReturnValueOnce(
-        mockChild as unknown as ChildProcess,
-      );
-
-      // Mock createWriteStream
-      const mockStream = new EventEmitter() as EventEmitter & {
-        writableFinished: boolean;
-      };
-      mockStream.writableFinished = false;
-      vi.mocked(createWriteStream).mockReturnValue(
-        mockStream as unknown as WriteStream,
-      );
-
-      // Use dynamic instance
-      const promise = clipboardUtils.saveClipboardImage(mockTargetDir);
-
-      // Simulate stream finishing successfully BEFORE process closes
-      mockStream.writableFinished = true;
-      mockStream.emit('finish');
-
-      const result = await promise;
-
+    it('prefers the PNG target when both PNG and BMP are available', async () => {
+      mockClipboardOutput('image/bmp\nimage/png');
+      mockClipboardOutput(png);
+      const result = await saveClipboardImage(mockTargetDir);
       expect(result).toContain(mockTempDir);
-      expect(result).toMatch(/clipboard-\d+\.png$/);
-      expect(spawn).toHaveBeenCalledWith('wl-paste', expect.any(Array));
-      expect(fs.mkdir).toHaveBeenCalledWith(mockTempDir, { recursive: true });
+      expect(result).toMatch(/clipboard-.*\.png$/);
+      expect(execFile).toHaveBeenLastCalledWith(
+        'wl-paste',
+        ['--no-newline', '--type', 'image/png'],
+        expect.objectContaining({
+          maxBuffer: 20 * 1024 * 1024,
+          timeout: expect.any(Number),
+        }),
+        expect.any(Function),
+      );
+      expect(writeFile).toHaveBeenCalledWith(png);
+      expect(fs.open).toHaveBeenCalledWith(result, 'wx');
+      expect(close).toHaveBeenCalledTimes(1);
     });
 
-    it('should return null if wl-paste fails', async () => {
-      await primeClipboardTool('wayland');
-
-      // Mock fs.stat to return size > 0
-      vi.mocked(fs.stat).mockResolvedValue(MOCK_FILE_STATS);
-
-      // wl-paste fails (non-zero exit code)
-      const child1 = createMockChildProcess(true, 1);
-      vi.mocked(spawn).mockReturnValueOnce(child1 as unknown as ChildProcess);
-
-      const mockStream1 = new EventEmitter() as EventEmitter & {
-        writableFinished: boolean;
-      };
-      vi.mocked(createWriteStream).mockReturnValueOnce(
-        mockStream1 as unknown as WriteStream,
+    it.each([
+      ['wl-paste', 'image/bmp'],
+      ['xclip', 'image/bmp'],
+      ['xclip', 'image/x-bmp'],
+      ['wl-paste', 'IMAGE/BMP;foo=bar'],
+    ])('converts BMP offered by %s as %s to PNG', async (tool, target) => {
+      if (tool === 'xclip') {
+        vi.stubEnv('WAYLAND_DISPLAY', '');
+        vi.stubEnv('DISPLAY', ':0');
+      }
+      mockClipboardOutput(target);
+      mockClipboardOutput(bmp);
+      const result = await saveClipboardImage(mockTargetDir);
+      expect(result).toMatch(/\.png$/);
+      const args =
+        tool === 'wl-paste'
+          ? ['--no-newline', '--type', target]
+          : ['-selection', 'clipboard', '-t', target, '-o'];
+      expect(execFile).toHaveBeenLastCalledWith(
+        tool,
+        args,
+        expect.objectContaining({ maxBuffer: 64 * 1024 * 1024 }),
+        expect.any(Function),
       );
-
-      const promise = clipboardUtils.saveClipboardImage(mockTargetDir);
-
-      mockStream1.writableFinished = true;
-      mockStream1.emit('finish');
-
-      const result = await promise;
-
-      expect(result).toBe(null);
-      // Should NOT try xclip
-      expect(spawn).toHaveBeenCalledTimes(1);
+      const saved = writeFile.mock.calls[0][0] as Buffer;
+      expect(saved.subarray(0, 8)).toEqual(png.subarray(0, 8));
+      expect(saved.readUInt32BE(16)).toBe(1);
+      expect(saved.readUInt32BE(20)).toBe(1);
     });
 
-    it('should save image using xclip if detected', async () => {
-      await primeClipboardTool('x11');
-
-      // Mock fs.stat to return size > 0
-      vi.mocked(fs.stat).mockResolvedValue(MOCK_FILE_STATS);
-
-      // Mock spawn to return a successful process for xclip
-      const mockChild = createMockChildProcess(true, 0);
-      vi.mocked(spawn).mockReturnValueOnce(
-        mockChild as unknown as ChildProcess,
-      );
-
-      // Mock createWriteStream
-      const mockStream = new EventEmitter() as EventEmitter & {
-        writableFinished: boolean;
-      };
-      mockStream.writableFinished = false;
-      vi.mocked(createWriteStream).mockReturnValue(
-        mockStream as unknown as WriteStream,
-      );
-
-      const promise = clipboardUtils.saveClipboardImage(mockTargetDir);
-
-      mockStream.writableFinished = true;
-      mockStream.emit('finish');
-
-      const result = await promise;
-
-      expect(result).toMatch(/clipboard-\d+\.png$/);
-      expect(spawn).toHaveBeenCalledWith('xclip', expect.any(Array));
+    it('tries BMP when the advertised PNG cannot be read', async () => {
+      mockClipboardOutput('image/png\nimage/bmp');
+      mockClipboardOutput(new Error('PNG unavailable'));
+      mockClipboardOutput(bmp);
+      expect(await saveClipboardImage(mockTargetDir)).toMatch(/\.png$/);
+      expect(execFile).toHaveBeenCalledTimes(3);
     });
 
-    it('should return null if tool is not yet detected', async () => {
-      // Unset session type to ensure no tool is detected automatically
-      delete process.env['XDG_SESSION_TYPE'];
+    it('tries BMP when a PNG target returns bytes with an invalid PNG signature', async () => {
+      mockClipboardOutput('image/png\nimage/bmp');
+      mockClipboardOutput(bmp);
+      mockClipboardOutput(bmp);
+      expect(await saveClipboardImage(mockTargetDir)).toMatch(/\.png$/);
+      expect(writeFile.mock.calls[0][0].subarray(0, 8)).toEqual(
+        png.subarray(0, 8),
+      );
+    });
 
-      // Don't prime the tool
-      const result = await clipboardUtils.saveClipboardImage(mockTargetDir);
-      expect(result).toBe(null);
-      expect(spawn).not.toHaveBeenCalled();
+    it('tries X11 when Wayland advertises an image but the payload cannot be read', async () => {
+      vi.stubEnv('DISPLAY', ':0');
+      mockClipboardOutput('image/bmp');
+      mockClipboardOutput(new Error('Wayland image read failed'));
+      mockClipboardOutput('image/png');
+      mockClipboardOutput(png);
+      expect(await saveClipboardImage(mockTargetDir)).toMatch(/\.png$/);
+      expect(vi.mocked(execFile).mock.calls.map(([tool]) => tool)).toEqual([
+        'wl-paste',
+        'wl-paste',
+        'xclip',
+        'xclip',
+      ]);
+      expect(writeFile).toHaveBeenCalledWith(png);
+    });
+
+    it('does not paste an image from a secondary display for a text selection', async () => {
+      vi.stubEnv('DISPLAY', ':0');
+      mockClipboardOutput('text/plain');
+      expect(await saveClipboardImage(mockTargetDir)).toBeNull();
+      expect(execFile).toHaveBeenCalledTimes(1);
+      expect(fs.open).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      Buffer.alloc(0),
+      Buffer.from('malformed BMP'),
+      new Error('maxBuffer exceeded'),
+    ])(
+      'does not create a file for a malformed or unavailable BMP',
+      async (output) => {
+        mockClipboardOutput('image/bmp');
+        mockClipboardOutput(output);
+        expect(await saveClipboardImage(mockTargetDir)).toBeNull();
+        expect(fs.open).not.toHaveBeenCalled();
+      },
+    );
+
+    it('removes a partially written image when writing fails', async () => {
+      mockClipboardOutput('image/png');
+      mockClipboardOutput(png);
+      writeFile.mockRejectedValueOnce(new Error('disk full'));
+      expect(await saveClipboardImage(mockTargetDir)).toBeNull();
+      expect(close).toHaveBeenCalled();
+      expect(fs.unlink).toHaveBeenCalledWith(
+        vi.mocked(fs.open).mock.calls[0][0],
+      );
+    });
+
+    it('does not overwrite an existing file if exclusive creation fails', async () => {
+      mockClipboardOutput('image/png');
+      mockClipboardOutput(png);
+      vi.mocked(fs.open).mockRejectedValueOnce(new Error('EEXIST'));
+      expect(await saveClipboardImage(mockTargetDir)).toBeNull();
+      expect(writeFile).not.toHaveBeenCalled();
+      expect(fs.unlink).not.toHaveBeenCalled();
+    });
+
+    it('uses distinct destinations for concurrent clipboard captures', async () => {
+      mockClipboardOutput('image/png');
+      mockClipboardOutput('image/png');
+      mockClipboardOutput(png);
+      mockClipboardOutput(png);
+      const [first, second] = await Promise.all([
+        saveClipboardImage(mockTargetDir),
+        saveClipboardImage(mockTargetDir),
+      ]);
+      expect(first).toMatch(/\.png$/);
+      expect(second).toMatch(/\.png$/);
+      expect(first).not.toEqual(second);
+    });
+
+    it('does not run clipboard commands without a display', async () => {
+      vi.stubEnv('WAYLAND_DISPLAY', '');
+      expect(await saveClipboardImage(mockTargetDir)).toBeNull();
+      expect(execFile).not.toHaveBeenCalled();
     });
   });
 

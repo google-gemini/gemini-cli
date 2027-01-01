@@ -5,15 +5,18 @@
  */
 
 import * as fs from 'node:fs/promises';
-import { createWriteStream, existsSync, statSync } from 'node:fs';
-import { execSync, spawn } from 'node:child_process';
+import { existsSync, statSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 import {
   debugLogger,
   spawnAsync,
   escapePath,
   Storage,
+  MAX_FILE_SIZE_MB,
 } from '@google/gemini-cli-core';
+import { convertBmpToPng, MAX_BMP_BYTES, PNG_SIGNATURE } from './bmpToPng.js';
 
 /**
  * Supported image file extensions based on Gemini API.
@@ -31,130 +34,62 @@ export const IMAGE_EXTENSIONS = [
 /** Matches strings that start with a path prefix (/, ~, ., Windows drive letter, or UNC path) */
 const PATH_PREFIX_PATTERN = /^([/~.]|[a-zA-Z]:|\\\\)/;
 
-// Track which tool works on Linux to avoid redundant checks/failures
-let linuxClipboardTool: 'wl-paste' | 'xclip' | null = null;
+type LinuxClipboardTool = 'wl-paste' | 'xclip';
+const MAX_IMAGE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
+const LIST_TIMEOUT_MS = 3_000;
+const READ_TIMEOUT_MS = 5_000;
+const SAVE_TIMEOUT_MS = 10_000;
 
-// Helper to check the user's display server and whether they have a compatible clipboard tool installed
-function getUserLinuxClipboardTool(): typeof linuxClipboardTool {
-  if (linuxClipboardTool !== null) {
-    return linuxClipboardTool;
-  }
+function getLinuxClipboardTools(): LinuxClipboardTool[] {
+  const session = process.env['XDG_SESSION_TYPE']?.trim().toLowerCase();
+  const wayland =
+    session === 'wayland' || Boolean(process.env['WAYLAND_DISPLAY']);
+  const x11 = session === 'x11' || Boolean(process.env['DISPLAY']);
+  const tools: LinuxClipboardTool[] = [];
+  if (wayland) tools.push('wl-paste');
+  if (x11) tools.push('xclip');
+  return session === 'x11' ? tools.reverse() : tools;
+}
 
-  let toolName: 'wl-paste' | 'xclip' | null = null;
-  const displayServer = process.env['XDG_SESSION_TYPE'];
+// Capture binary stdout without shell interpolation, and bound time and memory.
+function readClipboardCommand(
+  tool: LinuxClipboardTool,
+  args: string[],
+  maxBuffer: number,
+  timeout: number,
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      tool,
+      args,
+      { encoding: 'buffer', maxBuffer, timeout, killSignal: 'SIGKILL' },
+      (error, stdout) => (error ? reject(error) : resolve(stdout)),
+    );
+  });
+}
 
-  if (displayServer === 'wayland') toolName = 'wl-paste';
-  else if (displayServer === 'x11') toolName = 'xclip';
-  else return null;
-
+async function listClipboardTargets(
+  tool: LinuxClipboardTool,
+  timeout = LIST_TIMEOUT_MS,
+): Promise<string[] | null> {
+  const args =
+    tool === 'wl-paste'
+      ? ['--list-types']
+      : ['-selection', 'clipboard', '-t', 'TARGETS', '-o'];
   try {
-    // output is piped to stdio: 'ignore' to suppress the path printing to console
-    execSync(`command -v ${toolName}`, { stdio: 'ignore' });
-    linuxClipboardTool = toolName;
-    return toolName;
-  } catch (e) {
-    debugLogger.warn(`${toolName} not found. Please install it: ${e}`);
+    const output = await readClipboardCommand(tool, args, 64 * 1024, timeout);
+    return output
+      .toString('utf8')
+      .split(/\r?\n/)
+      .map((target) => target.trim());
+  } catch (error) {
+    debugLogger.debug(`Failed to list clipboard targets with ${tool}:`, error);
     return null;
   }
 }
 
-/**
- * Helper to save command stdout to a file while preventing shell injections and race conditions
- */
-async function saveFromCommand(
-  command: string,
-  args: string[],
-  destination: string,
-): Promise<boolean> {
-  return new Promise((resolve) => {
-    const child = spawn(command, args);
-    const fileStream = createWriteStream(destination);
-    let resolved = false;
-
-    const safeResolve = (value: boolean) => {
-      if (!resolved) {
-        resolved = true;
-        resolve(value);
-      }
-    };
-
-    child.stdout.pipe(fileStream);
-
-    child.on('error', (err) => {
-      debugLogger.debug(`Failed to spawn ${command}:`, err);
-      safeResolve(false);
-    });
-
-    fileStream.on('error', (err) => {
-      debugLogger.debug(`File stream error for ${destination}:`, err);
-      safeResolve(false);
-    });
-
-    child.on('close', async (code) => {
-      if (resolved) return;
-
-      if (code !== 0) {
-        debugLogger.debug(
-          `${command} exited with code ${code}. Args: ${args.join(' ')}`,
-        );
-        safeResolve(false);
-        return;
-      }
-
-      // Helper to check file size
-      const checkFile = async () => {
-        try {
-          const stats = await fs.stat(destination);
-          safeResolve(stats.size > 0);
-        } catch (e) {
-          debugLogger.debug(`Failed to stat output file ${destination}:`, e);
-          safeResolve(false);
-        }
-      };
-
-      if (fileStream.writableFinished) {
-        await checkFile();
-      } else {
-        fileStream.on('finish', checkFile);
-        // In case finish never fires due to error (though error handler should catch it)
-        fileStream.on('close', async () => {
-          if (!resolved) await checkFile();
-        });
-      }
-    });
-  });
-}
-
-/**
- * Checks if the Wayland clipboard contains an image using wl-paste.
- */
-async function checkWlPasteForImage() {
-  try {
-    const { stdout } = await spawnAsync('wl-paste', ['--list-types']);
-    return stdout.includes('image/');
-  } catch (e) {
-    debugLogger.warn('Error checking wl-clipboard for image:', e);
-  }
-  return false;
-}
-
-/**
- * Checks if the X11 clipboard contains an image using xclip.
- */
-async function checkXclipForImage() {
-  try {
-    const { stdout } = await spawnAsync('xclip', [
-      '-selection',
-      'clipboard',
-      '-t',
-      'TARGETS',
-      '-o',
-    ]);
-    return stdout.includes('image/');
-  } catch (e) {
-    debugLogger.warn('Error checking xclip for image:', e);
-  }
-  return false;
+function isImageTarget(target: string): boolean {
+  return target.toLowerCase().startsWith('image/');
 }
 
 /**
@@ -163,11 +98,9 @@ async function checkXclipForImage() {
  */
 export async function clipboardHasImage(): Promise<boolean> {
   if (process.platform === 'linux') {
-    const tool = getUserLinuxClipboardTool();
-    if (tool === 'wl-paste') {
-      if (await checkWlPasteForImage()) return true;
-    } else if (tool === 'xclip') {
-      if (await checkXclipForImage()) return true;
+    for (const tool of getLinuxClipboardTools()) {
+      const targets = await listClipboardTargets(tool);
+      if (targets !== null) return targets.some(isImageTarget);
     }
     return false;
   }
@@ -202,47 +135,76 @@ export async function clipboardHasImage(): Promise<boolean> {
   }
 }
 
-/**
- * Saves clipboard content to a file using wl-paste (Wayland).
- */
-async function saveFileWithWlPaste(tempFilePath: string) {
-  const success = await saveFromCommand(
-    'wl-paste',
-    ['--no-newline', '--type', 'image/png'],
-    tempFilePath,
-  );
-  if (success) {
-    return true;
-  }
-  // Cleanup on failure
-  try {
-    await fs.unlink(tempFilePath);
-  } catch {
-    /* ignore */
-  }
-  return false;
-}
+async function saveLinuxClipboardImage(
+  tempDir: string,
+): Promise<string | null> {
+  const deadline = performance.now() + SAVE_TIMEOUT_MS;
+  const remaining = () => Math.ceil(deadline - performance.now());
+  for (const tool of getLinuxClipboardTools()) {
+    const listTimeout = Math.min(LIST_TIMEOUT_MS, remaining());
+    if (listTimeout <= 0) break;
+    const targets = await listClipboardTargets(tool, listTimeout);
+    if (targets === null) continue;
+    // A successful text-only selection is authoritative. Reading an image from
+    // another display in that case could paste stale clipboard content.
+    if (!targets.some(isImageTarget)) return null;
 
-/**
- * Saves clipboard content to a file using xclip (X11).
- */
-const saveFileWithXclip = async (tempFilePath: string) => {
-  const success = await saveFromCommand(
-    'xclip',
-    ['-selection', 'clipboard', '-t', 'image/png', '-o'],
-    tempFilePath,
-  );
-  if (success) {
-    return true;
+    for (const format of [
+      'image/png',
+      'image/bmp',
+      'image/x-bmp',
+      'image/x-ms-bmp',
+      'image/x-win-bitmap',
+    ]) {
+      const target = targets.find(
+        (value) => value.split(';', 1)[0].trim().toLowerCase() === format,
+      );
+      if (!target) continue;
+      const readTimeout = Math.min(READ_TIMEOUT_MS, remaining());
+      if (readTimeout <= 0) return null;
+      const args =
+        tool === 'wl-paste'
+          ? ['--no-newline', '--type', target]
+          : ['-selection', 'clipboard', '-t', target, '-o'];
+      try {
+        const isBmp = format !== 'image/png';
+        const data = await readClipboardCommand(
+          tool,
+          args,
+          isBmp ? MAX_BMP_BYTES : MAX_IMAGE_BYTES,
+          readTimeout,
+        );
+        const png = isBmp ? await convertBmpToPng(data) : data;
+        if (
+          remaining() <= 0 ||
+          png.length > MAX_IMAGE_BYTES ||
+          !png.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)
+        )
+          continue;
+        const destination = path.join(
+          tempDir,
+          `clipboard-${Date.now()}-${randomUUID()}.png`,
+        );
+        const file = await fs.open(destination, 'wx');
+        try {
+          await file.writeFile(png);
+          await file.close();
+          return destination;
+        } catch (error) {
+          await file.close().catch(() => {});
+          await fs.unlink(destination).catch(() => {});
+          throw error;
+        }
+      } catch (error) {
+        debugLogger.debug(
+          `Failed to save clipboard ${target} with ${tool}:`,
+          error,
+        );
+      }
+    }
   }
-  // Cleanup on failure
-  try {
-    await fs.unlink(tempFilePath);
-  } catch {
-    /* ignore */
-  }
-  return false;
-};
+  return null;
+}
 
 /**
  * Gets the directory where clipboard images should be stored for a specific project.
@@ -280,18 +242,7 @@ export async function saveClipboardImage(
     const timestamp = new Date().getTime();
 
     if (process.platform === 'linux') {
-      const tempFilePath = path.join(tempDir, `clipboard-${timestamp}.png`);
-      const tool = getUserLinuxClipboardTool();
-
-      if (tool === 'wl-paste') {
-        if (await saveFileWithWlPaste(tempFilePath)) return tempFilePath;
-        return null;
-      }
-      if (tool === 'xclip') {
-        if (await saveFileWithXclip(tempFilePath)) return tempFilePath;
-        return null;
-      }
-      return null;
+      return await saveLinuxClipboardImage(tempDir);
     }
 
     if (process.platform === 'win32') {
