@@ -619,6 +619,30 @@ function createJsonlRecordAccumulator(options?: LoadConversationOptions) {
   return { processLine, finalize };
 }
 
+/**
+ * Returns the separator to write before appending a record to a JSONL file.
+ *
+ * A crash or a full disk can leave the last line without its newline. Appending
+ * directly to it would merge two records into one unparsable line, and the
+ * loader would then skip both.
+ */
+export function getJsonlAppendSeparator(filePath: string): '' | '\n' {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const { size } = fs.fstatSync(fd);
+    if (size === 0) return '';
+    const lastByte = Buffer.alloc(1);
+    fs.readSync(fd, lastByte, 0, 1, size - 1);
+    return lastByte[0] === 0x0a ? '' : '\n';
+  } catch {
+    // The file is missing or unreadable, so let the append itself report it.
+    return '';
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
 function loadConversationRecordSync(
   filePath: string,
   options?: LoadConversationOptions,
@@ -702,6 +726,7 @@ export class ChatRecordingService {
   private fullConversationCache: WeakRef<ConversationRecord> | null = null;
   private isCacheDirty = true;
   private ensuredConversationDir: string | null = null;
+  private terminatedConversationFile: string | null = null;
 
   constructor(context: AgentLoopContext) {
     this.context = context;
@@ -964,7 +989,11 @@ export class ChatRecordingService {
     this.isCacheDirty = true;
     this.fullConversationCache = null;
     try {
-      const line = JSON.stringify(record) + '\n';
+      let line = JSON.stringify(record) + '\n';
+      // Only the first append can follow a line this process did not write.
+      if (this.terminatedConversationFile !== this.conversationFile) {
+        line = getJsonlAppendSeparator(this.conversationFile) + line;
+      }
       const dir = path.dirname(this.conversationFile);
       if (this.ensuredConversationDir !== dir) {
         fs.mkdirSync(dir, { recursive: true });
@@ -981,6 +1010,7 @@ export class ChatRecordingService {
           throw writeError;
         }
       }
+      this.terminatedConversationFile = this.conversationFile;
     } catch (error) {
       if (isNodeError(error) && error.code === 'ENOSPC') {
         this.conversationFile = null;

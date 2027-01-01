@@ -396,6 +396,69 @@ describe('ChatRecordingService', () => {
       expect(conversation.sessionId).toBe('old-session-id');
     });
 
+    describe('when the session file does not end with a newline', () => {
+      const metadata = JSON.stringify({
+        sessionId: 'old-session-id',
+        projectHash: 'test-project-hash',
+      });
+      const lastMessage = JSON.stringify({
+        id: 'last',
+        type: 'user',
+        timestamp: '2026-01-01T00:00:00.000Z',
+        content: 'Important message',
+      });
+
+      const resumeAndRecord = async (fileContent: string) => {
+        const sessionFile = path.join(testTempDir, 'session.jsonl');
+        fs.writeFileSync(sessionFile, fileContent);
+        await chatRecordingService.initialize({
+          filePath: sessionFile,
+          conversation: { sessionId: 'old-session-id' } as ConversationRecord,
+        });
+        chatRecordingService.recordMessage({
+          type: 'user',
+          content: 'Follow-up',
+          model: 'gemini-pro',
+        });
+        const reloaded = await loadConversationRecord(sessionFile);
+        return {
+          contents: reloaded?.messages.map((m) => m.content),
+          lines: fs.readFileSync(sessionFile, 'utf8').split('\n'),
+        };
+      };
+
+      it('should keep the last message', async () => {
+        const { contents, lines } = await resumeAndRecord(
+          `${metadata}\n${lastMessage}`,
+        );
+
+        expect(contents).toEqual(['Important message', 'Follow-up']);
+        expect(lines[1]).toBe(lastMessage);
+      });
+
+      it('should not let a partially written record corrupt the next one', async () => {
+        const partial = lastMessage.slice(0, 20);
+        const { contents, lines } = await resumeAndRecord(
+          `${metadata}\n${partial}`,
+        );
+
+        expect(contents).toEqual(['Follow-up']);
+        expect(lines[1]).toBe(partial);
+        expect(JSON.parse(lines[2])).toEqual({
+          $set: { sessionId: 'old-session-id' },
+        });
+      });
+
+      it('should not add blank lines to a file that is already terminated', async () => {
+        const { contents, lines } = await resumeAndRecord(
+          `${metadata}\n${lastMessage}\n`,
+        );
+
+        expect(contents).toEqual(['Important message', 'Follow-up']);
+        expect(lines.slice(0, -1)).not.toContain('');
+      });
+    });
+
     it('should safely handle resumed session files with undefined messages and initialize array', async () => {
       const chatsDir = path.join(testTempDir, 'chats');
       fs.mkdirSync(chatsDir, { recursive: true });

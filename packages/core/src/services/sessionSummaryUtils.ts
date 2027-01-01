@@ -10,6 +10,7 @@ import { BaseLlmClient } from '../core/baseLlmClient.js';
 import { debugLogger } from '../utils/debugLogger.js';
 import {
   SESSION_FILE_PREFIX,
+  getJsonlAppendSeparator,
   loadConversationRecord,
   type ConversationRecord,
   type MemoryScratchpad,
@@ -431,7 +432,7 @@ async function generateAndSaveSummary(
   if (isJsonl) {
     await fs.appendFile(
       sessionPath,
-      `${JSON.stringify({ $set: metadataUpdate })}\n`,
+      `${getJsonlAppendSeparator(sessionPath)}${JSON.stringify({ $set: metadataUpdate })}\n`,
     );
   } else {
     const lastUpdated = freshConversation.lastUpdated;
