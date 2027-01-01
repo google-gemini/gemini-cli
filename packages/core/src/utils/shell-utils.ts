@@ -201,6 +201,11 @@ export async function initializeShellParsers(): Promise<void> {
   await treeSitterInitialization;
 }
 
+/** Reports whether the Bash parser has loaded. */
+export function isBashParserLoaded(): boolean {
+  return bashLanguage !== null;
+}
+
 const POWERSHELL_COMMAND_ENV = '__GCLI_POWERSHELL_COMMAND__';
 const PARSE_TIMEOUT_MICROS = 1000 * 1000; // 1 second
 
@@ -1570,8 +1575,17 @@ function isInLiteralText(root: Node, index: number): boolean {
  *   `hasUnparsedCommandSubstitution()`.
  * - Bash ends a heredoc at its delimiter without quotes, while tree-sitter-bash
  *   keeps quotes that don't wrap the whole delimiter.
+ * - Bash removes a line continuation (a backslash before a newline) before it
+ *   reads the command, so `$`, `<`, or `>`, a line continuation, and `(` start
+ *   a command or process substitution. tree-sitter-bash keeps the line
+ *   continuation and reads `$`, `<`, or `>` on its own, or as plain text in a
+ *   double-quoted string. With a CRLF line ending, bash reads the backslash as
+ *   quoting the carriage return instead, so that form is reported too.
  */
 function hasBashBoundaryMismatch(root: Node, command: string): boolean {
+  if (/[$<>]\\\r?\n/.test(command)) {
+    return true;
+  }
   const hasHash = command.includes('#');
   const hasSubstitution = command.includes('`') || command.includes('$(');
   const hasHeredoc = command.includes('<<');
@@ -4463,7 +4477,12 @@ function detectCommandSubstitutionInternal(
       return true;
     }
   } else {
-    if (detectBashSubstitution(trimmed)) {
+    // The scanner doesn't read comments, heredocs, or quotes nested in a
+    // parameter expansion, so Bash commands are also checked with the parser.
+    if (
+      detectBashSubstitution(trimmed) ||
+      (shell === 'bash' && hasBashSyntaxTreeSubstitution(trimmed))
+    ) {
       return true;
     }
   }
@@ -4508,12 +4527,166 @@ export function detectCommandSubstitution(command: string): boolean {
   );
 }
 
+/**
+ * Checks a command for command substitution before it runs. Unlike
+ * `detectCommandSubstitution()`, it waits for the Bash parser to load, so the
+ * parser checks also apply to a command that runs right after startup. When
+ * the parser can't load, a Bash command with substitution syntax counts as a
+ * command substitution.
+ *
+ * Only Bash commands wait: the PowerShell check doesn't use the Bash parser,
+ * so it doesn't load it. Bash commands wrapped in a PowerShell command (for
+ * example with `bash -c`) use the parser checks once the parser has loaded.
+ */
+export async function detectCommandSubstitutionAsync(
+  command: string,
+): Promise<boolean> {
+  if (getShellConfiguration().shell !== 'bash') {
+    return detectCommandSubstitution(command);
+  }
+  await initializeShellParsers();
+  return (
+    detectCommandSubstitution(command) ||
+    (!bashLanguage && hasSubstitutionSyntax(command))
+  );
+}
+
+/**
+ * Syntax tree node types for a command substitution (`$(...)` or backticks)
+ * or a process substitution (`<(...)` or `>(...)`).
+ */
+const SUBSTITUTION_NODE_TYPES: ReadonlySet<string> = new Set([
+  'command_substitution',
+  'backtick_substitution',
+  'process_substitution',
+]);
+
+/**
+ * Checks whether a command has characters that bash can read as a command or
+ * process substitution: a backtick, or `$`, `<`, or `>` before `(`, also with
+ * line continuations between them, where the first character isn't escaped.
+ * A backslash before a CRLF line ending also counts, so the check stays
+ * conservative when tree-sitter-bash and bash read it differently.
+ */
+function hasSubstitutionSyntax(command: string): boolean {
+  const pattern = /`|[$<>](?:\\\r?\n)*\(/g;
+  for (
+    let match = pattern.exec(command);
+    match;
+    match = pattern.exec(command)
+  ) {
+    if (!isEscapedAt(command, match.index)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Checks whether the Bash syntax tree for a command shows that bash can run a
+ * command or process substitution:
+ *
+ * - The tree has a command, backtick, or process substitution.
+ * - The command has a prompt string transformation (`${var@P}`), which runs
+ *   the substitutions in the value of the variable.
+ * - The command has substitution syntax, and the tree has a syntax error, or
+ *   tree-sitter-bash and bash read the command differently (see
+ *   `hasBashBoundaryMismatch()`), such as a backtick in a parameter expansion.
+ * - The command has substitution syntax, and the parser didn't finish.
+ *
+ * Returns false when the Bash parser isn't loaded.
+ */
+function hasBashSyntaxTreeSubstitution(command: string): boolean {
+  if (!bashLanguage || !command.trim()) {
+    return false;
+  }
+  const tree = parseCommandTree(command);
+  if (!tree) {
+    return hasSubstitutionSyntax(command);
+  }
+  try {
+    const root = tree.rootNode;
+    if (hasPromptCommandTransform(root)) {
+      return true;
+    }
+    const stack: Node[] = [root];
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      if (SUBSTITUTION_NODE_TYPES.has(current.type)) {
+        return true;
+      }
+      for (let i = current.childCount - 1; i >= 0; i -= 1) {
+        const child = current.child(i);
+        if (child) {
+          stack.push(child);
+        }
+      }
+    }
+    return (
+      hasSubstitutionSyntax(command) &&
+      (root.hasError || hasBashBoundaryMismatch(root, command))
+    );
+  } finally {
+    tree.delete();
+  }
+}
+
+/**
+ * Reports whether the Bash syntax tree for a command shows that bash can run a
+ * command or process substitution (see `hasBashSyntaxTreeSubstitution()`).
+ * Returns false when the configured shell isn't Bash or the parser isn't
+ * loaded.
+ */
+export function hasParsedCommandSubstitution(command: string): boolean {
+  return (
+    getShellConfiguration().shell === 'bash' &&
+    hasBashSyntaxTreeSubstitution(command)
+  );
+}
+
+/**
+ * Returns the index of the first character at or after `index` that doesn't
+ * start a line continuation (a backslash before a newline). Bash removes line
+ * continuations before it reads the command, so `$`, a line continuation, and
+ * `(` start a command substitution. A backslash before a CRLF line ending
+ * isn't a line continuation: bash reads it as a quoted carriage return, and
+ * the newline ends the command.
+ */
+function skipLineContinuations(command: string, index: number): number {
+  let i = index;
+  while (command[i] === '\\' && command[i + 1] === '\n') {
+    i += 2;
+  }
+  return i;
+}
+
 function detectBashSubstitution(command: string): boolean {
   let inSingleQuote = false;
   let inDoubleQuote = false;
+  let inAnsiCQuote = false;
   let i = 0;
   while (i < command.length) {
     const char = command[i];
+    // Bash reads `$'...'` as an ANSI-C quoted string: a backslash escapes the
+    // next character (including `'`), and nothing inside is substituted.
+    if (inAnsiCQuote) {
+      if (char === '\\' && i + 1 < command.length) {
+        i += 2;
+        continue;
+      }
+      if (char === "'") {
+        inAnsiCQuote = false;
+      }
+      i++;
+      continue;
+    }
+    const nextIndex = skipLineContinuations(command, i + 1);
+    const next = command[nextIndex];
+    if (char === '$' && next === "'" && !inSingleQuote && !inDoubleQuote) {
+      inAnsiCQuote = true;
+      i = nextIndex + 1;
+      continue;
+    }
     if (char === "'" && !inDoubleQuote) {
       inSingleQuote = !inSingleQuote;
       i++;
@@ -4540,14 +4713,10 @@ function detectBashSubstitution(command: string): boolean {
         continue;
       }
     }
-    if (char === '$' && command[i + 1] === '(') {
+    if (char === '$' && next === '(') {
       return true;
     }
-    if (
-      !inDoubleQuote &&
-      (char === '<' || char === '>') &&
-      command[i + 1] === '('
-    ) {
+    if (!inDoubleQuote && (char === '<' || char === '>') && next === '(') {
       return true;
     }
     if (char === '`') {
