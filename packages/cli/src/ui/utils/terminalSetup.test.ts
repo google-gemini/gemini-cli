@@ -62,6 +62,15 @@ vi.mock('./terminalCapabilityManager.js', () => ({
   },
 }));
 
+function createErrnoError(
+  code: string,
+  message = `${code}: mock error`,
+): NodeJS.ErrnoException {
+  const error = new Error(message) as NodeJS.ErrnoException;
+  error.code = code;
+  return error;
+}
+
 describe('terminalSetup', () => {
   beforeEach(() => {
     vi.resetAllMocks();
@@ -115,15 +124,50 @@ describe('terminalSetup', () => {
   describe('configureVSCodeStyle', () => {
     it('should create new keybindings file if none exists', async () => {
       process.env['TERM_PROGRAM'] = 'vscode';
-      mocks.readFile.mockRejectedValue(new Error('ENOENT'));
+      mocks.readFile.mockRejectedValue(createErrnoError('ENOENT'));
 
       const result = await terminalSetup();
 
       expect(result.success).toBe(true);
+      expect(mocks.copyFile).not.toHaveBeenCalled();
       expect(mocks.writeFile).toHaveBeenCalled();
 
       const writtenContent = JSON.parse(mocks.writeFile.mock.calls[0][1]);
       expect(writtenContent).toMatchSnapshot();
+    });
+
+    it.each(['EBUSY', 'EIO', 'EACCES'])(
+      'should fail without modifying keybindings on %s read error',
+      async (code) => {
+        vi.stubEnv('TERM_PROGRAM', 'vscode');
+        mocks.readFile.mockRejectedValue(
+          createErrnoError(code, `${code}: failed to read keybindings.json`),
+        );
+
+        const result = await terminalSetup();
+
+        expect(result.success).toBe(false);
+        expect(result.requiresRestart).toBeUndefined();
+        expect(result.message).toContain(
+          'Failed to read VS Code keybindings.json',
+        );
+        expect(result.message).toContain('not modified');
+        expect(result.message).toContain(code);
+        expect(mocks.copyFile).not.toHaveBeenCalled();
+        expect(mocks.writeFile).not.toHaveBeenCalled();
+      },
+    );
+
+    it('should fail without modifying keybindings on read error without errno code', async () => {
+      vi.stubEnv('TERM_PROGRAM', 'vscode');
+      mocks.readFile.mockRejectedValue(new Error('ENOENT'));
+
+      const result = await terminalSetup();
+
+      expect(result.success).toBe(false);
+      expect(result.requiresRestart).toBeUndefined();
+      expect(mocks.copyFile).not.toHaveBeenCalled();
+      expect(mocks.writeFile).not.toHaveBeenCalled();
     });
 
     it('should append to existing keybindings', async () => {
@@ -133,6 +177,7 @@ describe('terminalSetup', () => {
       const result = await terminalSetup();
 
       expect(result.success).toBe(true);
+      expect(mocks.copyFile).toHaveBeenCalledTimes(1);
       const writtenContent = JSON.parse(mocks.writeFile.mock.calls[0][1]);
       expect(writtenContent).toHaveLength(6); // Shift+Enter, Ctrl+Enter, Cmd+Z, Alt+Z, Shift+Cmd+Z, Shift+Alt+Z
     });
@@ -241,7 +286,7 @@ describe('terminalSetup', () => {
       ).mockReturnValue(false);
       process.env['TERM_PROGRAM'] = 'vscode';
 
-      mocks.readFile.mockRejectedValue(new Error('ENOENT'));
+      mocks.readFile.mockRejectedValue(createErrnoError('ENOENT'));
 
       const result = await shouldPromptForTerminalSetup();
       expect(result).toBe(true);
