@@ -1,6 +1,6 @@
-# Preview release: v0.75.0-preview.0
+# Preview release: v0.75.0-preview.1
 
-Released: December 15, 2026
+Released: December 17, 2026
 
 Our preview release includes the latest, new, and experimental features. This
 release may not be as stable as our [latest weekly release](latest.md).
@@ -31,6 +31,10 @@ npm install -g @google/gemini-cli@preview
 
 ## What's Changed
 
+- fix(patch): cherry-pick 34a994f to release/v0.75.0-preview.0-pr-30864 to patch
+  version v0.75.0-preview.0 and create version 0.75.0-preview.1 by
+  @gemini-cli-robot in
+  [#30907](https://github.com/google-gemini/gemini-cli/pull/30907)
 - chore(release): bump version to 0.75.0-nightly.20261208.g47337ee16 by
   @gemini-cli-robot in
   [#30695](https://github.com/google-gemini/gemini-cli/pull/30695)
@@ -76,4 +80,4 @@ npm install -g @google/gemini-cli@preview
   @ssabat94 in [#30736](https://github.com/google-gemini/gemini-cli/pull/30736)
 
 **Full Changelog**:
-https://github.com/google-gemini/gemini-cli/compare/v0.74.0-preview.1...v0.75.0-preview.0
+https://github.com/google-gemini/gemini-cli/compare/v0.74.0-preview.1...v0.75.0-preview.1
