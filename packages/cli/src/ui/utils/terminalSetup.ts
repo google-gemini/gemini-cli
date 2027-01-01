@@ -31,7 +31,7 @@ import { exec } from 'node:child_process';
 import { promisify } from 'node:util';
 import { terminalCapabilityManager } from './terminalCapabilityManager.js';
 
-import { debugLogger, homedir } from '@google/gemini-cli-core';
+import { debugLogger, homedir, isNodeError } from '@google/gemini-cli-core';
 import { useEffect } from 'react';
 import { persistentState } from '../../utils/persistentState.js';
 import { requestConsentInteractive } from '../../config/extensions/consent.js';
@@ -258,7 +258,16 @@ async function configureVSCodeStyle(
             `Error: ${parseError}`,
         };
       }
-    } catch {
+    } catch (readError) {
+      if (!isNodeError(readError) || readError.code !== 'ENOENT') {
+        return {
+          success: false,
+          message:
+            `Failed to read ${terminalName} keybindings.json. The file was not modified.\n` +
+            `File: ${keybindingsFile}\n` +
+            `Error: ${readError}`,
+        };
+      }
       // File doesn't exist, will create new one
     }
 
