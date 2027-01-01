@@ -25,11 +25,18 @@ import { enforcePolicy } from './policy-enforcer.js';
 import type { SecurityPolicy } from './types.js';
 import type { AgentLoopContext } from '../../config/agent-loop-context.js';
 
+interface PolicyCacheEntry {
+  currentPolicy: SecurityPolicy | null;
+  activeUserPrompt: string | null;
+  activeTrustedContent: string | null;
+  latestRequestId: number;
+  inFlightPolicies: Map<string, Promise<SecurityPolicy | null>>;
+}
+
 export class ConsecaSafetyChecker implements InProcessChecker {
   private static instance: ConsecaSafetyChecker | undefined;
-  private currentPolicy: SecurityPolicy | null = null;
-  private activeUserPrompt: string | null = null;
   private context: AgentLoopContext | null = null;
+  private readonly contextCaches = new WeakMap<object, PolicyCacheEntry>();
 
   /**
    * Private constructor to enforce singleton pattern.
@@ -52,7 +59,10 @@ export class ConsecaSafetyChecker implements InProcessChecker {
   }
 
   setContext(context: AgentLoopContext): void {
-    this.context = context;
+    if (this.context !== context) {
+      this.context = context;
+      this.contextCaches.delete(context);
+    }
   }
 
   async check(input: SafetyCheckInput): Promise<SafetyCheckResult> {
@@ -60,7 +70,8 @@ export class ConsecaSafetyChecker implements InProcessChecker {
       `[Conseca] check called. History is: ${JSON.stringify(input.context.history)}`,
     );
 
-    if (!this.context) {
+    const context = this.context;
+    if (!context) {
       debugLogger.debug('[Conseca] check failed: Config not initialized');
       return {
         decision: SafetyCheckDecision.ALLOW,
@@ -68,7 +79,8 @@ export class ConsecaSafetyChecker implements InProcessChecker {
       };
     }
 
-    if (!this.context.config.enableConseca) {
+    const config = context.config;
+    if (!config.enableConseca) {
       debugLogger.debug('[Conseca] check skipped: Conseca is not enabled.');
       return {
         decision: SafetyCheckDecision.ALLOW,
@@ -79,14 +91,15 @@ export class ConsecaSafetyChecker implements InProcessChecker {
     const userPrompt = this.extractUserPrompt(input);
     let trustedContent = '';
 
-    const toolRegistry = this.context.toolRegistry;
+    const toolRegistry = context.toolRegistry;
     if (toolRegistry) {
       const tools = toolRegistry.getFunctionDeclarations();
       trustedContent = JSON.stringify(tools, null, 2);
     }
 
+    let policy: SecurityPolicy | null = null;
     if (userPrompt) {
-      await this.getPolicy(userPrompt, trustedContent, this.context.config);
+      policy = await this.getPolicy(userPrompt, trustedContent, config);
     } else {
       debugLogger.debug(
         `[Conseca] Skipping policy generation because userPrompt is null`,
@@ -95,25 +108,21 @@ export class ConsecaSafetyChecker implements InProcessChecker {
 
     let result: SafetyCheckResult;
 
-    if (!this.currentPolicy) {
+    if (!policy) {
       result = {
         decision: SafetyCheckDecision.ALLOW, // Fallback if no policy generated yet
         reason: 'No security policy generated.',
         error: 'No security policy generated.',
       };
     } else {
-      result = await enforcePolicy(
-        this.currentPolicy,
-        input.toolCall,
-        this.context.config,
-      );
+      result = await enforcePolicy(policy, input.toolCall, config);
     }
 
     logConsecaVerdict(
-      this.context.config,
+      config,
       new ConsecaVerdictEvent(
         userPrompt || '',
-        JSON.stringify(this.currentPolicy || {}),
+        JSON.stringify(policy || {}),
         JSON.stringify(input.toolCall),
         result.decision,
         result.reason || '',
@@ -128,18 +137,56 @@ export class ConsecaSafetyChecker implements InProcessChecker {
     userPrompt: string,
     trustedContent: string,
     config: Config,
-  ): Promise<SecurityPolicy> {
-    if (this.activeUserPrompt === userPrompt && this.currentPolicy) {
-      return this.currentPolicy;
+  ): Promise<SecurityPolicy | null> {
+    const cache = this.getOrCreateCache(this.getCacheKey(config));
+
+    if (
+      cache.activeUserPrompt === userPrompt &&
+      cache.activeTrustedContent === trustedContent &&
+      cache.currentPolicy
+    ) {
+      return cache.currentPolicy;
     }
 
+    const inFlightKey = JSON.stringify([userPrompt, trustedContent]);
+    const existingInFlight = cache.inFlightPolicies.get(inFlightKey);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
+
+    const requestId = ++cache.latestRequestId;
+    const generationPromise = (async () => {
+      try {
+        return await this.generateAndCachePolicy(
+          userPrompt,
+          trustedContent,
+          config,
+          cache,
+          requestId,
+        );
+      } finally {
+        if (cache.inFlightPolicies.get(inFlightKey) === generationPromise) {
+          cache.inFlightPolicies.delete(inFlightKey);
+        }
+      }
+    })();
+
+    cache.inFlightPolicies.set(inFlightKey, generationPromise);
+    return generationPromise;
+  }
+
+  private async generateAndCachePolicy(
+    userPrompt: string,
+    trustedContent: string,
+    config: Config,
+    cache: PolicyCacheEntry,
+    requestId: number,
+  ): Promise<SecurityPolicy | null> {
     const { policy, error } = await generatePolicy(
       userPrompt,
       trustedContent,
       config,
     );
-    this.currentPolicy = policy;
-    this.activeUserPrompt = userPrompt;
 
     logConsecaPolicyGeneration(
       config,
@@ -151,24 +198,71 @@ export class ConsecaSafetyChecker implements InProcessChecker {
       ),
     );
 
+    if (error) {
+      if (cache.latestRequestId === requestId) {
+        cache.currentPolicy = null;
+        cache.activeUserPrompt = null;
+        cache.activeTrustedContent = null;
+      }
+      return null;
+    }
+
+    if (cache.latestRequestId === requestId) {
+      cache.currentPolicy = policy;
+      cache.activeUserPrompt = userPrompt;
+      cache.activeTrustedContent = trustedContent;
+    }
+
     return policy;
   }
 
   private extractUserPrompt(input: SafetyCheckInput): string | null {
-    const prompt = input.context.history?.turns.at(-1)?.user.text;
-    if (prompt) {
-      return prompt;
+    const turns = input.context.history?.turns;
+    if (turns) {
+      for (let i = turns.length - 1; i >= 0; i--) {
+        const prompt = turns[i]?.user?.text;
+        if (prompt?.trim()) {
+          return prompt;
+        }
+      }
     }
     debugLogger.debug(`[Conseca] extractUserPrompt failed.`);
     return null;
   }
 
+  private getCacheKey(config: Config): object {
+    return this.context && this.context.config === config
+      ? this.context
+      : config;
+  }
+
+  private getOrCreateCache(cacheKey: object): PolicyCacheEntry {
+    let cache = this.contextCaches.get(cacheKey);
+    if (!cache) {
+      cache = {
+        currentPolicy: null,
+        activeUserPrompt: null,
+        activeTrustedContent: null,
+        latestRequestId: 0,
+        inFlightPolicies: new Map(),
+      };
+      this.contextCaches.set(cacheKey, cache);
+    }
+    return cache;
+  }
+
   // Helper methods for testing state
   getCurrentPolicy(): SecurityPolicy | null {
-    return this.currentPolicy;
+    if (!this.context) {
+      return null;
+    }
+    return this.contextCaches.get(this.context)?.currentPolicy ?? null;
   }
 
   getActiveUserPrompt(): string | null {
-    return this.activeUserPrompt;
+    if (!this.context) {
+      return null;
+    }
+    return this.contextCaches.get(this.context)?.activeUserPrompt ?? null;
   }
 }
