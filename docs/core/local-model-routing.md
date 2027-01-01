@@ -178,23 +178,56 @@ To use a local Gemma model for routing, you must explicitly enable it in your
       "enabled": true,
       "classifier": {
         "host": "http://localhost:9379",
-        "model": "gemma3-1b-gpu-custom"
+        "model": "gemma3-1b-gpu-custom",
+        "mode": "auto"
       }
     }
   }
 }
 ```
 
-> Use the port you started your LiteRT-LM runtime on in the setup steps.
+Use the port you started your LiteRT-LM runtime on in the setup steps.
+
+<!-- prettier-ignore -->
+> [!NOTE]
+> You must restart Gemini CLI after configuration changes for local model
+> routing to take effect.
 
 ### Configuration schema
 
-| Field              | Type    | Required | Description                                                                                |
-| :----------------- | :------ | :------- | :----------------------------------------------------------------------------------------- |
-| `enabled`          | boolean | Yes      | Must be `true` to enable the feature.                                                      |
-| `classifier`       | object  | Yes      | The configuration for the local model endpoint. It includes the host and model specifiers. |
-| `classifier.host`  | string  | Yes      | The URL to the local model server. Should be `http://localhost:<port>`.                    |
-| `classifier.model` | string  | Yes      | The model name to use for decisions. Must be `"gemma3-1b-gpu-custom"`.                     |
+The `experimental.gemmaModelRouter` object supports the following settings:
 
-> **Note: You will need to restart after configuration changes for local model
-> routing to take effect.**
+| Field              | Type    | Required | Description                                                                                                         |
+| :----------------- | :------ | :------- | :------------------------------------------------------------------------------------------------------------------ |
+| `enabled`          | boolean | Yes      | Must be `true` to enable the feature.                                                                               |
+| `classifier`       | object  | No       | Configuration for the local model endpoint, including host, model, and classification mode.                         |
+| `classifier.host`  | string  | No       | URL of the local model server, formatted as `http://localhost:<port>`. Defaults to `"http://localhost:9379"`.       |
+| `classifier.model` | string  | No       | Model name used for routing decisions. Defaults to `"gemma3-1b-gpu-custom"`.                                        |
+| `classifier.mode`  | enum    | No       | Classification mode: `"auto"` (default), `"binary"`, or `"numerical"`. Controls binary vs. 1–100 numerical scoring. |
+
+### Classifier mode
+
+Set `experimental.gemmaModelRouter.classifier.mode` to control whether the local
+Gemma classifier performs binary Flash/Pro routing or outputs a `1`–`100`
+complexity score:
+
+- **`auto` (default):** Uses `1`–`100` numerical complexity scoring whenever
+  `modelConfigs.numericalRouting` has active rules, and binary Flash/Pro routing
+  otherwise.
+- **`binary`:** Always uses binary Flash/Pro routing, even when
+  `modelConfigs.numericalRouting` rules are configured.
+- **`numerical`:** Always uses `1`–`100` numerical complexity scoring. If
+  `modelConfigs.numericalRouting` isn't configured, Gemini CLI evaluates the
+  score against the default numerical threshold.
+
+If the local LiteRT-LM server isn't reachable, times out, or returns invalid
+output during numerical scoring, Gemini CLI logs a warning and automatically
+falls back to the remote numerical classifier so your turn continues without
+interruption.
+
+<!-- prettier-ignore -->
+> [!NOTE]
+> Local LiteRT-LM Gemma acts only as a routing classifier, not as a chat target
+> model. To route low-complexity chat turns to Gemma, configure a hosted Gemma 4
+> model (such as `gemma-4-26b-a4b-it`) in
+> [`modelConfigs.numericalRouting`](../cli/model-routing.md#configurable-numerical-routing).

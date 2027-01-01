@@ -59,9 +59,11 @@ describe('ClassifierStrategy', () => {
     mockConfig = {
       modelConfigService: {
         getResolvedConfig: vi.fn().mockReturnValue(mockResolvedConfig),
+        getNumericalRoutingRules: vi.fn().mockReturnValue([]),
       },
       getModel: vi.fn().mockReturnValue(DEFAULT_GEMINI_MODEL_AUTO),
       getNumericalRoutingEnabled: vi.fn().mockResolvedValue(false),
+      getGemmaModelRouterSettings: vi.fn().mockReturnValue({ enabled: false }),
       getGemini31Launched: vi.fn().mockResolvedValue(false),
       getUseCustomToolModel: vi.fn().mockImplementation(async () => {
         const launched = await mockConfig.getGemini31Launched();
@@ -117,6 +119,61 @@ describe('ClassifierStrategy', () => {
 
     expect(decision).not.toBeNull();
     expect(mockBaseLlmClient.generateJson).toHaveBeenCalled();
+  });
+
+  it('should return null (defer to NumericalClassifierStrategy) on auto-gemini-2.5 when custom numerical rules are configured', async () => {
+    vi.mocked(mockConfig.getModel).mockReturnValue(DEFAULT_GEMINI_MODEL_AUTO);
+    vi.mocked(mockConfig.getNumericalRoutingEnabled).mockResolvedValue(true);
+    vi.mocked(
+      mockConfig.modelConfigService.getNumericalRoutingRules,
+    ).mockReturnValue([{ maxScore: 40, model: 'gemini-2.5-flash' }]);
+
+    const decision = await strategy.route(
+      mockContext,
+      mockConfig,
+      mockBaseLlmClient,
+      mockLocalLiteRtLmClient,
+    );
+
+    expect(decision).toBeNull();
+    expect(mockBaseLlmClient.generateJson).not.toHaveBeenCalled();
+  });
+
+  it('should return null when getNumericalRoutingEnabled is false but custom numerical rules are configured', async () => {
+    vi.mocked(mockConfig.getModel).mockReturnValue(PREVIEW_GEMINI_MODEL_AUTO);
+    vi.mocked(mockConfig.getNumericalRoutingEnabled).mockResolvedValue(false);
+    vi.mocked(
+      mockConfig.modelConfigService.getNumericalRoutingRules,
+    ).mockReturnValue([{ maxScore: 50, model: 'flash' }]);
+
+    const decision = await strategy.route(
+      mockContext,
+      mockConfig,
+      mockBaseLlmClient,
+      mockLocalLiteRtLmClient,
+    );
+
+    expect(decision).toBeNull();
+    expect(mockBaseLlmClient.generateJson).not.toHaveBeenCalled();
+  });
+
+  it('should return null when Gemma numerical mode is active on auto-gemini-2.5', async () => {
+    vi.mocked(mockConfig.getModel).mockReturnValue(DEFAULT_GEMINI_MODEL_AUTO);
+    vi.mocked(mockConfig.getNumericalRoutingEnabled).mockResolvedValue(false);
+    vi.mocked(mockConfig.getGemmaModelRouterSettings).mockReturnValue({
+      enabled: true,
+      classifier: { model: 'gemma3-1b-gpu-custom', mode: 'numerical' },
+    });
+
+    const decision = await strategy.route(
+      mockContext,
+      mockConfig,
+      mockBaseLlmClient,
+      mockLocalLiteRtLmClient,
+    );
+
+    expect(decision).toBeNull();
+    expect(mockBaseLlmClient.generateJson).not.toHaveBeenCalled();
   });
 
   it('should call generateJson with the correct parameters', async () => {

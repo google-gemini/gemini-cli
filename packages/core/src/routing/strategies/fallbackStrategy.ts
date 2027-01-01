@@ -6,7 +6,7 @@
 
 import { selectModelForAvailability } from '../../availability/policyHelpers.js';
 import type { Config } from '../../config/config.js';
-import { resolveModel } from '../../config/models.js';
+import { isAutoModel, resolveModel } from '../../config/models.js';
 import type { BaseLlmClient } from '../../core/baseLlmClient.js';
 import type {
   RoutingContext,
@@ -14,6 +14,11 @@ import type {
   RoutingStrategy,
 } from '../routingStrategy.js';
 import type { LocalLiteRtLmClient } from '../../core/localLiteRtLmClient.js';
+import {
+  getCustomNumericalRoutingRules,
+  hasCustomNumericalRoutingRules,
+  resolveEffectiveNumericalRules,
+} from './numericalRoutingUtils.js';
 
 export class FallbackStrategy implements RoutingStrategy {
   readonly name = 'fallback';
@@ -35,10 +40,37 @@ export class FallbackStrategy implements RoutingStrategy {
       config.hasLatestFlashLiteGAAccess?.() ?? false,
     );
     const service = config.getModelAvailabilityService();
-    const snapshot = service.snapshot(resolvedModel);
 
-    if (snapshot.available) {
-      return null;
+    let unavailableReason: string | undefined;
+
+    if (
+      isAutoModel(requestedModel, config) &&
+      hasCustomNumericalRoutingRules(config)
+    ) {
+      const effectiveRules = resolveEffectiveNumericalRules(
+        getCustomNumericalRoutingRules(config),
+        requestedModel,
+        config,
+      );
+      const candidateModels = [
+        ...new Set(effectiveRules.map((rule) => rule.resolvedModel)),
+      ];
+
+      let firstReason: string | undefined;
+      for (const candidateModel of candidateModels) {
+        const candidateSnapshot = service.snapshot(candidateModel);
+        if (candidateSnapshot.available) {
+          return null;
+        }
+        firstReason ??= candidateSnapshot.reason;
+      }
+      unavailableReason = firstReason;
+    } else {
+      const snapshot = service.snapshot(resolvedModel);
+      if (snapshot.available) {
+        return null;
+      }
+      unavailableReason = snapshot.reason;
     }
 
     const selection = selectModelForAvailability(config, requestedModel);
@@ -53,7 +85,7 @@ export class FallbackStrategy implements RoutingStrategy {
         metadata: {
           source: this.name,
           latencyMs: 0,
-          reasoning: `Model ${requestedModel} is unavailable (${snapshot.reason}). Using fallback: ${selection.selectedModel}`,
+          reasoning: `Model ${requestedModel} is unavailable (${unavailableReason}). Using fallback: ${selection.selectedModel}`,
         },
       };
     }

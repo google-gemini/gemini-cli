@@ -23,6 +23,7 @@ export interface RoutingDecision {
     latencyMs: number;
     reasoning: string;
     error?: string;
+    classifierThreshold?: string;
   };
 }
 

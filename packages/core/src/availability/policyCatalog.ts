@@ -14,6 +14,8 @@ import {
   DEFAULT_GEMINI_FLASH_LITE_MODEL,
   DEFAULT_GEMINI_FLASH_MODEL,
   DEFAULT_GEMINI_MODEL,
+  LATEST_GEMINI_FLASH_LITE_MODEL,
+  LATEST_GEMINI_FLASH_MODEL,
   PREVIEW_GEMINI_FLASH_MODEL,
   PREVIEW_GEMINI_MODEL,
   resolveModel,
@@ -122,14 +124,43 @@ export function createSingleModelChain(model: string): ModelPolicyChain {
   return [definePolicy({ model, isLastResort: true })];
 }
 
-export function getFlashLitePolicyChain(): ModelPolicyChain {
+/**
+ * Creates an auto-routing policy chain for an ordered sequence of models,
+ * applying AUTO_ROUTING_OVERRIDES to non-terminal entries and marking the
+ * final entry as last resort (matching getModelPolicyChain auto behavior).
+ */
+export function createAutoModelPolicyChain(
+  orderedModels: readonly string[],
+): ModelPolicyChain {
+  return orderedModels.map((model, index) => {
+    const isLast = index === orderedModels.length - 1;
+    return definePolicy({
+      model,
+      ...(isLast
+        ? {
+            isLastResort: true,
+            maxAttempts: 10,
+          }
+        : AUTO_ROUTING_OVERRIDES),
+    });
+  });
+}
+
+export function getFlashLitePolicyChain(options?: {
+  useLatestFlash?: boolean;
+  useLatestFlashLite?: boolean;
+}): ModelPolicyChain {
   return [
     definePolicy({
-      model: DEFAULT_GEMINI_FLASH_LITE_MODEL,
+      model: options?.useLatestFlashLite
+        ? LATEST_GEMINI_FLASH_LITE_MODEL
+        : DEFAULT_GEMINI_FLASH_LITE_MODEL,
       actions: SILENT_ACTIONS,
     }),
     definePolicy({
-      model: DEFAULT_GEMINI_FLASH_MODEL,
+      model: options?.useLatestFlash
+        ? LATEST_GEMINI_FLASH_MODEL
+        : DEFAULT_GEMINI_FLASH_MODEL,
       actions: SILENT_ACTIONS,
     }),
     definePolicy({

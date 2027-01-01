@@ -1629,6 +1629,77 @@ describe('Settings Loading and Merging', () => {
       expect(settings.merged.advanced?.dnsResolutionOrder).toBe('verbatim');
     });
 
+    it('should allow workspace numericalRouting: [] to override and disable user rules', () => {
+      (mockFsExistsSync as Mock).mockImplementation(
+        (p: fs.PathLike) =>
+          normalizePath(p) === normalizePath(USER_SETTINGS_PATH) ||
+          normalizePath(p) === normalizePath(MOCK_WORKSPACE_SETTINGS_PATH),
+      );
+      const userSettingsContent = {
+        modelConfigs: {
+          numericalRouting: [
+            { maxScore: 29, model: 'gemini-2.5-flash' },
+            { maxScore: 79, model: 'flash' },
+          ],
+        },
+      };
+      const workspaceSettingsContent = {
+        modelConfigs: {
+          numericalRouting: [],
+        },
+      };
+
+      (fs.readFileSync as Mock).mockImplementation(
+        (p: fs.PathOrFileDescriptor) => {
+          if (normalizePath(p) === normalizePath(USER_SETTINGS_PATH))
+            return JSON.stringify(userSettingsContent);
+          if (normalizePath(p) === normalizePath(MOCK_WORKSPACE_SETTINGS_PATH))
+            return JSON.stringify(workspaceSettingsContent);
+          return '{}';
+        },
+      );
+
+      const settings = loadSettings(MOCK_WORKSPACE_DIR);
+      expect(settings.merged.modelConfigs?.numericalRouting).toEqual([]);
+    });
+
+    it('should replace user numericalRouting rules with workspace rules instead of concatenating', () => {
+      (mockFsExistsSync as Mock).mockImplementation(
+        (p: fs.PathLike) =>
+          normalizePath(p) === normalizePath(USER_SETTINGS_PATH) ||
+          normalizePath(p) === normalizePath(MOCK_WORKSPACE_SETTINGS_PATH),
+      );
+      const userSettingsContent = {
+        modelConfigs: {
+          numericalRouting: [
+            { maxScore: 9, model: 'gemma-4-26b-a4b-it' },
+            { maxScore: 79, model: 'flash' },
+          ],
+        },
+      };
+      const workspaceRules = [{ maxScore: 50, model: 'gemini-2.5-flash' }];
+      const workspaceSettingsContent = {
+        modelConfigs: {
+          numericalRouting: workspaceRules,
+        },
+      };
+
+      (fs.readFileSync as Mock).mockImplementation(
+        (p: fs.PathOrFileDescriptor) => {
+          if (normalizePath(p) === normalizePath(USER_SETTINGS_PATH))
+            return JSON.stringify(userSettingsContent);
+          if (normalizePath(p) === normalizePath(MOCK_WORKSPACE_SETTINGS_PATH))
+            return JSON.stringify(workspaceSettingsContent);
+          return '{}';
+        },
+      );
+
+      const settings = loadSettings(MOCK_WORKSPACE_DIR);
+      expect(settings.merged.modelConfigs?.numericalRouting).toEqual(
+        workspaceRules,
+      );
+    });
+
     it('should leave unresolved environment variables as is', () => {
       const userSettingsContent: TestSettings = { apiKey: '$UNDEFINED_VAR' };
       (mockFsExistsSync as Mock).mockImplementation(

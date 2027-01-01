@@ -21,10 +21,11 @@ import {
 } from '../../utils/messageInspectors.js';
 import { debugLogger } from '../../utils/debugLogger.js';
 import type { LocalLiteRtLmClient } from '../../core/localLiteRtLmClient.js';
+import { shouldUseGemmaNumericalRouting } from './numericalRoutingUtils.js';
 
 // The number of recent history turns to provide to the router for context.
-const HISTORY_TURNS_FOR_CONTEXT = 4;
-const HISTORY_SEARCH_WINDOW = 20;
+export const GEMMA_HISTORY_TURNS_FOR_CONTEXT = 4;
+export const GEMMA_HISTORY_SEARCH_WINDOW = 20;
 
 const FLASH_MODEL = 'flash';
 const PRO_MODEL = 'pro';
@@ -131,31 +132,28 @@ const ClassifierResponseSchema = z.object({
   model_choice: z.enum([FLASH_MODEL, PRO_MODEL]),
 });
 
-export class GemmaClassifierStrategy implements RoutingStrategy {
-  readonly name = 'gemma-classifier';
+export function flattenChatHistory(turns: Content[]): Content[] {
+  const formattedHistory = turns
+    .slice(0, -1)
+    .map((turn) =>
+      turn.parts
+        ? turn.parts
+            .map((part) => part.text)
+            .filter(Boolean)
+            .join('\n')
+        : '',
+    )
+    .filter(Boolean)
+    .join('\n\n');
 
-  private flattenChatHistory(turns: Content[]): Content[] {
-    const formattedHistory = turns
-      .slice(0, -1)
-      .map((turn) =>
-        turn.parts
-          ? turn.parts
-              .map((part) => part.text)
-              .filter(Boolean)
-              .join('\n')
-          : '',
-      )
+  const lastTurn = turns.at(-1);
+  const userRequest =
+    lastTurn?.parts
+      ?.map((part: Part) => part.text)
       .filter(Boolean)
-      .join('\n\n');
+      .join('\n\n') ?? '';
 
-    const lastTurn = turns.at(-1);
-    const userRequest =
-      lastTurn?.parts
-        ?.map((part: Part) => part.text)
-        .filter(Boolean)
-        .join('\n\n') ?? '';
-
-    const finalPrompt = `You are provided with a **Chat History** and the user's **Current Request** below.
+  const finalPrompt = `You are provided with a **Chat History** and the user's **Current Request** below.
 
 #### Chat History:
 ${formattedHistory}
@@ -163,8 +161,11 @@ ${formattedHistory}
 #### Current Request:
 "${userRequest}"
 `;
-    return [createUserContent(finalPrompt)];
-  }
+  return [createUserContent(finalPrompt)];
+}
+
+export class GemmaClassifierStrategy implements RoutingStrategy {
+  readonly name = 'gemma-classifier';
 
   async route(
     context: RoutingContext,
@@ -178,13 +179,18 @@ ${formattedHistory}
       return null;
     }
 
+    const requestedModel = context.requestedModel ?? config.getModel();
+    if (shouldUseGemmaNumericalRouting(requestedModel, config)) {
+      return null;
+    }
+
     // Only the gemma3-1b-gpu-custom model has been tested and verified.
     if (gemmaRouterSettings.classifier?.model !== 'gemma3-1b-gpu-custom') {
       throw new Error('Only gemma3-1b-gpu-custom has been tested');
     }
 
     try {
-      const historySlice = context.history.slice(-HISTORY_SEARCH_WINDOW);
+      const historySlice = context.history.slice(-GEMMA_HISTORY_SEARCH_WINDOW);
 
       // Filter out tool-related turns.
       // TODO - Consider using function req/res if they help accuracy.
@@ -193,10 +199,10 @@ ${formattedHistory}
       );
 
       // Take the last N turns from the *cleaned* history.
-      const finalHistory = cleanHistory.slice(-HISTORY_TURNS_FOR_CONTEXT);
+      const finalHistory = cleanHistory.slice(-GEMMA_HISTORY_TURNS_FOR_CONTEXT);
 
       const history = [...finalHistory, createUserContent(context.request)];
-      const singleMessageHistory = this.flattenChatHistory(history);
+      const singleMessageHistory = flattenChatHistory(history);
 
       const jsonResponse = await client.generateJson(
         singleMessageHistory,
@@ -220,7 +226,7 @@ ${formattedHistory}
       const useLatestFlashLite = config.hasLatestFlashLiteGAAccess?.() ?? false;
 
       const selectedModel = resolveClassifierModel(
-        context.requestedModel ?? config.getModel(),
+        requestedModel,
         routerResponse.model_choice,
         useGemini3_1,
         useCustomToolModel,
