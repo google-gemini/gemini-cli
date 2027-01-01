@@ -1,6 +1,6 @@
-# Latest stable release: v0.74.0
+# Latest stable release: v0.74.1
 
-Released: December 15, 2026
+Released: December 17, 2026
 
 For most users, our latest stable release is the recommended release. Install
 the latest stable version with:
@@ -26,6 +26,9 @@ npm install -g @google/gemini-cli
 
 ## What's Changed
 
+- fix(patch): cherry-pick 34a994f to release/v0.74.0-pr-30864 to patch version
+  v0.74.0 and create version 0.74.1 by @gemini-cli-robot in
+  [#30908](https://github.com/google-gemini/gemini-cli/pull/30908)
 - fix(core): add a time limit to web search and stop retries on abort by
   @sanvisasanapuri in
   [#30415](https://github.com/google-gemini/gemini-cli/pull/30415)
@@ -47,4 +50,4 @@ npm install -g @google/gemini-cli
   [#30836](https://github.com/google-gemini/gemini-cli/pull/30836)
 
 **Full Changelog**:
-https://github.com/google-gemini/gemini-cli/compare/v0.73.0...v0.74.0
+https://github.com/google-gemini/gemini-cli/compare/v0.73.0...v0.74.1
