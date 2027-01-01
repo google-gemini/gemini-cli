@@ -1938,10 +1938,16 @@ describe('commandSafety', () => {
         ['grep', '-rn', '--exclude=.env', 'TODO', 'src'],
         ['grep', '.env', 'src/config.ts'],
         ['grep', '-e', '.env', 'src/config.ts'],
+        ['grep', 'src/config.ts', '-e', '.env'],
+        ['grep', 'src/config.ts', '--regexp=.env'],
         ['grep', '-e.env', 'src/config.ts'],
         ['grep', '-ie', '.env', 'src/config.ts'],
         ['grep', '--regexp=.env', 'src/config.ts'],
         ['grep', '--regexp', '.env', 'src/config.ts'],
+        ['grep', '.env', '--', '-e', 'src/config.ts'],
+        ['grep', '.env', '--exclude', '-e', 'src/config.ts'],
+        ['grep', '.env', '-'],
+        ['grep', '-e', '.env', '-'],
         ['grep', 'node_modules', 'package.json'],
         ['grep', '.git', '.gitignore'],
         [
@@ -1975,12 +1981,31 @@ describe('commandSafety', () => {
 
       const blockedControls: string[][] = [
         ['grep', 'SECRET', '.env'],
+        ['grep', '-', '.env'],
         ['grep', '-e', 'SECRET', '.env'],
+        ['grep', '.env', '-e', 'SECRET'],
+        ['grep', '.env', '-eSECRET'],
+        ['grep', '.env', '-e=SECRET'],
+        ['grep', '.env', '-ie', 'SECRET'],
+        ['grep', '.env', '-ie=SECRET'],
+        ['grep', '.env', '-f', 'patterns.txt'],
+        ['grep', '.env', '-Ef', 'patterns.txt'],
+        ['grep', '.env', '-fpatterns.txt'],
+        ['grep', '.env', '--regexp=SECRET'],
+        ['grep', '.env', '--regexp', 'SECRET'],
+        ['grep', '.env', '--reg=SECRET'],
+        ['grep', '.env', '--reg', 'SECRET'],
+        ['grep', '.env', '--file=patterns.txt'],
+        ['grep', '.env', '--file', 'patterns.txt'],
+        ['grep', '.env', '-m', '--', '-e', 'SECRET'],
+        ['grep', '-e', 'SECRET', '--', '.env'],
+        ['grep', '--', '-e', '.env'],
         ['grep', '-e', '.env', '.env'],
         ['grep', '-e', 'SECRET', '--color', '.env'],
         ['grep', '-f', '.env', 'src/config.ts'],
         ['grep', '--file=.env', 'src/config.ts'],
         ['grep', '--exclude-from=.env', 'TODO', 'src'],
+        ['grep', '--exclude-f=.env', 'TODO', 'src'],
         ['find', '.git'],
         ['find', '--', '.git', '-name', '*.ts'],
         ['find', '-f', '.git'],
@@ -2013,6 +2038,10 @@ describe('commandSafety', () => {
         ['/usr/bin/rg', '--regexp=.env', 'src'],
         ['/usr/bin/rg', '--regexp', '.env', 'src'],
         ['/usr/bin/rg', '-e', '.env', 'src'],
+        ['/usr/bin/rg', 'src', '-e', '.env'],
+        ['/usr/bin/rg', 'src', '--regexp=.env'],
+        ['/usr/bin/rg', '.env', '--', '-e', 'src'],
+        ['/usr/bin/rg', '-e', '.env', '-'],
       ];
 
       for (const cmd of allowedRgCommands) {
@@ -2024,7 +2053,23 @@ describe('commandSafety', () => {
 
       const blockedRgControls: string[][] = [
         ['/usr/bin/rg', 'SECRET', '.env'],
+        ['/usr/bin/rg', '-', '.env'],
         ['/usr/bin/rg', '-e', 'SECRET', '.env'],
+        ['/usr/bin/rg', '.env', '-e', 'SECRET'],
+        ['/usr/bin/rg', '.env', '-eSECRET'],
+        ['/usr/bin/rg', '.env', '-e=SECRET'],
+        ['/usr/bin/rg', '.env', '-ie', 'SECRET'],
+        ['/usr/bin/rg', '.env', '-ie=SECRET'],
+        ['/usr/bin/rg', '.env', '-f', 'patterns.txt'],
+        ['/usr/bin/rg', '.env', '-if', 'patterns.txt'],
+        ['/usr/bin/rg', '.env', '--regexp=SECRET'],
+        ['/usr/bin/rg', '.env', '--regexp', 'SECRET'],
+        ['/usr/bin/rg', '.env', '--file=patterns.txt'],
+        ['/usr/bin/rg', '.env', '--file', 'patterns.txt'],
+        ['/usr/bin/rg', '.env', '--files'],
+        ['/usr/bin/rg', '.git', '--files'],
+        ['/usr/bin/rg', '-e', 'SECRET', '--', '.env'],
+        ['/usr/bin/rg', '--', '-e', '.env'],
         ['/usr/bin/rg', '-f', '.env', 'src'],
         ['/usr/bin/rg', '--file=.env', 'src'],
         ['/usr/bin/rg', '--ignore-file=.env', 'foo', 'src'],
@@ -2037,6 +2082,28 @@ describe('commandSafety', () => {
           isKnownSafeCommand(cmd, workspaceDir, workspaceDir),
           `Expected false for: ${cmd.join(' ')}`,
         ).toBe(false);
+      }
+
+      // An existing `-e` file in cwd must not bypass trailing `-e` detection
+      const decoyFlagFile = path.join(workspaceDir, '-e');
+      fs.writeFileSync(decoyFlagFile, 'decoy');
+      try {
+        expect(
+          isKnownSafeCommand(
+            ['grep', '.env', '-e', 'SECRET'],
+            workspaceDir,
+            workspaceDir,
+          ),
+        ).toBe(false);
+        expect(
+          isKnownSafeCommand(
+            ['/usr/bin/rg', '.env', '-e', 'SECRET'],
+            workspaceDir,
+            workspaceDir,
+          ),
+        ).toBe(false);
+      } finally {
+        fs.rmSync(decoyFlagFile, { force: true });
       }
     });
 

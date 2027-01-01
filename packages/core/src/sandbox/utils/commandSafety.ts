@@ -418,6 +418,7 @@ const GREP_NON_FILE_VALUE_LONG_FLAGS = new Set([
   '--directories',
   '--label',
   '--binary-files',
+  '--group-separator',
 ]);
 const RG_NON_FILE_VALUE_LONG_FLAGS = new Set([
   '--regexp',
@@ -448,7 +449,47 @@ const RG_NON_FILE_VALUE_LONG_FLAGS = new Set([
   '--dfa-size-limit',
   '--regex-size-limit',
   '--path-separator',
+  '--pre-glob',
+  '--hyperlink-format',
 ]);
+
+function isGrepRegexpLongFlag(flagName: string): boolean {
+  return flagName.length >= 5 && '--regexp'.startsWith(flagName);
+}
+
+function isGrepExcludeFromLongFlag(flagName: string): boolean {
+  return flagName.length >= 11 && '--exclude-from'.startsWith(flagName);
+}
+
+function areSearchPositionalArgsSafe(
+  positionalArgs: readonly string[],
+  hasExplicitPattern: boolean,
+  effectiveWorkspace: string,
+  effectiveCwd: string,
+): boolean {
+  const firstFileIdx = hasExplicitPattern ? 0 : 1;
+  if (!hasExplicitPattern && positionalArgs.length > 0) {
+    if (
+      isPathEscapingWorkspace(
+        positionalArgs[0],
+        effectiveWorkspace,
+        effectiveCwd,
+      )
+    ) {
+      return false;
+    }
+  }
+  for (let i = firstFileIdx; i < positionalArgs.length; i++) {
+    const posArg = positionalArgs[i];
+    if (posArg === '-') {
+      continue;
+    }
+    if (isPathOutsideOrBlocked(posArg, effectiveWorkspace, effectiveCwd)) {
+      return false;
+    }
+  }
+  return true;
+}
 const FIND_FILE_PREDICATES = new Set([
   '-newer',
   '-anewer',
@@ -706,6 +747,7 @@ function isSafeToCallWithExec(
     if (cmd === 'grep') {
       let passedDoubleDash = false;
       let hasExplicitPattern = false;
+      const positionalArgs: string[] = [];
       for (let i = 1; i < args.length; i++) {
         const arg = args[i];
         if (!passedDoubleDash) {
@@ -714,6 +756,7 @@ function isSafeToCallWithExec(
             continue;
           }
           if (arg === '-') {
+            positionalArgs.push(arg);
             continue;
           }
           if (
@@ -736,10 +779,10 @@ function isSafeToCallWithExec(
             }
             continue;
           }
-          if (arg === '--exclude-from' || arg.startsWith('--exclude-from=')) {
-            const fileArg = arg.startsWith('--exclude-from=')
-              ? arg.slice('--exclude-from='.length)
-              : args[++i];
+          const eqIdx = arg.indexOf('=');
+          const longFlagName = eqIdx !== -1 ? arg.slice(0, eqIdx) : arg;
+          if (isGrepExcludeFromLongFlag(longFlagName)) {
+            const fileArg = eqIdx !== -1 ? arg.slice(eqIdx + 1) : args[++i];
             if (
               !fileArg ||
               isPathOutsideOrBlocked(fileArg, effectiveWorkspace, effectiveCwd)
@@ -771,19 +814,6 @@ function isSafeToCallWithExec(
             continue;
           }
           if (arg.startsWith('-')) {
-            if (arg.includes('=')) {
-              if (arg.startsWith('--regexp=')) {
-                hasExplicitPattern = true;
-              }
-              const val = arg.slice(arg.indexOf('=') + 1);
-              if (
-                isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd)
-              ) {
-                return false;
-              }
-              continue;
-            }
-
             let existingHyphenEntry = false;
             try {
               const stat = fs.lstatSync(path.resolve(effectiveCwd, arg), {
@@ -794,9 +824,32 @@ function isSafeToCallWithExec(
               existingHyphenEntry = false;
             }
 
-            if (!existingHyphenEntry) {
-              if (GREP_NON_FILE_VALUE_LONG_FLAGS.has(arg)) {
-                if (arg === '--regexp') {
+            if (
+              existingHyphenEntry &&
+              isPathOutsideOrBlocked(arg, effectiveWorkspace, effectiveCwd)
+            ) {
+              return false;
+            }
+
+            if (arg.startsWith('--')) {
+              if (eqIdx !== -1) {
+                if (isGrepRegexpLongFlag(longFlagName)) {
+                  hasExplicitPattern = true;
+                }
+                const val = arg.slice(eqIdx + 1);
+                if (
+                  isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd)
+                ) {
+                  return false;
+                }
+                continue;
+              }
+
+              if (
+                GREP_NON_FILE_VALUE_LONG_FLAGS.has(arg) ||
+                isGrepRegexpLongFlag(arg)
+              ) {
+                if (isGrepRegexpLongFlag(arg)) {
                   hasExplicitPattern = true;
                 }
                 const val = args[++i];
@@ -809,46 +862,50 @@ function isSafeToCallWithExec(
                 continue;
               }
 
-              const shortValMatch = inspectClusteredShortValueFlag(
-                arg,
-                GREP_VALUE_SHORT_FLAGS,
-              );
-              if (shortValMatch) {
-                if (shortValMatch.flag === 'e') {
-                  hasExplicitPattern = true;
-                }
-                if (shortValMatch.consumedNext) {
-                  const val = args[++i];
-                  if (
-                    val &&
-                    isPathEscapingWorkspace(
-                      val,
-                      effectiveWorkspace,
-                      effectiveCwd,
-                    )
-                  ) {
-                    return false;
-                  }
-                }
-                continue;
-              }
-
               continue;
             }
+
+            const shortValMatch = inspectClusteredShortValueFlag(
+              arg,
+              GREP_VALUE_SHORT_FLAGS,
+            );
+            if (shortValMatch) {
+              if (shortValMatch.flag === 'e') {
+                hasExplicitPattern = true;
+              }
+              if (shortValMatch.consumedNext) {
+                const val = args[++i];
+                if (
+                  val &&
+                  isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd)
+                ) {
+                  return false;
+                }
+              }
+              continue;
+            }
+
+            if (eqIdx !== -1) {
+              const val = arg.slice(eqIdx + 1);
+              if (
+                isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd)
+              ) {
+                return false;
+              }
+              continue;
+            }
+
+            continue;
           }
         }
-        if (!hasExplicitPattern) {
-          hasExplicitPattern = true;
-          if (isPathEscapingWorkspace(arg, effectiveWorkspace, effectiveCwd)) {
-            return false;
-          }
-          continue;
-        }
-        if (isPathOutsideOrBlocked(arg, effectiveWorkspace, effectiveCwd)) {
-          return false;
-        }
+        positionalArgs.push(arg);
       }
-      return true;
+      return areSearchPositionalArgsSafe(
+        positionalArgs,
+        hasExplicitPattern,
+        effectiveWorkspace,
+        effectiveCwd,
+      );
     }
 
     return true;
@@ -1007,11 +1064,16 @@ function isSafeToCallWithExec(
 
     let passedDoubleDash = false;
     let hasExplicitPattern = false;
+    const positionalArgs: string[] = [];
     for (let i = 1; i < args.length; i++) {
       const arg = args[i];
       if (!passedDoubleDash) {
         if (arg === '--') {
           passedDoubleDash = true;
+          continue;
+        }
+        if (arg === '-') {
+          positionalArgs.push(arg);
           continue;
         }
         if (arg === '--file' || arg.startsWith('--file=')) {
@@ -1060,23 +1122,6 @@ function isSafeToCallWithExec(
           continue;
         }
         if (arg.startsWith('-')) {
-          if (arg === '--files') {
-            hasExplicitPattern = true;
-            continue;
-          }
-          if (arg.includes('=')) {
-            if (arg.startsWith('--regexp=')) {
-              hasExplicitPattern = true;
-            }
-            const val = arg.slice(arg.indexOf('=') + 1);
-            if (
-              isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd)
-            ) {
-              return false;
-            }
-            continue;
-          }
-
           let existingHyphenEntry = false;
           try {
             const stat = fs.lstatSync(path.resolve(effectiveCwd, arg), {
@@ -1087,7 +1132,32 @@ function isSafeToCallWithExec(
             existingHyphenEntry = false;
           }
 
-          if (!existingHyphenEntry) {
+          if (
+            existingHyphenEntry &&
+            isPathOutsideOrBlocked(arg, effectiveWorkspace, effectiveCwd)
+          ) {
+            return false;
+          }
+
+          const eqIdx = arg.indexOf('=');
+          if (arg.startsWith('--')) {
+            if (arg === '--files') {
+              hasExplicitPattern = true;
+              continue;
+            }
+            if (eqIdx !== -1) {
+              if (arg.startsWith('--regexp=')) {
+                hasExplicitPattern = true;
+              }
+              const val = arg.slice(eqIdx + 1);
+              if (
+                isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd)
+              ) {
+                return false;
+              }
+              continue;
+            }
+
             if (RG_NON_FILE_VALUE_LONG_FLAGS.has(arg)) {
               if (arg === '--regexp') {
                 hasExplicitPattern = true;
@@ -1102,43 +1172,51 @@ function isSafeToCallWithExec(
               continue;
             }
 
-            const shortValMatch = inspectClusteredShortValueFlag(
-              arg,
-              RG_VALUE_SHORT_FLAGS,
-            );
-            if (shortValMatch) {
-              if (shortValMatch.flag === 'e') {
-                hasExplicitPattern = true;
-              }
-              if (shortValMatch.consumedNext) {
-                const val = args[++i];
-                if (
-                  val &&
-                  isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd)
-                ) {
-                  return false;
-                }
-              }
-              continue;
-            }
-
             continue;
           }
+
+          const shortValMatch = inspectClusteredShortValueFlag(
+            arg,
+            RG_VALUE_SHORT_FLAGS,
+          );
+          if (shortValMatch) {
+            if (shortValMatch.flag === 'e') {
+              hasExplicitPattern = true;
+            }
+            if (shortValMatch.consumedNext) {
+              const val = args[++i];
+              if (
+                val &&
+                isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd)
+              ) {
+                return false;
+              }
+            }
+            continue;
+          }
+
+          if (eqIdx !== -1) {
+            const val = arg.slice(eqIdx + 1);
+            if (
+              isPathEscapingWorkspace(val, effectiveWorkspace, effectiveCwd)
+            ) {
+              return false;
+            }
+            continue;
+          }
+
+          continue;
         }
       }
-      if (!hasExplicitPattern) {
-        hasExplicitPattern = true;
-        if (isPathEscapingWorkspace(arg, effectiveWorkspace, effectiveCwd)) {
-          return false;
-        }
-        continue;
-      }
-      if (isPathOutsideOrBlocked(arg, effectiveWorkspace, effectiveCwd)) {
-        return false;
-      }
+      positionalArgs.push(arg);
     }
 
-    return true;
+    return areSearchPositionalArgsSafe(
+      positionalArgs,
+      hasExplicitPattern,
+      effectiveWorkspace,
+      effectiveCwd,
+    );
   }
 
   if (cmd === 'git') {

@@ -495,13 +495,23 @@ export function isKnownSafeCommand(
       '-context',
       '-culture',
     ]);
-    const psPathValueSwitches = new Set(['-path', '-literalpath', '-pspath']);
+    const psPathValueSwitches = new Set([
+      '-path',
+      '-literalpath',
+      '-lp',
+      '-pspath',
+    ]);
     const psCommandsWithNamedSwitches = new Set([
       'get-childitem',
       'dir',
       'get-content',
       'select-string',
     ]);
+    const isPsPatternSwitch = (prefix: string): boolean =>
+      prefix.length >= 5 && '-pattern'.startsWith(prefix);
+    const isPsPathValueSwitch = (prefix: string): boolean =>
+      psPathValueSwitches.has(prefix) ||
+      (prefix.length >= 4 && '-literalpath'.startsWith(prefix));
 
     if (fileReadingCommands.has(cmd)) {
       const acceptsSlashSwitch = cmdSlashSwitchCommands.has(cmd);
@@ -509,6 +519,7 @@ export function isKnownSafeCommand(
         cmd === 'select-string' || cmd === 'findstr';
       let hasExplicitPattern = false;
       let passedDoubleDash = false;
+      const positionalArgs: string[] = [];
       for (let i = 1; i < args.length; i++) {
         const arg = args[i];
         if (!passedDoubleDash) {
@@ -551,6 +562,7 @@ export function isKnownSafeCommand(
             const switchPrefix = (
               sepIdx !== -1 ? arg.slice(0, sepIdx) : arg
             ).toLowerCase();
+            let isFindstrLiteralPatternSwitch = false;
             if (cmd === 'findstr') {
               if (
                 switchPrefix !== '/off' &&
@@ -561,25 +573,29 @@ export function isKnownSafeCommand(
               ) {
                 return false;
               }
+              isFindstrLiteralPatternSwitch =
+                /^[-/][a-z]*c$/.test(switchPrefix) &&
+                !switchPrefix.includes('g');
               if (
-                switchPrefix === '/c' ||
-                switchPrefix === '-c' ||
-                switchPrefix === '/g' ||
-                switchPrefix === '-g'
+                isFindstrLiteralPatternSwitch ||
+                switchPrefix.includes('c') ||
+                switchPrefix.includes('g')
               ) {
                 hasExplicitPattern = true;
               }
             }
             if (sepIdx !== -1) {
               const val = arg.slice(sepIdx + 1);
-              if (switchPrefix === '-pattern') {
+              const isSelectStringPattern =
+                cmd === 'select-string' && isPsPatternSwitch(switchPrefix);
+              if (isSelectStringPattern) {
                 hasExplicitPattern = true;
               }
               const isNonPathSwitchVal =
-                (cmd === 'findstr' &&
-                  (switchPrefix === '/c' || switchPrefix === '-c')) ||
+                (cmd === 'findstr' && isFindstrLiteralPatternSwitch) ||
                 (psCommandsWithNamedSwitches.has(cmd) &&
-                  psNonPathValueSwitches.has(switchPrefix));
+                  (psNonPathValueSwitches.has(switchPrefix) ||
+                    isSelectStringPattern));
               if (
                 isNonPathSwitchVal
                   ? isPathEscapingWorkspace(
@@ -613,54 +629,82 @@ export function isKnownSafeCommand(
               }
             }
 
-            if (!existingHyphenEntry) {
-              if (psCommandsWithNamedSwitches.has(cmd)) {
-                if (psPathValueSwitches.has(switchPrefix)) {
-                  const pathVal = args[++i];
+            if (
+              existingHyphenEntry &&
+              isPathOutsideOrBlockedWin32(arg, effectiveWorkspace, effectiveCwd)
+            ) {
+              return false;
+            }
+
+            if (psCommandsWithNamedSwitches.has(cmd)) {
+              if (isPsPathValueSwitch(switchPrefix)) {
+                const pathVal = args[++i];
+                if (
+                  !pathVal ||
+                  isPathOutsideOrBlockedWin32(
+                    pathVal,
+                    effectiveWorkspace,
+                    effectiveCwd,
+                  )
+                ) {
+                  return false;
+                }
+                continue;
+              }
+              const isSelectStringPattern =
+                cmd === 'select-string' && isPsPatternSwitch(switchPrefix);
+              if (
+                psNonPathValueSwitches.has(switchPrefix) ||
+                isSelectStringPattern
+              ) {
+                if (isSelectStringPattern) {
+                  hasExplicitPattern = true;
+                }
+                if (i + 1 < args.length) {
+                  const val = args[++i];
                   if (
-                    !pathVal ||
-                    isPathOutsideOrBlockedWin32(
-                      pathVal,
+                    isPathEscapingWorkspace(
+                      val,
                       effectiveWorkspace,
                       effectiveCwd,
                     )
                   ) {
                     return false;
                   }
-                  continue;
                 }
-                if (psNonPathValueSwitches.has(switchPrefix)) {
-                  if (switchPrefix === '-pattern') {
-                    hasExplicitPattern = true;
-                  }
-                  if (i + 1 < args.length) {
-                    const val = args[++i];
-                    if (
-                      isPathEscapingWorkspace(
-                        val,
-                        effectiveWorkspace,
-                        effectiveCwd,
-                      )
-                    ) {
-                      return false;
-                    }
-                  }
-                  continue;
-                }
+                continue;
               }
-              continue;
             }
+            continue;
           }
         }
-        if (takesPositionalPattern && !hasExplicitPattern) {
-          hasExplicitPattern = true;
-          if (isPathEscapingWorkspace(arg, effectiveWorkspace, effectiveCwd)) {
-            return false;
-          }
-          continue;
-        }
+        positionalArgs.push(arg);
+      }
+
+      const firstFileIdx =
+        takesPositionalPattern && !hasExplicitPattern ? 1 : 0;
+      if (
+        takesPositionalPattern &&
+        !hasExplicitPattern &&
+        positionalArgs.length > 0
+      ) {
         if (
-          isPathOutsideOrBlockedWin32(arg, effectiveWorkspace, effectiveCwd)
+          isPathEscapingWorkspace(
+            positionalArgs[0],
+            effectiveWorkspace,
+            effectiveCwd,
+          )
+        ) {
+          return false;
+        }
+      }
+      for (let i = firstFileIdx; i < positionalArgs.length; i++) {
+        if (
+          isPathOutsideOrBlockedWin32(
+            positionalArgs[i],
+            effectiveWorkspace,
+            effectiveCwd,
+          )
         ) {
           return false;
         }
