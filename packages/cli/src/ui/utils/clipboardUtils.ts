@@ -14,6 +14,7 @@ import {
   escapePath,
   Storage,
 } from '@google/gemini-cli-core';
+import { convertBmpToPng } from './bmpToPng.js';
 
 /**
  * Supported image file extensions based on Gemini API.
@@ -41,7 +42,13 @@ function getUserLinuxClipboardTool(): typeof linuxClipboardTool {
   }
 
   let toolName: 'wl-paste' | 'xclip' | null = null;
-  const displayServer = process.env['XDG_SESSION_TYPE'];
+  const displayServer =
+    process.env['XDG_SESSION_TYPE'] ||
+    (process.env['WAYLAND_DISPLAY']
+      ? 'wayland'
+      : process.env['DISPLAY']
+        ? 'x11'
+        : undefined);
 
   if (displayServer === 'wayland') toolName = 'wl-paste';
   else if (displayServer === 'x11') toolName = 'xclip';
@@ -203,6 +210,44 @@ export async function clipboardHasImage(): Promise<boolean> {
 }
 
 /**
+ * Fetches clipboard image as BMP and converts it to PNG at tempFilePath.
+ * In WSL2/WSLg (and other environments), clipboards often expose only image/bmp,
+ * which model APIs do not accept. This converts the BMP stream to PNG.
+ */
+async function saveBmpConvertedToPng(
+  saveBmpTo: (bmpPath: string) => Promise<boolean>,
+  tempFilePath: string,
+): Promise<boolean> {
+  if (!tempFilePath || typeof tempFilePath !== 'string') {
+    throw new Error('Invalid path input');
+  }
+  const bmpPath = tempFilePath.replace(/\.png$/, '.bmp');
+  try {
+    if (!(await saveBmpTo(bmpPath))) {
+      return false;
+    }
+    const bmpData = await fs.readFile(bmpPath);
+    const pngData = convertBmpToPng(bmpData);
+    await fs.writeFile(tempFilePath, pngData);
+    return true;
+  } catch (e) {
+    debugLogger.debug('Failed to save clipboard BMP as PNG:', e);
+    try {
+      await fs.unlink(tempFilePath);
+    } catch {
+      /* ignore */
+    }
+    return false;
+  } finally {
+    try {
+      await fs.unlink(bmpPath);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/**
  * Saves clipboard content to a file using wl-paste (Wayland).
  */
 async function saveFileWithWlPaste(tempFilePath: string) {
@@ -220,6 +265,25 @@ async function saveFileWithWlPaste(tempFilePath: string) {
   } catch {
     /* ignore */
   }
+
+  // Fallback: If image/png is not available, check for image/bmp (common in WSLg)
+  try {
+    const { stdout } = await spawnAsync('wl-paste', ['--list-types']);
+    if (stdout.includes('image/bmp')) {
+      return await saveBmpConvertedToPng(
+        (bmpPath) =>
+          saveFromCommand(
+            'wl-paste',
+            ['--no-newline', '--type', 'image/bmp'],
+            bmpPath,
+          ),
+        tempFilePath,
+      );
+    }
+  } catch (e) {
+    debugLogger.debug('Failed to list wl-paste types for BMP fallback:', e);
+  }
+
   return false;
 }
 
@@ -241,6 +305,31 @@ const saveFileWithXclip = async (tempFilePath: string) => {
   } catch {
     /* ignore */
   }
+
+  // Fallback: If image/png is not available, check for image/bmp via TARGETS
+  try {
+    const { stdout } = await spawnAsync('xclip', [
+      '-selection',
+      'clipboard',
+      '-t',
+      'TARGETS',
+      '-o',
+    ]);
+    if (stdout.includes('image/bmp')) {
+      return await saveBmpConvertedToPng(
+        (bmpPath) =>
+          saveFromCommand(
+            'xclip',
+            ['-selection', 'clipboard', '-t', 'image/bmp', '-o'],
+            bmpPath,
+          ),
+        tempFilePath,
+      );
+    }
+  } catch (e) {
+    debugLogger.debug('Failed to list xclip targets for BMP fallback:', e);
+  }
+
   return false;
 };
 
