@@ -10,6 +10,7 @@ import { SafetyCheckDecision, type SafetyCheckInput } from '../protocol.js';
 import {
   logConsecaPolicyGeneration,
   logConsecaVerdict,
+  ConsecaVerdictEvent,
 } from '../../telemetry/index.js';
 import type { Config } from '../../config/config.js';
 import * as policyGenerator from './policy-generator.js';
@@ -280,5 +281,344 @@ describe('ConsecaSafetyChecker', () => {
       mockConfig,
       expect.anything(),
     );
+  });
+
+  it('should not cache empty policy on generation error and should retry on next check', async () => {
+    const denyPolicy = {
+      run_shell_command: {
+        permissions: SafetyCheckDecision.DENY,
+        constraints: 'Never allow shell commands',
+        rationale: 'Read-only request',
+      },
+    };
+    vi.mocked(policyGenerator.generatePolicy)
+      .mockResolvedValueOnce({
+        policy: {},
+        error: 'Policy generation failed: HTTP 503',
+      })
+      .mockResolvedValueOnce({ policy: denyPolicy });
+    vi.mocked(policyEnforcer.enforcePolicy).mockResolvedValue({
+      decision: SafetyCheckDecision.DENY,
+      reason: 'Read-only request',
+    });
+
+    const input: SafetyCheckInput = {
+      protocolVersion: '1.0.0',
+      toolCall: {
+        name: 'run_shell_command',
+        args: { command: 'rm -rf /tmp/x' },
+      },
+      context: {
+        environment: { cwd: '.', workspaces: [] },
+        history: {
+          turns: [{ user: { text: 'Summarize README.md' }, model: {} }],
+        },
+      },
+    };
+
+    const firstResult = await checker.check(input);
+    expect(firstResult).toEqual({
+      decision: SafetyCheckDecision.ALLOW,
+      reason: 'No security policy generated.',
+      error: 'No security policy generated.',
+    });
+    expect(checker.getCurrentPolicy()).toBeNull();
+    expect(checker.getActiveUserPrompt()).toBeNull();
+    expect(policyEnforcer.enforcePolicy).not.toHaveBeenCalled();
+    expect(ConsecaVerdictEvent).toHaveBeenCalledWith(
+      'Summarize README.md',
+      '{}',
+      JSON.stringify(input.toolCall),
+      SafetyCheckDecision.ALLOW,
+      'No security policy generated.',
+      'No security policy generated.',
+    );
+
+    const secondResult = await checker.check(input);
+    expect(policyGenerator.generatePolicy).toHaveBeenCalledTimes(2);
+    expect(policyEnforcer.enforcePolicy).toHaveBeenCalledWith(
+      denyPolicy,
+      input.toolCall,
+      mockConfig,
+    );
+    expect(secondResult.decision).toBe(SafetyCheckDecision.DENY);
+  });
+
+  it('should scan history turns backwards to extract the latest non-empty user prompt', async () => {
+    const strictPolicy = {
+      run_shell_command: {
+        permissions: SafetyCheckDecision.DENY,
+        constraints: 'Deny shell',
+        rationale: 'Read-only task',
+      },
+    };
+    vi.mocked(policyGenerator.generatePolicy).mockResolvedValue({
+      policy: strictPolicy,
+    });
+    vi.mocked(policyEnforcer.enforcePolicy).mockResolvedValue({
+      decision: SafetyCheckDecision.DENY,
+      reason: 'Read-only task',
+    });
+
+    const input: SafetyCheckInput = {
+      protocolVersion: '1.0.0',
+      toolCall: { name: 'run_shell_command', args: {} },
+      context: {
+        environment: { cwd: '.', workspaces: [] },
+        history: {
+          turns: [
+            { user: { text: 'Summarize README.md' }, model: {} },
+            { user: { text: '' }, model: {} },
+          ],
+        },
+      },
+    };
+
+    const result = await checker.check(input);
+    expect(policyGenerator.generatePolicy).toHaveBeenCalledWith(
+      'Summarize README.md',
+      expect.any(String),
+      mockConfig,
+    );
+    expect(result.decision).toBe(SafetyCheckDecision.DENY);
+  });
+
+  it('should not reuse cached policy when userPrompt is null or after setContext switches sessions', async () => {
+    const cachedPolicy = {
+      tool: {
+        permissions: SafetyCheckDecision.ALLOW,
+        constraints: 'Allow all',
+        rationale: 'Session 1',
+      },
+    };
+    vi.mocked(policyGenerator.generatePolicy).mockResolvedValue({
+      policy: cachedPolicy,
+    });
+
+    await checker.check({
+      protocolVersion: '1.0.0',
+      toolCall: { name: 'tool', args: {} },
+      context: {
+        environment: { cwd: '.', workspaces: [] },
+        history: {
+          turns: [{ user: { text: 'Session 1 prompt' }, model: {} }],
+        },
+      },
+    });
+    expect(checker.getCurrentPolicy()).toBe(cachedPolicy);
+    vi.mocked(policyEnforcer.enforcePolicy).mockClear();
+
+    const nullPromptResult = await checker.check({
+      protocolVersion: '1.0.0',
+      toolCall: { name: 'tool', args: {} },
+      context: {
+        environment: { cwd: '.', workspaces: [] },
+        history: { turns: [] },
+      },
+    });
+    expect(nullPromptResult).toEqual({
+      decision: SafetyCheckDecision.ALLOW,
+      reason: 'No security policy generated.',
+      error: 'No security policy generated.',
+    });
+    expect(policyEnforcer.enforcePolicy).not.toHaveBeenCalled();
+
+    const secondConfig = {
+      get config() {
+        return this;
+      },
+      enableConseca: true,
+    } as unknown as Config;
+    checker.setContext(secondConfig);
+    expect(checker.getCurrentPolicy()).toBeNull();
+    expect(checker.getActiveUserPrompt()).toBeNull();
+
+    const newSessionResult = await checker.check({
+      protocolVersion: '1.0.0',
+      toolCall: { name: 'tool', args: {} },
+      context: {
+        environment: { cwd: '.', workspaces: [] },
+        history: { turns: [] },
+      },
+    });
+    expect(newSessionResult).toEqual({
+      decision: SafetyCheckDecision.ALLOW,
+      reason: 'No security policy generated.',
+      error: 'No security policy generated.',
+    });
+    expect(policyEnforcer.enforcePolicy).not.toHaveBeenCalled();
+  });
+
+  it('should coalesce concurrent policy generation for the same prompt', async () => {
+    const sharedPolicy = {
+      read_file: {
+        permissions: SafetyCheckDecision.ALLOW,
+        constraints: 'Read workspace files',
+        rationale: 'Allowed',
+      },
+    };
+    let resolvePolicy: (value: { policy: typeof sharedPolicy }) => void =
+      () => {};
+    vi.mocked(policyGenerator.generatePolicy).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolvePolicy = resolve;
+        }),
+    );
+
+    const sharedContext = {
+      environment: { cwd: '.', workspaces: [] },
+      history: {
+        turns: [{ user: { text: 'Read files a and b' }, model: {} }],
+      },
+    };
+    const p1 = checker.check({
+      protocolVersion: '1.0.0',
+      toolCall: { name: 'read_file', args: { file_path: 'a.ts' } },
+      context: sharedContext,
+    });
+    const p2 = checker.check({
+      protocolVersion: '1.0.0',
+      toolCall: { name: 'read_file', args: { file_path: 'b.ts' } },
+      context: sharedContext,
+    });
+
+    resolvePolicy({ policy: sharedPolicy });
+    await Promise.all([p1, p2]);
+
+    expect(policyGenerator.generatePolicy).toHaveBeenCalledTimes(1);
+    expect(policyEnforcer.enforcePolicy).toHaveBeenCalledTimes(2);
+  });
+
+  it('should not swap policies across concurrent checks for different prompts', async () => {
+    const policyA = {
+      run_shell_command: {
+        permissions: SafetyCheckDecision.DENY,
+        constraints: 'STRICT_A',
+        rationale: 'Prompt A forbids shell',
+      },
+    };
+    const policyB = {
+      run_shell_command: {
+        permissions: SafetyCheckDecision.ALLOW,
+        constraints: 'PERMISSIVE_B',
+        rationale: 'Prompt B allows shell',
+      },
+    };
+    let resolveA: (value: { policy: typeof policyA }) => void = () => {};
+    let resolveB: (value: { policy: typeof policyB }) => void = () => {};
+
+    vi.mocked(policyGenerator.generatePolicy).mockImplementation(
+      async (prompt) => {
+        if (prompt === 'Prompt A') {
+          return new Promise((resolve) => {
+            resolveA = resolve;
+          });
+        }
+        return new Promise((resolve) => {
+          resolveB = resolve;
+        });
+      },
+    );
+    vi.mocked(policyEnforcer.enforcePolicy).mockImplementation(
+      async (policy, toolCall) => ({
+        decision:
+          policy[toolCall.name ?? '']?.permissions ??
+          SafetyCheckDecision.ALLOW,
+        reason: policy[toolCall.name ?? '']?.rationale ?? 'none',
+      }),
+    );
+
+    const checkA = checker.check({
+      protocolVersion: '1.0.0',
+      toolCall: { name: 'run_shell_command', args: { command: 'echo A' } },
+      context: {
+        environment: { cwd: '.', workspaces: [] },
+        history: { turns: [{ user: { text: 'Prompt A' }, model: {} }] },
+      },
+    });
+    const checkB = checker.check({
+      protocolVersion: '1.0.0',
+      toolCall: { name: 'run_shell_command', args: { command: 'echo B' } },
+      context: {
+        environment: { cwd: '.', workspaces: [] },
+        history: { turns: [{ user: { text: 'Prompt B' }, model: {} }] },
+      },
+    });
+
+    resolveA({ policy: policyA });
+    resolveB({ policy: policyB });
+    const [resA, resB] = await Promise.all([checkA, checkB]);
+
+    expect(resA.decision).toBe(SafetyCheckDecision.DENY);
+    expect(resB.decision).toBe(SafetyCheckDecision.ALLOW);
+    expect(ConsecaVerdictEvent).toHaveBeenCalledWith(
+      'Prompt A',
+      JSON.stringify(policyA),
+      expect.any(String),
+      SafetyCheckDecision.DENY,
+      'Prompt A forbids shell',
+      undefined,
+    );
+  });
+
+  it('should not let a late-failing concurrent request wipe a newer cached policy', async () => {
+    const policyB = {
+      read_file: {
+        permissions: SafetyCheckDecision.ALLOW,
+        constraints: 'Allow README.md',
+        rationale: 'Prompt B',
+      },
+    };
+    let resolveA: (value: { policy: Record<string, never>; error?: string }) => void =
+      () => {};
+    let resolveB: (value: { policy: typeof policyB }) => void = () => {};
+
+    vi.mocked(policyGenerator.generatePolicy).mockImplementation(
+      async (prompt) => {
+        if (prompt === 'Prompt A (slow fail)') {
+          return new Promise((resolve) => {
+            resolveA = resolve;
+          });
+        }
+        return new Promise((resolve) => {
+          resolveB = resolve;
+        });
+      },
+    );
+
+    const checkA = checker.check({
+      protocolVersion: '1.0.0',
+      toolCall: { name: 'read_file', args: {} },
+      context: {
+        environment: { cwd: '.', workspaces: [] },
+        history: {
+          turns: [{ user: { text: 'Prompt A (slow fail)' }, model: {} }],
+        },
+      },
+    });
+    const checkB = checker.check({
+      protocolVersion: '1.0.0',
+      toolCall: { name: 'read_file', args: {} },
+      context: {
+        environment: { cwd: '.', workspaces: [] },
+        history: {
+          turns: [{ user: { text: 'Prompt B (fast ok)' }, model: {} }],
+        },
+      },
+    });
+
+    resolveB({ policy: policyB });
+    await checkB;
+    resolveA({ policy: {}, error: 'Late HTTP 503' });
+    const resA = await checkA;
+
+    expect(resA).toEqual({
+      decision: SafetyCheckDecision.ALLOW,
+      reason: 'No security policy generated.',
+      error: 'No security policy generated.',
+    });
+    expect(checker.getCurrentPolicy()).toBe(policyB);
+    expect(checker.getActiveUserPrompt()).toBe('Prompt B (fast ok)');
   });
 });

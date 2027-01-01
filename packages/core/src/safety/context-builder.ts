@@ -83,17 +83,32 @@ export class ContextBuilder {
   ): ConversationTurn[] {
     const turns: ConversationTurn[] = [];
     let currentUserRequest: { text: string } | undefined;
+    let isToolContinuation = false;
 
     for (const content of history) {
       if (content.role === 'user') {
+        const text =
+          content.parts
+            ?.filter((p) => p.text)
+            .map((p) => p.text)
+            .join('') || '';
+        const isFunctionResponseOnly =
+          !text.trim() &&
+          Boolean(content.parts?.some((p) => p.functionResponse !== undefined));
+
+        if (isFunctionResponseOnly) {
+          // Tool response messages are continuations of the active turn, not new user prompts.
+          isToolContinuation = true;
+          continue;
+        }
+
+        isToolContinuation = false;
         if (currentUserRequest) {
           // Previous user turn didn't have a matching model response (or it was filtered out)
           // Push it as a turn with empty model response
           turns.push({ user: currentUserRequest, model: {} });
         }
-        currentUserRequest = {
-          text: content.parts?.map((p) => p.text).join('') || '',
-        };
+        currentUserRequest = { text };
       } else if (content.role === 'model') {
         const modelResponse = {
           text:
@@ -111,10 +126,25 @@ export class ContextBuilder {
         if (currentUserRequest) {
           turns.push({ user: currentUserRequest, model: modelResponse });
           currentUserRequest = undefined;
+          isToolContinuation = false;
+        } else if (isToolContinuation && turns.length > 0) {
+          const lastTurn = turns[turns.length - 1];
+          const combinedText = [lastTurn.model.text, modelResponse.text]
+            .filter(Boolean)
+            .join('\n');
+          lastTurn.model = {
+            text: combinedText,
+            toolCalls: [
+              ...(lastTurn.model.toolCalls ?? []),
+              ...modelResponse.toolCalls,
+            ],
+          };
+          isToolContinuation = false;
         } else {
           // Model response without preceding user request.
           // This creates a turn with empty user text.
           turns.push({ user: { text: '' }, model: modelResponse });
+          isToolContinuation = false;
         }
       }
     }

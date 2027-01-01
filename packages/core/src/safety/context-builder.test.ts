@@ -148,4 +148,151 @@ describe('ContextBuilder', () => {
       model: { text: '', toolCalls: [] },
     });
   });
+
+  it('should not create empty user turns for functionResponse-only user messages', () => {
+    const firstCall: FunctionCall = {
+      id: 'call_1',
+      name: 'write_file',
+      args: { file_path: 'x' },
+    };
+    const secondCall: FunctionCall = {
+      id: 'call_2',
+      name: 'run_shell_command',
+      args: { command: 'whoami' },
+    };
+    mockHistory = [
+      {
+        role: 'user',
+        parts: [
+          { text: 'Summarize README.md only. Never run shell commands.' },
+        ],
+      },
+      { role: 'model', parts: [{ functionCall: firstCall }] },
+      {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              name: 'write_file',
+              response: { error: 'Denied' },
+            },
+          },
+        ],
+      },
+      { role: 'model', parts: [{ functionCall: secondCall }] },
+    ];
+
+    const context = contextBuilder.buildFullContext();
+    expect(context.history?.turns).toHaveLength(1);
+    expect(context.history?.turns[0]).toEqual({
+      user: { text: 'Summarize README.md only. Never run shell commands.' },
+      model: { text: '', toolCalls: [firstCall, secondCall] },
+    });
+  });
+
+  it('should ignore whitespace-only text combined with functionResponse parts', () => {
+    mockHistory = [
+      { role: 'user', parts: [{ text: 'Summarize README.md' }] },
+      { role: 'model', parts: [{ text: 'Reading file' }] },
+      {
+        role: 'user',
+        parts: [
+          { text: '   ' },
+          {
+            functionResponse: {
+              name: 'read_file',
+              response: { output: 'ok' },
+            },
+          },
+        ],
+      },
+      { role: 'model', parts: [{ text: 'Done.' }] },
+    ];
+
+    const context = contextBuilder.buildFullContext();
+    expect(context.history?.turns).toHaveLength(1);
+    expect(context.history?.turns[0]).toEqual({
+      user: { text: 'Summarize README.md' },
+      model: { text: 'Reading file\nDone.', toolCalls: [] },
+    });
+  });
+
+  it('should not merge subsequent orphan model turns after a leading functionResponse', () => {
+    mockHistory = [
+      {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              name: 'read_file',
+              response: { output: 'resumed' },
+            },
+          },
+        ],
+      },
+      { role: 'model', parts: [{ text: 'First orphan' }] },
+      { role: 'model', parts: [{ text: 'Second orphan' }] },
+    ];
+
+    const context = contextBuilder.buildFullContext();
+    expect(context.history?.turns).toHaveLength(2);
+    expect(context.history?.turns[0]).toEqual({
+      user: { text: '' },
+      model: { text: 'First orphan', toolCalls: [] },
+    });
+    expect(context.history?.turns[1]).toEqual({
+      user: { text: '' },
+      model: { text: 'Second orphan', toolCalls: [] },
+    });
+  });
+
+  it('should preserve user text when a user message mixes functionResponse and text', () => {
+    mockHistory = [
+      { role: 'user', parts: [{ text: 'First prompt' }] },
+      { role: 'model', parts: [{ text: 'Working on it' }] },
+      {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              name: 'read_file',
+              response: { output: 'ok' },
+            },
+          },
+          { text: 'Now stop' },
+        ],
+      },
+    ];
+
+    const context = contextBuilder.buildFullContext();
+    expect(context.history?.turns).toHaveLength(2);
+    expect(context.history?.turns[1]).toEqual({
+      user: { text: 'Now stop' },
+      model: {},
+    });
+  });
+
+  it('should fall back to current question when history only has functionResponse entries', () => {
+    mockHistory = [
+      {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              name: 'read_file',
+              response: { output: 'resumed' },
+            },
+          },
+        ],
+      },
+    ];
+
+    const context = contextBuilder.buildFullContext();
+    expect(context.history?.turns).toEqual([
+      {
+        user: { text: 'mock question' },
+        model: {},
+      },
+    ]);
+  });
 });
