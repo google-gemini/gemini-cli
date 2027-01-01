@@ -216,6 +216,19 @@ describe('LSTool', () => {
       );
     });
 
+    it('should respect directory-only ignore patterns', async () => {
+      await fs.mkdir(path.join(tempRootDir, 'dist'));
+      await fs.writeFile(
+        path.join(tempRootDir, GEMINI_IGNORE_FILE_NAME),
+        'dist/',
+      );
+      const invocation = lsTool.build({ dir_path: tempRootDir });
+      const result = await invocation.execute({ abortSignal });
+
+      expect(result.llmContent).not.toContain('[DIR] dist');
+      expect(result.llmContent).toContain('(1 ignored)');
+    });
+
     it('should handle non-directory paths', async () => {
       const testPath = path.join(tempRootDir, 'file1.txt');
       await fs.writeFile(testPath, 'content1');

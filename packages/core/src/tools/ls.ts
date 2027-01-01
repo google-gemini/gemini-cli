@@ -196,7 +196,7 @@ class LSToolInvocation extends BaseToolInvocation<LSToolParams, ToolResult> {
         );
       }
 
-      const files = await fs.readdir(resolvedDirPath);
+      const files = await fs.readdir(resolvedDirPath, { withFileTypes: true });
       if (files.length === 0) {
         // Changed error message to be more neutral for LLM
         return {
@@ -205,12 +205,15 @@ class LSToolInvocation extends BaseToolInvocation<LSToolParams, ToolResult> {
         };
       }
 
-      const relativePaths = files.map((file) =>
-        path.relative(
+      const relativePaths = files.map((file) => {
+        const relativePath = path.relative(
           this.config.getTargetDir(),
-          path.join(resolvedDirPath, file),
-        ),
-      );
+          path.join(resolvedDirPath, file.name),
+        );
+        return relativePath && file.isDirectory()
+          ? `${relativePath}/`
+          : relativePath;
+      });
 
       const fileDiscovery = this.config.getFileService();
       const { filteredPaths, ignoredCount } =
