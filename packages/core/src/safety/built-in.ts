@@ -57,6 +57,8 @@ export class AllowedPathChecker implements InProcessChecker {
       .map((dir) => this.safelyResolvePath(dir, context.environment.cwd))
       .filter((resolvedDir): resolvedDir is string => resolvedDir !== null);
 
+    let pendingAskUser: SafetyCheckResult | null = null;
+
     // Check each path
     for (const { path: p, argName } of pathsToCheck) {
       const resolvedPath = this.safelyResolvePath(p, context.environment.cwd);
@@ -101,20 +103,6 @@ export class AllowedPathChecker implements InProcessChecker {
         };
       }
 
-      if (isGeminiPath) {
-        return {
-          decision: SafetyCheckDecision.ASK_USER,
-          reason: `Modifying .gemini configuration files requires explicit user confirmation.`,
-        };
-      }
-
-      if (isVscodePath) {
-        return {
-          decision: SafetyCheckDecision.ASK_USER,
-          reason: `Modifying .vscode configuration files requires explicit user confirmation.`,
-        };
-      }
-
       let isAllowed = false;
       for (const resolvedDir of resolvedAllowedDirs) {
         if (this.isPathAllowed(resolvedPath, resolvedDir)) {
@@ -129,6 +117,22 @@ export class AllowedPathChecker implements InProcessChecker {
           reason: `Path "${p}" in argument "${argName}" is outside of the allowed workspace directories.`,
         };
       }
+
+      if (isGeminiPath) {
+        pendingAskUser ??= {
+          decision: SafetyCheckDecision.ASK_USER,
+          reason: `Modifying .gemini configuration files requires explicit user confirmation.`,
+        };
+      } else if (isVscodePath) {
+        pendingAskUser ??= {
+          decision: SafetyCheckDecision.ASK_USER,
+          reason: `Modifying .vscode configuration files requires explicit user confirmation.`,
+        };
+      }
+    }
+
+    if (pendingAskUser) {
+      return pendingAskUser;
     }
 
     return { decision: SafetyCheckDecision.ALLOW };
@@ -168,46 +172,156 @@ export class AllowedPathChecker implements InProcessChecker {
     );
   }
 
+  private isPathKey(key: string): boolean {
+    const lowerKey = key.toLowerCase();
+    return (
+      lowerKey.includes('path') ||
+      lowerKey.includes('directory') ||
+      lowerKey.includes('directories') ||
+      lowerKey.includes('file') ||
+      lowerKey === 'source' ||
+      lowerKey === 'destination'
+    );
+  }
+
+  private matchesArgPattern(argKey: string, patterns: string[]): boolean {
+    if (patterns.length === 0) {
+      return false;
+    }
+    if (patterns.includes(argKey)) {
+      return true;
+    }
+    const bracketNormalized = argKey.replace(/\[\d+\]/g, '[]');
+    if (patterns.includes(bracketNormalized)) {
+      return true;
+    }
+    const indexStripped = argKey.replace(/\[\d+\]/g, '');
+    return patterns.includes(indexStripped);
+  }
+
   private collectPathsToCheck(
     args: unknown,
     includedArgs: string[],
     excludedArgs: string[],
     prefix = '',
+    forceInclude = false,
+    visited: Set<object> = new Set(),
   ): Array<{ path: string; argName: string }> {
     const paths: Array<{ path: string; argName: string }> = [];
 
-    if (typeof args !== 'object' || args === null) {
+    if (typeof args !== 'object' || args === null || visited.has(args)) {
       return paths;
     }
 
-    for (const [key, value] of Object.entries(args)) {
-      const fullKey = prefix ? `${prefix}.${key}` : key;
+    visited.add(args);
+    try {
+      for (const [key, value] of Object.entries(args)) {
+        const fullKey = prefix ? `${prefix}.${key}` : key;
 
-      if (excludedArgs.includes(fullKey)) {
-        continue;
-      }
-
-      if (typeof value === 'string') {
-        if (
-          includedArgs.includes(fullKey) ||
-          key.includes('path') ||
-          key.includes('directory') ||
-          key.includes('file') ||
-          key === 'source' ||
-          key === 'destination'
-        ) {
-          paths.push({ path: value, argName: fullKey });
+        if (this.matchesArgPattern(fullKey, excludedArgs)) {
+          continue;
         }
-      } else if (typeof value === 'object') {
-        paths.push(
-          ...this.collectPathsToCheck(
-            value,
-            includedArgs,
-            excludedArgs,
-            fullKey,
-          ),
-        );
+
+        const isExplicitlyIncluded =
+          forceInclude || this.matchesArgPattern(fullKey, includedArgs);
+
+        if (typeof value === 'string') {
+          if (isExplicitlyIncluded || this.isPathKey(key)) {
+            paths.push({ path: value, argName: fullKey });
+          }
+        } else if (Array.isArray(value)) {
+          const shouldIncludeStrings =
+            isExplicitlyIncluded || this.isPathKey(key);
+          paths.push(
+            ...this.collectArrayPaths(
+              value,
+              fullKey,
+              shouldIncludeStrings,
+              isExplicitlyIncluded,
+              includedArgs,
+              excludedArgs,
+              visited,
+            ),
+          );
+        } else if (typeof value === 'object' && value !== null) {
+          paths.push(
+            ...this.collectPathsToCheck(
+              value,
+              includedArgs,
+              excludedArgs,
+              fullKey,
+              isExplicitlyIncluded,
+              visited,
+            ),
+          );
+        }
       }
+    } finally {
+      visited.delete(args);
+    }
+
+    return paths;
+  }
+
+  private collectArrayPaths(
+    items: unknown[],
+    baseKey: string,
+    includeStrings: boolean,
+    forceIncludeObjects: boolean,
+    includedArgs: string[],
+    excludedArgs: string[],
+    visited: Set<object>,
+  ): Array<{ path: string; argName: string }> {
+    const paths: Array<{ path: string; argName: string }> = [];
+
+    if (visited.has(items)) {
+      return paths;
+    }
+
+    visited.add(items);
+    try {
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const itemKey = `${baseKey}[${i}]`;
+
+        if (this.matchesArgPattern(itemKey, excludedArgs)) {
+          continue;
+        }
+
+        const itemExplicitlyIncluded =
+          forceIncludeObjects || this.matchesArgPattern(itemKey, includedArgs);
+
+        if (typeof item === 'string') {
+          if (includeStrings || itemExplicitlyIncluded) {
+            paths.push({ path: item, argName: itemKey });
+          }
+        } else if (Array.isArray(item)) {
+          paths.push(
+            ...this.collectArrayPaths(
+              item,
+              itemKey,
+              includeStrings || itemExplicitlyIncluded,
+              itemExplicitlyIncluded,
+              includedArgs,
+              excludedArgs,
+              visited,
+            ),
+          );
+        } else if (typeof item === 'object' && item !== null) {
+          paths.push(
+            ...this.collectPathsToCheck(
+              item,
+              includedArgs,
+              excludedArgs,
+              itemKey,
+              itemExplicitlyIncluded,
+              visited,
+            ),
+          );
+        }
+      }
+    } finally {
+      visited.delete(items);
     }
 
     return paths;

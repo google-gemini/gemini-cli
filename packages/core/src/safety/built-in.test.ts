@@ -399,5 +399,153 @@ describe('AllowedPathChecker', () => {
         expect(result.reason).toContain('outside of the allowed workspace');
       }
     });
+
+    it('should validate array-valued path arguments, nested arrays, arrays of objects, and case-insensitive path keys', async () => {
+      const outsidePath = path.join(testRootDir, 'etc', 'passwd');
+      await fs.mkdir(path.dirname(outsidePath), { recursive: true });
+      await fs.writeFile(outsidePath, 'secret');
+      const envPath = path.join(mockCwd, '.env');
+      await fs.writeFile(envPath, 'SECRET=1');
+
+      const arrayPathsResult = await checker.check(
+        createInput({ paths: [outsidePath] }),
+      );
+      expect(arrayPathsResult.decision).toBe(SafetyCheckDecision.DENY);
+      expect(arrayPathsResult.reason).toContain('paths[0]');
+
+      const arrayFilesResult = await checker.check(
+        createInput({ files: [envPath] }),
+      );
+      expect(arrayFilesResult.decision).toBe(SafetyCheckDecision.DENY);
+      expect(arrayFilesResult.reason).toContain('files[0]');
+
+      const includedArrayResult = await checker.check(
+        createInput(
+          { include: [outsidePath] },
+          { included_args: ['include'] },
+        ),
+      );
+      expect(includedArrayResult.decision).toBe(SafetyCheckDecision.DENY);
+      expect(includedArrayResult.reason).toContain('include[0]');
+
+      const nestedArrayResult = await checker.check(
+        createInput({ paths: [[outsidePath]] }),
+      );
+      expect(nestedArrayResult.decision).toBe(SafetyCheckDecision.DENY);
+      expect(nestedArrayResult.reason).toContain('paths[0][0]');
+
+      const objectArrayResult = await checker.check(
+        createInput({ files: [{ targetPath: outsidePath }] }),
+      );
+      expect(objectArrayResult.decision).toBe(SafetyCheckDecision.DENY);
+      expect(objectArrayResult.reason).toContain('files[0].targetPath');
+
+      const camelCaseResult = await checker.check(
+        createInput({ targetPath: outsidePath }),
+      );
+      expect(camelCaseResult.decision).toBe(SafetyCheckDecision.DENY);
+      expect(camelCaseResult.reason).toContain('targetPath');
+
+      const upperCaseResult = await checker.check(
+        createInput({ SOURCE: outsidePath }),
+      );
+      expect(upperCaseResult.decision).toBe(SafetyCheckDecision.DENY);
+      expect(upperCaseResult.reason).toContain('SOURCE');
+
+      const nonPathArrayResult = await checker.check(
+        createInput({ tags: [outsidePath] }),
+      );
+      expect(nonPathArrayResult.decision).toBe(SafetyCheckDecision.ALLOW);
+    });
+
+    it('should support index-stripped and bracket-normalized included_args and excluded_args patterns on arrays of objects', async () => {
+      const outsidePath = path.join(testRootDir, 'etc', 'passwd');
+      await fs.mkdir(path.dirname(outsidePath), { recursive: true });
+      await fs.writeFile(outsidePath, 'secret');
+
+      const excludedByStrippedKey = await checker.check(
+        createInput(
+          { files: [{ path: outsidePath }] },
+          { excluded_args: ['files.path'] },
+        ),
+      );
+      expect(excludedByStrippedKey.decision).toBe(SafetyCheckDecision.ALLOW);
+
+      const excludedByBracketKey = await checker.check(
+        createInput(
+          { files: [{ path: outsidePath }] },
+          { excluded_args: ['files[].path'] },
+        ),
+      );
+      expect(excludedByBracketKey.decision).toBe(SafetyCheckDecision.ALLOW);
+
+      const includedByStrippedKey = await checker.check(
+        createInput(
+          { items: [{ target: outsidePath }] },
+          { included_args: ['items.target'] },
+        ),
+      );
+      expect(includedByStrippedKey.decision).toBe(SafetyCheckDecision.DENY);
+      expect(includedByStrippedKey.reason).toContain('items[0].target');
+
+      const includedByArrayKey = await checker.check(
+        createInput(
+          { items: [{ target: outsidePath }] },
+          { included_args: ['items'] },
+        ),
+      );
+      expect(includedByArrayKey.decision).toBe(SafetyCheckDecision.DENY);
+      expect(includedByArrayKey.reason).toContain('items[0].target');
+    });
+
+    it('should handle circular object and array arguments without throwing', async () => {
+      const outsidePath = path.join(testRootDir, 'etc', 'passwd');
+      await fs.mkdir(path.dirname(outsidePath), { recursive: true });
+      await fs.writeFile(outsidePath, 'secret');
+      const safeFile = path.join(mockCwd, 'src', 'index.ts');
+
+      const circularSafe: Record<string, unknown> = { path: safeFile };
+      circularSafe['self'] = circularSafe;
+      const safeResult = await checker.check(createInput(circularSafe));
+      expect(safeResult.decision).toBe(SafetyCheckDecision.ALLOW);
+
+      const circularArr: unknown[] = [outsidePath];
+      circularArr.push(circularArr);
+      const denyResult = await checker.check(createInput({ paths: circularArr }));
+      expect(denyResult.decision).toBe(SafetyCheckDecision.DENY);
+      expect(denyResult.reason).toContain('paths[0]');
+    });
+
+    it('should prioritize DENY over ASK_USER regardless of argument order', async () => {
+      const outsidePath = path.join(testRootDir, 'outside', 'secret.txt');
+      await fs.mkdir(path.dirname(outsidePath), { recursive: true });
+      await fs.writeFile(outsidePath, 'secret');
+      const geminiSettings = path.join(mockCwd, '.gemini', 'settings.json');
+      const vscodeSettings = path.join(mockCwd, '.vscode', 'settings.json');
+      const gitConfig = path.join(mockCwd, '.git', 'config');
+      const safeFile = path.join(mockCwd, 'src', 'index.ts');
+
+      const geminiThenOutside = await checker.check(
+        createInput({ source: geminiSettings, destination: outsidePath }),
+      );
+      expect(geminiThenOutside.decision).toBe(SafetyCheckDecision.DENY);
+      expect(geminiThenOutside.reason).toContain(
+        'outside of the allowed workspace',
+      );
+
+      const vscodeThenGit = await checker.check(
+        createInput({ source: vscodeSettings, destination: gitConfig }),
+      );
+      expect(vscodeThenGit.decision).toBe(SafetyCheckDecision.DENY);
+      expect(vscodeThenGit.reason).toContain('Access to sensitive path');
+
+      const geminiThenSafe = await checker.check(
+        createInput({ source: geminiSettings, destination: safeFile }),
+      );
+      expect(geminiThenSafe.decision).toBe(SafetyCheckDecision.ASK_USER);
+      expect(geminiThenSafe.reason).toContain(
+        'Modifying .gemini configuration files requires explicit user confirmation',
+      );
+    });
   });
 });
