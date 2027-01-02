@@ -44,8 +44,10 @@ async function removeMcpServer(
     }
   }
 
-  const existingSettings = settings.forScope(settingsScope).settings;
-  const mcpServers = existingSettings.mcpServers || {};
+  const { settings: resolvedSettings, originalSettings } =
+    settings.forScope(settingsScope);
+  const mcpServers = { ...resolvedSettings.mcpServers };
+  const originalMcpServers = { ...originalSettings.mcpServers };
 
   if (!mcpServers[name]) {
     debugLogger.log(`Server "${name}" not found in ${scope} settings.`);
@@ -53,8 +55,16 @@ async function removeMcpServer(
   }
 
   delete mcpServers[name];
+  delete originalMcpServers[name];
 
-  settings.setValue(settingsScope, 'mcpServers', mcpServers);
+  // Save from the original settings so that `$VAR` placeholders in other servers
+  // are not replaced on disk by the values they resolve to.
+  settings.setValue(
+    settingsScope,
+    'mcpServers',
+    mcpServers,
+    originalMcpServers,
+  );
 
   debugLogger.log(`Server "${name}" removed from ${scope} settings.`);
 }
