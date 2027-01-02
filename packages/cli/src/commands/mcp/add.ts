@@ -129,19 +129,24 @@ async function addMcpServer(
       break;
   }
 
-  const existingSettings = settings.forScope(settingsScope).settings;
-  const mcpServers = existingSettings.mcpServers || {};
+  const { settings: resolvedSettings, originalSettings } =
+    settings.forScope(settingsScope);
 
-  const isExistingServer = !!mcpServers[name];
+  const isExistingServer = !!resolvedSettings.mcpServers?.[name];
   if (isExistingServer) {
     debugLogger.log(
       `MCP server "${name}" is already configured within ${scope} settings.`,
     );
   }
 
-  mcpServers[name] = newServer as MCPServerConfig;
-
-  settings.setValue(settingsScope, 'mcpServers', mcpServers);
+  // Save from the original settings so that `$VAR` placeholders in other servers
+  // are not replaced on disk by the values they resolve to.
+  settings.setValue(
+    settingsScope,
+    'mcpServers',
+    { ...resolvedSettings.mcpServers, [name]: newServer },
+    { ...originalSettings.mcpServers, [name]: newServer },
+  );
 
   if (isExistingServer) {
     debugLogger.log(`MCP server "${name}" updated in ${scope} settings.`);

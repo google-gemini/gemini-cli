@@ -64,29 +64,34 @@ describe('mcp add command', () => {
       .mockImplementation(() => {});
     vi.spyOn(console, 'error').mockImplementation(mockConsoleError);
     mockedLoadSettings.mockReturnValue({
-      forScope: () => ({ settings: {} }),
+      forScope: () => ({ settings: {}, originalSettings: {} }),
       setValue: mockSetValue,
       workspace: { path: '/path/to/project' },
       user: { path: '/home/user' },
     });
   });
 
+  // The servers are saved both as resolved values and as originally written.
+  const expectServersSaved = (scope: SettingScope, servers: unknown) =>
+    expect(mockSetValue).toHaveBeenCalledWith(
+      scope,
+      'mcpServers',
+      servers,
+      servers,
+    );
+
   it('should add a stdio server to project settings', async () => {
     await parser.parseAsync(
       'add -e FOO=bar my-server /path/to/server arg1 arg2',
     );
 
-    expect(mockSetValue).toHaveBeenCalledWith(
-      SettingScope.Workspace,
-      'mcpServers',
-      {
-        'my-server': {
-          command: '/path/to/server',
-          args: ['arg1', 'arg2'],
-          env: { FOO: 'bar' },
-        },
+    expectServersSaved(SettingScope.Workspace, {
+      'my-server': {
+        command: '/path/to/server',
+        args: ['arg1', 'arg2'],
+        env: { FOO: 'bar' },
       },
-    );
+    });
   });
 
   it('should handle multiple env vars before positional args', async () => {
@@ -94,17 +99,13 @@ describe('mcp add command', () => {
       'add -e FOO=bar -e BAZ=qux my-server /path/to/server',
     );
 
-    expect(mockSetValue).toHaveBeenCalledWith(
-      SettingScope.Workspace,
-      'mcpServers',
-      {
-        'my-server': {
-          command: '/path/to/server',
-          args: [],
-          env: { FOO: 'bar', BAZ: 'qux' },
-        },
+    expectServersSaved(SettingScope.Workspace, {
+      'my-server': {
+        command: '/path/to/server',
+        args: [],
+        env: { FOO: 'bar', BAZ: 'qux' },
       },
-    );
+    });
   });
 
   it('should add an sse server to user settings', async () => {
@@ -112,7 +113,7 @@ describe('mcp add command', () => {
       'add --transport sse --scope user -H "X-API-Key: your-key" sse-server https://example.com/sse-endpoint',
     );
 
-    expect(mockSetValue).toHaveBeenCalledWith(SettingScope.User, 'mcpServers', {
+    expectServersSaved(SettingScope.User, {
       'sse-server': {
         url: 'https://example.com/sse-endpoint',
         type: 'sse',
@@ -126,17 +127,13 @@ describe('mcp add command', () => {
       'add --transport http -H "Authorization: Bearer your-token" http-server https://example.com/mcp',
     );
 
-    expect(mockSetValue).toHaveBeenCalledWith(
-      SettingScope.Workspace,
-      'mcpServers',
-      {
-        'http-server': {
-          url: 'https://example.com/mcp',
-          type: 'http',
-          headers: { Authorization: 'Bearer your-token' },
-        },
+    expectServersSaved(SettingScope.Workspace, {
+      'http-server': {
+        url: 'https://example.com/mcp',
+        type: 'http',
+        headers: { Authorization: 'Bearer your-token' },
       },
-    );
+    });
   });
 
   it('should add an sse server using --type alias', async () => {
@@ -144,7 +141,7 @@ describe('mcp add command', () => {
       'add --type sse --scope user -H "X-API-Key: your-key" sse-server https://example.com/sse',
     );
 
-    expect(mockSetValue).toHaveBeenCalledWith(SettingScope.User, 'mcpServers', {
+    expectServersSaved(SettingScope.User, {
       'sse-server': {
         url: 'https://example.com/sse',
         type: 'sse',
@@ -158,17 +155,13 @@ describe('mcp add command', () => {
       'add --type http -H "Authorization: Bearer your-token" http-server https://example.com/mcp',
     );
 
-    expect(mockSetValue).toHaveBeenCalledWith(
-      SettingScope.Workspace,
-      'mcpServers',
-      {
-        'http-server': {
-          url: 'https://example.com/mcp',
-          type: 'http',
-          headers: { Authorization: 'Bearer your-token' },
-        },
+    expectServersSaved(SettingScope.Workspace, {
+      'http-server': {
+        url: 'https://example.com/mcp',
+        type: 'http',
+        headers: { Authorization: 'Bearer your-token' },
       },
-    );
+    });
   });
 
   it('should handle MCP server args with -- separator', async () => {
@@ -176,16 +169,12 @@ describe('mcp add command', () => {
       'add my-server npx -- -y http://example.com/some-package',
     );
 
-    expect(mockSetValue).toHaveBeenCalledWith(
-      SettingScope.Workspace,
-      'mcpServers',
-      {
-        'my-server': {
-          command: 'npx',
-          args: ['-y', 'http://example.com/some-package'],
-        },
+    expectServersSaved(SettingScope.Workspace, {
+      'my-server': {
+        command: 'npx',
+        args: ['-y', 'http://example.com/some-package'],
       },
-    );
+    });
   });
 
   it('should handle unknown options as MCP server args', async () => {
@@ -193,16 +182,12 @@ describe('mcp add command', () => {
       'add test-server npx -y http://example.com/some-package',
     );
 
-    expect(mockSetValue).toHaveBeenCalledWith(
-      SettingScope.Workspace,
-      'mcpServers',
-      {
-        'test-server': {
-          command: 'npx',
-          args: ['-y', 'http://example.com/some-package'],
-        },
+    expectServersSaved(SettingScope.Workspace, {
+      'test-server': {
+        command: 'npx',
+        args: ['-y', 'http://example.com/some-package'],
       },
-    );
+    });
   });
 
   describe('when handling scope and directory', () => {
@@ -212,7 +197,7 @@ describe('mcp add command', () => {
     const setupMocks = (cwd: string, workspacePath: string) => {
       vi.spyOn(process, 'cwd').mockReturnValue(cwd);
       mockedLoadSettings.mockReturnValue({
-        forScope: () => ({ settings: {} }),
+        forScope: () => ({ settings: {}, originalSettings: {} }),
         setValue: mockSetValue,
         workspace: { path: workspacePath },
         user: { path: '/home/user' },
@@ -226,29 +211,17 @@ describe('mcp add command', () => {
 
       it('should use project scope by default', async () => {
         await parser.parseAsync(`add ${serverName} ${command}`);
-        expect(mockSetValue).toHaveBeenCalledWith(
-          SettingScope.Workspace,
-          'mcpServers',
-          expect.any(Object),
-        );
+        expectServersSaved(SettingScope.Workspace, expect.any(Object));
       });
 
       it('should use project scope when --scope=project is used', async () => {
         await parser.parseAsync(`add --scope project ${serverName} ${command}`);
-        expect(mockSetValue).toHaveBeenCalledWith(
-          SettingScope.Workspace,
-          'mcpServers',
-          expect.any(Object),
-        );
+        expectServersSaved(SettingScope.Workspace, expect.any(Object));
       });
 
       it('should use user scope when --scope=user is used', async () => {
         await parser.parseAsync(`add --scope user ${serverName} ${command}`);
-        expect(mockSetValue).toHaveBeenCalledWith(
-          SettingScope.User,
-          'mcpServers',
-          expect.any(Object),
-        );
+        expectServersSaved(SettingScope.User, expect.any(Object));
       });
     });
 
@@ -259,11 +232,7 @@ describe('mcp add command', () => {
 
       it('should use project scope by default', async () => {
         await parser.parseAsync(`add ${serverName} ${command}`);
-        expect(mockSetValue).toHaveBeenCalledWith(
-          SettingScope.Workspace,
-          'mcpServers',
-          expect.any(Object),
-        );
+        expectServersSaved(SettingScope.Workspace, expect.any(Object));
       });
     });
 
@@ -310,11 +279,7 @@ describe('mcp add command', () => {
 
       it('should use user scope when --scope=user is used', async () => {
         await parser.parseAsync(`add --scope user ${serverName} ${command}`);
-        expect(mockSetValue).toHaveBeenCalledWith(
-          SettingScope.User,
-          'mcpServers',
-          expect.any(Object),
-        );
+        expectServersSaved(SettingScope.User, expect.any(Object));
         expect(debugLoggerErrorSpy).not.toHaveBeenCalled();
       });
 
@@ -355,11 +320,7 @@ describe('mcp add command', () => {
 
       it('should use project scope by default', async () => {
         await parser.parseAsync(`add ${serverName} ${command}`);
-        expect(mockSetValue).toHaveBeenCalledWith(
-          SettingScope.Workspace,
-          'mcpServers',
-          expect.any(Object),
-        );
+        expectServersSaved(SettingScope.Workspace, expect.any(Object));
       });
 
       it('should write to the WORKSPACE scope, not the USER scope', async () => {
@@ -383,11 +344,7 @@ describe('mcp add command', () => {
 
       it('should use project scope by default', async () => {
         await parser.parseAsync(`add ${serverName} ${command}`);
-        expect(mockSetValue).toHaveBeenCalledWith(
-          SettingScope.Workspace,
-          'mcpServers',
-          expect.any(Object),
-        );
+        expectServersSaved(SettingScope.Workspace, expect.any(Object));
       });
     });
   });
@@ -399,15 +356,17 @@ describe('mcp add command', () => {
     const updatedArgs = ['new'];
 
     beforeEach(() => {
+      const existingSettings = {
+        mcpServers: {
+          [serverName]: {
+            command: initialCommand,
+          },
+        },
+      };
       mockedLoadSettings.mockReturnValue({
         forScope: () => ({
-          settings: {
-            mcpServers: {
-              [serverName]: {
-                command: initialCommand,
-              },
-            },
-          },
+          settings: existingSettings,
+          originalSettings: existingSettings,
         }),
         setValue: mockSetValue,
         workspace: { path: '/path/to/project' },
@@ -419,9 +378,8 @@ describe('mcp add command', () => {
       await parser.parseAsync(
         `add ${serverName} ${updatedCommand} ${updatedArgs.join(' ')}`,
       );
-      expect(mockSetValue).toHaveBeenCalledWith(
+      expectServersSaved(
         SettingScope.Workspace,
-        'mcpServers',
         expect.objectContaining({
           [serverName]: expect.objectContaining({
             command: updatedCommand,
@@ -435,9 +393,8 @@ describe('mcp add command', () => {
       await parser.parseAsync(
         `add --scope user ${serverName} ${updatedCommand} ${updatedArgs.join(' ')}`,
       );
-      expect(mockSetValue).toHaveBeenCalledWith(
+      expectServersSaved(
         SettingScope.User,
-        'mcpServers',
         expect.objectContaining({
           [serverName]: expect.objectContaining({
             command: updatedCommand,
@@ -458,7 +415,7 @@ describe('mcp add command', () => {
         forScope: (s: SettingScope) =>
           s === SettingScope.Workspace
             ? { settings: {}, readOnly: true }
-            : { settings: {}, readOnly: false },
+            : { settings: {}, originalSettings: {}, readOnly: false },
         setValue: mockSetValue,
         workspace: {
           path: '/path/to/project/.gemini/settings.json',
@@ -492,11 +449,7 @@ describe('mcp add command', () => {
 
     it('should allow adding to user scope when --scope=user is specified', async () => {
       await parser.parseAsync(`add --scope user ${serverName} ${command}`);
-      expect(mockSetValue).toHaveBeenCalledWith(
-        SettingScope.User,
-        'mcpServers',
-        expect.any(Object),
-      );
+      expectServersSaved(SettingScope.User, expect.any(Object));
       expect(debugLoggerErrorSpy).not.toHaveBeenCalled();
     });
   });

@@ -71,7 +71,10 @@ describe('mcp remove command', () => {
         await import('../../config/settings.js'),
         'loadSettings',
       ).mockReturnValue({
-        forScope: () => ({ settings: mockSettings }),
+        forScope: () => ({
+          settings: mockSettings,
+          originalSettings: mockSettings,
+        }),
         setValue: mockSetValue,
         workspace: { path: '/path/to/project' },
         user: { path: '/home/user' },
@@ -87,6 +90,7 @@ describe('mcp remove command', () => {
       expect(mockSetValue).toHaveBeenCalledWith(
         SettingScope.Workspace,
         'mcpServers',
+        {},
         {},
       );
     });
