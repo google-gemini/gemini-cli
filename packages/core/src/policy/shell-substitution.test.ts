@@ -4,11 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { expect, describe, it, beforeAll, vi } from 'vitest';
+import {
+  expect,
+  describe,
+  it,
+  beforeAll,
+  beforeEach,
+  afterEach,
+  vi,
+} from 'vitest';
 import { PolicyEngine } from './policy-engine.js';
+import { createPolicyEngineConfig } from './config.js';
 import { ApprovalMode, PolicyDecision } from './types.js';
 import { SafeRegExp } from './safe-regex.js';
 import { buildArgsPatterns } from './utils.js';
+import { Storage } from '../config/storage.js';
 import { initializeShellParsers } from '../utils/shell-utils.js';
 
 // Mock node:os to ensure shell-utils logic always thinks it's on a POSIX-like system.
@@ -329,5 +339,183 @@ describe('PolicyEngine Command Substitution Validation', () => {
       undefined,
     );
     expect(result.decision).toBe(PolicyDecision.ASK_USER);
+  });
+});
+
+describe('PolicyEngine command substitution with ANSI-C and nested quotes', () => {
+  const A = PolicyDecision.ALLOW;
+  const Q = PolicyDecision.ASK_USER;
+  const D = PolicyDecision.DENY;
+
+  type MatrixConfig = {
+    name: string;
+    interactive?: boolean;
+    mode?: ApprovalMode;
+    allow?: string[];
+    catchAll?: boolean;
+  };
+
+  const CONFIGS: MatrixConfig[] = [
+    { name: 'default' },
+    { name: 'allow echo', allow: ['echo'] },
+    { name: 'allow echo+cat', allow: ['echo', 'cat'] },
+    { name: 'catch-all DEFAULT', catchAll: true, mode: ApprovalMode.DEFAULT },
+    {
+      name: 'catch-all AUTO_EDIT',
+      catchAll: true,
+      mode: ApprovalMode.AUTO_EDIT,
+    },
+    {
+      name: 'non-interactive allow echo+cat',
+      interactive: false,
+      allow: ['echo', 'cat'],
+    },
+  ];
+
+  const MATRIX: Array<[string, string, PolicyDecision[]]> = [
+    ['R1', "echo $'\\'' ${__unset_var:-`id -un`}", [Q, Q, Q, Q, Q, D]],
+    ['R2', "echo $'\\'' ${__unset_var:-`id`}", [Q, Q, Q, Q, Q, D]],
+    ['R3', "echo $'\\'' \"${__unset_var:-`id -un`}\"", [Q, Q, Q, Q, Q, D]],
+    ['D1', "echo $'\\'' $(cat f.txt)", [Q, Q, Q, Q, Q, D]],
+    ['D1c', 'echo $(cat f.txt)', [Q, Q, Q, Q, Q, D]],
+    ['D2', "echo $'\\'' <(cat f.txt)", [Q, Q, Q, Q, Q, D]],
+    ['D2c', 'echo <(cat f.txt)', [Q, Q, Q, Q, Q, D]],
+    ['D3', "echo $'\\'' `cat f.txt`", [Q, Q, Q, Q, Q, D]],
+    ['V1', "echo hi # don't\necho $(cat f.txt)", [Q, Q, Q, Q, Q, D]],
+    ['V2', "cat <<EOF\n'\n$(cat f.txt)\nEOF", [Q, Q, Q, Q, Q, D]],
+    ['V3', 'echo $\\\n(cat f.txt)', [Q, Q, Q, Q, Q, D]],
+    ['V4', 'echo "${x:-"\'"}" $(cat f.txt)', [Q, Q, Q, Q, Q, D]],
+    ['N1', 'echo "${x:-"\'"}" ${__unset_var:-`cat f.txt`}', [Q, Q, Q, Q, Q, D]],
+    ['N2', "echo hi # '\necho ${__unset_var:-`cat f.txt`}", [Q, Q, Q, Q, Q, D]],
+    [
+      'N3',
+      "cat <<EOF\n'\n${__unset_var:-`cat f.txt`}\nEOF",
+      [Q, Q, Q, Q, Q, D],
+    ],
+    ['L1', "echo $\\\n'\\'' $(cat f.txt)", [Q, Q, Q, Q, Q, D]],
+    ['L2', 'echo <\\\n(cat f.txt)', [Q, Q, Q, Q, Q, D]],
+    ['L3', 'echo >\\\n(cat f.txt)', [Q, Q, Q, Q, Q, D]],
+    ['L4', 'echo "$\\\n(cat f.txt)"', [Q, Q, Q, Q, Q, D]],
+    ['L5', "true && bash -c 'echo $\\\n(cat f.txt)'", [Q, Q, Q, Q, Q, D]],
+    ['L6', 'echo $\\\r\n(cat f.txt)', [Q, Q, Q, Q, Q, D]],
+    ['L7', "echo $\\\r\n'a\\' $(cat f.txt) #'", [Q, Q, Q, Q, Q, D]],
+    ['P1', 'x=\'$(cat f.txt)\'; echo "${x@P}"', [Q, Q, Q, Q, Q, D]],
+    ['F1', "echo $'it\\'s' '$(cat f.txt)'", [Q, A, A, A, A, A]],
+    ['QH', "cat <<'EOF'\n$(cat f.txt)\nEOF", [Q, Q, Q, Q, Q, D]],
+    ['AR', 'echo $((1+2))', [Q, Q, Q, Q, Q, D]],
+    ['C0', 'echo hello', [A, A, A, A, A, A]],
+  ];
+
+  // Every row except F1 (literal text) and C0 (plain command) has a
+  // substitution.
+  const SUBSTITUTION_ROWS = MATRIX.filter(([id]) => !['F1', 'C0'].includes(id));
+
+  async function buildEngine({
+    interactive = true,
+    mode = ApprovalMode.DEFAULT,
+    allow = [],
+    catchAll = false,
+  }: MatrixConfig): Promise<PolicyEngine> {
+    const config = await createPolicyEngineConfig(
+      {},
+      mode,
+      undefined,
+      interactive,
+    );
+    const engine = new PolicyEngine(config);
+    for (const prefix of allow) {
+      for (const pattern of buildArgsPatterns(undefined, [prefix])) {
+        if (!pattern) continue;
+        engine.addRule({
+          toolName: 'run_shell_command',
+          decision: PolicyDecision.ALLOW,
+          priority: 4.95,
+          argsPattern: SafeRegExp.compile(pattern),
+          source: `test: always allow ${prefix}`,
+        });
+      }
+    }
+    if (catchAll) {
+      engine.addRule({
+        toolName: 'run_shell_command',
+        decision: PolicyDecision.ALLOW,
+        priority: 4.95,
+        source: 'test: catch-all allow',
+      });
+    }
+    return engine;
+  }
+
+  let engines: Array<[string, PolicyEngine]>;
+
+  beforeAll(async () => {
+    await initializeShellParsers();
+  });
+
+  beforeEach(async () => {
+    vi.spyOn(Storage, 'getUserPoliciesDir').mockReturnValue(
+      '/mock/user/policies',
+    );
+    vi.spyOn(Storage, 'getSystemPoliciesDir').mockReturnValue(
+      '/mock/system/policies',
+    );
+    engines = [];
+    for (const config of CONFIGS) {
+      engines.push([config.name, await buildEngine(config)]);
+    }
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('asks for confirmation when prefix or catch-all rules allow commands with substitutions', async () => {
+    for (const [id, command, expected] of SUBSTITUTION_ROWS) {
+      for (let i = 0; i < 5; i += 1) {
+        const [configName, engine] = engines[i];
+        const result = await engine.check(
+          { name: 'run_shell_command', args: { command } },
+          undefined,
+        );
+        expect(result.decision, `${id} under ${configName}`).toBe(expected[i]);
+      }
+    }
+  });
+
+  it('denies the command in non-interactive mode', async () => {
+    const [configName, engine] = engines[5];
+    for (const [id, command, expected] of SUBSTITUTION_ROWS) {
+      const result = await engine.check(
+        { name: 'run_shell_command', args: { command } },
+        undefined,
+      );
+      expect(result.decision, `${id} under ${configName}`).toBe(expected[5]);
+    }
+  });
+
+  it('allows a single-quoted literal that follows an ANSI-C quoted string', async () => {
+    const [, command, expected] = MATRIX.find(([id]) => id === 'F1')!;
+    for (let i = 0; i < engines.length; i += 1) {
+      const [configName, engine] = engines[i];
+      const result = await engine.check(
+        { name: 'run_shell_command', args: { command } },
+        undefined,
+      );
+      expect(result.decision, `F1 under ${configName}`).toBe(expected[i]);
+    }
+  });
+
+  it('preserves existing decisions for a plain command', async () => {
+    for (const id of ['C0']) {
+      const [, command, expected] = MATRIX.find(([rowId]) => rowId === id)!;
+      for (let i = 0; i < engines.length; i += 1) {
+        const [configName, engine] = engines[i];
+        const result = await engine.check(
+          { name: 'run_shell_command', args: { command } },
+          undefined,
+        );
+        expect(result.decision, `${id} under ${configName}`).toBe(expected[i]);
+      }
+    }
   });
 });
