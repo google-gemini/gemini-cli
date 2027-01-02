@@ -6,6 +6,7 @@
 
 import * as path from 'node:path';
 import * as fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { homedir, GEMINI_DIR } from '../utils/paths.js';
 import { debugLogger } from '../utils/debugLogger.js';
@@ -21,12 +22,16 @@ export interface WhisperModelManagerEvents {
   progress: [WhisperModelProgress];
 }
 
-const ALLOWED_MODELS = [
-  'ggml-tiny.en.bin',
-  'ggml-base.en.bin',
-  'ggml-large-v3-turbo-q5_0.bin',
-  'ggml-large-v3-turbo-q8_0.bin',
-];
+const ALLOWED_MODELS: Readonly<Record<string, string>> = {
+  'ggml-tiny.en.bin':
+    '921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f',
+  'ggml-base.en.bin':
+    'a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002',
+  'ggml-large-v3-turbo-q5_0.bin':
+    '394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2',
+  'ggml-large-v3-turbo-q8_0.bin':
+    '317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1',
+};
 
 interface InFlightDownload {
   promise: Promise<void>;
@@ -150,6 +155,7 @@ export class WhisperModelManager extends EventEmitter<WhisperModelManagerEvents>
 
     const total = parseInt(response.headers.get('content-length') || '0', 10);
     let transferred = 0;
+    const hash = createHash('sha256');
 
     const reader = response.body?.getReader();
     if (!reader) {
@@ -215,6 +221,7 @@ export class WhisperModelManager extends EventEmitter<WhisperModelManagerEvents>
         if (done) break;
 
         transferred += value.length;
+        hash.update(value);
         const writeOk = writer.write(value);
         if (streamError) {
           throw streamError;
@@ -279,6 +286,14 @@ export class WhisperModelManager extends EventEmitter<WhisperModelManagerEvents>
         );
       }
 
+      const expectedHash = ALLOWED_MODELS[modelName];
+      const actualHash = hash.digest('hex');
+      if (actualHash !== expectedHash) {
+        throw new Error(
+          `SHA-256 checksum mismatch for ${modelName}: expected ${expectedHash}, received ${actualHash}`,
+        );
+      }
+
       await fs.promises.rename(tempDestination, destination);
     } catch (error) {
       writer.destroy(error instanceof Error ? error : undefined);
@@ -291,7 +306,7 @@ export class WhisperModelManager extends EventEmitter<WhisperModelManagerEvents>
   }
 
   private validateModelName(modelName: string): void {
-    if (!ALLOWED_MODELS.includes(modelName)) {
+    if (!Object.hasOwn(ALLOWED_MODELS, modelName)) {
       throw new Error(`Unauthorized model name: ${modelName}`);
     }
   }
