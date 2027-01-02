@@ -225,6 +225,16 @@ describe('policyHelpers', () => {
         model: 'gemini-2.5-flash',
         useLatestFlash: true,
       },
+      {
+        name: 'Concrete Model (3.1 Flash Lite, Latest Flash Lite Enabled)',
+        model: 'gemini-3.1-flash-lite',
+        useLatestFlashLite: true,
+      },
+      {
+        name: 'Flash Lite Alias (Latest Flash Lite Enabled)',
+        model: 'flash-lite',
+        useLatestFlashLite: true,
+      },
       { name: 'Explicit Gemini 3', model: 'gemini-3-pro-preview' },
       { name: 'Custom Model', model: 'my-custom-model' },
       {
@@ -240,6 +250,7 @@ describe('policyHelpers', () => {
         model,
         useGemini31,
         useLatestFlash,
+        useLatestFlashLite,
         hasAccess,
         authType,
         wrapsAround,
@@ -251,6 +262,7 @@ describe('policyHelpers', () => {
               getModel: () => model,
               getGemini31LaunchedSync: () => useGemini31 ?? false,
               hasLatestFlashGAAccess: () => useLatestFlash ?? false,
+              hasLatestFlashLiteGAAccess: () => useLatestFlashLite ?? false,
               getHasAccessToPreviewModel: () => hasAccess ?? true,
               getContentGeneratorConfig: () => ({ authType }),
               getReleaseChannel: () => 'preview',

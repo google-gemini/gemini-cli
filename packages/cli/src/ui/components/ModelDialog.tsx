@@ -17,6 +17,8 @@ import {
   DEFAULT_GEMINI_MODEL,
   DEFAULT_GEMINI_FLASH_MODEL,
   DEFAULT_GEMINI_FLASH_LITE_MODEL,
+  BASE_GEMINI_FLASH_LITE_MODEL,
+  LATEST_GEMINI_FLASH_LITE_MODEL,
   GEMINI_MODEL_ALIAS_AUTO,
   GEMMA_4_31B_IT_MODEL,
   GEMMA_4_26B_A4B_IT_MODEL,
@@ -91,6 +93,8 @@ export function ModelDialog({ onClose }: ModelDialogProps): React.JSX.Element {
       DEFAULT_GEMINI_MODEL,
       DEFAULT_GEMINI_FLASH_MODEL,
       DEFAULT_GEMINI_FLASH_LITE_MODEL,
+      BASE_GEMINI_FLASH_LITE_MODEL,
+      LATEST_GEMINI_FLASH_LITE_MODEL,
       PREVIEW_GEMINI_MODEL,
       PREVIEW_GEMINI_3_1_MODEL,
       PREVIEW_GEMINI_3_1_CUSTOM_TOOLS_MODEL,
@@ -227,10 +231,24 @@ export function ModelDialog({ onClose }: ModelDialogProps): React.JSX.Element {
         title: getDisplayString(DEFAULT_GEMINI_MODEL),
         key: DEFAULT_GEMINI_MODEL,
       },
+      ...(useLatestFlashLite
+        ? [
+            {
+              value: LATEST_GEMINI_FLASH_LITE_MODEL,
+              title: getDisplayString(LATEST_GEMINI_FLASH_LITE_MODEL),
+              key: LATEST_GEMINI_FLASH_LITE_MODEL,
+            },
+          ]
+        : []),
       {
         value: DEFAULT_GEMINI_FLASH_LITE_MODEL,
         title: getDisplayString(DEFAULT_GEMINI_FLASH_LITE_MODEL),
         key: DEFAULT_GEMINI_FLASH_LITE_MODEL,
+      },
+      {
+        value: BASE_GEMINI_FLASH_LITE_MODEL,
+        title: getDisplayString(BASE_GEMINI_FLASH_LITE_MODEL),
+        key: BASE_GEMINI_FLASH_LITE_MODEL,
       },
       {
         value: DEFAULT_GEMINI_FLASH_MODEL,

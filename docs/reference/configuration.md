@@ -1274,15 +1274,7 @@ their corresponding top-level category object in your `settings.json` file.
         ]
       },
       "gemini-3.1-flash-lite": {
-        "default": "gemini-3.1-flash-lite",
-        "contexts": [
-          {
-            "condition": {
-              "useLatestFlashLite": true
-            },
-            "target": "gemini-3.5-flash-lite"
-          }
-        ]
+        "default": "gemini-3.1-flash-lite"
       },
       "gemini-3.5-flash-lite": {
         "default": "gemini-3.5-flash-lite",
@@ -1569,7 +1561,7 @@ their corresponding top-level category object in your `settings.json` file.
       ],
       "lite": [
         {
-          "model": "gemini-3.1-flash-lite",
+          "model": "flash-lite",
           "actions": {
             "terminal": "silent",
             "transient": "silent",

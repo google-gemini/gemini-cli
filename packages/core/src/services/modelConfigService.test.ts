@@ -1129,6 +1129,21 @@ describe('ModelConfigService', () => {
         }),
       ).toBe('gemini-2.5-flash');
     });
+
+    it('should preserve explicit gemini-3.1-flash-lite in DEFAULT_MODEL_CONFIGS when useLatestFlashLite is true', () => {
+      const service = new ModelConfigService(DEFAULT_MODEL_CONFIGS);
+
+      expect(
+        service.resolveModelId('gemini-3.1-flash-lite', {
+          useLatestFlashLite: true,
+        }),
+      ).toBe('gemini-3.1-flash-lite');
+      expect(
+        service.resolveModelId('flash-lite', {
+          useLatestFlashLite: true,
+        }),
+      ).toBe('gemini-3.5-flash-lite');
+    });
   });
 
   describe('getAvailableModelOptions', () => {
@@ -1140,6 +1155,18 @@ describe('ModelConfigService', () => {
       });
 
       expect(options.map((o) => o.modelId)).toContain('gemini-2.5-flash');
+    });
+
+    it('should include both gemini-3.1-flash-lite and gemini-3.5-flash-lite in DEFAULT_MODEL_CONFIGS when useLatestFlashLite is true', () => {
+      const service = new ModelConfigService(DEFAULT_MODEL_CONFIGS);
+      const options = service.getAvailableModelOptions({
+        useLatestFlashLite: true,
+        hasAccessToPreview: true,
+      });
+
+      const modelIds = options.map((o) => o.modelId);
+      expect(modelIds).toContain('gemini-3.1-flash-lite');
+      expect(modelIds).toContain('gemini-3.5-flash-lite');
     });
     it('should include auto in DEFAULT_MODEL_CONFIGS when hasAccessToPreview is false', () => {
       const service = new ModelConfigService(DEFAULT_MODEL_CONFIGS);

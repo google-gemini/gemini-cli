@@ -138,8 +138,6 @@ export interface BackendMappingContext {
  * - When LATEST_FLASH_GA_LAUNCHED is true: rewrites BASE_GEMINI_FLASH_MODEL ('gemini-3.5-flash')
  *   and LEGACY_CCPA_FLASH_MODEL ('gemini-3-flash') -> LATEST_GEMINI_FLASH_MODEL ('gemini-3.8-flash').
  * - When LATEST_FLASH_GA_LAUNCHED is false on Code Assist (CCPA): maps 'gemini-3.5-flash' -> 'gemini-3-flash'.
- * - When LATEST_FLASH_LITE_GA_LAUNCHED is true: rewrites BASE_GEMINI_FLASH_LITE_MODEL ('gemini-3.1-flash-lite')
- *   -> LATEST_GEMINI_FLASH_LITE_MODEL ('gemini-3.5-flash-lite').
  */
 export function getBackendModelMappings(
   context?: BackendMappingContext,
@@ -147,17 +145,12 @@ export function getBackendModelMappings(
 ): Record<string, string> {
   const mappings: Record<string, string> = {};
   const useLatestFlash = context?.hasLatestFlashGAAccess?.() ?? false;
-  const useLatestFlashLite = context?.hasLatestFlashLiteGAAccess?.() ?? false;
 
   if (useLatestFlash) {
     mappings[BASE_GEMINI_FLASH_MODEL] = LATEST_GEMINI_FLASH_MODEL;
     mappings[LEGACY_CCPA_FLASH_MODEL] = LATEST_GEMINI_FLASH_MODEL;
   } else if (isCodeAssistBackend) {
     mappings[BASE_GEMINI_FLASH_MODEL] = LEGACY_CCPA_FLASH_MODEL;
-  }
-
-  if (useLatestFlashLite) {
-    mappings[BASE_GEMINI_FLASH_LITE_MODEL] = LATEST_GEMINI_FLASH_LITE_MODEL;
   }
 
   return mappings;
@@ -315,10 +308,6 @@ export function resolveModel(
     return LATEST_GEMINI_FLASH_MODEL;
   }
 
-  if (effectiveUseLatestFlashLite && isPromotableFlashLiteModel(resolved)) {
-    return LATEST_GEMINI_FLASH_LITE_MODEL;
-  }
-
   if (!hasAccessToPreview && isPreviewModel(resolved)) {
     // Downgrade to stable models if user lacks preview access.
     switch (resolved) {
@@ -360,14 +349,6 @@ function isPromotableFlashModel(model: string): boolean {
     model === GEMINI_MODEL_ALIAS_FLASH ||
     model === BASE_GEMINI_FLASH_MODEL ||
     model === LEGACY_CCPA_FLASH_MODEL
-  );
-}
-
-function isPromotableFlashLiteModel(model: string): boolean {
-  return (
-    model === DEFAULT_GEMINI_FLASH_LITE_MODEL ||
-    model === BASE_GEMINI_FLASH_LITE_MODEL ||
-    model === GEMINI_MODEL_ALIAS_FLASH_LITE
   );
 }
 
@@ -479,7 +460,6 @@ export function getDisplayString(
   }
 
   const useLatestFlash = config?.hasLatestFlashGAAccess?.() ?? false;
-  const useLatestFlashLite = config?.hasLatestFlashLiteGAAccess?.() ?? false;
 
   switch (model) {
     case LEGACY_CCPA_FLASH_MODEL:
@@ -487,10 +467,6 @@ export function getDisplayString(
       return useLatestFlash
         ? LATEST_GEMINI_FLASH_MODEL
         : BASE_GEMINI_FLASH_MODEL;
-    case BASE_GEMINI_FLASH_LITE_MODEL:
-      return useLatestFlashLite
-        ? LATEST_GEMINI_FLASH_LITE_MODEL
-        : BASE_GEMINI_FLASH_LITE_MODEL;
     case GEMINI_MODEL_ALIAS_AUTO:
       return 'Auto';
     case PREVIEW_GEMINI_MODEL_AUTO:

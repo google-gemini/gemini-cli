@@ -21,9 +21,10 @@ import {
   SILENT_ACTIONS,
 } from './policyCatalog.js';
 import {
-  DEFAULT_GEMINI_FLASH_LITE_MODEL,
+  BASE_GEMINI_FLASH_LITE_MODEL,
   DEFAULT_GEMINI_MODEL,
   DEFAULT_GEMINI_MODEL_AUTO,
+  LATEST_GEMINI_FLASH_LITE_MODEL,
   PREVIEW_GEMINI_MODEL_AUTO,
   isAutoModel,
   isGemini3Model,
@@ -81,6 +82,9 @@ export function resolvePolicyChain(
   // between models in the same family (e.g. fallback to Pro if Flash is exhausted).
   const effectiveWrapsAround =
     wrapsAround || isAutoPreferred || isAutoConfigured || isOriginallyGemini3;
+  const effectiveFlashLiteModel = useLatestFlashLite
+    ? LATEST_GEMINI_FLASH_LITE_MODEL
+    : BASE_GEMINI_FLASH_LITE_MODEL;
 
   // --- DYNAMIC PATH ---
   if (config.getExperimentalDynamicModelConfiguration?.() === true) {
@@ -91,7 +95,7 @@ export function resolvePolicyChain(
       useLatestFlashLite,
     };
 
-    if (resolvedModel === DEFAULT_GEMINI_FLASH_LITE_MODEL) {
+    if (resolvedModel === effectiveFlashLiteModel) {
       chain = config.modelConfigService.resolveChain('lite', context);
     } else if (isOriginallyGemini3 || isAutoPreferred || isAutoConfigured) {
       // 1. Try to find a chain specifically for the current configured alias
@@ -129,8 +133,8 @@ export function resolvePolicyChain(
   } else {
     // --- LEGACY PATH ---
 
-    if (resolvedModel === DEFAULT_GEMINI_FLASH_LITE_MODEL) {
-      chain = getFlashLitePolicyChain();
+    if (resolvedModel === effectiveFlashLiteModel) {
+      chain = getFlashLitePolicyChain({ useLatestFlash, useLatestFlashLite });
     } else if (isOriginallyGemini3 || isAutoPreferred || isAutoConfigured) {
       const isAutoSelection = isAutoPreferred || isAutoConfigured;
       if (hasAccessToPreview) {

@@ -224,4 +224,37 @@ describe('buildAvailableModels', () => {
       'gemini-3.1-flash-lite',
     ]);
   });
+
+  it('includes both gemini-3.5-flash-lite and gemini-3.1-flash-lite when latest Flash Lite GA is enabled', () => {
+    const mockConfig = {
+      getModel: () => 'auto',
+      getHasAccessToPreviewModel: () => true,
+      getGemini31LaunchedSync: () => true,
+      hasLatestFlashGAAccess: () => {
+        setFlashModels('gemini-3-flash-preview', LATEST_GEMINI_FLASH_MODEL);
+        return true;
+      },
+      hasLatestFlashLiteGAAccess: () => true,
+      getExperimentalDynamicModelConfiguration: () => false,
+      getContentGeneratorConfig: () => ({
+        authType: AuthType.USE_GEMINI,
+      }),
+    } as unknown as Config;
+
+    const settings = {
+      merged: {},
+    } as unknown as LoadedSettings;
+
+    const { availableModels } = buildAvailableModels(mockConfig, settings);
+
+    expect(availableModels.map((m) => m.modelId)).toEqual([
+      'auto',
+      'gemini-3.1-pro-preview-customtools',
+      'gemini-3-flash-preview',
+      'gemini-2.5-pro',
+      'gemini-3.8-flash',
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+    ]);
+  });
 });

@@ -11,9 +11,13 @@ import type {
   ModelPolicyStateMap,
 } from './modelPolicy.js';
 import {
+  BASE_GEMINI_FLASH_LITE_MODEL,
+  BASE_GEMINI_FLASH_MODEL,
   DEFAULT_GEMINI_FLASH_LITE_MODEL,
   DEFAULT_GEMINI_FLASH_MODEL,
   DEFAULT_GEMINI_MODEL,
+  LATEST_GEMINI_FLASH_LITE_MODEL,
+  LATEST_GEMINI_FLASH_MODEL,
   PREVIEW_GEMINI_FLASH_MODEL,
   PREVIEW_GEMINI_MODEL,
   resolveModel,
@@ -122,14 +126,29 @@ export function createSingleModelChain(model: string): ModelPolicyChain {
   return [definePolicy({ model, isLastResort: true })];
 }
 
-export function getFlashLitePolicyChain(): ModelPolicyChain {
+export function getFlashLitePolicyChain(options?: {
+  useLatestFlash?: boolean;
+  useLatestFlashLite?: boolean;
+}): ModelPolicyChain {
+  const flashLiteModel =
+    options?.useLatestFlashLite !== undefined
+      ? options.useLatestFlashLite
+        ? LATEST_GEMINI_FLASH_LITE_MODEL
+        : BASE_GEMINI_FLASH_LITE_MODEL
+      : DEFAULT_GEMINI_FLASH_LITE_MODEL;
+  const flashModel =
+    options?.useLatestFlash !== undefined
+      ? options.useLatestFlash
+        ? LATEST_GEMINI_FLASH_MODEL
+        : BASE_GEMINI_FLASH_MODEL
+      : DEFAULT_GEMINI_FLASH_MODEL;
   return [
     definePolicy({
-      model: DEFAULT_GEMINI_FLASH_LITE_MODEL,
+      model: flashLiteModel,
       actions: SILENT_ACTIONS,
     }),
     definePolicy({
-      model: DEFAULT_GEMINI_FLASH_MODEL,
+      model: flashModel,
       actions: SILENT_ACTIONS,
     }),
     definePolicy({
