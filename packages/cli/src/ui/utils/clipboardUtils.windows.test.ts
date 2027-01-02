@@ -46,20 +46,19 @@ describe('saveClipboardImage Windows Path Escaping', () => {
 
   it('should escape single quotes in path for PowerShell script', async () => {
     const { spawnAsync } = await import('@google/gemini-cli-core');
-    vi.mocked(spawnAsync).mockResolvedValue({
-      stdout: 'success',
-      stderr: '',
-    } as any); // eslint-disable-line @typescript-eslint/no-explicit-any
+    vi.mocked(spawnAsync)
+      .mockResolvedValueOnce({ stdout: 'True', stderr: '' })
+      .mockResolvedValue({
+        stdout: 'success',
+        stderr: '',
+      });
 
     const targetDir = "C:\\User's Files";
     await saveClipboardImage(targetDir);
 
     expect(spawnAsync).toHaveBeenCalled();
-    const args = vi.mocked(spawnAsync).mock.calls[0][1];
+    const args = vi.mocked(spawnAsync).mock.calls[1][1];
     const script = args[2];
-
-    // The path C:\User's Files\.gemini-clipboard\clipboard-....png
-    // should be escaped in the script as 'C:\User''s Files\...'
 
     // Check if the script contains the escaped path
     expect(script).toMatch(/'C:\\User''s Files/);
