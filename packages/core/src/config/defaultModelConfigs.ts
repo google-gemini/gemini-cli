@@ -12,6 +12,7 @@ import {
   LATEST_GEMINI_FLASH_MODEL,
   BASE_GEMINI_FLASH_LITE_MODEL,
   LATEST_GEMINI_FLASH_LITE_MODEL,
+  GEMINI_MODEL_ALIAS_FLASH_LITE,
   DEFAULT_GEMINI_MODEL,
 } from './models.js';
 
@@ -577,12 +578,6 @@ export const DEFAULT_MODEL_CONFIGS: ModelConfigServiceConfig = {
     },
     [BASE_GEMINI_FLASH_LITE_MODEL]: {
       default: BASE_GEMINI_FLASH_LITE_MODEL,
-      contexts: [
-        {
-          condition: { useLatestFlashLite: true },
-          target: LATEST_GEMINI_FLASH_LITE_MODEL,
-        },
-      ],
     },
     [LATEST_GEMINI_FLASH_LITE_MODEL]: {
       default: LATEST_GEMINI_FLASH_LITE_MODEL,
@@ -814,7 +809,7 @@ export const DEFAULT_MODEL_CONFIGS: ModelConfigServiceConfig = {
     ],
     lite: [
       {
-        model: BASE_GEMINI_FLASH_LITE_MODEL,
+        model: GEMINI_MODEL_ALIAS_FLASH_LITE,
         actions: {
           terminal: 'silent',
           transient: 'silent',

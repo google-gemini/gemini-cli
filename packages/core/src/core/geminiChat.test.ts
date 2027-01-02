@@ -172,6 +172,7 @@ describe('GeminiChat', () => {
       getTelemetryTracesEnabled: () => false,
       getUsageStatisticsEnabled: () => true,
       hasLatestFlashGAAccess: vi.fn().mockReturnValue(false),
+      hasLatestFlashLiteGAAccess: vi.fn().mockReturnValue(false),
       getDebugMode: () => false,
       getContentGeneratorConfig: vi.fn().mockImplementation(() => ({
         authType: 'oauth-personal',
@@ -2339,6 +2340,39 @@ describe('GeminiChat', () => {
       expect(mockContentGenerator.generateContentStream).toHaveBeenCalledWith(
         expect.objectContaining({ model: 'gemini-3.8-flash' }),
         'prompt-id-explicit-flash',
+        LlmRole.MAIN,
+      );
+    });
+
+    it('should send explicit gemini-3.1-flash-lite unchanged when latest Flash Lite GA is enabled', async () => {
+      vi.mocked(mockConfig.hasLatestFlashLiteGAAccess).mockReturnValue(true);
+      vi.mocked(mockContentGenerator.generateContentStream).mockResolvedValue(
+        (async function* () {
+          yield {
+            candidates: [
+              {
+                content: { parts: [{ text: 'response' }], role: 'model' },
+                finishReason: 'STOP',
+              },
+            ],
+          } as unknown as GenerateContentResponse;
+        })(),
+      );
+
+      const stream = await chat.sendMessageStream(
+        { model: 'gemini-3.1-flash-lite' },
+        'hello',
+        'prompt-id-explicit-flash-lite',
+        new AbortController().signal,
+        LlmRole.MAIN,
+      );
+      for await (const _ of stream) {
+        // consume stream
+      }
+
+      expect(mockContentGenerator.generateContentStream).toHaveBeenCalledWith(
+        expect.objectContaining({ model: 'gemini-3.1-flash-lite' }),
+        'prompt-id-explicit-flash-lite',
         LlmRole.MAIN,
       );
     });

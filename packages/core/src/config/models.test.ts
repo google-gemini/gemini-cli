@@ -14,6 +14,7 @@ import {
   supportsModernFeatures,
   isAutoModel,
   getDisplayString,
+  getBackendModelMappings,
   DEFAULT_GEMINI_MODEL,
   PREVIEW_GEMINI_MODEL,
   DEFAULT_GEMINI_FLASH_MODEL,
@@ -74,6 +75,7 @@ describe('Dynamic Configuration Parity', () => {
     DEFAULT_GEMINI_MODEL,
     'gemini-2.5-flash',
     'gemini-2.5-flash-lite',
+    BASE_GEMINI_FLASH_LITE_MODEL,
     'custom-model',
   ];
 
@@ -1322,6 +1324,97 @@ describe('resolveModel Gemini 3.5 Flash GA', () => {
           sessionBDynamicConfig,
           false,
           false,
+        ),
+      ).toBe(BASE_GEMINI_FLASH_LITE_MODEL);
+    });
+  });
+
+  describe('explicit gemini-3.1-flash-lite preservation', () => {
+    it('should preserve explicit gemini-3.1-flash-lite when useLatestFlashLite is true in both legacy and dynamic modes', () => {
+      const latestFlashLiteLegacyConfig = {
+        getExperimentalDynamicModelConfiguration: () => false,
+        hasLatestFlashLiteGAAccess: () => true,
+        modelConfigService,
+      } as unknown as Config;
+      const latestFlashLiteDynamicConfig = {
+        getExperimentalDynamicModelConfiguration: () => true,
+        hasLatestFlashLiteGAAccess: () => true,
+        modelConfigService,
+      } as unknown as Config;
+
+      expect(
+        resolveModel(
+          BASE_GEMINI_FLASH_LITE_MODEL,
+          false,
+          false,
+          true,
+          latestFlashLiteLegacyConfig,
+          false,
+          true,
+        ),
+      ).toBe(BASE_GEMINI_FLASH_LITE_MODEL);
+      expect(
+        resolveModel(
+          BASE_GEMINI_FLASH_LITE_MODEL,
+          false,
+          false,
+          true,
+          latestFlashLiteDynamicConfig,
+          false,
+          true,
+        ),
+      ).toBe(BASE_GEMINI_FLASH_LITE_MODEL);
+
+      // Generic flash-lite alias should still resolve to the latest GA model.
+      expect(
+        resolveModel(
+          GEMINI_MODEL_ALIAS_FLASH_LITE,
+          false,
+          false,
+          true,
+          latestFlashLiteLegacyConfig,
+          false,
+          true,
+        ),
+      ).toBe(LATEST_GEMINI_FLASH_LITE_MODEL);
+      expect(
+        resolveModel(
+          GEMINI_MODEL_ALIAS_FLASH_LITE,
+          false,
+          false,
+          true,
+          latestFlashLiteDynamicConfig,
+          false,
+          true,
+        ),
+      ).toBe(LATEST_GEMINI_FLASH_LITE_MODEL);
+    });
+
+    it('should not rewrite gemini-3.1-flash-lite in getBackendModelMappings when useLatestFlashLite is true', () => {
+      const context = {
+        hasLatestFlashGAAccess: () => false,
+        hasLatestFlashLiteGAAccess: () => true,
+      };
+
+      expect(getBackendModelMappings(context, false)).not.toHaveProperty(
+        BASE_GEMINI_FLASH_LITE_MODEL,
+      );
+      expect(getBackendModelMappings(context, true)).not.toHaveProperty(
+        BASE_GEMINI_FLASH_LITE_MODEL,
+      );
+    });
+
+    it('should preserve gemini-3.1-flash-lite in getDisplayString when hasLatestFlashLiteGAAccess is true', () => {
+      const configWithLatestFlashLite = {
+        getExperimentalDynamicModelConfiguration: () => false,
+        hasLatestFlashLiteGAAccess: () => true,
+        modelConfigService,
+      } as unknown as Config;
+
+      expect(
+        getDisplayString(
+          BASE_GEMINI_FLASH_LITE_MODEL,
+          configWithLatestFlashLite,
         ),
       ).toBe(BASE_GEMINI_FLASH_LITE_MODEL);
     });

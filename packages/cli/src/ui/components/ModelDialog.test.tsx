@@ -15,6 +15,8 @@ import {
   GEMINI_MODEL_ALIAS_AUTO,
   DEFAULT_GEMINI_FLASH_MODEL,
   DEFAULT_GEMINI_FLASH_LITE_MODEL,
+  BASE_GEMINI_FLASH_LITE_MODEL,
+  LATEST_GEMINI_FLASH_LITE_MODEL,
   PREVIEW_GEMINI_MODEL,
   PREVIEW_GEMINI_3_1_MODEL,
   PREVIEW_GEMINI_3_1_CUSTOM_TOOLS_MODEL,
@@ -485,6 +487,47 @@ describe('<ModelDialog />', () => {
       const output = lastFrame();
       expect(output).not.toContain(PREVIEW_GEMINI_FLASH_LITE_MODEL);
       expect(output).toContain(DEFAULT_GEMINI_FLASH_LITE_MODEL);
+      unmount();
+    });
+
+    it('keeps gemini-3.1-flash-lite selectable and recognized as manual when latest Flash Lite GA is enabled', async () => {
+      mockGetModel.mockReturnValue(BASE_GEMINI_FLASH_LITE_MODEL);
+      const latestFlashLiteConfig = {
+        ...mockConfig,
+        hasLatestFlashLiteGAAccess: () => true,
+      } as unknown as Config;
+
+      const { lastFrame, stdin, waitUntilReady, unmount } =
+        await renderComponent(latestFlashLiteConfig, AuthType.USE_GEMINI);
+
+      expect(lastFrame()).toContain(`Manual (${BASE_GEMINI_FLASH_LITE_MODEL})`);
+
+      // Manual is already initially highlighted because preferredModel is a manual model.
+      await act(async () => {
+        stdin.write('\r');
+      });
+      await waitUntilReady();
+
+      const output = lastFrame();
+      expect(output).toContain(LATEST_GEMINI_FLASH_LITE_MODEL);
+      expect(output).toContain(BASE_GEMINI_FLASH_LITE_MODEL);
+
+      // Toggle persist mode and confirm the initially highlighted gemini-3.1-flash-lite.
+      await act(async () => {
+        stdin.write('\t');
+      });
+      await waitUntilReady();
+      await act(async () => {
+        stdin.write('\r');
+      });
+      await waitUntilReady();
+
+      await waitFor(() => {
+        expect(mockSetModel).toHaveBeenCalledWith(
+          BASE_GEMINI_FLASH_LITE_MODEL,
+          false,
+        );
+      });
       unmount();
     });
   });
