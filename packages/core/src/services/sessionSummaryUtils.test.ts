@@ -447,6 +447,26 @@ describe('sessionSummaryUtils', () => {
       });
     });
 
+    it('should keep the last message when the JSONL file does not end with a newline', async () => {
+      const content = buildJsonlSession({
+        userMessageCount: 2,
+        lastUpdated: '2024-01-01T10:00:00Z',
+      }).trimEnd();
+      const filePath = await writeSession(
+        chatsDir,
+        'session-2024-01-01T10-00-abc12345.jsonl',
+        content,
+      );
+      const before =
+        await chatRecordingService.loadConversationRecord(filePath);
+
+      await generateSummary(mockConfig);
+
+      const after = await chatRecordingService.loadConversationRecord(filePath);
+      expect(after?.summary).toBe('Add dark mode to the app');
+      expect(after?.messages).toEqual(before?.messages);
+    });
+
     it('should backfill scratchpad without regenerating summary', async () => {
       const filePath = await writeSession(
         chatsDir,
