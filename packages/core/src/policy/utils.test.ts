@@ -8,6 +8,10 @@ import { expect, describe, it } from 'vitest';
 import {
   escapeRegex,
   buildArgsPatterns,
+  buildParamArgsPattern,
+  buildFilePathArgsPattern,
+  buildDirPathArgsPattern,
+  buildPatternArgsPattern,
   isSafeRegExp,
   compileArgsPattern,
   COMMAND_PREFIX_BOUNDARY,
@@ -458,6 +462,71 @@ describe('policy/utils', () => {
           }),
         ),
       ).toBe(false);
+    });
+  });
+
+  describe('buildParamArgsPattern', () => {
+    it('should match top-level parameter serialized by stableStringify', () => {
+      const pattern = buildFilePathArgsPattern('src/foo.ts');
+      const compiled = compileArgsPattern(pattern);
+      expect(compiled.ok).toBe(true);
+      if (!compiled.ok) return;
+
+      expect(
+        compiled.regex.test(
+          stableStringify({ file_path: 'src/foo.ts', content: 'hello' }),
+        ),
+      ).toBe(true);
+      expect(
+        compiled.regex.test(stableStringify({ file_path: 'src/bar.ts' })),
+      ).toBe(false);
+    });
+
+    it('should prevent argument injection via nested or stringified values', () => {
+      const pattern = buildFilePathArgsPattern('src/foo.ts');
+      const regex = SafeRegExp.compile(pattern);
+
+      expect(
+        regex.test(
+          stableStringify({
+            file_path: 'src/other.ts',
+            content: '"file_path":"src/foo.ts"',
+          }),
+        ),
+      ).toBe(false);
+      expect(
+        regex.test(
+          stableStringify({
+            nested: { file_path: 'src/foo.ts' },
+            file_path: 'src/other.ts',
+          }),
+        ),
+      ).toBe(false);
+    });
+
+    it('should match dir_path, pattern, and array include parameters', () => {
+      const dirRegex = SafeRegExp.compile(
+        buildDirPathArgsPattern('/tmp/work dir'),
+      );
+      expect(
+        dirRegex.test(stableStringify({ dir_path: '/tmp/work dir' })),
+      ).toBe(true);
+
+      const patRegex = SafeRegExp.compile(
+        buildPatternArgsPattern('src/**/*.ts'),
+      );
+      expect(patRegex.test(stableStringify({ pattern: 'src/**/*.ts' }))).toBe(
+        true,
+      );
+
+      const includeRegex = SafeRegExp.compile(
+        buildParamArgsPattern('include', ['src/*.ts', 'README.md']),
+      );
+      expect(
+        includeRegex.test(
+          stableStringify({ include: ['src/*.ts', 'README.md'] }),
+        ),
+      ).toBe(true);
     });
   });
 });
